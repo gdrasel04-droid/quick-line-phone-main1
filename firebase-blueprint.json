@@ -1,0 +1,132 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Shop user or staff account with role-based permissions",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "admin", "manager", "cashier", "technician", "salesman"]
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": ["id", "name", "email", "role", "active"]
+    },
+    "ShopBranch": {
+      "title": "ShopBranch",
+      "description": "Multi-shop branch location entity with contact and registration info",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "location": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "crNumber": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "vatNumber": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "isMain": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "name", "location", "active"]
+    },
+    "StoreSyncSnapshot": {
+      "title": "StoreSyncSnapshot",
+      "description": "Cloud-synced store state snapshot or module document",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": ["id", "ownerId"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Shop user and staff records with role and branch assignment"
+    },
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/ShopBranch" },
+      "description": "Multi-shop branches and store configurations"
+    },
+    "/store_sync/{docId}": {
+      "schema": { "$ref": "#/entities/StoreSyncSnapshot" },
+      "description": "Cloud store sync records scoped per branch or globally"
+    }
+  }
+}

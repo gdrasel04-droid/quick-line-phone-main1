@@ -1,0 +1,2682 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Store,
+  Printer,
+  Receipt,
+  Save,
+  CheckCircle2,
+  Upload,
+  Trash2,
+  Image as ImageIcon,
+  Building,
+  Phone as PhoneIcon,
+  Mail,
+  Percent,
+  CreditCard,
+  FileText,
+  AlertCircle,
+  Barcode,
+  RefreshCw,
+  MessageCircle,
+  ShieldCheck,
+  Send,
+  Edit3,
+  AlertTriangle,
+  Palette,
+  Maximize2,
+  QrCode,
+} from 'lucide-react';
+import { useStorage } from '../../hooks/useStorage';
+import { splitDateTime12h } from '../../utils/dateUtils';
+import {
+  getInvoiceThemePalette,
+  getThermalLogoDimensions,
+  getQrCodeDimensions,
+  InvoiceThemeOption,
+  ThermalLogoSizeOption,
+  QrCodeSizeOption,
+} from '../../utils/invoicePdfGenerator';
+import {
+  executeOneClickWhatsAppSend,
+  parseWhatsAppCustomMessageParts,
+  formatStructuredWhatsAppCustomBlock,
+  WhatsAppDispatchRecord,
+} from '../../utils/whatsappInvoiceService';
+import {
+  COMMON_THERMAL_80MM_PRINTERS,
+  COMMON_BARCODE_LABEL_PRINTERS,
+  DEFAULT_THERMAL_PRINTER,
+  DEFAULT_BARCODE_PRINTER,
+  DEFAULT_A4_PRINTER,
+  getSavedThermalPrinter,
+  getSavedBarcodePrinter,
+  savePrinterSelectionsToStorage,
+  detectSystemPrinters,
+  hasDirectDesktopPrintBridge,
+  isBarcodePrinterName,
+  isThermalReceiptPrinterName,
+  PrinterDeviceOption,
+} from '../../utils/thermalPrintService';
+
+export const SettingsView: React.FC = () => {
+  const { state, storage } = useStorage();
+  const isAdmin = storage.isAdmin();
+  const currentShop = storage.getActiveShop();
+  const isMainShop = currentShop?.id === 'branch_1';
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const qrFileInputRef = useRef<HTMLInputElement>(null);
+  const testPhoneInputRef = useRef<HTMLInputElement>(null);
+
+  // Shop Details State
+  const [shopName, setShopName] = useState(
+    state.settings.shopName || state.settings.storeName || currentShop?.name || ''
+  );
+  const [tagline, setTagline] = useState(state.settings.tagline || '');
+  const [address, setAddress] = useState(state.settings.address || state.settings.location || currentShop?.location || '');
+  const [phone, setPhone] = useState(state.settings.phone || currentShop?.phone || '');
+  const [email, setEmail] = useState(state.settings.email || currentShop?.email || '');
+  const [crNumber, setCrNumber] = useState(state.settings.crNumber || currentShop?.crNumber || '');
+
+  // VAT Configuration State
+  const [vatEnabled, setVatEnabled] = useState(state.settings.vatEnabled !== false);
+  const [vatNumber, setVatNumber] = useState(state.settings.vatNumber || currentShop?.vatNumber || '');
+  const [taxRate, setTaxRate] = useState((state.settings.taxRate ?? 10).toString());
+  const [pricesIncludeTax, setPricesIncludeTax] = useState(
+    state.settings.pricesIncludeTax ?? true
+  );
+
+  // Logo & Optional QR Code State
+  const [logoUrl, setLogoUrl] = useState(state.settings.logoUrl || state.settings.logo || '');
+  const [logoError, setLogoError] = useState<string | null>(null);
+  const [qrCodeUrl, setQrCodeUrl] = useState(
+    state.settings.qrCodeUrl || state.settings.qrCode || ''
+  );
+  const [qrCodeError, setQrCodeError] = useState<string | null>(null);
+
+  // Receipt & Payment Details State
+  const [invoiceFooter, setInvoiceFooter] = useState(
+    state.settings.invoiceFooter ?? state.settings.receiptFooterText ?? ''
+  );
+  const [invoiceTermsAndConditions, setInvoiceTermsAndConditions] = useState(
+    state.settings.invoiceTermsAndConditions ?? ''
+  );
+  const [benefitPayIban, setBenefitPayIban] = useState(
+    state.settings.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : '')
+  );
+  const [thermalWidth, setThermalWidth] = useState<'80mm' | '58mm' | 'a4'>(
+    state.settings.thermalWidth || '80mm'
+  );
+  const [invoiceTheme, setInvoiceTheme] = useState<InvoiceThemeOption>(
+    (state.settings.invoiceTheme as InvoiceThemeOption) || 'green'
+  );
+  const [thermalLogoSize, setThermalLogoSize] = useState<ThermalLogoSizeOption>(
+    (state.settings.thermalLogoSize as ThermalLogoSizeOption) || 'medium'
+  );
+  const [thermalLogoCustomWidthMm, setThermalLogoCustomWidthMm] = useState<number>(
+    state.settings.thermalLogoCustomWidthMm || 44
+  );
+  const [thermalLogoCustomHeightMm, setThermalLogoCustomHeightMm] = useState<number>(
+    state.settings.thermalLogoCustomHeightMm || 18
+  );
+  const [qrCodeSize, setQrCodeSize] = useState<QrCodeSizeOption>(
+    ((state.settings.qrCodeSize || state.settings.thermalQrSize) as QrCodeSizeOption) || 'medium'
+  );
+  const [thermalQrCustomSizeMm, setThermalQrCustomSizeMm] = useState<number>(
+    state.settings.thermalQrCustomSizeMm || 24
+  );
+  const [thermalLogoDarkness, setThermalLogoDarkness] = useState<number>(
+    typeof state.settings.thermalLogoDarkness === 'number' ? state.settings.thermalLogoDarkness : 100
+  );
+  const [thermalQrDarkness, setThermalQrDarkness] = useState<number>(
+    typeof state.settings.thermalQrDarkness === 'number' ? state.settings.thermalQrDarkness : 100
+  );
+  const [thermalTextDarkness, setThermalTextDarkness] = useState<number>(
+    typeof state.settings.thermalTextDarkness === 'number' ? state.settings.thermalTextDarkness : 100
+  );
+  const [themeSavedFeedback, setThemeSavedFeedback] = useState<string | null>(null);
+
+  // Dedicated Printer Settings State (Thermal Receipt vs Barcode Label vs A4 stored separately)
+  const [thermalPrinterName, setThermalPrinterName] = useState<string>(() =>
+    getSavedThermalPrinter(state.settings)
+  );
+  const [barcodePrinterName, setBarcodePrinterName] = useState<string>(() =>
+    getSavedBarcodePrinter(state.settings)
+  );
+  const [a4PrinterName, setA4PrinterName] = useState<string>(
+    state.settings.a4PrinterName || DEFAULT_A4_PRINTER
+  );
+  const [directThermalPrint, setDirectThermalPrint] = useState<boolean>(
+    state.settings.directThermalPrint !== false
+  );
+  const [directBarcodePrint, setDirectBarcodePrint] = useState<boolean>(
+    state.settings.directBarcodePrint !== false
+  );
+  const [detectedPrinters, setDetectedPrinters] = useState<PrinterDeviceOption[]>([]);
+  const [printerError, setPrinterError] = useState<string | null>(null);
+  const [printerSavedMessage, setPrinterSavedMessage] = useState<string | null>(null);
+
+  // WhatsApp Business & One-Click Invoice Workflow State (Requirements 8, 9, 10, 14, 15)
+  const [whatsappBusinessPhone, setWhatsappBusinessPhone] = useState<string>(
+    state.settings.whatsappBusinessPhone ?? ''
+  );
+  const [isEditingTestPhone, setIsEditingTestPhone] = useState<boolean>(false);
+  const [showDeleteTestPhoneConfirm, setShowDeleteTestPhoneConfirm] = useState<boolean>(false);
+  const [testPhoneFeedback, setTestPhoneFeedback] = useState<string | null>(null);
+  const [whatsappApiEnabled, setWhatsappApiEnabled] = useState<boolean>(
+    Boolean(state.settings.whatsappApiEnabled)
+  );
+  const [whatsappPhoneNumberId, setWhatsappPhoneNumberId] = useState<string>(
+    state.settings.whatsappPhoneNumberId || ''
+  );
+  const [whatsappBusinessAccountId, setWhatsappBusinessAccountId] = useState<string>(
+    state.settings.whatsappBusinessAccountId || ''
+  );
+  const [whatsappAccessToken, setWhatsappAccessToken] = useState<string>(
+    state.settings.whatsappAccessToken || ''
+  );
+  const [whatsappAutoDownloadPdf, setWhatsappAutoDownloadPdf] = useState<boolean>(
+    state.settings.whatsappAutoDownloadPdf !== false
+  );
+  const [whatsappCopyImageToClipboard, setWhatsappCopyImageToClipboard] = useState<boolean>(
+    state.settings.whatsappCopyImageToClipboard !== false
+  );
+  const [whatsappCustomMessage, setWhatsappCustomMessage] = useState<string>(
+    state.settings.whatsappCustomMessage ?? ''
+  );
+  const [customMsgSavedNotice, setCustomMsgSavedNotice] = useState<boolean>(false);
+  const [whatsappTestResult, setWhatsappTestResult] = useState<WhatsAppDispatchRecord | null>(null);
+  const [whatsappTestImageUrl, setWhatsappTestImageUrl] = useState<string | null>(null);
+  const [isTestingWhatsApp, setIsTestingWhatsApp] = useState<boolean>(false);
+
+  // Feedback State
+  const [savedSuccess, setSavedSuccess] = useState(false);
+
+  // Detect OS / Electron / Nativefier printers if available
+  const handleRefreshPrinters = async () => {
+    const found = await detectSystemPrinters();
+    setDetectedPrinters(found);
+  };
+
+  useEffect(() => {
+    handleRefreshPrinters();
+  }, []);
+
+  // Keep local state in sync if settings update externally
+  useEffect(() => {
+    setShopName(state.settings.shopName || state.settings.storeName || currentShop?.name || '');
+    setTagline(state.settings.tagline || '');
+    setAddress(state.settings.address || state.settings.location || currentShop?.location || '');
+    setPhone(state.settings.phone || currentShop?.phone || '');
+    setEmail(state.settings.email || currentShop?.email || '');
+    setCrNumber(state.settings.crNumber || currentShop?.crNumber || '');
+    setVatEnabled(state.settings.vatEnabled !== false);
+    setVatNumber(state.settings.vatNumber || currentShop?.vatNumber || '');
+    setTaxRate((state.settings.taxRate ?? 10).toString());
+    setPricesIncludeTax(state.settings.pricesIncludeTax ?? true);
+    setLogoUrl(state.settings.logoUrl || state.settings.logo || '');
+    setQrCodeUrl(state.settings.qrCodeUrl || state.settings.qrCode || '');
+    setInvoiceFooter(state.settings.invoiceFooter ?? state.settings.receiptFooterText ?? '');
+    setInvoiceTermsAndConditions(state.settings.invoiceTermsAndConditions ?? '');
+    setBenefitPayIban(state.settings.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : ''));
+    setThermalWidth(state.settings.thermalWidth || '80mm');
+    setInvoiceTheme((state.settings.invoiceTheme as InvoiceThemeOption) || 'green');
+    setThermalLogoSize((state.settings.thermalLogoSize as ThermalLogoSizeOption) || 'medium');
+    setThermalLogoCustomWidthMm(state.settings.thermalLogoCustomWidthMm || 44);
+    setThermalLogoCustomHeightMm(state.settings.thermalLogoCustomHeightMm || 18);
+    setQrCodeSize(
+      ((state.settings.qrCodeSize || state.settings.thermalQrSize) as QrCodeSizeOption) || 'medium'
+    );
+    setThermalQrCustomSizeMm(state.settings.thermalQrCustomSizeMm || 24);
+    setThermalLogoDarkness(
+      typeof state.settings.thermalLogoDarkness === 'number'
+        ? state.settings.thermalLogoDarkness
+        : 100
+    );
+    setThermalQrDarkness(
+      typeof state.settings.thermalQrDarkness === 'number'
+        ? state.settings.thermalQrDarkness
+        : 100
+    );
+    setThermalTextDarkness(
+      typeof state.settings.thermalTextDarkness === 'number'
+        ? state.settings.thermalTextDarkness
+        : 100
+    );
+    setThermalPrinterName(getSavedThermalPrinter(state.settings));
+    setBarcodePrinterName(getSavedBarcodePrinter(state.settings));
+    setA4PrinterName(state.settings.a4PrinterName || DEFAULT_A4_PRINTER);
+    setDirectThermalPrint(state.settings.directThermalPrint !== false);
+    setDirectBarcodePrint(state.settings.directBarcodePrint !== false);
+    setWhatsappBusinessPhone(state.settings.whatsappBusinessPhone ?? '');
+    setWhatsappApiEnabled(Boolean(state.settings.whatsappApiEnabled));
+    setWhatsappPhoneNumberId(state.settings.whatsappPhoneNumberId || '');
+    setWhatsappBusinessAccountId(state.settings.whatsappBusinessAccountId || '');
+    setWhatsappAccessToken(state.settings.whatsappAccessToken || '');
+    setWhatsappAutoDownloadPdf(state.settings.whatsappAutoDownloadPdf !== false);
+    setWhatsappCopyImageToClipboard(state.settings.whatsappCopyImageToClipboard !== false);
+    setWhatsappCustomMessage(state.settings.whatsappCustomMessage ?? '');
+  }, [state.settings]);
+
+  // Handle Logo File Upload with safe canvas resizing for optimal storage footprint
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setLogoError(null);
+
+    // Validate type
+    if (!file.type.startsWith('image/')) {
+      setLogoError('Please upload an image file (PNG, JPG, WEBP, or SVG).');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const result = event.target?.result as string;
+      if (!result) return;
+
+      // For SVGs, store directly
+      if (file.type.includes('svg')) {
+        setLogoUrl(result);
+        storage.updateSettings({ logoUrl: result, logo: result });
+        return;
+      }
+
+      // For raster images, downscale to max 360px dimension to keep localStorage light & fast
+      const img = new Image();
+      img.onload = () => {
+        const maxDimension = 360;
+        let { width, height } = img;
+
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressedDataUrl = canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.9);
+          setLogoUrl(compressedDataUrl);
+          storage.updateSettings({ logoUrl: compressedDataUrl, logo: compressedDataUrl });
+        } else {
+          setLogoUrl(result);
+          storage.updateSettings({ logoUrl: result, logo: result });
+        }
+      };
+      img.onerror = () => {
+        setLogoUrl(result);
+        storage.updateSettings({ logoUrl: result, logo: result });
+      };
+      img.src = result;
+    };
+
+    reader.onerror = () => {
+      setLogoError('Failed to read image file. Please try another image.');
+    };
+
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveLogo = () => {
+    setLogoUrl('');
+    setLogoError(null);
+    storage.updateSettings({ logoUrl: '', logo: '' });
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  // Handle Optional QR Code Upload with safe canvas resizing for optimal storage footprint
+  const handleQrFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setQrCodeError(null);
+
+    if (!file.type.startsWith('image/')) {
+      setQrCodeError('Please upload an image file (PNG, JPG, WEBP, or SVG).');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const result = event.target?.result as string;
+      if (!result) return;
+
+      if (file.type.includes('svg')) {
+        setQrCodeUrl(result);
+        storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        const maxDimension = 360;
+        let { width, height } = img;
+
+        if (width > maxDimension || height > maxDimension) {
+          if (width > height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressedDataUrl = canvas.toDataURL(
+            file.type === 'image/png' ? 'image/png' : 'image/jpeg',
+            0.92
+          );
+          setQrCodeUrl(compressedDataUrl);
+          storage.updateSettings({ qrCodeUrl: compressedDataUrl, qrCode: compressedDataUrl });
+        } else {
+          setQrCodeUrl(result);
+          storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+        }
+      };
+      img.onerror = () => {
+        setQrCodeUrl(result);
+        storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+      };
+      img.src = result;
+    };
+
+    reader.onerror = () => {
+      setQrCodeError('Failed to read QR code image file. Please try another image.');
+    };
+
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveQrCode = () => {
+    setQrCodeUrl('');
+    setQrCodeError(null);
+    storage.updateSettings({ qrCodeUrl: '', qrCode: '' });
+    if (qrFileInputRef.current) {
+      qrFileInputRef.current.value = '';
+    }
+  };
+
+  const persistPrintersImmediately = (
+    nextThermal: string,
+    nextBarcode: string,
+    nextA4: string,
+    nextDirectThermal: boolean,
+    nextDirectBarcode: boolean
+  ): boolean => {
+    const cleanThermalPrinter = nextThermal.trim() || DEFAULT_THERMAL_PRINTER;
+    const cleanBarcodePrinter = nextBarcode.trim() || DEFAULT_BARCODE_PRINTER;
+    const cleanA4Printer = nextA4.trim() || DEFAULT_A4_PRINTER;
+
+    if (isBarcodePrinterName(cleanThermalPrinter, cleanBarcodePrinter)) {
+      setPrinterError(
+        'Thermal Receipt Printer cannot be set to the Barcode Label Printer. Please select an 80mm Thermal Receipt Printer.'
+      );
+      return false;
+    }
+
+    if (isThermalReceiptPrinterName(cleanBarcodePrinter, cleanThermalPrinter)) {
+      setPrinterError(
+        'Barcode Label Printer cannot be set to the 80mm Thermal Receipt Printer. Please select a Barcode Label Printer (e.g. Zebra).'
+      );
+      return false;
+    }
+
+    setPrinterError(null);
+
+    savePrinterSelectionsToStorage({
+      thermalPrinterName: cleanThermalPrinter,
+      barcodePrinterName: cleanBarcodePrinter,
+      a4PrinterName: cleanA4Printer,
+    });
+
+    storage.updateSettings({
+      thermalPrinterName: cleanThermalPrinter,
+      barcodePrinterName: cleanBarcodePrinter,
+      a4PrinterName: cleanA4Printer,
+      directThermalPrint: nextDirectThermal,
+      directBarcodePrint: nextDirectBarcode,
+    });
+
+    return true;
+  };
+
+  const handleSavePrinterSettings = () => {
+    const ok = persistPrintersImmediately(
+      thermalPrinterName,
+      barcodePrinterName,
+      a4PrinterName,
+      directThermalPrint,
+      directBarcodePrint
+    );
+    if (ok) {
+      setPrinterSavedMessage(
+        `Saved! Thermal: ${thermalPrinterName.trim() || DEFAULT_THERMAL_PRINTER} • Barcode: ${barcodePrinterName.trim() || DEFAULT_BARCODE_PRINTER}`
+      );
+      setTimeout(() => setPrinterSavedMessage(null), 4000);
+    }
+  };
+
+  const handleSave = (e: React.FormEvent) => {
+    e.preventDefault();
+
+    const cleanShopName = shopName.trim() || state.settings.shopName || state.settings.storeName || currentShop?.name || 'Shop';
+    const cleanFooter = invoiceFooter.trim();
+    const cleanThermalPrinter = thermalPrinterName.trim() || DEFAULT_THERMAL_PRINTER;
+    const cleanBarcodePrinter = barcodePrinterName.trim() || DEFAULT_BARCODE_PRINTER;
+    const cleanA4Printer = a4PrinterName.trim() || DEFAULT_A4_PRINTER;
+
+    // Prevent assigning the Barcode Label Printer as the 80mm Thermal Receipt Printer or vice versa
+    if (isBarcodePrinterName(cleanThermalPrinter, cleanBarcodePrinter)) {
+      setPrinterError(
+        'Thermal Receipt Printer cannot be set to the Barcode Label Printer. Please select an 80mm Thermal Receipt Printer.'
+      );
+      return;
+    }
+    if (isThermalReceiptPrinterName(cleanBarcodePrinter, cleanThermalPrinter)) {
+      setPrinterError(
+        'Barcode Label Printer cannot be set to the 80mm Thermal Receipt Printer. Please select a Barcode Label Printer (e.g. Zebra).'
+      );
+      return;
+    }
+    setPrinterError(null);
+
+    savePrinterSelectionsToStorage({
+      thermalPrinterName: cleanThermalPrinter,
+      barcodePrinterName: cleanBarcodePrinter,
+      a4PrinterName: cleanA4Printer,
+    });
+
+    storage.updateSettings({
+      shopName: cleanShopName,
+      storeName: cleanShopName,
+      tagline: tagline.trim(),
+      address: address.trim(),
+      location: address.trim(),
+      phone: phone.trim(),
+      email: email.trim(),
+      crNumber: crNumber.trim(),
+      vatEnabled,
+      enableVat: vatEnabled,
+      vatNumber: vatNumber.trim(),
+      taxRate: parseFloat(taxRate) || 10,
+      pricesIncludeTax,
+      logoUrl: logoUrl.trim(),
+      logo: logoUrl.trim(),
+      qrCodeUrl: qrCodeUrl.trim(),
+      qrCode: qrCodeUrl.trim(),
+      invoiceFooter: cleanFooter,
+      receiptFooterText: cleanFooter,
+      invoiceTermsAndConditions: invoiceTermsAndConditions.trim(),
+      benefitPayIban: benefitPayIban.trim(),
+      thermalWidth,
+      invoiceTheme: isAdmin ? invoiceTheme : (state.settings.invoiceTheme || 'green'),
+      thermalLogoSize: isAdmin ? thermalLogoSize : (state.settings.thermalLogoSize || 'medium'),
+      thermalLogoCustomWidthMm: isAdmin
+        ? thermalLogoCustomWidthMm
+        : (state.settings.thermalLogoCustomWidthMm || 44),
+      thermalLogoCustomHeightMm: isAdmin
+        ? thermalLogoCustomHeightMm
+        : (state.settings.thermalLogoCustomHeightMm || 18),
+      qrCodeSize: isAdmin
+        ? qrCodeSize
+        : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+      thermalQrSize: isAdmin
+        ? qrCodeSize
+        : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+      thermalQrCustomSizeMm: isAdmin
+        ? thermalQrCustomSizeMm
+        : (state.settings.thermalQrCustomSizeMm || 24),
+      thermalLogoDarkness,
+      thermalQrDarkness,
+      thermalTextDarkness,
+      thermalPrinterName: cleanThermalPrinter,
+      barcodePrinterName: cleanBarcodePrinter,
+      a4PrinterName: cleanA4Printer,
+      directThermalPrint,
+      directBarcodePrint,
+      whatsappBusinessPhone: isAdmin
+        ? whatsappBusinessPhone.trim()
+        : (state.settings.whatsappBusinessPhone ?? ''),
+      whatsappApiEnabled,
+      whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
+      whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
+      whatsappAccessToken: whatsappAccessToken.trim(),
+      whatsappAutoDownloadPdf,
+      whatsappCopyImageToClipboard,
+      whatsappCustomMessage: whatsappCustomMessage.trim(),
+    });
+
+    setIsEditingTestPhone(false);
+    setShowDeleteTestPhoneConfirm(false);
+    setSavedSuccess(true);
+    setTimeout(() => setSavedSuccess(false), 3500);
+  };
+
+  const handleSaveTestWhatsAppPhone = () => {
+    if (!isAdmin) return;
+    const cleaned = whatsappBusinessPhone.trim();
+    setWhatsappBusinessPhone(cleaned);
+    storage.updateSettings({
+      whatsappBusinessPhone: cleaned,
+    });
+    setIsEditingTestPhone(false);
+    setShowDeleteTestPhoneConfirm(false);
+    setTestPhoneFeedback(
+      cleaned
+        ? `WhatsApp Test Number saved (${cleaned})`
+        : 'WhatsApp Test Number cleared'
+    );
+    setTimeout(() => setTestPhoneFeedback(null), 4000);
+  };
+
+  const handleConfirmDeleteTestWhatsAppPhone = () => {
+    if (!isAdmin) return;
+    setWhatsappBusinessPhone('');
+    storage.updateSettings({
+      whatsappBusinessPhone: '',
+    });
+    setWhatsappTestResult(null);
+    setIsEditingTestPhone(false);
+    setShowDeleteTestPhoneConfirm(false);
+    setTestPhoneFeedback('WhatsApp Test Number deleted and completely removed.');
+    setTimeout(() => setTestPhoneFeedback(null), 4000);
+  };
+
+  const handleSaveCustomWhatsAppMessage = () => {
+    const structured = formatStructuredWhatsAppCustomBlock(whatsappCustomMessage);
+    setWhatsappCustomMessage(structured);
+    storage.updateSettings({
+      whatsappCustomMessage: structured,
+    });
+    setCustomMsgSavedNotice(true);
+    setTimeout(() => setCustomMsgSavedNotice(false), 3500);
+  };
+
+  // Test WhatsApp Invoice strictly to the currently saved Shop WhatsApp Test Number
+  const savedTestWhatsAppNumber = (state.settings.whatsappBusinessPhone ?? '').trim();
+  const handleRunShopWhatsAppTest = async () => {
+    if (isTestingWhatsApp) return;
+    const activeTestPhone = (
+      isAdmin ? whatsappBusinessPhone.trim() : savedTestWhatsAppNumber
+    ).trim();
+    if (!activeTestPhone) {
+      setTestPhoneFeedback('No WhatsApp Test Number is saved. Please save a test number first.');
+      setTimeout(() => setTestPhoneFeedback(null), 4000);
+      return;
+    }
+    setIsTestingWhatsApp(true);
+    try {
+      const sampleSale = state.sales[0];
+      if (!sampleSale) return;
+      const mergedSettings = {
+        ...state.settings,
+        shopName: shopName.trim() || state.settings.shopName || 'Quick Line Phone',
+        storeName: shopName.trim() || state.settings.storeName || 'Quick Line Phone',
+        vatEnabled,
+        enableVat: vatEnabled,
+        vatNumber: vatNumber.trim(),
+        logoUrl: logoUrl.trim(),
+        logo: logoUrl.trim(),
+        qrCodeUrl: qrCodeUrl.trim(),
+        qrCode: qrCodeUrl.trim(),
+        invoiceTheme: isAdmin ? invoiceTheme : (state.settings.invoiceTheme || 'green'),
+        thermalLogoSize: isAdmin ? thermalLogoSize : (state.settings.thermalLogoSize || 'medium'),
+        qrCodeSize: isAdmin
+          ? qrCodeSize
+          : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+        thermalQrSize: isAdmin
+          ? qrCodeSize
+          : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+        whatsappBusinessPhone: activeTestPhone,
+        whatsappApiEnabled,
+        whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
+        whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
+        whatsappAccessToken: whatsappAccessToken.trim(),
+        whatsappAutoDownloadPdf,
+        whatsappCopyImageToClipboard,
+        whatsappCustomMessage: whatsappCustomMessage.trim(),
+      };
+      storage.updateSettings(mergedSettings);
+      const res = await executeOneClickWhatsAppSend({
+        sale: sampleSale,
+        settings: mergedSettings,
+        customersList: state.customers,
+        format: 'a4',
+        invoiceDateTime: (() => {
+          const dt = splitDateTime12h(sampleSale.date, '10:00 AM');
+          return {
+            date: dt.date || '2026-09-26',
+            time: dt.time || '10:00 AM',
+            full: dt.full || '2026-09-26 10:00 AM',
+          };
+        })(),
+        paymentInfo: {
+          label: sampleSale.paymentMethod.replace('_', ' ').toUpperCase(),
+          short: sampleSale.paymentMethod.replace('_', ' ').toUpperCase(),
+          arabic: '',
+        },
+        isTestToShop: true,
+      });
+      if (res.record) {
+        setWhatsappTestResult(res.record);
+      }
+      if (res.imageBlob && typeof URL !== 'undefined' && URL.createObjectURL) {
+        setWhatsappTestImageUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return URL.createObjectURL(res.imageBlob!);
+        });
+      }
+    } finally {
+      setIsTestingWhatsApp(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 pb-16 max-w-4xl">
+      {/* Page Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
+              Shop Settings &amp; Configuration
+            </h2>
+            {currentShop && (
+              <span className="text-xs px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 font-bold border border-blue-200">
+                {currentShop.name}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Configure shop profile, official logo, Bahrain CR/VAT rules, and receipt formatting
+          </p>
+        </div>
+
+        {savedSuccess && (
+          <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-100 text-emerald-800 text-xs font-bold border border-emerald-200 animate-in fade-in">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>Settings Saved Successfully</span>
+          </div>
+        )}
+      </div>
+
+      <form onSubmit={handleSave} className="space-y-6">
+        {/* 1. Official Logo Branding Section */}
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <ImageIcon className="w-4 h-4 text-blue-600" />
+              <h3 className="font-bold text-sm text-slate-900">Shop Logo &amp; Visual Identity</h3>
+            </div>
+            {logoUrl && (
+              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                Logo Active
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
+            {/* Logo Preview Container */}
+            <div className="relative group w-32 h-28 sm:w-36 sm:h-28 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 flex items-center justify-center overflow-hidden shrink-0 shadow-inner">
+              {logoUrl ? (
+                <img
+                  src={logoUrl}
+                  alt="Shop Logo Preview"
+                  className="max-h-full max-w-full object-contain p-2"
+                />
+              ) : (
+                <div className="flex flex-col items-center justify-center text-slate-400 p-2 text-center">
+                  <Store className="w-8 h-8 mb-1 text-slate-300" />
+                  <span className="text-[10px] font-medium leading-tight">No Logo Uploaded</span>
+                </div>
+              )}
+            </div>
+
+            {/* Logo Upload Actions */}
+            <div className="space-y-2 flex-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  onChange={handleLogoFileChange}
+                  accept="image/png,image/jpeg,image/jpg,image/webp,image/svg+xml"
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{logoUrl ? 'Change Logo Image' : 'Upload Shop Logo'}</span>
+                </button>
+
+                {logoUrl && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveLogo}
+                    className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove Logo</span>
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                PNG, JPG, WEBP, or SVG recommended. The saved logo automatically prints at the top of Thermal Receipts, A4 Sales Invoices, and exported PDFs.
+              </p>
+
+              {logoError && (
+                <div className="flex items-center gap-1.5 text-xs text-rose-600 font-medium">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{logoError}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Optional QR Code Upload Field ("Scan To Pay") */}
+          <div className="pt-4 border-t border-slate-100">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <QrCode className="w-4 h-4 text-emerald-600" />
+                <div>
+                  <h4 className="font-bold text-xs sm:text-sm text-slate-900">
+                    QR Code Upload (Optional — Scan To Pay)
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    When uploaded, the Logo appears on one side and this QR Code appears on the other side with &ldquo;Scan To Pay&rdquo; below it. If not uploaded, your Logo stays centered.
+                  </p>
+                </div>
+              </div>
+              {qrCodeUrl && (
+                <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200 shrink-0">
+                  QR Active
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
+              {/* QR Code Preview Container */}
+              <div className="relative group w-32 h-32 sm:w-36 sm:h-32 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 flex flex-col items-center justify-center overflow-hidden shrink-0 shadow-inner p-2">
+                {qrCodeUrl ? (
+                  <>
+                    <img
+                      src={qrCodeUrl}
+                      alt="QR Code Preview"
+                      className="max-h-20 max-w-20 object-contain"
+                    />
+                    <span className="text-[9.5px] font-black uppercase tracking-wider text-slate-800 mt-1">
+                      Scan To Pay
+                    </span>
+                  </>
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-slate-400 p-2 text-center">
+                    <QrCode className="w-8 h-8 mb-1 text-slate-300" />
+                    <span className="text-[10px] font-medium leading-tight">No QR Uploaded</span>
+                  </div>
+                )}
+              </div>
+
+              {/* QR Upload Actions */}
+              <div className="space-y-2 flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="file"
+                    ref={qrFileInputRef}
+                    onChange={handleQrFileChange}
+                    accept="image/png,image/jpeg,image/jpg,image/webp,image/svg+xml"
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => qrFileInputRef.current?.click()}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{qrCodeUrl ? 'Change QR Code' : 'Upload QR Code'}</span>
+                  </button>
+
+                  {qrCodeUrl && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveQrCode}
+                      className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove QR Code</span>
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  Upload your BenefitPay / Payment QR code image (PNG, JPG, WEBP, or SVG). Saved persistently and displayed alongside your shop logo with &ldquo;Scan To Pay&rdquo; underneath.
+                </p>
+
+                {qrCodeError && (
+                  <div className="flex items-center gap-1.5 text-xs text-rose-600 font-medium">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{qrCodeError}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 2. Shop Details & Commercial Registration */}
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+            <Building className="w-4 h-4 text-blue-600" />
+            <h3 className="font-bold text-sm text-slate-900">Shop Profile &amp; Commercial Registration</h3>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Shop Business Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={shopName}
+                onChange={(e) => setShopName(e.target.value)}
+                placeholder="e.g. Quick Line Phone"
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Tagline / Subtitle
+              </label>
+              <input
+                type="text"
+                value={tagline}
+                onChange={(e) => setTagline(e.target.value)}
+                placeholder="e.g. Mobile Sales, Accessories & Professional Repair Center"
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Shop Location &amp; Physical Address *
+              </label>
+              <input
+                type="text"
+                required
+                value={address}
+                onChange={(e) => setAddress(e.target.value)}
+                placeholder="e.g. Shop 14, Building 820, Road 601, Sitra, Kingdom of Bahrain"
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Contact Phone (+973) *
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  required
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="+973 3998 7412 / +973 1773 2450"
+                  className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
+                />
+                <PhoneIcon className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Official Business Email *
+              </label>
+              <div className="relative">
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="e.g. sitra@quicklinephone.com"
+                  className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
+                />
+                <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Bahrain Commercial Registration (CR Number) *
+              </label>
+              <input
+                type="text"
+                required
+                value={crNumber}
+                onChange={(e) => setCrNumber(e.target.value)}
+                placeholder="e.g. 89421-3"
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Bahrain VAT Configuration (Enable/Disable & TRN) */}
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-emerald-600" />
+              <h3 className="font-bold text-sm text-slate-900">Bahrain VAT (Value Added Tax) Settings</h3>
+            </div>
+            <div
+              className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                vatEnabled
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              {vatEnabled ? 'VAT Enabled (10%)' : 'VAT Disabled (0% Exempt)'}
+            </div>
+          </div>
+
+          {/* VAT Enable / Disable Toggle Switch */}
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="font-bold text-xs text-slate-900">
+                Enable Bahrain VAT Calculation
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {vatEnabled
+                  ? '10% VAT is automatically calculated on POS checkout, listed on customer invoices, and reported with TRN.'
+                  : 'VAT calculation is deactivated (0% rate). Invoices and prints will display VAT Exempt / Non-VAT.'}
+              </p>
+            </div>
+
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="toggle-vat-enabled"
+                type="checkbox"
+                checked={vatEnabled}
+                onChange={(e) => {
+                  const nextVal = e.target.checked;
+                  setVatEnabled(nextVal);
+                  storage.updateSettings({
+                    vatEnabled: nextVal,
+                    enableVat: nextVal,
+                  });
+                }}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+              <span className="ml-2 text-xs font-bold text-slate-800">
+                {vatEnabled ? 'Enabled' : 'Disabled'}
+              </span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Bahrain VAT TRN Number (15 Digits)
+              </label>
+              <input
+                type="text"
+                value={vatNumber}
+                onChange={(e) => setVatNumber(e.target.value)}
+                placeholder="e.g. 200089421000002"
+                disabled={!vatEnabled}
+                className={`w-full px-3 py-2.5 border rounded-xl font-mono font-bold ${
+                  vatEnabled
+                    ? 'border-slate-300 text-slate-900 bg-white'
+                    : 'border-slate-200 text-slate-400 bg-slate-100 cursor-not-allowed'
+                }`}
+              />
+              {!vatEnabled && (
+                <span className="text-[10px] text-slate-400 mt-0.5 block">
+                  TRN inactive while VAT is disabled
+                </span>
+              )}
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                VAT Tax Rate (% in Bahrain)
+              </label>
+              <div className="relative">
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="100"
+                  value={vatEnabled ? taxRate : '0'}
+                  onChange={(e) => setTaxRate(e.target.value)}
+                  disabled={!vatEnabled}
+                  className={`w-full pr-8 pl-3 py-2.5 border rounded-xl font-mono font-bold ${
+                    vatEnabled
+                      ? 'border-slate-300 text-slate-900 bg-white'
+                      : 'border-slate-200 text-slate-400 bg-slate-100 cursor-not-allowed'
+                  }`}
+                />
+                <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-3.5" />
+              </div>
+            </div>
+
+            <div className="flex items-center pt-2 sm:pt-6">
+              <label className={`flex items-center gap-2 select-none ${vatEnabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}>
+                <input
+                  type="checkbox"
+                  checked={pricesIncludeTax}
+                  onChange={(e) => setPricesIncludeTax(e.target.checked)}
+                  disabled={!vatEnabled}
+                  className="w-4 h-4 text-blue-600 rounded"
+                />
+                <span className="font-semibold text-slate-800">
+                  Retail shelf prices already include VAT
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* 4. Printer Settings (80mm Thermal Receipt Printer & Barcode Label Printer Stored Separately) */}
+        <div
+          id="printer-settings-section"
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Printer className="w-4 h-4 text-blue-600" />
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Printer Settings (Thermal POS Receipt vs. Barcode Label vs. A4)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Thermal Receipt Printer and Barcode Label Printer are stored separately. Sale &amp; Print routes 80mm receipts exclusively to your saved Thermal Printer.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200">
+                {hasDirectDesktopPrintBridge()
+                  ? 'Direct Desktop Print Active'
+                  : 'Native 80mm Print Spooler Ready'}
+              </span>
+              <button
+                type="button"
+                onClick={handleRefreshPrinters}
+                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                title="Scan for connected system printers"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Detect Printers</span>
+              </button>
+            </div>
+          </div>
+
+          {printerError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{printerError}</span>
+            </div>
+          )}
+
+          {printerSavedMessage && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{printerSavedMessage}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            {/* A. 80mm Thermal Receipt Printer (Used by Sale & Print) */}
+            <div className="p-4 rounded-xl bg-blue-50/50 border border-blue-200/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="select-thermal-printer"
+                  className="font-bold text-slate-900 flex items-center gap-1.5"
+                >
+                  <Printer className="w-3.5 h-3.5 text-blue-600" />
+                  <span>Default 80mm Thermal Receipt Printer *</span>
+                </label>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-600 text-white">
+                  80mm POS Roll
+                </span>
+              </div>
+
+              <select
+                id="select-thermal-printer"
+                value={
+                  COMMON_THERMAL_80MM_PRINTERS.some((p) => p.name === thermalPrinterName) ||
+                  detectedPrinters.some((p) => p.name === thermalPrinterName)
+                    ? thermalPrinterName
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val !== '__custom__') {
+                    setThermalPrinterName(val);
+                    setPrinterError(null);
+                    persistPrintersImmediately(
+                      val,
+                      barcodePrinterName,
+                      a4PrinterName,
+                      directThermalPrint,
+                      directBarcodePrint
+                    );
+                  }
+                }}
+                className="w-full px-3 py-2 border border-blue-300 rounded-xl text-slate-900 bg-white font-semibold focus:outline-hidden focus:border-blue-600"
+              >
+                {detectedPrinters.length > 0 && (
+                  <optgroup label="Detected System Printers">
+                    {detectedPrinters
+                      .filter((p) => !isBarcodePrinterName(p.name, barcodePrinterName))
+                      .map((p) => (
+                        <option key={`det-th-${p.name}`} value={p.name}>
+                          {p.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                <optgroup label="80mm POS Thermal Receipt Printers">
+                  {COMMON_THERMAL_80MM_PRINTERS.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <option value="__custom__">Custom / Installed OS Thermal Printer Queue...</option>
+              </select>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Saved Thermal Printer Queue Name (Persisted Across Restart):
+                </label>
+                <input
+                  id="input-thermal-printer-name"
+                  type="text"
+                  value={thermalPrinterName}
+                  onChange={(e) => {
+                    setThermalPrinterName(e.target.value);
+                    setPrinterError(null);
+                  }}
+                  placeholder="e.g. Gainscha GA-E200I"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-hidden focus:border-blue-600"
+                />
+              </div>
+
+              <p className="text-[10px] text-slate-600 leading-relaxed">
+                Used automatically when clicking <strong>Sale &amp; Print</strong> or pressing <strong>Ctrl + P</strong> on an active/completed Sale. Never sends thermal receipts to the Barcode Printer.
+              </p>
+            </div>
+
+            {/* B. Barcode Label Printer (Stored Separately from Thermal Receipt Printer) */}
+            <div className="p-4 rounded-xl bg-purple-50/50 border border-purple-200/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label
+                  htmlFor="select-barcode-printer"
+                  className="font-bold text-slate-900 flex items-center gap-1.5"
+                >
+                  <Barcode className="w-3.5 h-3.5 text-purple-600" />
+                  <span>Dedicated Barcode Label Printer *</span>
+                </label>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-600 text-white">
+                  Zebra / Sticker Labels
+                </span>
+              </div>
+
+              <select
+                id="select-barcode-printer"
+                value={
+                  COMMON_BARCODE_LABEL_PRINTERS.some((p) => p.name === barcodePrinterName) ||
+                  detectedPrinters.some((p) => p.name === barcodePrinterName)
+                    ? barcodePrinterName
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val !== '__custom__') {
+                    setBarcodePrinterName(val);
+                    setPrinterError(null);
+                    persistPrintersImmediately(
+                      thermalPrinterName,
+                      val,
+                      a4PrinterName,
+                      directThermalPrint,
+                      directBarcodePrint
+                    );
+                  }
+                }}
+                className="w-full px-3 py-2 border border-purple-300 rounded-xl text-slate-900 bg-white font-semibold focus:outline-hidden focus:border-purple-600"
+              >
+                {detectedPrinters.length > 0 && (
+                  <optgroup label="Detected System Printers">
+                    {detectedPrinters
+                      .filter((p) => !isThermalReceiptPrinterName(p.name, thermalPrinterName))
+                      .map((p) => (
+                        <option key={`det-bc-${p.name}`} value={p.name}>
+                          {p.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+                <optgroup label="Barcode Sticker / Label Printers (Zebra, Xprinter, TSC)">
+                  {COMMON_BARCODE_LABEL_PRINTERS.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <option value="__custom__">Custom / Installed Barcode Label Queue...</option>
+              </select>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Saved Barcode Printer Queue Name (Stored Separately):
+                </label>
+                <input
+                  id="input-barcode-printer-name"
+                  type="text"
+                  value={barcodePrinterName}
+                  onChange={(e) => {
+                    setBarcodePrinterName(e.target.value);
+                    setPrinterError(null);
+                  }}
+                  placeholder="e.g. Zebra ZD220 / GK420t Label Printer"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-hidden focus:border-purple-600"
+                />
+              </div>
+
+              <p className="text-[10px] text-slate-600 leading-relaxed">
+                Used exclusively by the <strong>Barcode Generator</strong> for single &amp; bulk barcode labels (e.g. 50mm × 25mm). Never uses the Thermal Printer.
+              </p>
+            </div>
+          </div>
+
+          {/* Direct Print Toggles & A4 Printer Row */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Direct Thermal Print on &ldquo;Sale &amp; Print&rdquo;
+                </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  Sends 80mm receipt directly to saved Thermal Printer when supported.
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={directThermalPrint}
+                  onChange={(e) => setDirectThermalPrint(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5 bg-slate-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"></div>
+              </label>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Direct Barcode Print to Zebra / Label Printer
+                </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  Sends single &amp; bulk barcode labels directly to saved Barcode Printer when supported.
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={directBarcodePrint}
+                  onChange={(e) => setDirectBarcodePrint(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5 bg-slate-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-600"></div>
+              </label>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Standard A4 Invoice Printer (Separate from Thermal POS)
+              </label>
+              <input
+                type="text"
+                value={a4PrinterName}
+                onChange={(e) => setA4PrinterName(e.target.value)}
+                placeholder="e.g. HP LaserJet Pro A4"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+          </div>
+
+          {/* Dedicated Save Printer Settings Footer */}
+          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="text-[11px] text-slate-500 font-mono">
+              Active Routing: <strong className="text-blue-700">80mm Receipt → {thermalPrinterName || DEFAULT_THERMAL_PRINTER}</strong>{' '}
+              | <strong className="text-purple-700">Barcode Labels → {barcodePrinterName || DEFAULT_BARCODE_PRINTER}</strong>
+            </div>
+
+            <button
+              type="button"
+              id="btn-save-printer-settings"
+              onClick={handleSavePrinterSettings}
+              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Save Printer Settings</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 5. Thermal Receipt, Invoice Theme, Thermal Logo Size & BenefitPay Details */}
+        <div
+          id="invoice-theme-and-receipt-section"
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-purple-600" />
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Invoice Theme, Thermal Logo Size &amp; Receipt Paper Format
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Configure saved visual theme for A4, PDF, WhatsApp Invoice Image &amp; Thermal receipts, plus dedicated Thermal Logo sizing.
+                </p>
+              </div>
+            </div>
+
+            {themeSavedFeedback && (
+              <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-bold">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>{themeSavedFeedback}</span>
+              </div>
+            )}
+          </div>
+
+          {/* A) INVOICE THEME SETTINGS */}
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Palette className="w-4 h-4 text-emerald-600" />
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    Invoice Theme / Color Scheme (A4 Invoice, PDF, WhatsApp Image &amp; Thermal)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Applied consistently across A4 Print, exported Invoice PDF, WhatsApp Invoice Image, and Thermal Receipt headers.
+                  </span>
+                </div>
+              </div>
+              {!isAdmin && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                  Admin Only
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              {(
+                [
+                  {
+                    id: 'green' as InvoiceThemeOption,
+                    label: 'Green',
+                    desc: 'Emerald / Forest Green',
+                    swatchBg: '#047857',
+                    swatchBorder: '#a7f3d0',
+                    badgeBg: '#ecfdf5',
+                    badgeText: '#065f46',
+                  },
+                  {
+                    id: 'blue' as InvoiceThemeOption,
+                    label: 'Blue',
+                    desc: 'Royal / Corporate Blue',
+                    swatchBg: '#1d4ed8',
+                    swatchBorder: '#bfdbfe',
+                    badgeBg: '#eff6ff',
+                    badgeText: '#1e40af',
+                  },
+                  {
+                    id: 'white' as InvoiceThemeOption,
+                    label: 'White',
+                    desc: 'Clean Monochrome / Ink-Saver',
+                    swatchBg: '#ffffff',
+                    swatchBorder: '#0f172a',
+                    badgeBg: '#f8fafc',
+                    badgeText: '#0f172a',
+                  },
+                  {
+                    id: 'slate' as InvoiceThemeOption,
+                    label: 'Classic Dark',
+                    desc: 'Executive Dark Slate',
+                    swatchBg: '#0f172a',
+                    swatchBorder: '#cbd5e1',
+                    badgeBg: '#f1f5f9',
+                    badgeText: '#0f172a',
+                  },
+                  {
+                    id: 'classic' as InvoiceThemeOption,
+                    label: 'Classic Pro',
+                    desc: 'Reference Navy & Gold Style',
+                    swatchBg: '#b45309',
+                    swatchBorder: '#fcd34d',
+                    badgeBg: '#fffbeb',
+                    badgeText: '#92400e',
+                  },
+                ] as const
+              ).map((opt) => {
+                const isSelected = invoiceTheme === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    id={`btn-invoice-theme-${opt.id}`}
+                    disabled={!isAdmin}
+                    onClick={() => {
+                      if (!isAdmin) return;
+                      setInvoiceTheme(opt.id);
+                      storage.updateSettings({ invoiceTheme: opt.id });
+                      setThemeSavedFeedback(`Invoice Theme saved: ${opt.label}`);
+                      setTimeout(() => setThemeSavedFeedback(null), 3500);
+                    }}
+                    className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 ${
+                      !isAdmin ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                    } ${
+                      isSelected
+                        ? 'border-blue-600 bg-white ring-2 ring-blue-500/20 shadow-2xs'
+                        : 'border-slate-200 bg-white/80 hover:bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="w-6 h-6 rounded-lg border-2 shrink-0 shadow-2xs"
+                        style={{
+                          backgroundColor: opt.swatchBg,
+                          borderColor: opt.swatchBorder,
+                        }}
+                      />
+                      {isSelected && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="font-bold text-xs text-slate-900">{opt.label}</div>
+                      <div className="text-[10px] text-slate-500 leading-tight mt-0.5">
+                        {opt.desc}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* B) THERMAL LOGO SIZE */}
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Maximize2 className="w-4 h-4 text-blue-600" />
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    Thermal Receipt Logo Size (80mm / 58mm Thermal Print Only)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Controls the size of your saved shop logo on Thermal Receipts without altering your stored logo or A4 layout.
+                  </span>
+                </div>
+              </div>
+              <span className="text-[11px] font-mono font-bold text-blue-700 bg-blue-50 px-2.5 py-0.5 rounded-full border border-blue-200">
+                Current:{' '}
+                {
+                  getThermalLogoDimensions(
+                    thermalLogoSize,
+                    false,
+                    thermalLogoCustomWidthMm,
+                    thermalLogoCustomHeightMm
+                  ).label
+                }
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {(
+                [
+                  {
+                    id: 'small' as ThermalLogoSizeOption,
+                    title: 'Small',
+                    subtitle: 'Compact (26mm × 9mm)',
+                  },
+                  {
+                    id: 'medium' as ThermalLogoSizeOption,
+                    title: 'Medium',
+                    subtitle: 'Balanced Standard (38mm × 14mm)',
+                  },
+                  {
+                    id: 'large' as ThermalLogoSizeOption,
+                    title: 'Large',
+                    subtitle: 'Prominent Banner (56mm × 22mm)',
+                  },
+                  {
+                    id: 'custom' as ThermalLogoSizeOption,
+                    title: 'Custom',
+                    subtitle: `Custom (${thermalLogoCustomWidthMm}mm × ${thermalLogoCustomHeightMm}mm)`,
+                  },
+                ] as const
+              ).map((sz) => {
+                const active = thermalLogoSize === sz.id;
+                return (
+                  <button
+                    key={sz.id}
+                    type="button"
+                    id={`btn-thermal-logo-size-${sz.id}`}
+                    disabled={!isAdmin}
+                    onClick={() => {
+                      if (!isAdmin) return;
+                      setThermalLogoSize(sz.id);
+                      storage.updateSettings({
+                        thermalLogoSize: sz.id,
+                        thermalLogoCustomWidthMm,
+                        thermalLogoCustomHeightMm,
+                      });
+                      setThemeSavedFeedback(`Thermal Logo Size saved: ${sz.title}`);
+                      setTimeout(() => setThemeSavedFeedback(null), 3500);
+                    }}
+                    className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                      !isAdmin ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                    } ${
+                      active
+                        ? 'border-blue-600 bg-white ring-2 ring-blue-500/20 shadow-2xs'
+                        : 'border-slate-200 bg-white/80 hover:bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs text-slate-900">{sz.title}</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{sz.subtitle}</div>
+                    </div>
+                    {active && (
+                      <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {thermalLogoSize === 'custom' && (
+              <div className="p-3 rounded-xl bg-white border border-blue-200 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Custom Logo Width (mm):{' '}
+                    <span className="font-mono text-blue-700">{thermalLogoCustomWidthMm}mm</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={12}
+                      max={72}
+                      disabled={!isAdmin}
+                      value={thermalLogoCustomWidthMm}
+                      onChange={(e) => {
+                        const w = Math.min(72, Math.max(12, Number(e.target.value) || 44));
+                        setThermalLogoCustomWidthMm(w);
+                        storage.updateSettings({
+                          thermalLogoSize: 'custom',
+                          thermalLogoCustomWidthMm: w,
+                          thermalLogoCustomHeightMm,
+                        });
+                      }}
+                      className="flex-1 accent-blue-600 cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={12}
+                      max={72}
+                      disabled={!isAdmin}
+                      value={thermalLogoCustomWidthMm}
+                      onChange={(e) => {
+                        const w = Math.min(72, Math.max(12, Number(e.target.value) || 44));
+                        setThermalLogoCustomWidthMm(w);
+                        storage.updateSettings({
+                          thermalLogoSize: 'custom',
+                          thermalLogoCustomWidthMm: w,
+                          thermalLogoCustomHeightMm,
+                        });
+                      }}
+                      className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Custom Logo Height (mm):{' '}
+                    <span className="font-mono text-blue-700">{thermalLogoCustomHeightMm}mm</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={6}
+                      max={45}
+                      disabled={!isAdmin}
+                      value={thermalLogoCustomHeightMm}
+                      onChange={(e) => {
+                        const h = Math.min(45, Math.max(6, Number(e.target.value) || 18));
+                        setThermalLogoCustomHeightMm(h);
+                        storage.updateSettings({
+                          thermalLogoSize: 'custom',
+                          thermalLogoCustomWidthMm,
+                          thermalLogoCustomHeightMm: h,
+                        });
+                      }}
+                      className="flex-1 accent-blue-600 cursor-pointer"
+                    />
+                    <input
+                      type="number"
+                      min={6}
+                      max={45}
+                      disabled={!isAdmin}
+                      value={thermalLogoCustomHeightMm}
+                      onChange={(e) => {
+                        const h = Math.min(45, Math.max(6, Number(e.target.value) || 18));
+                        setThermalLogoCustomHeightMm(h);
+                        storage.updateSettings({
+                          thermalLogoSize: 'custom',
+                          thermalLogoCustomWidthMm,
+                          thermalLogoCustomHeightMm: h,
+                        });
+                      }}
+                      className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* C) QR CODE SIZE */}
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <QrCode className="w-4 h-4 text-emerald-600" />
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    QR Code Size (Scan To Pay)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Controls the size of your uploaded QR code so both Logo and QR appear balanced on thermal receipts.
+                  </span>
+                </div>
+              </div>
+              <span className="text-[11px] font-mono font-bold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
+                Current: {getQrCodeDimensions(qrCodeSize, false, thermalQrCustomSizeMm).label}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {(
+                [
+                  {
+                    id: 'small' as QrCodeSizeOption,
+                    title: 'Small',
+                    subtitle: 'Compact QR (16mm × 16mm)',
+                  },
+                  {
+                    id: 'medium' as QrCodeSizeOption,
+                    title: 'Medium',
+                    subtitle: 'Balanced Standard (22mm × 22mm)',
+                  },
+                  {
+                    id: 'large' as QrCodeSizeOption,
+                    title: 'Large',
+                    subtitle: 'Prominent QR (28mm × 28mm)',
+                  },
+                  {
+                    id: 'custom' as QrCodeSizeOption,
+                    title: 'Custom',
+                    subtitle: `Custom QR (${thermalQrCustomSizeMm}mm × ${thermalQrCustomSizeMm}mm)`,
+                  },
+                ] as const
+              ).map((sz) => {
+                const active = qrCodeSize === sz.id;
+                return (
+                  <button
+                    key={sz.id}
+                    type="button"
+                    id={`btn-qr-code-size-${sz.id}`}
+                    disabled={!isAdmin}
+                    onClick={() => {
+                      if (!isAdmin) return;
+                      setQrCodeSize(sz.id);
+                      storage.updateSettings({
+                        qrCodeSize: sz.id,
+                        thermalQrSize: sz.id,
+                        thermalQrCustomSizeMm,
+                      });
+                      setThemeSavedFeedback(`QR Code Size saved: ${sz.title}`);
+                      setTimeout(() => setThemeSavedFeedback(null), 3500);
+                    }}
+                    className={`p-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                      !isAdmin ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                    } ${
+                      active
+                        ? 'border-emerald-600 bg-white ring-2 ring-emerald-500/20 shadow-2xs'
+                        : 'border-slate-200 bg-white/80 hover:bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <div>
+                      <div className="font-bold text-xs text-slate-900">{sz.title}</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">{sz.subtitle}</div>
+                    </div>
+                    {active && (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {qrCodeSize === 'custom' && (
+              <div className="p-3 rounded-xl bg-white border border-emerald-200">
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Custom Thermal QR Size (mm × mm):{' '}
+                  <span className="font-mono text-emerald-700">
+                    {thermalQrCustomSizeMm}mm × {thermalQrCustomSizeMm}mm
+                  </span>
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={10}
+                    max={48}
+                    disabled={!isAdmin}
+                    value={thermalQrCustomSizeMm}
+                    onChange={(e) => {
+                      const s = Math.min(48, Math.max(10, Number(e.target.value) || 24));
+                      setThermalQrCustomSizeMm(s);
+                      storage.updateSettings({
+                        qrCodeSize: 'custom',
+                        thermalQrSize: 'custom',
+                        thermalQrCustomSizeMm: s,
+                      });
+                    }}
+                    className="flex-1 accent-emerald-600 cursor-pointer"
+                  />
+                  <input
+                    type="number"
+                    min={10}
+                    max={48}
+                    disabled={!isAdmin}
+                    value={thermalQrCustomSizeMm}
+                    onChange={(e) => {
+                      const s = Math.min(48, Math.max(10, Number(e.target.value) || 24));
+                      setThermalQrCustomSizeMm(s);
+                      storage.updateSettings({
+                        qrCodeSize: 'custom',
+                        thermalQrSize: 'custom',
+                        thermalQrCustomSizeMm: s,
+                      });
+                    }}
+                    className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* D) THERMAL PRINT DARKNESS CONTROLS (Logo Darkness, QR Darkness, Text Darkness - Thermal Only) */}
+          <div
+            id="thermal-darkness-controls-section"
+            className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Printer className="w-4 h-4 text-slate-800" />
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    Thermal Print Darkness Controls (Thermal Print Only)
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Independently adjust Logo Darkness, QR Darkness, and Text Darkness for Thermal Print output without affecting PDF, PNG, or A4.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                id="btn-reset-thermal-darkness"
+                onClick={() => {
+                  setThermalLogoDarkness(100);
+                  setThermalQrDarkness(100);
+                  setThermalTextDarkness(100);
+                  storage.updateSettings({
+                    thermalLogoDarkness: 100,
+                    thermalQrDarkness: 100,
+                    thermalTextDarkness: 100,
+                  });
+                  setThemeSavedFeedback('Thermal Print Darkness reset to 100%');
+                  setTimeout(() => setThemeSavedFeedback(null), 3000);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold cursor-pointer transition-colors"
+              >
+                Reset to 100%
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {/* 1. Logo Darkness */}
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="slider-thermal-logo-darkness"
+                    className="font-bold text-slate-900 text-xs"
+                  >
+                    Logo Darkness
+                  </label>
+                  <span className="font-mono font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 text-[11px]">
+                    {thermalLogoDarkness}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="slider-thermal-logo-darkness"
+                    type="range"
+                    min={20}
+                    max={200}
+                    step={5}
+                    value={thermalLogoDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalLogoDarkness(val);
+                      storage.updateSettings({ thermalLogoDarkness: val });
+                    }}
+                    className="flex-1 accent-blue-600 cursor-pointer"
+                  />
+                  <input
+                    id="input-thermal-logo-darkness"
+                    type="number"
+                    min={20}
+                    max={200}
+                    value={thermalLogoDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalLogoDarkness(val);
+                      storage.updateSettings({ thermalLogoDarkness: val });
+                    }}
+                    className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span>Lighter (20%)</span>
+                  <span>Default (100%)</span>
+                  <span>Darker (200%)</span>
+                </div>
+              </div>
+
+              {/* 2. QR Darkness */}
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="slider-thermal-qr-darkness"
+                    className="font-bold text-slate-900 text-xs"
+                  >
+                    QR Darkness
+                  </label>
+                  <span className="font-mono font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 text-[11px]">
+                    {thermalQrDarkness}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="slider-thermal-qr-darkness"
+                    type="range"
+                    min={20}
+                    max={200}
+                    step={5}
+                    value={thermalQrDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalQrDarkness(val);
+                      storage.updateSettings({ thermalQrDarkness: val });
+                    }}
+                    className="flex-1 accent-emerald-600 cursor-pointer"
+                  />
+                  <input
+                    id="input-thermal-qr-darkness"
+                    type="number"
+                    min={20}
+                    max={200}
+                    value={thermalQrDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalQrDarkness(val);
+                      storage.updateSettings({ thermalQrDarkness: val });
+                    }}
+                    className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span>Lighter (20%)</span>
+                  <span>Default (100%)</span>
+                  <span>Darker (200%)</span>
+                </div>
+              </div>
+
+              {/* 3. Text Darkness */}
+              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="slider-thermal-text-darkness"
+                    className="font-bold text-slate-900 text-xs"
+                  >
+                    Text Darkness
+                  </label>
+                  <span className="font-mono font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded border border-slate-300 text-[11px]">
+                    {thermalTextDarkness}%
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="slider-thermal-text-darkness"
+                    type="range"
+                    min={20}
+                    max={200}
+                    step={5}
+                    value={thermalTextDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalTextDarkness(val);
+                      storage.updateSettings({ thermalTextDarkness: val });
+                    }}
+                    className="flex-1 accent-slate-900 cursor-pointer"
+                  />
+                  <input
+                    id="input-thermal-text-darkness"
+                    type="number"
+                    min={20}
+                    max={200}
+                    value={thermalTextDarkness}
+                    onChange={(e) => {
+                      const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
+                      setThermalTextDarkness(val);
+                      storage.updateSettings({ thermalTextDarkness: val });
+                    }}
+                    className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
+                  />
+                </div>
+                <div className="flex justify-between text-[10px] text-slate-400">
+                  <span>Lighter (20%)</span>
+                  <span>Default (100%)</span>
+                  <span>Darker (200%)</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                BenefitPay IBAN / Account Number
+              </label>
+              <div className="relative">
+                <input
+                  type="text"
+                  value={benefitPayIban}
+                  onChange={(e) => setBenefitPayIban(e.target.value)}
+                  placeholder="e.g. BH29AABB00000012345678"
+                  className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
+                />
+                <CreditCard className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
+              </div>
+              <p className="text-[10px] text-slate-500 mt-1">
+                Embedded in the BenefitPay QR code on printed customer receipts.
+              </p>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Default Thermal Receipt Width
+              </label>
+              <select
+                value={thermalWidth}
+                onChange={(e) => setThermalWidth(e.target.value as '80mm' | '58mm' | 'a4')}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 bg-white font-semibold focus:outline-hidden focus:border-blue-500"
+              >
+                <option value="80mm">Standard 80mm POS Thermal Paper (Most Common)</option>
+                <option value="58mm">Compact 58mm Mobile Thermal Paper</option>
+                <option value="a4">Full Page A4 Laser / Inkjet Sheet</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1">
+                Invoice &amp; Receipt Footer Return Policy
+              </label>
+              <textarea
+                rows={3}
+                value={invoiceFooter}
+                onChange={(e) => setInvoiceFooter(e.target.value)}
+                placeholder="Terms and conditions printed at the bottom of the invoice..."
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 leading-relaxed focus:outline-hidden focus:border-blue-500"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1">
+                Invoice Terms &amp; Conditions
+              </label>
+              <textarea
+                rows={3}
+                value={invoiceTermsAndConditions}
+                onChange={(e) => setInvoiceTermsAndConditions(e.target.value)}
+                placeholder="Enter custom Invoice Terms & Conditions to print on PDF, PNG, and thermal invoices..."
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 leading-relaxed focus:outline-hidden focus:border-blue-500"
+              />
+              <p className="text-[10px] text-slate-500 mt-1">
+                Separate from the Warranty / Return Policy above. Saved persistently and displayed on invoice PDF, PNG, and thermal print.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* 6. One-Click Vyapar-Style WhatsApp Invoice & Official Meta Cloud API Settings (Requirements 1 - 19) */}
+        <div
+          id="whatsapp-settings-section"
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <MessageCircle className="w-4 h-4 text-emerald-600 fill-current" />
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  One-Click WhatsApp Invoice Workflow &amp; Official Business API
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Automatically uses each customer&apos;s saved WhatsApp number with generated Invoice PDF &amp; clear Invoice Image.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              id="btn-settings-test-whatsapp-shop"
+              onClick={handleRunShopWhatsAppTest}
+              disabled={isTestingWhatsApp || !savedTestWhatsAppNumber}
+              className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors ${
+                savedTestWhatsAppNumber
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
+                  : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+              }`}
+              title={
+                savedTestWhatsAppNumber
+                  ? `Send test invoice strictly to saved WhatsApp Test Number (${savedTestWhatsAppNumber})`
+                  : 'No WhatsApp Test Number saved'
+              }
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>
+                {isTestingWhatsApp
+                  ? 'Sending Test...'
+                  : savedTestWhatsAppNumber
+                  ? `Send Test Invoice to Shop (${savedTestWhatsAppNumber})`
+                  : 'Send Test Invoice (No Test Number Saved)'}
+              </span>
+            </button>
+          </div>
+
+          {whatsappTestResult && (
+            <div
+              id="whatsapp-test-result-card"
+              className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-2.5 animate-in fade-in"
+            >
+              <div className="font-bold flex items-center gap-1.5 text-emerald-800">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  Test Invoice Sent to Shop WhatsApp: {whatsappTestResult.recipientDisplay} (ID:{' '}
+                  {whatsappTestResult.recipientDigits})
+                </span>
+              </div>
+              <p className="text-[11px] text-emerald-700 font-mono">
+                Prepared Attachment: {whatsappTestResult.pdfFilename} (
+                {Math.max(1, Math.round(whatsappTestResult.pdfSizeBytes / 1024))} KB) • Clear PNG Image:{' '}
+                {whatsappTestResult.imagePrepared ? 'Ready' : 'N/A'} • Customer invoices remain linked to each customer&apos;s own saved WhatsApp number.
+              </p>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                <div className="bg-white rounded-xl p-2.5 border border-emerald-200">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 mb-1">
+                    Sent WhatsApp Message Preview
+                  </div>
+                  <div
+                    id="settings-test-whatsapp-message-preview"
+                    className="text-[10.5px] font-mono text-slate-800 whitespace-pre-wrap break-words max-h-48 overflow-y-auto leading-relaxed"
+                  >
+                    {whatsappTestResult.messagePreview.split('\n').map((line, idx) => {
+                      const isInstaLine = /^instagram\s*:/i.test(line.trim());
+                      return (
+                        <React.Fragment key={idx}>
+                          {idx > 0 && '\n'}
+                          {isInstaLine ? (
+                            <span className="inline-flex items-center gap-1 align-middle">
+                              <svg
+                                className="w-3.5 h-3.5 shrink-0 inline-block"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                xmlns="http://www.w3.org/2000/svg"
+                              >
+                                <defs>
+                                  <linearGradient
+                                    id={`ig-test-preview-${idx}`}
+                                    x1="2"
+                                    y1="22"
+                                    x2="22"
+                                    y2="2"
+                                    gradientUnits="userSpaceOnUse"
+                                  >
+                                    <stop offset="0%" stopColor="#feda75" />
+                                    <stop offset="25%" stopColor="#fa7e1e" />
+                                    <stop offset="50%" stopColor="#d62976" />
+                                    <stop offset="75%" stopColor="#962fbf" />
+                                    <stop offset="100%" stopColor="#4f5bd5" />
+                                  </linearGradient>
+                                </defs>
+                                <rect
+                                  x="2"
+                                  y="2"
+                                  width="20"
+                                  height="20"
+                                  rx="5.5"
+                                  fill={`url(#ig-test-preview-${idx})`}
+                                />
+                                <rect
+                                  x="5"
+                                  y="5"
+                                  width="14"
+                                  height="14"
+                                  rx="4"
+                                  stroke="#ffffff"
+                                  strokeWidth="1.75"
+                                />
+                                <circle cx="12" cy="12" r="3.2" stroke="#ffffff" strokeWidth="1.75" />
+                                <circle cx="16.2" cy="7.8" r="1" fill="#ffffff" />
+                              </svg>
+                              <span>{line.replace(/^[📸📷]\s*/, '')}</span>
+                            </span>
+                          ) : (
+                            line
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {whatsappTestImageUrl && (
+                  <div className="bg-white rounded-xl p-2.5 border border-emerald-200 flex flex-col">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 mb-1">
+                      Generated WhatsApp Invoice Image (Uses Saved Shop Logo &amp; Conditional VAT)
+                    </div>
+                    <div className="bg-slate-50 rounded-lg p-1.5 max-h-48 overflow-y-auto flex justify-center border border-slate-200">
+                      <img
+                        id="settings-test-whatsapp-image-preview"
+                        src={whatsappTestImageUrl}
+                        alt="Generated WhatsApp Invoice Preview"
+                        className="max-h-44 w-auto object-contain rounded"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* WhatsApp Invoice Custom Message Field (Requirements A.1 - A.10) */}
+          <div className="p-4 rounded-2xl bg-emerald-50/50 border border-emerald-200/90 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <label
+                  htmlFor="input-whatsapp-custom-message"
+                  className="font-bold text-slate-900 flex items-center gap-1.5"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>WhatsApp Invoice Custom Message</span>
+                </label>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Automatically appears <strong>below</strong> the complete automatic invoice details every time an invoice is sent on WhatsApp. Simply type or paste your links beside the hardcoded icons below.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {customMsgSavedNotice && (
+                  <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full border border-emerald-200 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Custom Message Saved</span>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  id="btn-save-whatsapp-custom-message"
+                  onClick={handleSaveCustomWhatsAppMessage}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save Custom Message</span>
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const parsedParts = parseWhatsAppCustomMessageParts(whatsappCustomMessage);
+              const extraValue = parsedParts.customText;
+              const instaValue = parsedParts.instaInputValue;
+              const locValue = parsedParts.locInputValue;
+
+              const updateComposedMessage = (
+                nextExtra: string,
+                nextInsta: string,
+                nextLoc: string,
+                persistNow = false
+              ) => {
+                const composedParts: string[] = [];
+                if (nextExtra.length > 0) {
+                  composedParts.push(nextExtra);
+                }
+                const cleanInsta = nextInsta.replace(/^[📸📷]+\s*/g, '').trim();
+                if (cleanInsta.length > 0) {
+                  composedParts.push(
+                    /^instagram\b/i.test(cleanInsta) ? cleanInsta : `Instagram: ${cleanInsta}`
+                  );
+                }
+                const cleanLoc = nextLoc.replace(/^[📍🗺️]+\s*/g, '').trim();
+                if (cleanLoc.length > 0) {
+                  composedParts.push(`📍 ${cleanLoc}`);
+                }
+                const nextMsg = composedParts.join('\n');
+                setWhatsappCustomMessage(nextMsg);
+                if (persistNow) {
+                  storage.updateSettings({
+                    whatsappCustomMessage: nextMsg.trim(),
+                  });
+                }
+              };
+
+              return (
+                <div className="space-y-2.5">
+                  {/* 1. Custom Message Textarea (Appears First, Directly Above Instagram & Location Rows) */}
+                  <textarea
+                    id="input-whatsapp-custom-message"
+                    rows={3}
+                    value={extraValue}
+                    onChange={(e) =>
+                      updateComposedMessage(e.target.value, instaValue, locValue, false)
+                    }
+                    onBlur={(e) =>
+                      updateComposedMessage(e.target.value.trim(), instaValue.trim(), locValue.trim(), true)
+                    }
+                    placeholder="Type your custom message here..."
+                    className="w-full px-3.5 py-2.5 bg-white border border-emerald-300 rounded-xl text-slate-800 leading-relaxed focus:outline-hidden focus:border-emerald-600 font-sans text-xs"
+                  />
+
+                  {/* 2. Hardcoded Official Colored Instagram Icon + Link Input */}
+                  <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
+                    <div
+                      className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
+                      title="Instagram Link"
+                    >
+                      <svg
+                        className="w-4 h-4 shrink-0"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        xmlns="http://www.w3.org/2000/svg"
+                      >
+                        <defs>
+                          <linearGradient
+                            id="ig-official-grad"
+                            x1="2"
+                            y1="22"
+                            x2="22"
+                            y2="2"
+                            gradientUnits="userSpaceOnUse"
+                          >
+                            <stop offset="0%" stopColor="#feda75" />
+                            <stop offset="25%" stopColor="#fa7e1e" />
+                            <stop offset="50%" stopColor="#d62976" />
+                            <stop offset="75%" stopColor="#962fbf" />
+                            <stop offset="100%" stopColor="#4f5bd5" />
+                          </linearGradient>
+                        </defs>
+                        <rect
+                          x="2"
+                          y="2"
+                          width="20"
+                          height="20"
+                          rx="5.5"
+                          fill="url(#ig-official-grad)"
+                        />
+                        <rect
+                          x="5"
+                          y="5"
+                          width="14"
+                          height="14"
+                          rx="4"
+                          stroke="#ffffff"
+                          strokeWidth="1.75"
+                        />
+                        <circle cx="12" cy="12" r="3.2" stroke="#ffffff" strokeWidth="1.75" />
+                        <circle cx="16.2" cy="7.8" r="1" fill="#ffffff" />
+                      </svg>
+                      <span className="font-bold text-slate-700 text-[11px]">Instagram</span>
+                    </div>
+                    <input
+                      id="input-whatsapp-instagram-link"
+                      type="text"
+                      value={instaValue}
+                      onChange={(e) =>
+                        updateComposedMessage(extraValue, e.target.value, locValue, false)
+                      }
+                      onBlur={(e) =>
+                        updateComposedMessage(extraValue.trim(), e.target.value.trim(), locValue.trim(), true)
+                      }
+                      placeholder="Paste or type Instagram link here (e.g. https://instagram.com/quicklinephone)"
+                      className="w-full px-3 py-2.5 bg-white text-slate-800 focus:outline-hidden font-sans text-xs"
+                    />
+                  </div>
+
+                  {/* 3. Hardcoded Official Colored Location Icon + Link Input */}
+                  <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
+                    <div
+                      className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
+                      title="Google Maps Location Link"
+                    >
+                      <svg
+                        className="w-4 h-4 shrink-0"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        xmlns="http://www.w3.org/2000/svg"
+                      >
+                        <path
+                          d="M12 22C16.2 17.4 19.5 13.7 19.5 9.5C19.5 5.35786 16.1421 2 12 2C7.85786 2 4.5 5.35786 4.5 9.5C4.5 13.7 7.8 17.4 12 22Z"
+                          fill="#EA4335"
+                        />
+                        <circle cx="12" cy="9.5" r="3.2" fill="#B31412" />
+                        <circle cx="12" cy="9.5" r="2.2" fill="#ffffff" />
+                      </svg>
+                      <span className="font-bold text-slate-700 text-[11px]">Location</span>
+                    </div>
+                    <input
+                      id="input-whatsapp-location-link"
+                      type="text"
+                      value={locValue}
+                      onChange={(e) =>
+                        updateComposedMessage(extraValue, instaValue, e.target.value, false)
+                      }
+                      onBlur={(e) =>
+                        updateComposedMessage(extraValue.trim(), instaValue.trim(), e.target.value.trim(), true)
+                      }
+                      placeholder="Paste or type Location link here (e.g. https://maps.google.com/?q=Quick+Line+Phone)"
+                      className="w-full px-3 py-2.5 bg-white text-slate-800 focus:outline-hidden font-sans text-xs"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Auto-Prepare &amp; Attach Invoice PDF on One-Click Send
+                </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  Automatically generates and downloads the existing Invoice PDF when clicking &ldquo;Send Invoice on WhatsApp&rdquo;.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={whatsappAutoDownloadPdf}
+                onChange={(e) => setWhatsappAutoDownloadPdf(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Auto-Copy Clear Invoice Image (PNG) to Clipboard
+                </div>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  Copies a high-resolution Invoice PNG to clipboard so pressing Ctrl+V in WhatsApp attaches the invoice image immediately.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={whatsappCopyImageToClipboard}
+                onChange={(e) => setWhatsappCopyImageToClipboard(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+            </div>
+          </div>
+
+          {/* Official Meta WhatsApp Business Cloud API Authorization Block */}
+          <div className="p-4 rounded-2xl bg-emerald-50/40 border border-emerald-200/80 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                <div>
+                  <span className="font-bold text-slate-900 block">
+                    Official Meta WhatsApp Business Cloud API (Optional Direct Background Send)
+                  </span>
+                  <span className="text-[10px] text-slate-500">
+                    Connect official Meta Graph API credentials for one-click background PDF attachment sending (no unofficial automation or QR scraping).
+                  </span>
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 font-bold text-emerald-800 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={whatsappApiEnabled}
+                  onChange={(e) => setWhatsappApiEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
+                />
+                <span>Enable Cloud API</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <label
+                    htmlFor="input-whatsapp-test-number"
+                    className="block text-[11px] font-semibold text-slate-700"
+                  >
+                    WhatsApp Test Number (Test Recipient)
+                  </label>
+                  {!isAdmin && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                      Admin Only
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id="input-whatsapp-test-number"
+                    ref={testPhoneInputRef}
+                    type="text"
+                    value={whatsappBusinessPhone}
+                    disabled={!isAdmin}
+                    onChange={(e) => {
+                      if (!isAdmin) return;
+                      setWhatsappBusinessPhone(e.target.value);
+                    }}
+                    placeholder="Enter test WhatsApp number"
+                    className={`w-full px-3 py-2 border rounded-xl font-mono text-xs ${
+                      !isAdmin
+                        ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                        : isEditingTestPhone
+                        ? 'bg-white border-emerald-500 ring-2 ring-emerald-500/20 text-slate-900 font-bold'
+                        : 'bg-white border-slate-300 text-slate-800'
+                    }`}
+                  />
+                </div>
+
+                {isAdmin && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      id="btn-edit-whatsapp-test-number"
+                      onClick={() => {
+                        setIsEditingTestPhone(true);
+                        setShowDeleteTestPhoneConfirm(false);
+                        setTimeout(() => {
+                          testPhoneInputRef.current?.focus();
+                          testPhoneInputRef.current?.select();
+                        }, 20);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                      title="Edit WhatsApp Test Number"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                      <span>Edit</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="btn-save-whatsapp-test-number"
+                      onClick={handleSaveTestWhatsAppPhone}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                      title="Save WhatsApp Test Number permanently"
+                    >
+                      <Save className="w-3 h-3" />
+                      <span>Save</span>
+                    </button>
+
+                    {(whatsappBusinessPhone.trim().length > 0 ||
+                      savedTestWhatsAppNumber.length > 0) && (
+                      <button
+                        type="button"
+                        id="btn-delete-whatsapp-test-number"
+                        onClick={() => setShowDeleteTestPhoneConfirm(true)}
+                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
+                        title="Delete / Remove saved WhatsApp Test Number"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {showDeleteTestPhoneConfirm && isAdmin && (
+                  <div
+                    id="confirm-delete-whatsapp-test-number-box"
+                    className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-900 space-y-2 mt-1"
+                  >
+                    <div className="flex items-start gap-1.5 font-semibold">
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                      <span>
+                        Confirm removing saved WhatsApp Test Number (
+                        {savedTestWhatsAppNumber || whatsappBusinessPhone})?
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        id="btn-confirm-delete-whatsapp-test-number"
+                        onClick={handleConfirmDeleteTestWhatsAppPhone}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] cursor-pointer"
+                      >
+                        Confirm Remove
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-cancel-delete-whatsapp-test-number"
+                        onClick={() => setShowDeleteTestPhoneConfirm(false)}
+                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold text-[11px] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {testPhoneFeedback && (
+                  <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1 pt-0.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span>{testPhoneFeedback}</span>
+                  </div>
+                )}
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  WhatsApp Phone Number ID
+                </label>
+                <input
+                  type="text"
+                  value={whatsappPhoneNumberId}
+                  onChange={(e) => setWhatsappPhoneNumberId(e.target.value)}
+                  placeholder="e.g. 109283746512345"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Permanent Access Token
+                </label>
+                <input
+                  type="password"
+                  value={whatsappAccessToken}
+                  onChange={(e) => setWhatsappAccessToken(e.target.value)}
+                  placeholder="EAAGm0PX4ZCpsBA..."
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Save Changes Button */}
+        <div className="flex items-center justify-between pt-2">
+          {savedSuccess ? (
+            <div className="flex items-center gap-1.5 text-emerald-700 font-bold text-xs">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>All changes saved &amp; persisted to storage!</span>
+            </div>
+          ) : (
+            <div className="text-[11px] text-slate-400">
+              Changes take effect immediately across Sales, Invoices, and Print views.
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="flex items-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs shadow-md transition-all active:scale-98 cursor-pointer"
+          >
+            <Save className="w-4 h-4" />
+            <span>Save Settings Changes</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+};

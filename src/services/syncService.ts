@@ -1,0 +1,417 @@
+import { doc, getDoc, setDoc, onSnapshot, Unsubscribe } from 'firebase/firestore';
+import { db, auth } from '../firebase';
+import { storage } from './storage';
+
+export interface SyncStatusState {
+  isOnline: boolean;
+  isSyncing: boolean;
+  lastSyncTime: Date | null;
+  hasPendingChanges: boolean;
+  error: string | null;
+}
+
+type SyncListener = (state: SyncStatusState) => void;
+
+class SyncService {
+  private isOnline: boolean = typeof navigator !== 'undefined' ? navigator.onLine : true;
+  private isSyncing: boolean = false;
+  private lastSyncTime: Date | null = null;
+  private hasPendingChanges: boolean = false;
+  private error: string | null = null;
+  private listeners: Set<SyncListener> = new Set();
+  private debounceTimer: any = null;
+  private periodicTimer: any = null;
+  private isMergingFromCloud: boolean = false;
+  private clientId: string = `client_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+  private unsubscribeSnapshot: Unsubscribe | null = null;
+  private unsubscribeGlobalSnapshot: Unsubscribe | null = null;
+  private currentListenedShopId: string | null = null;
+
+  constructor() {
+    this.init();
+  }
+
+  private init() {
+    // Restore persistent sync metadata
+    try {
+      const savedPending = localStorage.getItem('quickline_pending_sync_v1');
+      if (savedPending === 'true') {
+        this.hasPendingChanges = true;
+      }
+      const savedTime = localStorage.getItem('quickline_last_sync_time_v1');
+      if (savedTime) {
+        this.lastSyncTime = new Date(savedTime);
+      }
+    } catch {}
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        this.isOnline = true;
+        this.error = null;
+        this.notify();
+        this.setupRealtimeListeners();
+        // Automatically sync pending offline changes as soon as connection is restored
+        this.triggerSync(300);
+      });
+
+      window.addEventListener('offline', () => {
+        this.isOnline = false;
+        this.notify();
+      });
+
+      // Periodic check: sync every 60s if online and pending or idle
+      this.periodicTimer = setInterval(() => {
+        if (this.isOnline && !this.isSyncing) {
+          if (this.hasPendingChanges) {
+            this.syncWithFirebase();
+          } else if (!this.lastSyncTime || Date.now() - this.lastSyncTime.getTime() > 5 * 60 * 1000) {
+            this.syncWithFirebase();
+          }
+        }
+      }, 60000);
+    }
+
+    // Listen to local storage modifications
+    storage.subscribe(() => {
+      if (this.isMergingFromCloud) return;
+      const currentShop = storage.getActiveShopId() || 'branch_1';
+      const clean = currentShop.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+      if (clean !== this.currentListenedShopId) {
+        this.setupRealtimeListeners();
+      }
+      this.markPendingChange();
+    });
+
+    // Listen to Firebase Auth state to trigger immediate sync and bind listeners when user logs in
+    try {
+      auth.onAuthStateChanged((user) => {
+        if (user && this.isOnline) {
+          this.setupRealtimeListeners();
+          this.triggerSync(500);
+        }
+      });
+    } catch {}
+
+    // Initialize real-time listeners for instant multi-device cross-updates
+    this.setupRealtimeListeners();
+
+    // Initial background sync if online
+    if (this.isOnline) {
+      setTimeout(() => {
+        this.syncWithFirebase();
+      }, 1200);
+    }
+  }
+
+  /**
+   * Subscribes to real-time Firestore changes for the active shop.
+   * When data is created on PC, it instantly pushes to Firestore,
+   * which fires this real-time listener on Mobile (and vice versa).
+   */
+  public setupRealtimeListeners() {
+    if (typeof window === 'undefined') return;
+
+    const activeShopId = storage.getActiveShopId() || 'branch_1';
+    const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+
+    if (this.currentListenedShopId === cleanShopId && this.unsubscribeSnapshot) {
+      return;
+    }
+
+    if (this.unsubscribeSnapshot) {
+      try {
+        this.unsubscribeSnapshot();
+      } catch {}
+      this.unsubscribeSnapshot = null;
+    }
+    if (this.unsubscribeGlobalSnapshot) {
+      try {
+        this.unsubscribeGlobalSnapshot();
+      } catch {}
+      this.unsubscribeGlobalSnapshot = null;
+    }
+
+    this.currentListenedShopId = cleanShopId;
+
+    try {
+      const shopSnapRef = doc(db, 'store_sync', `snapshot_${cleanShopId}`);
+      this.unsubscribeSnapshot = onSnapshot(
+        shopSnapRef,
+        (snap) => {
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (!data || !data.payload) return;
+
+          // Prevent loop by checking if this update was pushed by this exact client instance
+          const senderClientId = data.payload?._syncMeta?.clientId;
+          if (senderClientId && senderClientId === this.clientId) {
+            return;
+          }
+
+          // Merge incoming multi-device data without creating duplicate records or invoices
+          this.isMergingFromCloud = true;
+          try {
+            const result = storage.mergeFromCloud(data.payload);
+            if (result.updated) {
+              this.lastSyncTime = new Date();
+              this.hasPendingChanges = false;
+              try {
+                localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
+                localStorage.removeItem('quickline_pending_sync_v1');
+              } catch {}
+              this.notify();
+            }
+          } catch (err) {
+            console.warn('Real-time sync merge note:', err);
+          } finally {
+            this.isMergingFromCloud = false;
+          }
+        },
+        (error) => {
+          console.warn('Real-time sync listener note:', error?.message || error);
+        }
+      );
+
+      // If not 'all', also listen to global snapshot for shared branch catalog
+      if (cleanShopId !== 'all') {
+        const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+        this.unsubscribeGlobalSnapshot = onSnapshot(
+          globalSnapRef,
+          (snap) => {
+            if (!snap.exists()) return;
+            const data = snap.data();
+            if (!data || !data.payload) return;
+
+            const senderClientId = data.payload?._syncMeta?.clientId;
+            if (senderClientId && senderClientId === this.clientId) {
+              return;
+            }
+
+            this.isMergingFromCloud = true;
+            try {
+              const result = storage.mergeFromCloud({
+                branches: data.payload.branches,
+                settings: data.payload.settings,
+                product_categories: data.payload.product_categories,
+                product_brands: data.payload.product_brands,
+              });
+              if (result.updated) {
+                this.notify();
+              }
+            } catch (err) {
+              console.warn('Global real-time sync listener note:', err);
+            } finally {
+              this.isMergingFromCloud = false;
+            }
+          },
+          (error) => {
+            console.warn('Global real-time sync listener note:', error?.message || error);
+          }
+        );
+      }
+    } catch (setupErr) {
+      console.warn('Real-time listener setup note:', setupErr);
+    }
+  }
+
+  public subscribe(listener: SyncListener): () => void {
+    this.listeners.add(listener);
+    listener(this.getState());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify() {
+    const st = this.getState();
+    this.listeners.forEach((fn) => {
+      try {
+        fn(st);
+      } catch (e) {
+        console.warn('Sync listener error:', e);
+      }
+    });
+  }
+
+  public getState(): SyncStatusState {
+    return {
+      isOnline: this.isOnline,
+      isSyncing: this.isSyncing,
+      lastSyncTime: this.lastSyncTime,
+      hasPendingChanges: this.hasPendingChanges,
+      error: this.error,
+    };
+  }
+
+  public markPendingChange() {
+    this.hasPendingChanges = true;
+    try {
+      localStorage.setItem('quickline_pending_sync_v1', 'true');
+    } catch {}
+    this.notify();
+
+    if (this.isOnline) {
+      this.triggerSync(500);
+    }
+  }
+
+  public triggerSync(delayMs: number = 0) {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (delayMs > 0) {
+      this.debounceTimer = setTimeout(() => {
+        this.syncWithFirebase();
+      }, delayMs);
+    } else {
+      this.syncWithFirebase();
+    }
+  }
+
+  /**
+   * Performs non-blocking, multi-device bi-directional sync with the existing Firebase project.
+   * Guarantees that local storage remains the primary working data.
+   * Eliminates duplicate records and duplicate invoices during sync.
+   */
+  public async syncWithFirebase(): Promise<{ success: boolean; error?: string }> {
+    if (this.isSyncing) {
+      return { success: true };
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      this.isOnline = false;
+      this.notify();
+      return { success: false, error: 'Offline: Data saved locally. Will sync when online.' };
+    }
+
+    this.isSyncing = true;
+    this.error = null;
+    this.notify();
+
+    try {
+      const activeShopId = storage.getActiveShopId() || 'branch_1';
+      const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+      const isSuper = storage.isSuperAdmin();
+
+      let existingOwnerId: string | null = null;
+
+      // 1. PULL FROM FIRESTORE (Non-duplicating merge into local storage)
+      try {
+        // Pull active shop snapshot
+        const shopSnapRef = doc(db, 'store_sync', `snapshot_${cleanShopId}`);
+        const shopSnap = await getDoc(shopSnapRef);
+
+        if (shopSnap.exists()) {
+          const data = shopSnap.data();
+          if (data) {
+            existingOwnerId = data.ownerId || null;
+            if (data.payload) {
+              const senderClientId = data.payload?._syncMeta?.clientId;
+              if (!senderClientId || senderClientId !== this.clientId) {
+                this.isMergingFromCloud = true;
+                try {
+                  storage.mergeFromCloud(data.payload);
+                } finally {
+                  this.isMergingFromCloud = false;
+                }
+              }
+            }
+          }
+        }
+
+        // If not 'all', also check global snapshot for catalog and branch records
+        if (cleanShopId !== 'all') {
+          const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+          const globalSnap = await getDoc(globalSnapRef);
+          if (globalSnap.exists()) {
+            const gData = globalSnap.data();
+            if (gData && gData.payload) {
+              const senderClientId = gData.payload?._syncMeta?.clientId;
+              if (!senderClientId || senderClientId !== this.clientId) {
+                this.isMergingFromCloud = true;
+                try {
+                  // Merge global branches, catalog
+                  storage.mergeFromCloud({
+                    branches: gData.payload.branches,
+                    product_categories: gData.payload.product_categories,
+                    product_brands: gData.payload.product_brands,
+                  });
+                } finally {
+                  this.isMergingFromCloud = false;
+                }
+              }
+            }
+          }
+        }
+      } catch (pullErr: any) {
+        // If pulling fails due to permission or offline, continue with push attempt or graceful catch
+        console.warn('Sync pull note:', pullErr?.message || pullErr);
+      }
+
+      // 2. PUSH TO FIRESTORE (Broadcast current local shop data snapshot to other devices)
+      const shopData = storage.getShopDataForSync(activeShopId);
+      shopData._syncMeta = {
+        clientId: this.clientId,
+        timestamp: Date.now(),
+      };
+
+      const currentUid = auth.currentUser?.uid || `staff_${cleanShopId}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
+      const ownerId = existingOwnerId || currentUid;
+      const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
+
+      const snapshotDoc = {
+        id: `snapshot_${cleanShopId}`,
+        shopId: activeShopId,
+        ownerId: ownerId,
+        updatedByEmail: currentUserEmail,
+        payload: shopData,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), snapshotDoc, { merge: true });
+
+      // If Super Admin, also publish consolidated global snapshot
+      if (isSuper) {
+        const globalData = storage.getShopDataForSync('all');
+        globalData._syncMeta = {
+          clientId: this.clientId,
+          timestamp: Date.now(),
+        };
+        const globalDoc = {
+          id: 'snapshot_all',
+          shopId: 'all',
+          ownerId: ownerId,
+          updatedByEmail: currentUserEmail,
+          payload: globalData,
+          updatedAt: new Date().toISOString(),
+        };
+        await setDoc(doc(db, 'store_sync', 'snapshot_all'), globalDoc, { merge: true });
+      }
+
+      // Sync successful: mark local state as synced
+      this.hasPendingChanges = false;
+      this.lastSyncTime = new Date();
+      this.error = null;
+      try {
+        localStorage.removeItem('quickline_pending_sync_v1');
+        localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
+      } catch {}
+
+      return { success: true };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Sync encountered a temporary cloud error.';
+      console.warn('Firebase sync deferred:', errMsg);
+
+      // Keep hasPendingChanges = true so when network reconnects, sync retries
+      this.hasPendingChanges = true;
+      this.error = errMsg;
+      return { success: false, error: errMsg };
+    } finally {
+      this.isSyncing = false;
+      this.notify();
+    }
+  }
+}
+
+export const syncService = new SyncService();

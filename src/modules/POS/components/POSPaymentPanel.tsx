@@ -1,0 +1,589 @@
+import React, { useState, useMemo } from 'react';
+import { Customer, PaymentMethod, SaleItem } from '../../../types';
+import { useStorage } from '../../../hooks/useStorage';
+import { formatBHD } from '../../../services/storage';
+import {
+  DollarSign,
+  CreditCard,
+  QrCode,
+  Users,
+  Split,
+  UserPlus,
+  ArrowRight,
+  AlertCircle,
+  Banknote,
+  CheckCircle2
+} from 'lucide-react';
+
+interface POSPaymentPanelProps {
+  cart: SaleItem[];
+  selectedCustomer: Customer | null;
+  onSelectCustomer: (customer: Customer | null) => void;
+  onOpenQuickCustomerModal: () => void;
+  discountAmount: number;
+  discountType: 'fixed' | 'percent';
+  onDiscountChange: (amount: number, type: 'fixed' | 'percent') => void;
+  onCompleteSale: (checkoutData: {
+    paymentMethod: PaymentMethod;
+    paidAmount: number;
+    dueAmount: number;
+    notes?: string;
+    splitDetails?: { cash?: number; benefitPay?: number; card?: number };
+  }) => void;
+  isProcessing?: boolean;
+}
+
+export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
+  cart,
+  selectedCustomer,
+  onSelectCustomer,
+  onOpenQuickCustomerModal,
+  discountAmount,
+  discountType,
+  onDiscountChange,
+  onCompleteSale,
+  isProcessing = false,
+}) => {
+  const { state } = useStorage();
+
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
+  const [isPartialPayment, setIsPartialPayment] = useState<boolean>(false);
+  const [partialReceivedMethod, setPartialReceivedMethod] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
+  const [partialPaidInput, setPartialPaidInput] = useState<string>('');
+  const [cashTendered, setCashTendered] = useState<string>('');
+  const [orderNotes, setOrderNotes] = useState('');
+  const [benefitRef, setBenefitRef] = useState('');
+  const [cardAuthRef, setCardAuthRef] = useState('');
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  // Split payment state
+  const [splitMethod1, setSplitMethod1] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
+  const [splitMethod2, setSplitMethod2] = useState<'benefit_pay' | 'card' | 'cash'>('benefit_pay');
+  const [splitAmount1, setSplitAmount1] = useState<string>('');
+
+  // Customer search state
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [isCustomerDropdownOpen, setIsCustomerDropdownOpen] = useState(false);
+
+  // Calculations
+  const subtotal = useMemo(() => {
+    return cart.reduce((acc, item) => acc + item.total, 0);
+  }, [cart]);
+
+  const discountValue = useMemo(() => {
+    if (discountType === 'percent') {
+      return (subtotal * discountAmount) / 100;
+    }
+    return Math.min(subtotal, discountAmount);
+  }, [subtotal, discountAmount, discountType]);
+
+  const taxableAmount = Math.max(0, subtotal - discountValue);
+  const vatEnabled = state.settings.vatEnabled !== false;
+  const taxRatePercent = vatEnabled ? (state.settings.taxRate ?? 10) : 0;
+  const taxRate = taxRatePercent / 100;
+  const taxAmount = Number((taxableAmount * taxRate).toFixed(3));
+  const grandTotal = Number((taxableAmount + taxAmount).toFixed(3));
+
+  // Split payment remainder
+  const splitPart1 = parseFloat(splitAmount1) || 0;
+  const splitPart2 = Math.max(0, Number((grandTotal - splitPart1).toFixed(3)));
+
+  // Partial payment calculations
+  const partialPaidAmount = Math.min(grandTotal, Math.max(0, parseFloat(partialPaidInput) || 0));
+  const partialDueAmount = Math.max(0, Number((grandTotal - partialPaidAmount).toFixed(3)));
+
+  // Cash change calculation
+  const tenderedNum = parseFloat(cashTendered) || grandTotal;
+  const changeDue = Math.max(0, Number((tenderedNum - grandTotal).toFixed(3)));
+
+  // Filtered customer list
+  const filteredCustomers = useMemo(() => {
+    if (!customerSearch.trim()) return state.customers.slice(0, 8);
+    const q = customerSearch.toLowerCase().trim();
+    return state.customers.filter(
+      (c) =>
+        (c.name && c.name.toLowerCase().includes(q)) ||
+        (c.phone && c.phone.includes(q)) ||
+        (c.cprNumber && c.cprNumber.includes(q))
+    );
+  }, [state.customers, customerSearch]);
+
+  // Handle Quick Cash Buttons (Bahrain Dinars)
+  const handleQuickCash = (amount: number) => {
+    setCashTendered(amount.toFixed(3));
+  };
+
+  // Submit Sale handler with strict verification
+  const handleCheckout = () => {
+    setCheckoutError(null);
+
+    if (cart.length === 0) {
+      setCheckoutError('Cannot checkout: Cart is empty.');
+      return;
+    }
+
+    // STRICT CHECK: For mobile phones, exact IMEI must be selected!
+    for (let i = 0; i < cart.length; i++) {
+      const it = cart[i];
+      if (it.category === 'phones') {
+        if (!it.imeiNumbers || it.imeiNumbers.length === 0 || !it.imeiNumbers[0]) {
+          setCheckoutError(
+            `⚠️ IMEI is required for "${it.productName}". Please assign an IMEI before completing the sale.`
+          );
+          return;
+        }
+      }
+    }
+
+    // Customer Credit & Partial Payment Validation
+    if (!isPartialPayment && paymentMethod === 'customer_credit') {
+      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
+        setCheckoutError(
+          'Customer Credit / Due requires selecting a registered customer account. Please select or register a customer first.'
+        );
+        return;
+      }
+    }
+
+    if (isPartialPayment && partialDueAmount > 0) {
+      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
+        setCheckoutError(
+          'Partial Payment with a remaining Due balance requires selecting a registered customer account. Please select or register a customer first.'
+        );
+        return;
+      }
+    }
+
+    // Prepare payment distribution
+    let paidAmount = grandTotal;
+    let dueAmount = 0;
+    let effectivePaymentMethod: PaymentMethod = isPartialPayment ? partialReceivedMethod : paymentMethod;
+    let splitDetails: { cash?: number; benefitPay?: number; card?: number } | undefined = undefined;
+
+    if (!isPartialPayment && paymentMethod === 'customer_credit') {
+      paidAmount = 0;
+      dueAmount = grandTotal;
+      effectivePaymentMethod = 'customer_credit';
+    } else if (isPartialPayment) {
+      paidAmount = partialPaidAmount;
+      dueAmount = partialDueAmount;
+      effectivePaymentMethod = paidAmount > 0 ? partialReceivedMethod : 'customer_credit';
+    } else if (paymentMethod === 'split') {
+      paidAmount = grandTotal;
+      splitDetails = {
+        [splitMethod1 === 'benefit_pay' ? 'benefitPay' : splitMethod1]: splitPart1,
+        [splitMethod2 === 'benefit_pay' ? 'benefitPay' : splitMethod2]: splitPart2,
+      };
+    }
+
+    let notes = orderNotes.trim();
+    if (effectivePaymentMethod === 'benefit_pay' && benefitRef) {
+      notes += ` [BenefitPay Ref: ${benefitRef}]`;
+    } else if (effectivePaymentMethod === 'card' && cardAuthRef) {
+      notes += ` [Card Auth: ${cardAuthRef}]`;
+    }
+
+    onCompleteSale({
+      paymentMethod: effectivePaymentMethod,
+      paidAmount,
+      dueAmount,
+      notes: notes || undefined,
+      splitDetails,
+    });
+  };
+
+  return (
+    <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-col gap-3.5">
+      {/* Customer Header & Selector */}
+      <div className="relative">
+        <div className="flex items-center justify-between text-xs mb-1">
+          <span className="font-bold text-slate-700 flex items-center gap-1.5">
+            <Users className="w-3.5 h-3.5 text-blue-600" />
+            <span>Customer:</span>
+          </span>
+          <button
+            type="button"
+            onClick={onOpenQuickCustomerModal}
+            className="text-[11px] font-bold text-blue-600 hover:text-blue-700 flex items-center gap-1"
+          >
+            <UserPlus className="w-3 h-3" />
+            <span>+ New (F3)</span>
+          </button>
+        </div>
+
+        {/* Selected Customer Pill or Search Toggle */}
+        <div
+          onClick={() => setIsCustomerDropdownOpen(!isCustomerDropdownOpen)}
+          className="p-2 bg-white border border-slate-300 rounded-xl flex items-center justify-between cursor-pointer hover:border-blue-400 transition-colors"
+        >
+          <div>
+            <div className="font-bold text-xs text-slate-900">
+              {selectedCustomer ? selectedCustomer.name : 'Walk-in Customer (General)'}
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono">
+              {selectedCustomer?.phone || '+973 General'}
+              {selectedCustomer?.cprNumber && ` • CPR: ${selectedCustomer.cprNumber}`}
+            </div>
+          </div>
+
+          {selectedCustomer && selectedCustomer.dueBalance > 0 ? (
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900">
+              Due: {formatBHD(selectedCustomer.dueBalance)}
+            </span>
+          ) : (
+            <span className="text-[10px] font-bold text-slate-400">Change</span>
+          )}
+        </div>
+
+        {/* Searchable Customer Dropdown */}
+        {isCustomerDropdownOpen && (
+          <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-slate-200 rounded-xl shadow-xl z-30 p-2 text-xs animate-in fade-in">
+            <input
+              type="text"
+              autoFocus
+              value={customerSearch}
+              onChange={(e) => setCustomerSearch(e.target.value)}
+              placeholder="Search customer name, phone, CPR..."
+              className="w-full p-2 mb-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+            <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectCustomer(null);
+                  setIsCustomerDropdownOpen(false);
+                }}
+                className="w-full p-2 text-left hover:bg-slate-50 rounded font-semibold text-slate-700"
+              >
+                Walk-in Customer (General)
+              </button>
+              {filteredCustomers.map((cust) => (
+                <button
+                  key={cust.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectCustomer(cust);
+                    setIsCustomerDropdownOpen(false);
+                  }}
+                  className="w-full p-2 text-left hover:bg-slate-50 rounded flex items-center justify-between"
+                >
+                  <div>
+                    <div className="font-bold text-slate-900">{cust.name}</div>
+                    <div className="text-[11px] text-slate-400 font-mono">{cust.phone}</div>
+                  </div>
+                  {cust.dueBalance > 0 && (
+                    <span className="text-[10px] font-bold text-amber-700 font-mono">
+                      Due: {formatBHD(cust.dueBalance)}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Financial Summary */}
+      <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-1.5 text-xs">
+        <div className="flex justify-between text-slate-600">
+          <span>Subtotal:</span>
+          <span className="font-mono font-semibold">{formatBHD(subtotal)}</span>
+        </div>
+
+        {/* Order Discount Row */}
+        <div className="flex items-center justify-between text-slate-600">
+          <div className="flex items-center gap-1.5">
+            <span>Discount:</span>
+            <div className="flex items-center bg-slate-100 rounded-md p-0.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() => onDiscountChange(discountAmount, 'fixed')}
+                className={`px-1.5 py-0.5 rounded ${
+                  discountType === 'fixed' ? 'bg-white font-bold text-blue-600 shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                BHD
+              </button>
+              <button
+                type="button"
+                onClick={() => onDiscountChange(discountAmount, 'percent')}
+                className={`px-1.5 py-0.5 rounded ${
+                  discountType === 'percent' ? 'bg-white font-bold text-blue-600 shadow-2xs' : 'text-slate-500'
+                }`}
+              >
+                %
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              min="0"
+              step={discountType === 'fixed' ? '0.500' : '1'}
+              value={discountAmount || ''}
+              onChange={(e) => onDiscountChange(parseFloat(e.target.value) || 0, discountType)}
+              placeholder="0"
+              className="w-16 px-1.5 py-0.5 border border-slate-200 rounded text-right font-mono text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+            {discountValue > 0 && (
+              <span className="font-mono font-semibold text-rose-600">
+                -{formatBHD(discountValue)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* VAT 10% */}
+        <div className="flex justify-between text-slate-600">
+          <span>Bahrain VAT (10% NBR):</span>
+          <span className="font-mono">{formatBHD(taxAmount)}</span>
+        </div>
+
+        {/* Grand Total */}
+        <div className="pt-2 border-t border-slate-200 flex justify-between items-baseline">
+          <span className="font-extrabold text-sm text-slate-900">Grand Total:</span>
+          <span className="font-mono font-black text-xl text-blue-600">
+            {formatBHD(grandTotal)}
+          </span>
+        </div>
+      </div>
+
+      {/* Payment Method Selector */}
+      <div>
+        <div className="text-[11px] font-bold text-slate-600 uppercase mb-1.5">
+          Payment Method
+        </div>
+        <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+          {[
+            { id: 'cash', label: 'Cash', icon: DollarSign },
+            { id: 'card', label: 'Card', icon: CreditCard },
+            { id: 'benefit_pay', label: 'BenefitPay', icon: QrCode },
+            { id: 'customer_credit', label: 'Credit/Due', icon: Banknote },
+            { id: 'partial', label: 'Partial Pay', icon: Users },
+            { id: 'split', label: 'Split', icon: Split },
+          ].map((m) => {
+            const Icon = m.icon;
+            const isSelected = m.id === 'partial' ? isPartialPayment : (!isPartialPayment && paymentMethod === m.id);
+            return (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  if (m.id === 'partial') {
+                    setIsPartialPayment(true);
+                    setPaymentMethod(partialReceivedMethod);
+                  } else {
+                    setIsPartialPayment(false);
+                    setPaymentMethod(m.id as PaymentMethod);
+                    setPartialPaidInput('');
+                    if (m.id === 'cash' || m.id === 'benefit_pay' || m.id === 'card') {
+                      setPartialReceivedMethod(m.id);
+                    }
+                  }
+                }}
+                className={`py-2 px-1 rounded-xl flex flex-col items-center gap-1 font-bold transition-all ${
+                  isSelected
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span className="truncate">{m.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {isPartialPayment && (
+        <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-amber-950">Received Via:</span>
+            <div className="inline-flex rounded-lg border border-amber-300 bg-white p-0.5 text-[10px]">
+              {[
+                { id: 'cash' as const, label: 'Cash' },
+                { id: 'benefit_pay' as const, label: 'BenefitPay' },
+                { id: 'card' as const, label: 'Card' },
+              ].map((ch) => (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => {
+                    setPartialReceivedMethod(ch.id);
+                    setPaymentMethod(ch.id);
+                  }}
+                  className={`px-2 py-0.5 rounded font-bold ${
+                    partialReceivedMethod === ch.id ? 'bg-blue-600 text-white' : 'text-slate-600'
+                  }`}
+                >
+                  {ch.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-bold text-slate-800 mb-1">
+              Amount Actually Received (BD):
+            </label>
+            <input
+              type="number"
+              min="0"
+              max={grandTotal}
+              step="0.001"
+              value={partialPaidInput}
+              onChange={(e) => setPartialPaidInput(e.target.value)}
+              placeholder="0.000"
+              className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-mono font-bold"
+            />
+          </div>
+          <div className="pt-1.5 border-t border-amber-200/80 flex items-center justify-between">
+            <span className="font-bold text-amber-950">Remaining Balance (Due):</span>
+            <span className="font-mono font-black text-rose-700">{formatBHD(partialDueAmount)}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Method Specific Panels */}
+      {paymentMethod === 'cash' && (
+        <div className="p-2.5 bg-white rounded-xl border border-slate-200 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-slate-700">Cash Tendered:</span>
+            <div className="relative w-32">
+              <input
+                type="number"
+                step="0.500"
+                value={cashTendered}
+                onChange={(e) => setCashTendered(e.target.value)}
+                placeholder={grandTotal.toFixed(3)}
+                className="w-full px-2 py-1 border border-slate-300 rounded-lg text-right font-mono font-bold text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+          </div>
+
+          {/* Quick Denomination Pills (Bahrain Dinars) */}
+          <div className="flex items-center gap-1 overflow-x-auto text-[10px]">
+            <button
+              type="button"
+              onClick={() => setCashTendered(grandTotal.toFixed(3))}
+              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded"
+            >
+              Exact
+            </button>
+            {[5, 10, 20, 50].map((amt) => (
+              <button
+                key={amt}
+                type="button"
+                onClick={() => handleQuickCash(amt)}
+                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold font-mono rounded"
+              >
+                {amt} BD
+              </button>
+            ))}
+          </div>
+
+          {/* Change Return */}
+          <div className="pt-1.5 border-t border-slate-100 flex justify-between font-bold">
+            <span className="text-slate-600">Change Due to Customer:</span>
+            <span className="font-mono text-emerald-700 font-black">
+              {formatBHD(changeDue)}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {paymentMethod === 'benefit_pay' && (
+        <div className="p-3 bg-red-50/70 border border-red-200 rounded-xl space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 text-red-900 font-bold">
+              <QrCode className="w-4 h-4 text-red-600" />
+              <span>BenefitPay (Bahrain Fawri+)</span>
+            </div>
+            <span className="font-mono font-bold text-red-950 text-xs">
+              +973 3888 7123
+            </span>
+          </div>
+          <input
+            type="text"
+            value={benefitRef}
+            onChange={(e) => setBenefitRef(e.target.value)}
+            placeholder="Enter BenefitPay Ref / Fawri+ ID (Optional)..."
+            className="w-full px-2.5 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-mono focus:outline-none focus:ring-1 focus:ring-red-500"
+          />
+        </div>
+      )}
+
+      {paymentMethod === 'card' && (
+        <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5 text-xs">
+          <span className="font-bold text-slate-700">Card POS Terminal Reference:</span>
+          <input
+            type="text"
+            value={cardAuthRef}
+            onChange={(e) => setCardAuthRef(e.target.value)}
+            placeholder="Auth Code / Terminal Ref # (Optional)..."
+            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+          />
+        </div>
+      )}
+
+      {paymentMethod === 'split' && (
+        <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-2 text-xs">
+          <div className="font-bold text-slate-800 text-[11px]">Split Payment Breakdown:</div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[10px] text-slate-500 mb-0.5">Method 1 (Cash/Card)</label>
+              <input
+                type="number"
+                step="0.500"
+                value={splitAmount1}
+                onChange={(e) => setSplitAmount1(e.target.value)}
+                placeholder="0.000 BD"
+                className="w-full px-2 py-1 border border-slate-300 rounded-lg text-xs font-mono font-bold"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] text-slate-500 mb-0.5">Method 2 (Remainder)</label>
+              <div className="w-full px-2 py-1 bg-slate-100 border border-slate-200 rounded-lg text-xs font-mono font-bold text-blue-600">
+                {formatBHD(splitPart2)}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {paymentMethod === 'customer_credit' && (
+        <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl text-xs space-y-1">
+          <div className="font-bold text-amber-900">On-Account Due / Customer Credit</div>
+          <p className="text-[11px] text-amber-700 leading-relaxed">
+            The grand total of <strong>{formatBHD(grandTotal)}</strong> will be added to{' '}
+            <strong>{selectedCustomer?.name || 'Customer'}</strong>&apos;s ledger.
+          </p>
+        </div>
+      )}
+
+      {/* Checkout Error Message */}
+      {checkoutError && (
+        <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center gap-1.5 animate-in fade-in">
+          <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+          <span>{checkoutError}</span>
+        </div>
+      )}
+
+      {/* Complete Sale Button */}
+      <button
+        type="button"
+        onClick={handleCheckout}
+        disabled={isProcessing || cart.length === 0}
+        className="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-99 text-white font-extrabold text-sm shadow-md transition-all flex items-center justify-between disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+      >
+        <span className="flex items-center gap-2">
+          <CheckCircle2 className="w-5 h-5" />
+          <span>Complete Sale (F9)</span>
+        </span>
+        <span className="font-mono text-base font-black bg-emerald-700/60 px-2.5 py-0.5 rounded-lg">
+          {formatBHD(grandTotal)}
+        </span>
+      </button>
+    </div>
+  );
+};

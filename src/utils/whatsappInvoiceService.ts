@@ -1,0 +1,2198 @@
+import { Sale, RepairTicket, StoreSettings, Customer, Salesman } from '../types';
+import { formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
+import { formatTime12h, getCurrentTime12h } from './dateUtils';
+import {
+  generateInvoicePdfBlob,
+  downloadPdfBlob,
+  openExternalUrlSafely,
+  resolveInvoiceStaffName,
+  getInvoiceThemePalette,
+  getQrCodeDimensions,
+} from './invoicePdfGenerator';
+
+/**
+ * Official Shop Test WhatsApp Number (Requirements 14 & 15):
+ * Used exclusively when testing the WhatsApp invoice workflow so test messages
+ * are NEVER sent to unknown or unrelated people's numbers.
+ */
+export const SHOP_TEST_WHATSAPP_NUMBER = '+973 34586629';
+export const SHOP_TEST_WHATSAPP_DIGITS = '97334586629';
+
+export interface NormalizedWhatsAppPhone {
+  isValid: boolean;
+  rawPhone: string;
+  normalizedPhone: string; // Digits only with country code, e.g. "97334586629"
+  displayPhone: string; // Formatted for display, e.g. "+973 3458 6629"
+  errorMessage?: string;
+}
+
+export interface WhatsAppDispatchRecord {
+  id: string;
+  timestamp: string;
+  docNumber: string;
+  customerName: string;
+  recipientDisplay: string;
+  recipientDigits: string;
+  isTestToShop: boolean;
+  deliveryMode: 'cloud_api_direct' | 'one_click_chat_with_pdf' | 'web_share_files';
+  pdfFilename: string;
+  pdfSizeBytes: number;
+  imagePrepared: boolean;
+  imageCopiedToClipboard: boolean;
+  messagePreview: string;
+  whatsappUrl: string;
+  cloudApiMessageId?: string;
+}
+
+const LAST_DISPATCH_STORAGE_KEY = 'qlp_last_whatsapp_dispatch_v1';
+
+/**
+ * Normalizes any phone string into a valid WhatsApp E.164 digit string (without '+')
+ * with automatic Bahrain (+973) prefixing for 8-digit local numbers.
+ */
+export function normalizeWhatsAppNumber(rawInput?: string | null): NormalizedWhatsAppPhone {
+  const raw = (rawInput || '').trim();
+  if (!raw) {
+    return {
+      isValid: false,
+      rawPhone: '',
+      normalizedPhone: '',
+      displayPhone: '',
+      errorMessage:
+        'No WhatsApp/phone number is saved for this customer. Please enter or save a valid WhatsApp number first.',
+    };
+  }
+
+  // Extract digits only
+  let digits = raw.replace(/\D/g, '');
+
+  // Strip leading 00 international prefix if present
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+
+  // Strip single leading 0 for 9-digit local input (e.g. 034586629 -> 34586629)
+  if (digits.length === 9 && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+
+  // Bahrain 8-digit mobile/landline number -> automatically prefix 973
+  if (digits.length === 8) {
+    digits = `973${digits}`;
+  }
+
+  if (digits.length < 7 || digits.length > 15) {
+    return {
+      isValid: false,
+      rawPhone: raw,
+      normalizedPhone: digits,
+      displayPhone: raw,
+      errorMessage: `Invalid WhatsApp phone number "${raw}". Please provide a valid 8-digit Bahrain number or international number with country code.`,
+    };
+  }
+
+  // Format display string nicely
+  let displayPhone = `+${digits}`;
+  if (digits.startsWith('973') && digits.length === 11) {
+    const localPart = digits.slice(3);
+    displayPhone = `+973 ${localPart.slice(0, 4)} ${localPart.slice(4)}`;
+  }
+
+  return {
+    isValid: true,
+    rawPhone: raw,
+    normalizedPhone: digits,
+    displayPhone,
+  };
+}
+
+/**
+ * Resolves the customer's saved phone number from the invoice or linked customer record.
+ * Requirement 1 & 17: Always use the customer's own saved WhatsApp number automatically.
+ */
+export function resolveCustomerWhatsAppPhone(
+  sale?: Sale | null,
+  repairTicket?: RepairTicket | null,
+  customerInfo?: Customer | null,
+  customersList?: Customer[]
+): string {
+  // 1. Direct phone saved on the sale invoice or repair ticket
+  const directPhone = (sale ? sale.customerPhone : repairTicket?.customerPhone)?.trim();
+  if (directPhone && directPhone.replace(/\D/g, '').length >= 7) {
+    return directPhone;
+  }
+
+  // 2. Phone from resolved customerInfo object
+  if (customerInfo?.phone && customerInfo.phone.replace(/\D/g, '').length >= 7) {
+    return customerInfo.phone.trim();
+  }
+
+  // 3. Lookup in customers list by ID or exact name
+  if (customersList && customersList.length > 0) {
+    const targetId = sale?.customerId;
+    const targetName = (sale ? sale.customerName : repairTicket?.customerName)?.trim().toLowerCase();
+    const matched = customersList.find(
+      (c) =>
+        (targetId && c.id === targetId) ||
+        (targetName &&
+          targetName !== 'walk-in customer' &&
+          c.name.trim().toLowerCase() === targetName)
+    );
+    if (matched?.phone && matched.phone.replace(/\D/g, '').length >= 7) {
+      return matched.phone.trim();
+    }
+  }
+
+  return directPhone || '';
+}
+
+export interface WhatsAppCustomMessageParts {
+  customText: string;
+  instaLine: string;
+  instaInputValue: string;
+  locLine: string;
+  locInputValue: string;
+}
+
+export function parseWhatsAppCustomMessageParts(
+  rawCustomMessage?: string
+): WhatsAppCustomMessageParts {
+  const raw = (rawCustomMessage || '').replace(/\r\n/g, '\n');
+  if (!raw.trim()) {
+    return {
+      customText: '',
+      instaLine: '',
+      instaInputValue: '',
+      locLine: '',
+      locInputValue: '',
+    };
+  }
+
+  const rawLines = raw.split('\n');
+  const customLines: string[] = [];
+  const instaRawParts: string[] = [];
+  const locRawParts: string[] = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      customLines.push(line);
+      continue;
+    }
+
+    const isInsta =
+      trimmed.startsWith('📸') ||
+      trimmed.startsWith('📷') ||
+      /instagram\.com|instagr\.am|\binstagram\b|انستغرام|انستقرام/i.test(trimmed);
+
+    const isLoc =
+      !isInsta &&
+      (trimmed.startsWith('📍') ||
+        trimmed.startsWith('🗺') ||
+        /maps\.google|google\.com\/maps|maps\.app\.goo\.gl|goo\.gl\/maps|\blocation\b|الموقع/i.test(
+          trimmed
+        ));
+
+    if (isInsta) {
+      let combined = trimmed;
+      if (
+        !/https?:\/\//i.test(trimmed) &&
+        i + 1 < rawLines.length &&
+        /^https?:\/\//i.test(rawLines[i + 1].trim())
+      ) {
+        combined = `${trimmed} ${rawLines[i + 1].trim()}`;
+        i++;
+      }
+      instaRawParts.push(combined);
+    } else if (isLoc) {
+      let combined = trimmed;
+      if (
+        !/https?:\/\//i.test(trimmed) &&
+        i + 1 < rawLines.length &&
+        /^https?:\/\//i.test(rawLines[i + 1].trim())
+      ) {
+        combined = `${trimmed} ${rawLines[i + 1].trim()}`;
+        i++;
+      }
+      locRawParts.push(combined);
+    } else {
+      customLines.push(line);
+    }
+  }
+
+  const customText = customLines.join('\n').trim();
+
+  // Remove 📸 / 📷 emoji before Instagram while keeping existing Instagram link/text intact
+  const rawInstaJoined = instaRawParts.join('\n').trim();
+  const instaWithoutEmoji = rawInstaJoined.replace(/^[📸📷]+\s*/g, '').trim();
+  const instaInputValue = instaWithoutEmoji.replace(/^instagram\s*:?\s*/i, '').trim();
+  const instaLine = instaWithoutEmoji
+    ? /^instagram\b/i.test(instaWithoutEmoji)
+      ? instaWithoutEmoji
+      : `Instagram: ${instaWithoutEmoji}`
+    : '';
+
+  // Keep existing Location link and format unchanged
+  const rawLocJoined = locRawParts.join('\n').trim();
+  const locInputValue = rawLocJoined.replace(/^[📍🗺️]+\s*/g, '').trim();
+  const locLine = rawLocJoined
+    ? rawLocJoined.startsWith('📍')
+      ? rawLocJoined
+      : `📍 ${rawLocJoined}`
+    : '';
+
+  return {
+    customText,
+    instaLine,
+    instaInputValue,
+    locLine,
+    locInputValue,
+  };
+}
+
+export function formatStructuredWhatsAppCustomBlock(rawCustomMessage?: string): string {
+  const { customText, instaLine, locLine } = parseWhatsAppCustomMessageParts(rawCustomMessage);
+  // Strict order: Arabic custom message -> Instagram -> Location
+  return [customText, instaLine, locLine].filter(Boolean).join('\n');
+}
+
+/**
+ * Builds a short, professional Vyapar-style WhatsApp invoice message
+ * using the existing invoice information (Requirements 4 & 6).
+ */
+export function buildWhatsAppInvoiceMessage(params: {
+  sale?: Sale | null;
+  repairTicket?: RepairTicket | null;
+  settings: StoreSettings;
+  customerInfo?: Customer | null;
+  salesmenList?: Salesman[];
+  invoiceDateTime: { date: string; time: string; full: string };
+  paymentInfo: { label: string; short: string; arabic: string };
+  pdfFilename?: string;
+}): string {
+  const { sale, repairTicket, settings, customerInfo, salesmenList, invoiceDateTime, paymentInfo, pdfFilename } =
+    params;
+
+  const isSale = !!sale;
+  const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
+  const shopName = settings?.shopName || settings?.storeName || (isMainShop ? 'Quick Line Phone' : '');
+  const shopAddress = settings?.address || settings?.location || (isMainShop ? 'Kingdom of Bahrain' : '');
+  const shopPhone = settings?.phone || (isMainShop ? '+973 3998 7412' : '');
+  const shopCr = (settings?.crNumber || '').trim();
+  const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
+  const shopVatNumber = isVatEnabled ? (settings?.vatNumber || '').trim() : '';
+  const rawSavedTaxRate = Number(settings?.taxRate ?? 10);
+  const configuredTaxRate =
+    !isNaN(rawSavedTaxRate) && rawSavedTaxRate > 0
+      ? rawSavedTaxRate < 1
+        ? Number((rawSavedTaxRate * 100).toFixed(2))
+        : rawSavedTaxRate
+      : 10;
+  const customerName =
+    (isSale ? sale?.customerName : repairTicket?.customerName) || 'Valued Customer';
+  const customerPhone = isSale ? sale?.customerPhone : repairTicket?.customerPhone;
+  const structuredCustomBlock = formatStructuredWhatsAppCustomBlock(
+    settings?.whatsappCustomMessage
+  );
+
+  if (isSale && sale) {
+    const isVatActive = isVatEnabled && sale.taxAmount > 0;
+    const staffName = resolveInvoiceStaffName(sale, salesmenList);
+    const itemsList = sale.items
+      .map(
+        (it, idx) =>
+          `${idx + 1}. *${it.productName}*\n` +
+          `   Qty: ${it.quantity} x ${formatBHD(it.unitPrice)} = *${formatBHD(it.total)}*` +
+          (it.discount && it.discount > 0 ? ` (Disc: -${formatBHD(it.discount)})` : '') +
+          (it.imeiNumbers && it.imeiNumbers.length > 0
+            ? `\n   IMEI: ${it.imeiNumbers.join(', ')}`
+            : '') +
+          (it.warranty ? `\n   Warranty: ${it.warranty} • Verified ✓` : '')
+      )
+      .join('\n');
+
+    const vatLine = isVatEnabled
+      ? `VAT ${configuredTaxRate}%: ${formatBHD(sale.taxAmount || 0)}\n`
+      : '';
+    const finalTotalLine = `*Grand Total / المجموع: ${formatBHD(sale.grandTotal)}*\n`;
+
+    const baseMessage =
+      `Hello *${customerName}*,\n` +
+      `Thank you for your purchase at *${shopName}*! Please find your official invoice details and attached invoice (${pdfFilename || `${sale.invoiceNumber}.pdf`}) below:\n\n` +
+      `🧾 *${shopName.toUpperCase()}*\n` +
+      `*${isVatActive ? 'Simplified Tax Invoice / فاتورة ضريبية مبسطة' : 'Sales Invoice / فاتورة مبيعات'}*\n` +
+      `----------------------------------------\n` +
+      `*Invoice No:* ${sale.invoiceNumber}\n` +
+      `*Date & Time:* ${invoiceDateTime.date} | ${formatTime12h(invoiceDateTime.time, invoiceDateTime.time)}\n` +
+      `*Customer:* ${customerName}\n` +
+      (customerPhone ? `*Phone:* ${customerPhone}\n` : '') +
+      (customerInfo?.cprNumber ? `*CPR:* ${customerInfo.cprNumber}\n` : '') +
+      `*Staff / Salesman:* ${staffName}\n` +
+      `----------------------------------------\n` +
+      `*ITEMS / الأصناف:*\n${itemsList}\n` +
+      `----------------------------------------\n` +
+      `Subtotal: ${formatBHD(sale.subtotal)}\n` +
+      (sale.discount > 0 ? `Discount: -${formatBHD(sale.discount)}\n` : '') +
+      `${vatLine}` +
+      `${finalTotalLine}` +
+      `*In Words:* ${formatBHD(sale.grandTotal)} — ${formatAmountInWords(sale.grandTotal, settings?.currency)}\n` +
+      `Paid (${paymentInfo.short}): ${formatBHD(sale.paidAmount)}\n` +
+      (sale.dueAmount > 0
+        ? `*Balance Due / المتبقي: ${formatBHD(sale.dueAmount)}*\n`
+        : `Balance Due: 0.000 BHD (Paid in Full)\n`) +
+      `----------------------------------------\n` +
+      `📍 ${shopAddress}\n` +
+      `📞 Tel: ${shopPhone} | CR: ${shopCr}${isVatEnabled && shopVatNumber ? ` | VAT: ${shopVatNumber}` : ''}\n` +
+      `*Thank you for shopping with us! / شكراً لتسوقكم معنا*`;
+
+    // Order: [Existing Invoice Text] -> [Custom Message] -> [Instagram Link] -> [Location Link]
+    return structuredCustomBlock ? `${baseMessage}\n\n${structuredCustomBlock}` : baseMessage;
+  }
+
+  if (repairTicket) {
+    const fin = getRepairFinancials(repairTicket);
+    const baseMessage =
+      `Hello *${customerName}*,\n` +
+      `Here is your Repair Job Invoice from *${shopName}* (${pdfFilename || `${repairTicket.ticketNumber}.pdf`}):\n\n` +
+      `🔧 *${shopName.toUpperCase()} - REPAIR TICKET*\n` +
+      `----------------------------------------\n` +
+      `*Ticket No:* ${repairTicket.ticketNumber}\n` +
+      `*Date & Time:* ${invoiceDateTime.date} | ${formatTime12h(invoiceDateTime.time, invoiceDateTime.time)}\n` +
+      `*Device:* ${repairTicket.deviceBrand || ''} ${repairTicket.deviceModel || ''}\n` +
+      `*IMEI/SN:* ${repairTicket.deviceImei || repairTicket.imeiOrSerial || 'N/A'}\n` +
+      `*Issue:* ${repairTicket.issueDescription}\n` +
+      `----------------------------------------\n` +
+      `*Final Total:* ${formatBHD(fin.repairTotal)}\n` +
+      `*In Words:* ${formatBHD(fin.repairTotal)} — ${formatAmountInWords(fin.repairTotal, settings?.currency)}\n` +
+      `*Advance Paid:* ${formatBHD(fin.advancePaid)}\n` +
+      `*Balance Due:* ${formatBHD(fin.balanceDue)}\n` +
+      `----------------------------------------\n` +
+      `📞 Tel: ${shopPhone} | ${shopAddress}\n` +
+      `*Thank you for trusting our repair center!*`;
+
+    // Order: [Existing Invoice Text] -> [Custom Message] -> [Instagram Link] -> [Location Link]
+    return structuredCustomBlock ? `${baseMessage}\n\n${structuredCustomBlock}` : baseMessage;
+  }
+
+  return '';
+}
+
+/**
+ * Loads the shop logo image already saved in Settings (same logo used by invoice/print system).
+ * Never uses a random or default logo if none is saved.
+ */
+async function loadSavedShopLogoImage(logoUrl?: string): Promise<HTMLImageElement | null> {
+  const cleanUrl = (logoUrl || '').trim();
+  if (!cleanUrl || typeof window === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      if (!cleanUrl.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = cleanUrl;
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, r);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+}
+
+function wrapCanvasMultilineText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  if (!text || !text.trim()) return [];
+  const paragraphs = text.split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let currentLine = '';
+
+    for (const word of words) {
+      const testLine = currentLine ? `${currentLine} ${word}` : word;
+      if (ctx.measureText(testLine).width <= maxWidth) {
+        currentLine = testLine;
+      } else {
+        if (currentLine) {
+          lines.push(currentLine);
+          currentLine = word;
+        } else {
+          // Single very long word (e.g., long IMEI list or URL)
+          let chunk = '';
+          for (const ch of word) {
+            if (ctx.measureText(chunk + ch).width <= maxWidth) {
+              chunk += ch;
+            } else {
+              if (chunk) lines.push(chunk);
+              chunk = ch;
+            }
+          }
+          currentLine = chunk;
+        }
+      }
+    }
+    if (currentLine) {
+      lines.push(currentLine);
+    }
+  }
+  return lines;
+}
+
+function drawCanvasMapPinIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(cx, cy - r * 0.25, r * 0.62, Math.PI * 0.85, Math.PI * 0.15, false);
+  ctx.lineTo(cx, cy + r * 0.92);
+  ctx.closePath();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy - r * 0.25, r * 0.22, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCanvasPhoneIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.arc(cx - r * 0.48, cy - r * 0.48, r * 0.3, 0, Math.PI * 2);
+  ctx.arc(cx + r * 0.48, cy + r * 0.48, r * 0.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.48, cy - r * 0.48);
+  ctx.quadraticCurveTo(cx - r * 0.28, cy + r * 0.28, cx + r * 0.48, cy + r * 0.48);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCanvasMailIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  const w = r * 1.8;
+  const h = r * 1.3;
+  const x = cx - w / 2;
+  const y = cy - h / 2;
+  drawRoundedRectPath(ctx, x, y, w, h, 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x + 1, y + 1);
+  ctx.lineTo(cx, cy + h * 0.12);
+  ctx.lineTo(x + w - 1, y + 1);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCanvasUserIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(cx, cy - r * 0.35, r * 0.42, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy + r * 0.88, r * 0.72, Math.PI * 1.15, Math.PI * 1.85, false);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCanvasReceiptIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  const w = r * 1.35;
+  const h = r * 1.65;
+  const x = cx - w / 2;
+  const y = cy - h / 2;
+  ctx.strokeRect(x, y, w, h);
+  ctx.beginPath();
+  ctx.moveTo(x + 2.2, y + h * 0.36);
+  ctx.lineTo(x + w - 2.2, y + h * 0.36);
+  ctx.moveTo(x + 2.2, y + h * 0.66);
+  ctx.lineTo(x + w - 2.2, y + h * 0.66);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawCanvasShieldCheckIcon(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  color: string
+) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.7;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r * 0.9);
+  ctx.lineTo(cx + r * 0.78, cy - r * 0.55);
+  ctx.lineTo(cx + r * 0.68, cy + r * 0.25);
+  ctx.lineTo(cx, cy + r * 0.92);
+  ctx.lineTo(cx - r * 0.68, cy + r * 0.25);
+  ctx.lineTo(cx - r * 0.78, cy - r * 0.55);
+  ctx.closePath();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx - r * 0.32, cy + r * 0.02);
+  ctx.lineTo(cx - r * 0.06, cy + r * 0.28);
+  ctx.lineTo(cx + r * 0.38, cy - r * 0.2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Generates a high-resolution PNG Image Blob of the existing invoice data
+ * matching the on-screen invoice preview (icons, header, cards, table, totals,
+ * Terms & Exchange Conditions, Invoice Terms & Conditions, and Footer/Return Policy).
+ */
+export async function generateInvoiceImageBlob(params: {
+  sale?: Sale | null;
+  repairTicket?: RepairTicket | null;
+  settings: StoreSettings;
+  customerInfo?: Customer | null;
+  salesmenList?: Salesman[];
+  invoiceDateTime: { date: string; time: string; full: string };
+  paymentInfo: { label: string; short: string; arabic: string };
+}): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+
+  try {
+    const { sale, repairTicket, settings, customerInfo, salesmenList, invoiceDateTime, paymentInfo } =
+      params;
+    const isSale = !!sale;
+    const isRepairSale = Boolean(isSale && sale && sale.invoiceType === 'repair');
+    const staffName = isSale ? resolveInvoiceStaffName(sale, salesmenList) : '';
+    const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
+    const shopName = settings?.shopName || settings?.storeName || (isMainShop ? 'Quick Line Phone' : '');
+    const shopTagline =
+      settings?.tagline || (isMainShop ? 'Mobile Phones, Accessories & Certified Repair Center' : '');
+    const shopAddress = settings?.address || settings?.location || (isMainShop ? 'Kingdom of Bahrain' : '');
+    const shopPhone = settings?.phone || (isMainShop ? '+973 3998 7412' : '');
+    const shopEmail = (settings?.email || '').trim();
+    const shopCr = (settings?.crNumber || '').trim();
+    const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
+    const shopVatNumber = isVatEnabled ? (settings?.vatNumber || '').trim() : '';
+    const rawSavedTaxRate = Number(settings?.taxRate ?? 10);
+    const configuredTaxRate =
+      !isNaN(rawSavedTaxRate) && rawSavedTaxRate > 0
+        ? rawSavedTaxRate < 1
+          ? Number((rawSavedTaxRate * 100).toFixed(2))
+          : rawSavedTaxRate
+        : 10;
+    const docNumber = (isSale ? sale?.invoiceNumber : repairTicket?.ticketNumber) || 'INV-000';
+    const customerName =
+      (isSale ? sale?.customerName : repairTicket?.customerName) || 'Walk-in Customer';
+    const customerPhone = (isSale ? sale?.customerPhone : repairTicket?.customerPhone) || '';
+
+    // Only the text entered in the existing Terms & Conditions and Footer/Return Policy boxes
+    const shopFooterText = (
+      settings?.invoiceFooter ??
+      settings?.receiptFooterText ??
+      ''
+    ).trim();
+    const invoiceTermsText = (settings?.invoiceTermsAndConditions ?? '').trim();
+
+    // Load the exact shop logo and optional QR code saved in Settings
+    const savedLogoSrc = settings?.logoUrl || settings?.logo || '';
+    const logoImg = await loadSavedShopLogoImage(savedLogoSrc);
+    const savedQrSrc = settings?.qrCodeUrl || settings?.qrCode || '';
+    const qrImg = await loadSavedShopLogoImage(savedQrSrc);
+    const qrDims = getQrCodeDimensions(settings);
+    const theme = getInvoiceThemePalette(settings);
+
+    const width = 880;
+    const padX = 28;
+    const contentW = width - padX * 2;
+
+    const renderInvoiceToCanvas = (ctx: CanvasRenderingContext2D, dryRun: boolean): number => {
+      let y = 24;
+
+      if (!dryRun) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, ctx.canvas.height);
+      }
+
+      // Classic Theme Top Gradient Accent Bar
+      if (theme.id === 'classic') {
+        if (!dryRun) {
+          const grad = ctx.createLinearGradient(padX, y, padX + contentW, y);
+          grad.addColorStop(0, '#1e293b');
+          grad.addColorStop(0.55, '#b45309');
+          grad.addColorStop(1, '#f59e0b');
+          ctx.fillStyle = grad;
+          drawRoundedRectPath(ctx, padX, y, contentW, 6, 4);
+          ctx.fill();
+        }
+        y += 10;
+      }
+
+      // --- 1. TOP HEADER CONTAINER (Matching On-Screen A4 Preview) ---
+      const hPad = 16;
+      const leftMaxW = 480;
+      const innerLeftX = padX + hPad;
+      let logoBoxW = 0;
+      let logoBoxH = 0;
+      let logoDrawW = 0;
+      let logoDrawH = 0;
+      let textStartX = innerLeftX;
+
+      if (logoImg) {
+        const natW = logoImg.naturalWidth || logoImg.width || 100;
+        const natH = logoImg.naturalHeight || logoImg.height || 48;
+        const ratio = Math.min(130 / natW, 48 / natH);
+        logoDrawW = Math.max(28, natW * ratio);
+        logoDrawH = Math.max(24, natH * ratio);
+        logoBoxW = logoDrawW + 10;
+        logoBoxH = logoDrawH + 10;
+        textStartX = innerLeftX + logoBoxW + 12;
+      }
+
+      ctx.font = '900 20px Inter, system-ui, sans-serif';
+      const titleLines = wrapCanvasMultilineText(
+        ctx,
+        shopName,
+        Math.max(180, leftMaxW - (textStartX - innerLeftX) - 70)
+      );
+      ctx.font = '500 11.5px Inter, system-ui, sans-serif';
+      const tagLines = wrapCanvasMultilineText(
+        ctx,
+        shopTagline,
+        Math.max(200, leftMaxW - (textStartX - innerLeftX))
+      );
+      ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+      const addrLines = wrapCanvasMultilineText(ctx, shopAddress, leftMaxW - 22);
+
+      const brandBlockH = Math.max(
+        logoImg ? logoBoxH : 44,
+        titleLines.length * 24 + tagLines.length * 16 + 18
+      );
+      const contactBlockH =
+        10 + addrLines.length * 17 + 19 + 22;
+      const leftHeaderH = hPad * 2 + brandBlockH + contactBlockH;
+
+      const qrCardSize = qrImg ? qrDims.a4SizePx : 0;
+      const qrCardW = qrImg ? qrCardSize + 14 : 0;
+      const qrCardH = qrImg ? qrCardSize + 26 : 0;
+
+      const rightRowsCount =
+        3 + (isRepairSale && sale?.repairTicketNumber ? 1 : 0) + (isSale && sale ? 1 : 0);
+      const rightMetaH = hPad * 2 + 34 + rightRowsCount * 19;
+      const headerBoxH = Math.max(leftHeaderH, rightMetaH, qrImg ? qrCardH + hPad * 2 : 0);
+
+      if (!dryRun) {
+        ctx.fillStyle = theme.headerBgHex;
+        ctx.strokeStyle = theme.headerBorderHex;
+        ctx.lineWidth = 1.2;
+        drawRoundedRectPath(ctx, padX, y, contentW, headerBoxH, 12);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      let ly = y + hPad;
+      if (logoImg && !dryRun) {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, innerLeftX, ly, logoBoxW, logoBoxH, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.drawImage(logoImg, innerLeftX + 5, ly + 5, logoDrawW, logoDrawH);
+      }
+
+      let ty = ly + 18;
+      ctx.font = '900 20px Inter, system-ui, sans-serif';
+      const firstTitleW = ctx.measureText(titleLines[0] || shopName).width;
+      if (!dryRun) {
+        ctx.fillStyle = theme.primaryTextHex;
+        titleLines.forEach((line, i) => {
+          ctx.fillText(line, textStartX, ty + i * 23);
+        });
+
+        // POS ERP Pill Badge next to Shop Name
+        const pillX = Math.min(innerLeftX + leftMaxW - 58, textStartX + firstTitleW + 10);
+        const pillY = ly + 3;
+        ctx.fillStyle = theme.badgeBgHex;
+        ctx.strokeStyle = theme.badgeBorderHex;
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, pillX, pillY, 54, 18, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = theme.badgeTextHex;
+        ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('POS ERP', pillX + 27, pillY + 12.5);
+        ctx.textAlign = 'left';
+      }
+
+      let subY = ly + titleLines.length * 23 + 2;
+      if (!dryRun) {
+        ctx.fillStyle = '#64748b';
+        ctx.font = '500 11.5px Inter, system-ui, sans-serif';
+        tagLines.forEach((line) => {
+          ctx.fillText(line, textStartX, subY + 12);
+          subY += 16;
+        });
+        ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+        ctx.fillStyle = '#64748b';
+        ctx.fillText(
+          'كويك لاين فون - هواتف ذكية وإكسسوارات ومركز صيانة معتمد',
+          textStartX,
+          subY + 12
+        );
+      }
+
+      let contactY = y + hPad + brandBlockH + 8;
+      // Location (MapPin) Icon + Address
+      if (!dryRun) {
+        drawCanvasMapPinIcon(ctx, innerLeftX + 6, contactY + 4, 6.2, theme.primaryHex);
+        ctx.fillStyle = '#475569';
+        ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+      }
+      addrLines.forEach((line) => {
+        if (!dryRun) {
+          ctx.fillText(line, innerLeftX + 18, contactY + 8);
+        }
+        contactY += 17;
+      });
+
+      // Phone Icon + Tel + Email Icon + Email
+      if (!dryRun) {
+        drawCanvasPhoneIcon(ctx, innerLeftX + 6, contactY + 4, 5.8, theme.primaryHex);
+        ctx.fillStyle = '#475569';
+        ctx.font = '500 11px monospace';
+        const telStr = `Tel: ${shopPhone}`;
+        ctx.fillText(telStr, innerLeftX + 18, contactY + 8);
+
+        if (shopEmail) {
+          const telW = ctx.measureText(telStr).width;
+          const mailX = innerLeftX + 18 + telW + 18;
+          drawCanvasMailIcon(ctx, mailX + 6, contactY + 4, 5.8, theme.primaryHex);
+          ctx.fillText(`Email: ${shopEmail}`, mailX + 18, contactY + 8);
+        }
+      }
+      contactY += 19;
+
+      // CR No & VAT TRN Row
+      if (!dryRun) {
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(innerLeftX, contactY - 4);
+        ctx.lineTo(innerLeftX + leftMaxW - 20, contactY - 4);
+        ctx.stroke();
+
+        ctx.font = '700 11px monospace';
+        ctx.fillStyle = '#1e293b';
+        const crStr = `CR No: ${shopCr}`;
+        ctx.fillText(crStr, innerLeftX, contactY + 11);
+        if (isVatEnabled && shopVatNumber) {
+          const crW = ctx.measureText(crStr).width;
+          ctx.fillStyle = '#1d4ed8';
+          ctx.fillText(`VAT TRN: ${shopVatNumber}`, innerLeftX + crW + 20, contactY + 11);
+        }
+      }
+
+      // Right Header: Badge, Metadata & Optional QR Code ("Scan To Pay")
+      const innerRightEdge = width - padX - hPad;
+      const rightTextEdge = qrImg ? innerRightEdge - qrCardW - 14 : innerRightEdge;
+      let ry = y + hPad;
+
+      if (qrImg && !dryRun) {
+        const qrBoxX = innerRightEdge - qrCardW;
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, qrBoxX, ry, qrCardW, qrCardH, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.drawImage(qrImg, qrBoxX + 7, ry + 6, qrCardSize, qrCardSize);
+        ctx.fillStyle = theme.primaryTextHex;
+        ctx.font = '900 9.5px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('SCAN TO PAY', qrBoxX + qrCardW / 2, ry + qrCardSize + 19);
+        ctx.textAlign = 'left';
+      }
+
+      const docBadgeTitle = isSale
+        ? isRepairSale
+          ? 'REPAIR INVOICE / فاتورة صيانة'
+          : isVatEnabled
+          ? 'TAX INVOICE / فاتورة ضريبية'
+          : 'SALES INVOICE / فاتورة مبيعات'
+        : 'REPAIR JOB INVOICE / سند صيانة';
+
+      if (!dryRun) {
+        ctx.font = '900 11.5px Inter, system-ui, sans-serif';
+        const badgeW = Math.max(190, ctx.measureText(docBadgeTitle).width + 24);
+        ctx.fillStyle = theme.badgeBgHex;
+        ctx.strokeStyle = theme.badgeBorderHex;
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, rightTextEdge - badgeW, ry, badgeW, 26, 8);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = theme.badgeTextHex;
+        ctx.textAlign = 'center';
+        ctx.fillText(docBadgeTitle, rightTextEdge - badgeW / 2, ry + 17);
+        ctx.textAlign = 'left';
+      }
+      ry += 35;
+
+      const drawHeaderMetaLine = (label: string, val: string, boldVal = false) => {
+        if (!val) return;
+        if (!dryRun) {
+          ctx.font = `${boldVal ? '700' : '500'} 12px monospace`;
+          const valW = ctx.measureText(val).width;
+          ctx.fillStyle = boldVal ? '#0f172a' : '#1e293b';
+          ctx.textAlign = 'right';
+          ctx.fillText(val, rightTextEdge, ry + 11);
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText(label, rightTextEdge - valW - 8, ry + 11);
+          ctx.textAlign = 'left';
+        }
+        ry += 19;
+      };
+
+      drawHeaderMetaLine('Invoice Number:', docNumber, true);
+      if (isRepairSale && sale?.repairTicketNumber) {
+        drawHeaderMetaLine('Repair Ticket ID:', sale.repairTicketNumber, true);
+      }
+      drawHeaderMetaLine('Invoice Date:', invoiceDateTime.date);
+      drawHeaderMetaLine('Invoice Time:', formatTime12h(invoiceDateTime.time, invoiceDateTime.time));
+      if (isSale && sale) {
+        drawHeaderMetaLine('Staff / Salesman:', staffName, true);
+      }
+
+      y += headerBoxH + 14;
+
+      // --- 2. CUSTOMER & TRANSACTION OVERVIEW CARDS (2 COLUMNS) ---
+      const cardGap = 14;
+      const cardW = (contentW - cardGap) / 2;
+      const leftCardX = padX;
+      const rightCardX = padX + cardW + cardGap;
+
+      ctx.font = '700 14px Inter, system-ui, sans-serif';
+      const custNameLines = wrapCanvasMultilineText(ctx, customerName, cardW - 28);
+      ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+      const custAddrLines = customerInfo?.address
+        ? wrapCanvasMultilineText(ctx, `Address: ${customerInfo.address}`, cardW - 28)
+        : [];
+      ctx.font = '600 11.5px Inter, system-ui, sans-serif';
+      const payChannelLines = wrapCanvasMultilineText(ctx, paymentInfo.label, cardW - 125);
+
+      const leftCardContentH =
+        34 +
+        custNameLines.length * 19 +
+        18 +
+        (customerInfo?.cprNumber ? 17 : 0) +
+        custAddrLines.length * 16 +
+        28;
+      const rightCardContentH =
+        34 + 22 + Math.max(1, payChannelLines.length) * 17 + 18 + (isVatEnabled ? 28 : 12);
+      const overviewCardH = Math.max(114, leftCardContentH, rightCardContentH);
+
+      if (!dryRun) {
+        // Left Card
+        ctx.fillStyle = theme.cardBgHex;
+        ctx.strokeStyle = theme.cardBorderHex;
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, leftCardX, y, cardW, overviewCardH, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        drawCanvasUserIcon(ctx, leftCardX + 19, y + 18, 6, theme.primaryTextHex);
+        ctx.fillStyle = theme.primaryTextHex;
+        ctx.font = '700 10.5px Inter, system-ui, sans-serif';
+        ctx.fillText('BILLED TO / CUSTOMER INFORMATION (بيانات العميل)', leftCardX + 31, y + 22);
+
+        let cy = y + 43;
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 14px Inter, system-ui, sans-serif';
+        custNameLines.forEach((line) => {
+          ctx.fillText(line, leftCardX + 14, cy);
+          cy += 19;
+        });
+
+        ctx.fillStyle = '#334155';
+        ctx.font = '500 11.5px monospace';
+        ctx.fillText(
+          `Phone: ${customerPhone || 'N/A (Walk-in Counter)'}`,
+          leftCardX + 14,
+          cy
+        );
+        cy += 17;
+
+        if (customerInfo?.cprNumber) {
+          ctx.fillText(`CPR No: ${customerInfo.cprNumber}`, leftCardX + 14, cy);
+          cy += 17;
+        }
+        if (custAddrLines.length > 0) {
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          ctx.fillStyle = '#475569';
+          custAddrLines.forEach((line) => {
+            ctx.fillText(line, leftCardX + 14, cy);
+            cy += 16;
+          });
+        }
+
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.moveTo(leftCardX + 14, y + overviewCardH - 25);
+        ctx.lineTo(leftCardX + cardW - 14, y + overviewCardH - 25);
+        ctx.stroke();
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = '500 11px Inter, system-ui, sans-serif';
+        ctx.fillText(
+          `Customer Account: ${customerInfo ? 'Registered Customer' : 'Retail Walk-in (Bahrain)'}`,
+          leftCardX + 14,
+          y + overviewCardH - 9
+        );
+
+        // Right Card
+        ctx.fillStyle = theme.cardBgHex;
+        ctx.strokeStyle = theme.cardBorderHex;
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, rightCardX, y, cardW, overviewCardH, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        drawCanvasReceiptIcon(ctx, rightCardX + 19, y + 18, 6, theme.primaryTextHex);
+        ctx.fillStyle = theme.primaryTextHex;
+        ctx.font = '700 10.5px Inter, system-ui, sans-serif';
+        ctx.fillText('TRANSACTION & ACCOUNTING STATUS', rightCardX + 31, y + 22);
+
+        let rcy = y + 43;
+        ctx.fillStyle = '#64748b';
+        ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+        ctx.fillText('Invoice Status:', rightCardX + 14, rcy);
+
+        const statusText =
+          isSale && sale
+            ? sale.status === 'refunded'
+              ? 'REFUNDED / مرتجع'
+              : sale.dueAmount > 0
+              ? 'PARTIAL DUE / رصيد متبقي'
+              : 'FULLY SETTLED / مدفوع بالكامل'
+            : repairTicket && repairTicket.balanceDue > 0
+            ? 'ADVANCE PAID / عربون'
+            : 'SETTLED / مدفوع';
+
+        ctx.font = '700 10px Inter, system-ui, sans-serif';
+        const pillW = ctx.measureText(statusText).width + 18;
+        const pillX = rightCardX + cardW - 14 - pillW;
+        if (isSale && sale?.status === 'refunded') {
+          ctx.fillStyle = '#ffe4e6';
+        } else if (
+          (isSale && sale && sale.dueAmount > 0) ||
+          (repairTicket && repairTicket.balanceDue > 0)
+        ) {
+          ctx.fillStyle = '#fef3c7';
+        } else {
+          ctx.fillStyle = '#d1fae5';
+        }
+        drawRoundedRectPath(ctx, pillX, rcy - 12, pillW, 18, 9);
+        ctx.fill();
+        ctx.fillStyle =
+          isSale && sale?.status === 'refunded'
+            ? '#9f1239'
+            : (isSale && sale && sale.dueAmount > 0) ||
+              (repairTicket && repairTicket.balanceDue > 0)
+            ? '#92400e'
+            : '#065f46';
+        ctx.textAlign = 'center';
+        ctx.fillText(statusText, pillX + pillW / 2, rcy + 0.5);
+        ctx.textAlign = 'left';
+        rcy += 21;
+
+        if (isSale && sale) {
+          ctx.fillStyle = '#64748b';
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          ctx.fillText('Payment Channel:', rightCardX + 14, rcy);
+          ctx.fillStyle = '#1e293b';
+          ctx.font = '600 11.5px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'right';
+          payChannelLines.forEach((line) => {
+            ctx.fillText(line, rightCardX + cardW - 14, rcy);
+            rcy += 17;
+          });
+          ctx.textAlign = 'left';
+        }
+
+        ctx.fillStyle = '#475569';
+        ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+        ctx.fillText('Currency:', rightCardX + 14, rcy);
+        ctx.fillStyle = '#1e293b';
+        ctx.font = '600 11.5px monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText('Bahraini Dinar (BHD)', rightCardX + cardW - 14, rcy);
+        ctx.textAlign = 'left';
+
+        if (isVatEnabled && shopVatNumber) {
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, y + overviewCardH - 25);
+          ctx.lineTo(rightCardX + cardW - 14, y + overviewCardH - 25);
+          ctx.stroke();
+
+          ctx.fillStyle = '#475569';
+          ctx.font = '400 11px Inter, system-ui, sans-serif';
+          ctx.fillText('VAT Registration No:', rightCardX + 14, y + overviewCardH - 9);
+          ctx.fillStyle = '#1e293b';
+          ctx.font = '600 11px monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(
+            shopVatNumber,
+            rightCardX + cardW - 14,
+            y + overviewCardH - 9
+          );
+          ctx.textAlign = 'left';
+        }
+      }
+
+      y += overviewCardH + 14;
+
+      // --- 3. ITEMS TABLE (SALE) OR REPAIR DETAILS ---
+      if (isSale && sale) {
+        if (isVatEnabled) {
+          const colDescW = Math.round(contentW * 0.34);
+          const colQtyW = Math.round(contentW * 0.07);
+          const colRateW = Math.round(contentW * 0.14);
+          const colVatW = Math.round(contentW * 0.13);
+          const colIncRateW = Math.round(contentW * 0.16);
+          const colTotW =
+            contentW - colDescW - colQtyW - colRateW - colVatW - colIncRateW;
+
+          const xDesc = padX;
+          const xQty = xDesc + colDescW;
+          const xRate = xQty + colQtyW;
+          const xVat = xRate + colRateW;
+          const xIncRate = xVat + colVatW;
+          const xTot = xIncRate + colIncRateW;
+
+          const thH = 38;
+          if (!dryRun) {
+            ctx.fillStyle = theme.tableHeaderBgHex;
+            ctx.strokeStyle = theme.tableHeaderBorderHex;
+            ctx.lineWidth = 1;
+            ctx.fillRect(padX, y, contentW, thH);
+            ctx.strokeRect(padX, y, contentW, thH);
+
+            ctx.fillStyle = theme.tableHeaderTextHex;
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText('# Item Description & Specifications', xDesc + 10, y + 17);
+            ctx.font = '400 9.5px Inter, system-ui, sans-serif';
+            ctx.fillText('اسم المنتج والمواصفات والرقم التسلسلي', xDesc + 10, y + 31);
+
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Qty', xQty + colQtyW / 2, y + 23);
+            ctx.textAlign = 'right';
+            ctx.fillText('Unit/Price', xRate + colRateW - 10, y + 23);
+            ctx.fillText(`VAT/${configuredTaxRate}%`, xVat + colVatW - 10, y + 23);
+            ctx.fillText('Unit/Incld VAT', xIncRate + colIncRateW - 10, y + 23);
+            ctx.fillText('Total Incld VAT', xTot + colTotW - 12, y + 23);
+            ctx.textAlign = 'left';
+          }
+          y += thH;
+
+          const taxFraction = (configuredTaxRate || 0) / 100;
+
+          sale.items.forEach((item) => {
+            const qty = Number(item.quantity) || 1;
+            const unitRate = Number(item.unitPrice) || 0;
+            const unitVat = Number((unitRate * taxFraction).toFixed(3));
+            const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
+            const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
+            const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+
+            ctx.font = '700 12.5px Inter, system-ui, sans-serif';
+            const prodLines = wrapCanvasMultilineText(
+              ctx,
+              item.productName || 'Item',
+              colDescW - 20
+            );
+
+            const hasWarranty = Boolean(item.warranty && item.warranty.trim());
+            const warrantyStr = hasWarranty
+              ? `Warranty: ${item.warranty!.trim()} • Verified ✓`
+              : '';
+            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            const warrantyLines = hasWarranty
+              ? wrapCanvasMultilineText(ctx, warrantyStr, colDescW - 28)
+              : [];
+
+            const hasImei = Boolean(item.imeiNumbers && item.imeiNumbers.length > 0);
+            const imeiStr = hasImei ? `IMEI / SN: ${item.imeiNumbers!.join(', ')}` : '';
+            ctx.font = '700 10px monospace';
+            const imeiLines = hasImei
+              ? wrapCanvasMultilineText(ctx, imeiStr, colDescW - 28)
+              : [];
+
+            const hasSku = Boolean(item.sku && item.sku.trim());
+            const skuLines = hasSku ? [`SKU: ${item.sku!.trim()}`] : [];
+
+            const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 15 + 8 : 0;
+            const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 14 + 8 : 0;
+            const skuBlockH = skuLines.length * 14;
+
+            const rowH = Math.max(
+              38,
+              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH
+            );
+
+            if (!dryRun) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(padX, y, contentW, rowH);
+              ctx.strokeStyle = '#e2e8f0';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(padX, y, contentW, rowH);
+
+              ctx.textAlign = 'left';
+              ctx.fillStyle = '#0f172a';
+              ctx.font = '700 12.5px Inter, system-ui, sans-serif';
+              let itemCurY = y + 21;
+              prodLines.forEach((line) => {
+                ctx.fillText(line, xDesc + 10, itemCurY);
+                itemCurY += 17;
+              });
+
+              if (warrantyLines.length > 0) {
+                ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+                const maxW = Math.max(...warrantyLines.map((l) => ctx.measureText(l).width));
+                const bW = Math.min(colDescW - 20, maxW + 14);
+                const bH = warrantyLines.length * 15 + 4;
+                ctx.fillStyle = '#ecfdf5';
+                ctx.strokeStyle = '#a7f3d0';
+                drawRoundedRectPath(ctx, xDesc + 10, itemCurY - 11, bW, bH, 4);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#047857';
+                warrantyLines.forEach((line, wIdx) => {
+                  ctx.fillText(line, xDesc + 16, itemCurY + wIdx * 15);
+                });
+                itemCurY += warrantyBlockH;
+              }
+
+              if (imeiLines.length > 0) {
+                ctx.font = '700 10px monospace';
+                const maxW = Math.max(...imeiLines.map((l) => ctx.measureText(l).width));
+                const bW = Math.min(colDescW - 20, maxW + 14);
+                const bH = imeiLines.length * 14 + 4;
+                ctx.fillStyle = '#eff6ff';
+                ctx.strokeStyle = '#bfdbfe';
+                drawRoundedRectPath(ctx, xDesc + 10, itemCurY - 11, bW, bH, 4);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#1d4ed8';
+                imeiLines.forEach((line, iIdx) => {
+                  ctx.fillText(line, xDesc + 16, itemCurY + iIdx * 14);
+                });
+                itemCurY += imeiBlockH;
+              }
+
+              if (skuLines.length > 0) {
+                ctx.font = '400 10px monospace';
+                ctx.fillStyle = '#94a3b8';
+                ctx.fillText(skuLines[0], xDesc + 10, itemCurY);
+              }
+
+              ctx.font = '600 12px monospace';
+              ctx.fillStyle = '#1e293b';
+              ctx.textAlign = 'center';
+              ctx.fillText(String(item.quantity), xQty + colQtyW / 2, y + 22);
+
+              ctx.textAlign = 'right';
+              ctx.font = '400 12px monospace';
+              ctx.fillStyle = '#334155';
+              ctx.fillText(formatBHD(unitRate), xRate + colRateW - 10, y + 22);
+
+              ctx.font = '400 12px monospace';
+              ctx.fillStyle = '#334155';
+              ctx.fillText(formatBHD(unitVat), xVat + colVatW - 10, y + 22);
+
+              ctx.font = '600 12px monospace';
+              ctx.fillStyle = '#1e293b';
+              ctx.fillText(formatBHD(includeVatUnitRate), xIncRate + colIncRateW - 10, y + 22);
+
+              ctx.font = '700 12.5px monospace';
+              ctx.fillStyle = '#0f172a';
+              ctx.fillText(formatBHD(totalRateIncludeVat), xTot + colTotW - 12, y + 22);
+              ctx.textAlign = 'left';
+            }
+
+            y += rowH;
+          });
+        } else {
+          const colNumW = Math.round(contentW * 0.05);
+          const colDescW = Math.round(contentW * 0.41);
+          const colQtyW = Math.round(contentW * 0.09);
+          const colRateW = Math.round(contentW * 0.15);
+          const colDiscW = Math.round(contentW * 0.14);
+          const colTotW = contentW - colNumW - colDescW - colQtyW - colRateW - colDiscW;
+
+          const xNum = padX;
+          const xDesc = xNum + colNumW;
+          const xQty = xDesc + colDescW;
+          const xRate = xQty + colQtyW;
+          const xDisc = xRate + colRateW;
+          const xTot = xDisc + colDiscW;
+
+          const thH = 38;
+          if (!dryRun) {
+            ctx.fillStyle = theme.tableHeaderBgHex;
+            ctx.strokeStyle = theme.tableHeaderBorderHex;
+            ctx.lineWidth = 1;
+            ctx.fillRect(padX, y, contentW, thH);
+            ctx.strokeRect(padX, y, contentW, thH);
+
+            ctx.fillStyle = theme.tableHeaderTextHex;
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('#', xNum + colNumW / 2, y + 23);
+            ctx.textAlign = 'left';
+            ctx.fillText('ITEM DESCRIPTION & SPECIFICATIONS', xDesc + 10, y + 17);
+            ctx.font = '400 9.5px Inter, system-ui, sans-serif';
+            ctx.fillText('اسم المنتج والمواصفات والرقم التسلسلي', xDesc + 10, y + 31);
+
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('QTY', xQty + colQtyW / 2, y + 23);
+            ctx.textAlign = 'right';
+            ctx.fillText('SELLING RATE', xRate + colRateW - 10, y + 23);
+            ctx.fillText('DISCOUNT', xDisc + colDiscW - 10, y + 23);
+            ctx.fillText('TOTAL BHD', xTot + colTotW - 10, y + 23);
+            ctx.textAlign = 'left';
+          }
+          y += thH;
+
+          sale.items.forEach((item, idx) => {
+            ctx.font = '700 12.5px Inter, system-ui, sans-serif';
+            const prodLines = wrapCanvasMultilineText(
+              ctx,
+              item.productName || 'Item',
+              colDescW - 20
+            );
+
+            const hasWarranty = Boolean(item.warranty && item.warranty.trim());
+            const warrantyStr = hasWarranty
+              ? `Warranty: ${item.warranty!.trim()} • Verified ✓`
+              : '';
+            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            const warrantyLines = hasWarranty
+              ? wrapCanvasMultilineText(ctx, warrantyStr, colDescW - 28)
+              : [];
+
+            const hasImei = Boolean(item.imeiNumbers && item.imeiNumbers.length > 0);
+            const imeiStr = hasImei ? `IMEI / SN: ${item.imeiNumbers!.join(', ')}` : '';
+            ctx.font = '700 10px monospace';
+            const imeiLines = hasImei
+              ? wrapCanvasMultilineText(ctx, imeiStr, colDescW - 28)
+              : [];
+
+            const hasSku = Boolean(item.sku && item.sku.trim());
+            const skuLines = hasSku ? [`SKU: ${item.sku!.trim()}`] : [];
+
+            const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 15 + 8 : 0;
+            const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 14 + 8 : 0;
+            const skuBlockH = skuLines.length * 14;
+
+            const rowH = Math.max(
+              38,
+              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH
+            );
+
+            if (!dryRun) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(padX, y, contentW, rowH);
+              ctx.strokeStyle = '#e2e8f0';
+              ctx.lineWidth = 1;
+              ctx.strokeRect(padX, y, contentW, rowH);
+
+              ctx.fillStyle = '#94a3b8';
+              ctx.font = '500 12px monospace';
+              ctx.textAlign = 'center';
+              ctx.fillText(String(idx + 1), xNum + colNumW / 2, y + 22);
+
+              ctx.textAlign = 'left';
+              ctx.fillStyle = '#0f172a';
+              ctx.font = '700 12.5px Inter, system-ui, sans-serif';
+              let itemCurY = y + 21;
+              prodLines.forEach((line) => {
+                ctx.fillText(line, xDesc + 10, itemCurY);
+                itemCurY += 17;
+              });
+
+              if (warrantyLines.length > 0) {
+                ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+                const maxW = Math.max(...warrantyLines.map((l) => ctx.measureText(l).width));
+                const bW = Math.min(colDescW - 20, maxW + 14);
+                const bH = warrantyLines.length * 15 + 4;
+                ctx.fillStyle = '#ecfdf5';
+                ctx.strokeStyle = '#a7f3d0';
+                drawRoundedRectPath(ctx, xDesc + 10, itemCurY - 11, bW, bH, 4);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#047857';
+                warrantyLines.forEach((line, wIdx) => {
+                  ctx.fillText(line, xDesc + 16, itemCurY + wIdx * 15);
+                });
+                itemCurY += warrantyBlockH;
+              }
+
+              if (imeiLines.length > 0) {
+                ctx.font = '700 10px monospace';
+                const maxW = Math.max(...imeiLines.map((l) => ctx.measureText(l).width));
+                const bW = Math.min(colDescW - 20, maxW + 14);
+                const bH = imeiLines.length * 14 + 4;
+                ctx.fillStyle = '#eff6ff';
+                ctx.strokeStyle = '#bfdbfe';
+                drawRoundedRectPath(ctx, xDesc + 10, itemCurY - 11, bW, bH, 4);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#1d4ed8';
+                imeiLines.forEach((line, iIdx) => {
+                  ctx.fillText(line, xDesc + 16, itemCurY + iIdx * 14);
+                });
+                itemCurY += imeiBlockH;
+              }
+
+              if (skuLines.length > 0) {
+                ctx.font = '400 10px monospace';
+                ctx.fillStyle = '#94a3b8';
+                ctx.fillText(skuLines[0], xDesc + 10, itemCurY);
+              }
+
+              ctx.font = '600 12px monospace';
+              ctx.fillStyle = '#1e293b';
+              ctx.textAlign = 'center';
+              ctx.fillText(String(item.quantity), xQty + colQtyW / 2, y + 22);
+
+              ctx.textAlign = 'right';
+              ctx.font = '400 12px monospace';
+              ctx.fillStyle = '#334155';
+              ctx.fillText(formatBHD(item.unitPrice), xRate + colRateW - 10, y + 22);
+
+              if (item.discount && item.discount > 0) {
+                ctx.font = '600 12px monospace';
+                ctx.fillStyle = '#e11d48';
+                ctx.fillText(`-${formatBHD(item.discount)}`, xDisc + colDiscW - 10, y + 22);
+              } else {
+                ctx.font = '400 12px monospace';
+                ctx.fillStyle = '#94a3b8';
+                ctx.fillText('0.000', xDisc + colDiscW - 10, y + 22);
+              }
+
+              ctx.font = '700 12.5px monospace';
+              ctx.fillStyle = '#0f172a';
+              ctx.fillText(formatBHD(item.total), xTot + colTotW - 10, y + 22);
+              ctx.textAlign = 'left';
+            }
+
+            y += rowH;
+          });
+        }
+
+        // Order Notes if present
+        if (sale.notes) {
+          y += 10;
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          const noteLines = wrapCanvasMultilineText(ctx, sale.notes, contentW - 28);
+          const noteBoxH = 30 + noteLines.length * 16;
+          if (!dryRun) {
+            ctx.fillStyle = '#eff6ff';
+            ctx.strokeStyle = '#bfdbfe';
+            drawRoundedRectPath(ctx, padX, y, contentW, noteBoxH, 10);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#1e3a8a';
+            ctx.font = '700 11.5px Inter, system-ui, sans-serif';
+            ctx.fillText('Invoice Notes & Special Remarks:', padX + 12, y + 18);
+            ctx.fillStyle = '#172554';
+            ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+            noteLines.forEach((line, nIdx) => {
+              ctx.fillText(line, padX + 12, y + 35 + nIdx * 16);
+            });
+          }
+          y += noteBoxH;
+        }
+
+        // --- 4. TOTALS BREAKDOWN ROW ---
+        y += 14;
+        const wordsStr = `${formatBHD(sale.grandTotal)} — ${formatAmountInWords(sale.grandTotal, settings?.currency)}`;
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const wordsLines = wrapCanvasMultilineText(ctx, wordsStr, cardW - 44);
+        const wordsBoxH = 26 + wordsLines.length * 15;
+        const totalsCardH =
+          (sale.discount > 0 ? 210 : 188) - (isVatEnabled ? 0 : 22) + wordsBoxH;
+
+        // Right Formal Totals Card
+        if (!dryRun) {
+          ctx.fillStyle = theme.cardBgHex;
+          ctx.strokeStyle = theme.cardBorderHex;
+          ctx.lineWidth = 1;
+          drawRoundedRectPath(ctx, rightCardX, y, cardW, totalsCardH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          let rty = y + 24;
+          const drawRightTotRow = (label: string, val: string, color = '#475569', valColor = '#0f172a') => {
+            ctx.fillStyle = color;
+            ctx.font = '400 12px Inter, system-ui, sans-serif';
+            ctx.fillText(label, rightCardX + 14, rty);
+            ctx.fillStyle = valColor;
+            ctx.font = '600 12px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(val, rightCardX + cardW - 14, rty);
+            ctx.textAlign = 'left';
+            rty += 22;
+          };
+
+          drawRightTotRow('Subtotal (Net Amount):', formatBHD(sale.subtotal));
+          if (sale.discount > 0) {
+            drawRightTotRow(
+              'Discount Applied:',
+              `-${formatBHD(sale.discount)}`,
+              '#e11d48',
+              '#e11d48'
+            );
+          }
+          if (isVatEnabled) {
+            drawRightTotRow(
+              `VAT ${configuredTaxRate}%:`,
+              formatBHD(sale.taxAmount || 0)
+            );
+          }
+
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, rty - 10);
+          ctx.lineTo(rightCardX + cardW - 14, rty - 10);
+          ctx.stroke();
+
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '900 15px Inter, system-ui, sans-serif';
+          ctx.fillText('Grand Total', rightCardX + 14, rty + 8);
+          ctx.fillStyle = theme.primaryHex;
+          ctx.font = '900 17px monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(formatBHD(sale.grandTotal), rightCardX + cardW - 14, rty + 10);
+          ctx.textAlign = 'left';
+          rty += 22;
+
+          // Inner White Box for Total Amount in Words
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#e2e8f0';
+          drawRoundedRectPath(ctx, rightCardX + 14, rty, cardW - 28, wordsBoxH, 8);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#64748b';
+          ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+          ctx.fillText('TOTAL AMOUNT IN WORDS:', rightCardX + 22, rty + 14);
+          ctx.fillStyle = '#334155';
+          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          wordsLines.forEach((line, wIdx) => {
+            ctx.fillText(line, rightCardX + 22, rty + 30 + wIdx * 15);
+          });
+          rty += wordsBoxH + 16;
+
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, rty - 10);
+          ctx.lineTo(rightCardX + cardW - 14, rty - 10);
+          ctx.stroke();
+
+          drawRightTotRow('Payment Method:', paymentInfo.label, '#334155', '#0f172a');
+          drawRightTotRow('Amount Paid:', formatBHD(sale.paidAmount), '#334155', '#0f172a');
+
+          const dueBoxY = y + totalsCardH - 42;
+          if (sale.dueAmount > 0) {
+            ctx.fillStyle = '#fffbeb';
+            ctx.strokeStyle = '#fde68a';
+            drawRoundedRectPath(ctx, rightCardX + 14, dueBoxY, cardW - 28, 30, 8);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#78350f';
+            ctx.font = '700 12px Inter, system-ui, sans-serif';
+            ctx.fillText('Outstanding Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.fillStyle = '#b45309';
+            ctx.font = '700 14px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(formatBHD(sale.dueAmount), rightCardX + cardW - 22, dueBoxY + 20);
+            ctx.textAlign = 'left';
+          } else {
+            ctx.fillStyle = '#ecfdf5';
+            ctx.strokeStyle = '#a7f3d0';
+            drawRoundedRectPath(ctx, rightCardX + 14, dueBoxY, cardW - 28, 30, 8);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#065f46';
+            ctx.font = '600 12px Inter, system-ui, sans-serif';
+            ctx.fillText('Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.font = '700 12px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText('0.000 BHD (Settled)', rightCardX + cardW - 22, dueBoxY + 19);
+            ctx.textAlign = 'left';
+          }
+        }
+
+        y += totalsCardH + 16;
+      } else if (repairTicket) {
+        const fin = getRepairFinancials(repairTicket);
+        const boxH = 120;
+        if (!dryRun) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.strokeStyle = '#e2e8f0';
+          drawRoundedRectPath(ctx, padX, y, contentW, boxH, 12);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '700 13px Inter, system-ui, sans-serif';
+          ctx.fillText(
+            `Device: ${repairTicket.deviceBrand || 'N/A'} ${repairTicket.deviceModel || 'N/A'}  |  IMEI: ${repairTicket.deviceImei || repairTicket.imeiOrSerial || 'N/A'}`,
+            padX + 16,
+            y + 26
+          );
+          ctx.font = '400 12px Inter, system-ui, sans-serif';
+          ctx.fillStyle = '#334155';
+          ctx.fillText(
+            `Issue: ${repairTicket.issueDescription || 'N/A'}`,
+            padX + 16,
+            y + 52
+          );
+          ctx.font = '700 13px monospace';
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(
+            `Final Cost: ${formatBHD(fin.repairTotal)}   |   Advance: ${formatBHD(fin.advancePaid)}   |   Balance Due: ${formatBHD(fin.balanceDue)}`,
+            padX + 16,
+            y + 84
+          );
+          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          ctx.fillStyle = '#475569';
+          ctx.fillText(
+            `In Words: ${formatBHD(fin.repairTotal)} — ${formatAmountInWords(fin.repairTotal, settings?.currency)}`,
+            padX + 16,
+            y + 106
+          );
+        }
+        y += boxH + 16;
+      }
+
+      // --- 5. TERMS & EXCHANGE CONDITIONS (FOOTER / RETURN POLICY) ---
+      if (shopFooterText) {
+        ctx.font = '400 11px Inter, system-ui, sans-serif';
+        const footerLines = wrapCanvasMultilineText(ctx, shopFooterText, contentW);
+        if (footerLines.length > 0) {
+          if (!dryRun) {
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padX, y);
+            ctx.lineTo(padX + contentW, y);
+            ctx.stroke();
+
+            ctx.fillStyle = '#334155';
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.fillText(
+              isSale
+                ? 'TERMS & EXCHANGE CONDITIONS / الشروط وسياسة الاستبدال'
+                : 'REPAIR TERMS & CONDITIONS',
+              padX,
+              y + 18
+            );
+
+            ctx.fillStyle = '#64748b';
+            ctx.font = '400 11px Inter, system-ui, sans-serif';
+            footerLines.forEach((line, idx) => {
+              ctx.fillText(line, padX, y + 36 + idx * 16);
+            });
+          }
+          y += 28 + footerLines.length * 16 + 10;
+        }
+      }
+
+      // --- 6. INVOICE TERMS & CONDITIONS ---
+      if (invoiceTermsText) {
+        ctx.font = '400 11px Inter, system-ui, sans-serif';
+        const customTermsLines = wrapCanvasMultilineText(ctx, invoiceTermsText, contentW);
+        if (customTermsLines.length > 0) {
+          if (!dryRun) {
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padX, y);
+            ctx.lineTo(padX + contentW, y);
+            ctx.stroke();
+
+            ctx.fillStyle = '#334155';
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.fillText(
+              isSale
+                ? 'INVOICE TERMS & CONDITIONS / الشروط والأحكام'
+                : 'INVOICE TERMS & CONDITIONS',
+              padX,
+              y + 18
+            );
+
+            ctx.fillStyle = '#64748b';
+            ctx.font = '400 11px Inter, system-ui, sans-serif';
+            customTermsLines.forEach((line, idx) => {
+              ctx.fillText(line, padX, y + 36 + idx * 16);
+            });
+          }
+          y += 28 + customTermsLines.length * 16 + 10;
+        }
+      }
+
+      // --- 7. CENTERED THANK-YOU BANNER ---
+      y += 4;
+      const bannerH = 48;
+      if (!dryRun) {
+        ctx.fillStyle = theme.thankYouBgHex;
+        ctx.strokeStyle = theme.thankYouBorderHex;
+        ctx.lineWidth = 1;
+        drawRoundedRectPath(ctx, padX, y, contentW, bannerH, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = theme.thankYouTextHex;
+        ctx.font = '700 13.5px Inter, system-ui, sans-serif';
+        ctx.fillText(
+          isSale
+            ? `Thank you for shopping with ${shopName}!`
+            : 'Thank you for trusting our repair services!',
+          width / 2,
+          y + 20
+        );
+        ctx.fillStyle = '#475569';
+        ctx.font = '500 11.5px Inter, system-ui, sans-serif';
+        ctx.fillText(
+          isSale
+            ? 'شكراً لتسوقكم معنا ويسعدنا دائماً تقديم أفضل الخدمات لكم'
+            : 'نسعد بخدمتكم دائماً في مركز الصيانة المعتمد',
+          width / 2,
+          y + 38
+        );
+        ctx.textAlign = 'left';
+      }
+      y += bannerH + 16;
+
+      // --- 8. SIGNATURES & STAMP BLOCK ---
+      if (!dryRun) {
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padX, y);
+        ctx.lineTo(padX + contentW, y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+        ctx.fillText(
+          isSale
+            ? 'AUTHORIZED SIGNATORY & STAMP / ختم وتوقيع المحل'
+            : 'AUTHORIZED WORKSHOP SIGNATORY',
+          padX,
+          y + 18
+        );
+        ctx.textAlign = 'right';
+        ctx.fillText(
+          isSale
+            ? 'CUSTOMER ACCEPTANCE SIGNATURE / توقيع المستلم'
+            : 'CUSTOMER SIGNATURE',
+          padX + contentW,
+          y + 18
+        );
+        ctx.textAlign = 'left';
+
+        const sigLineY = y + 48;
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.beginPath();
+        ctx.moveTo(padX, sigLineY);
+        ctx.lineTo(padX + 380, sigLineY);
+        ctx.moveTo(padX + contentW - 380, sigLineY);
+        ctx.lineTo(padX + contentW, sigLineY);
+        ctx.stroke();
+
+        ctx.fillStyle = '#475569';
+        ctx.font = '400 11px Inter, system-ui, sans-serif';
+        ctx.fillText(shopName, padX, sigLineY + 16);
+        if (isSale && staffName) {
+          ctx.fillStyle = '#64748b';
+          ctx.font = '400 11px monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(`Staff / Salesman: ${staffName}`, padX + 380, sigLineY + 16);
+        }
+        ctx.fillStyle = '#475569';
+        ctx.font = '400 11px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText(customerName, padX + contentW, sigLineY + 16);
+        ctx.textAlign = 'left';
+      }
+
+      return y + 84;
+    };
+
+    // Pass 1: Measure exact height
+    const measureCanvas = document.createElement('canvas');
+    measureCanvas.width = width;
+    measureCanvas.height = 100;
+    const measureCtx = measureCanvas.getContext('2d');
+    if (!measureCtx) return null;
+    const exactHeight = Math.max(520, Math.ceil(renderInvoiceToCanvas(measureCtx, true)));
+
+    // Pass 2: Render crisp 2x resolution PNG
+    const scale = 2;
+    const canvas = document.createElement('canvas');
+    canvas.width = width * scale;
+    canvas.height = exactHeight * scale;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, exactHeight);
+    renderInvoiceToCanvas(ctx, false);
+
+    return await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/png', 0.95);
+    });
+  } catch (err) {
+    console.warn('Invoice image generation fallback skipped:', err);
+    return null;
+  }
+}
+
+/**
+ * Sends the generated Invoice PDF & caption directly via Official Meta WhatsApp Business Cloud API
+ * when one-time authorization credentials are configured in Settings (Requirements 8, 9, 10).
+ */
+export async function sendInvoiceViaOfficialCloudApi(params: {
+  phoneNumberId: string;
+  accessToken: string;
+  recipientDigits: string;
+  pdfBlob: Blob;
+  pdfFilename: string;
+  captionMessage: string;
+}): Promise<{ success: boolean; messageId?: string; error?: string }> {
+  const { phoneNumberId, accessToken, recipientDigits, pdfBlob, pdfFilename, captionMessage } =
+    params;
+
+  try {
+    // Step 1: Upload PDF document to Official WhatsApp Cloud Media endpoint
+    const formData = new FormData();
+    formData.append('messaging_product', 'whatsapp');
+    formData.append('file', pdfBlob, pdfFilename);
+    formData.append('type', 'application/pdf');
+
+    const mediaRes = await fetch(
+      `https://graph.facebook.com/v20.0/${encodeURIComponent(phoneNumberId.trim())}/media`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken.trim()}`,
+        },
+        body: formData,
+      }
+    );
+
+    if (!mediaRes.ok) {
+      const errBody = await mediaRes.json().catch(() => ({}));
+      return {
+        success: false,
+        error:
+          errBody?.error?.message ||
+          `WhatsApp Cloud API media upload failed (HTTP ${mediaRes.status})`,
+      };
+    }
+
+    const mediaData = await mediaRes.json();
+    const mediaId = mediaData?.id;
+    if (!mediaId) {
+      return {
+        success: false,
+        error: 'WhatsApp Cloud API did not return a valid media_id.',
+      };
+    }
+
+    // Step 2: Send the Document Message with the uploaded PDF media_id and invoice message caption
+    const msgRes = await fetch(
+      `https://graph.facebook.com/v20.0/${encodeURIComponent(phoneNumberId.trim())}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: recipientDigits,
+          type: 'document',
+          preview_url: true,
+          document: {
+            id: mediaId,
+            filename: pdfFilename,
+            caption: captionMessage.slice(0, 1024),
+          },
+        }),
+      }
+    );
+
+    if (!msgRes.ok) {
+      const errBody = await msgRes.json().catch(() => ({}));
+      return {
+        success: false,
+        error:
+          errBody?.error?.message ||
+          `WhatsApp Cloud API message send failed (HTTP ${msgRes.status})`,
+      };
+    }
+
+    const msgData = await msgRes.json();
+    const messageId = msgData?.messages?.[0]?.id || `wamid.${Date.now()}`;
+
+    // If captionMessage contains URLs (e.g. Instagram / Location links), also dispatch a link-preview enabled text payload if needed
+    if (/https?:\/\/\S+/i.test(captionMessage)) {
+      await fetch(
+        `https://graph.facebook.com/v20.0/${encodeURIComponent(phoneNumberId.trim())}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken.trim()}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: recipientDigits,
+            type: 'text',
+            preview_url: true,
+            text: {
+              preview_url: true,
+              body: captionMessage,
+            },
+          }),
+        }
+      ).catch(() => {});
+    }
+
+    return {
+      success: true,
+      messageId,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error while connecting to Official WhatsApp Cloud API.',
+    };
+  }
+}
+
+export function getLastWhatsAppDispatchLog(): WhatsAppDispatchRecord | null {
+  try {
+    const raw = sessionStorage.getItem(LAST_DISPATCH_STORAGE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as WhatsAppDispatchRecord;
+  } catch {
+    return null;
+  }
+}
+
+function saveWhatsAppDispatchLog(record: WhatsAppDispatchRecord) {
+  try {
+    sessionStorage.setItem(LAST_DISPATCH_STORAGE_KEY, JSON.stringify(record));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+/**
+ * One-Click Vyapar-Style Invoice WhatsApp Send Workflow (Requirements 1 - 19):
+ * - Uses saved customer phone number automatically (or +973 34586629 when isTestToShop is true).
+ * - If no phone number is saved, returns status: 'missing_phone' with a clear message instead of failing.
+ * - Generates the existing Invoice PDF and a clear Invoice PNG Image.
+ * - If Official WhatsApp Business Cloud API is authorized, sends PDF + message directly in 1 click.
+ * - Otherwise executes the closest 1-click desktop/web workflow: prepares/downloads the PDF,
+ *   copies the clear invoice image to clipboard for 1-keystroke paste, and opens the exact
+ *   customer WhatsApp chat with the message pre-filled.
+ */
+export async function executeOneClickWhatsAppSend(params: {
+  sale?: Sale | null;
+  repairTicket?: RepairTicket | null;
+  settings: StoreSettings;
+  customerInfo?: Customer | null;
+  customersList?: Customer[];
+  salesmenList?: Salesman[];
+  format?: 'a4' | 'thermal';
+  thermalRollWidth?: '80mm' | '58mm';
+  invoiceDateTime: { date: string; time: string; full: string };
+  paymentInfo: { label: string; short: string; arabic: string };
+  overridePhone?: string;
+  isTestToShop?: boolean;
+}): Promise<{
+  status: 'sent' | 'missing_phone' | 'error';
+  record?: WhatsAppDispatchRecord;
+  pdfBlob?: Blob | null;
+  imageBlob?: Blob | null;
+  errorMessage?: string;
+}> {
+  const {
+    sale,
+    repairTicket,
+    settings,
+    customerInfo,
+    customersList,
+    salesmenList,
+    format = 'a4',
+    thermalRollWidth = '80mm',
+    invoiceDateTime,
+    paymentInfo,
+    overridePhone,
+    isTestToShop = false,
+  } = params;
+
+  const isSale = !!sale;
+  const docNumber = (isSale ? sale?.invoiceNumber : repairTicket?.ticketNumber) || 'INV-000';
+  const customerName =
+    (isSale ? sale?.customerName : repairTicket?.customerName) || 'Walk-in Customer';
+
+  // Requirements 14 & 15: When testing, strictly send ONLY to the saved WhatsApp Test Number in Settings.
+  // If deleted/empty, never fall back to any old number.
+  // Requirement 1 & 17: For normal customer invoices, use the customer's own saved WhatsApp number automatically.
+  const savedShopTestPhone = (settings?.whatsappBusinessPhone ?? '').trim();
+  const targetRawPhone = isTestToShop
+    ? savedShopTestPhone
+    : overridePhone !== undefined
+    ? overridePhone
+    : resolveCustomerWhatsAppPhone(sale, repairTicket, customerInfo, customersList);
+
+  const normalized = normalizeWhatsAppNumber(targetRawPhone);
+
+  // Requirement 18: If a customer (or shop test number) has no WhatsApp/phone number, show a clear message instead of failing
+  if (!normalized.isValid) {
+    return {
+      status: 'missing_phone',
+      errorMessage: isTestToShop
+        ? 'No WhatsApp Test Number is saved in Settings. Please save a WhatsApp Test Number first.'
+        : normalized.errorMessage ||
+          `No valid WhatsApp/phone number is saved for ${customerName}. Please enter a WhatsApp number to send this invoice.`,
+    };
+  }
+
+  // Requirements 20, 21, 22: Automatically generate/download the A4 invoice PDF when WhatsApp invoice is sent
+  const pdfFilename = `${isSale ? 'Invoice' : 'Repair'}_${docNumber}_A4.pdf`.replace(
+    /[\s/\\:]+/g,
+    '_'
+  );
+
+  // Build professional WhatsApp invoice message (Requirements 4 & 6)
+  const whatsappMessage = buildWhatsAppInvoiceMessage({
+    sale,
+    repairTicket,
+    settings,
+    customerInfo,
+    salesmenList,
+    invoiceDateTime,
+    paymentInfo,
+    pdfFilename,
+  });
+
+  // Prepare A4 Invoice PDF attachment (Requirements 20, 21, 22)
+  let pdfBlob: Blob | null = null;
+  try {
+    pdfBlob = await generateInvoicePdfBlob({
+      sale,
+      repairTicket,
+      settings,
+      customerInfo,
+      salesmen: salesmenList,
+      format: 'a4',
+      thermalRollWidth,
+      invoiceDateTime,
+      paymentInfo,
+    });
+  } catch (err) {
+    console.error('Failed to generate A4 invoice PDF for WhatsApp:', err);
+  }
+
+  // Also prepare clear Invoice PNG Image attachment fallback (Requirement 5)
+  const imageBlob = await generateInvoiceImageBlob({
+    sale,
+    repairTicket,
+    settings,
+    customerInfo,
+    salesmenList,
+    invoiceDateTime,
+    paymentInfo,
+  });
+
+  // Copy clear Invoice PNG image to system clipboard if supported so user can also Ctrl+V paste in WhatsApp
+  let imageCopiedToClipboard = false;
+  if (
+    imageBlob &&
+    settings.whatsappCopyImageToClipboard !== false &&
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof ClipboardItem !== 'undefined'
+  ) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'image/png': imageBlob,
+        }),
+      ]);
+      imageCopiedToClipboard = true;
+    } catch {
+      // Clipboard image write may require user gesture or HTTPS permission; fallback gracefully
+    }
+  }
+
+  const whatsappUrl = `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(
+    whatsappMessage
+  )}`;
+
+  // Check if Official Meta WhatsApp Business Cloud API direct-send is authorized & enabled (Requirements 8, 9, 10)
+  if (
+    settings.whatsappApiEnabled &&
+    settings.whatsappPhoneNumberId?.trim() &&
+    settings.whatsappAccessToken?.trim() &&
+    pdfBlob
+  ) {
+    const cloudRes = await sendInvoiceViaOfficialCloudApi({
+      phoneNumberId: settings.whatsappPhoneNumberId,
+      accessToken: settings.whatsappAccessToken,
+      recipientDigits: normalized.normalizedPhone,
+      pdfBlob,
+      pdfFilename,
+      captionMessage: whatsappMessage,
+    });
+
+    if (cloudRes.success) {
+      const record: WhatsAppDispatchRecord = {
+        id: `wa_${Date.now()}`,
+        timestamp: getCurrentTime12h(true),
+        docNumber,
+        customerName: isTestToShop ? `Shop Test (${customerName})` : customerName,
+        recipientDisplay: normalized.displayPhone,
+        recipientDigits: normalized.normalizedPhone,
+        isTestToShop,
+        deliveryMode: 'cloud_api_direct',
+        pdfFilename,
+        pdfSizeBytes: pdfBlob.size,
+        imagePrepared: Boolean(imageBlob),
+        imageCopiedToClipboard,
+        messagePreview: whatsappMessage,
+        whatsappUrl,
+        cloudApiMessageId: cloudRes.messageId,
+      };
+      saveWhatsAppDispatchLog(record);
+      return {
+        status: 'sent',
+        record,
+        pdfBlob,
+        imageBlob,
+      };
+    }
+  }
+
+  // Requirement 5 & 11: Closest supported one-click workflow that opens the exact customer chat
+  // with the prepared message and automatically prepares/downloads the generated Invoice PDF attachment.
+  if (pdfBlob && settings.whatsappAutoDownloadPdf !== false) {
+    downloadPdfBlob(pdfBlob, pdfFilename);
+  }
+
+  openExternalUrlSafely(whatsappUrl);
+
+  const record: WhatsAppDispatchRecord = {
+    id: `wa_${Date.now()}`,
+    timestamp: getCurrentTime12h(true),
+    docNumber,
+    customerName: isTestToShop ? `Shop Test (${customerName})` : customerName,
+    recipientDisplay: normalized.displayPhone,
+    recipientDigits: normalized.normalizedPhone,
+    isTestToShop,
+    deliveryMode: 'one_click_chat_with_pdf',
+    pdfFilename,
+    pdfSizeBytes: pdfBlob?.size || 0,
+    imagePrepared: Boolean(imageBlob),
+    imageCopiedToClipboard,
+    messagePreview: whatsappMessage,
+    whatsappUrl,
+  };
+
+  saveWhatsAppDispatchLog(record);
+
+  return {
+    status: 'sent',
+    record,
+    pdfBlob,
+    imageBlob,
+  };
+}

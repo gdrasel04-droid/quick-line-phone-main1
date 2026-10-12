@@ -1,0 +1,294 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ----------------------------------------------------
+    // Authentication & Identity Helpers
+    // ----------------------------------------------------
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'password');
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function getUserRole() {
+      return hasUserDoc() && ('role' in getUserDoc())
+        ? getUserDoc().role
+        : 'cashier';
+    }
+
+    function getUserShopId() {
+      return hasUserDoc() && ('shopId' in getUserDoc()) && getUserDoc().shopId is string
+        ? getUserDoc().shopId
+        : 'branch_1';
+    }
+
+    // ----------------------------------------------------
+    // Role Hierarchy & Shop Ownership Checks
+    // ----------------------------------------------------
+
+    function isSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.token.email == "gdrasel04@gmail.com"
+      );
+    }
+
+    function isShopAdmin(targetShopId) {
+      return isSuperAdmin() || (
+        isVerifiedUser() &&
+        (getUserRole() == 'admin' || request.auth.token.email == "vrsstar8767@gmail.com") &&
+        (getUserShopId() == targetShopId || getUserShopId() == 'all')
+      );
+    }
+
+    function isShopManager(targetShopId) {
+      return isShopAdmin(targetShopId) || (
+        isVerifiedUser() &&
+        getUserRole() == 'manager' &&
+        getUserShopId() == targetShopId
+      );
+    }
+
+    function isCashier(targetShopId) {
+      return isShopManager(targetShopId) || (
+        isVerifiedUser() &&
+        getUserRole() == 'cashier' &&
+        getUserShopId() == targetShopId
+      );
+    }
+
+    function isTechnician(targetShopId) {
+      return isShopManager(targetShopId) || (
+        isVerifiedUser() &&
+        getUserRole() == 'technician' &&
+        getUserShopId() == targetShopId
+      );
+    }
+
+    function canAccessShop(targetShopId) {
+      return isSuperAdmin() || (
+        isVerifiedUser() &&
+        (getUserShopId() == targetShopId || getUserShopId() == 'all')
+      );
+    }
+
+    // ----------------------------------------------------
+    // Validation Blueprints
+    // ----------------------------------------------------
+
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'active']) &&
+        data.keys().hasOnly(['id', 'name', 'username', 'email', 'role', 'phone', 'password', 'pin', 'active', 'avatarColor', 'shopId', 'createdAt', 'updatedAt']) &&
+        data.id is string && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.role in ['super_admin', 'admin', 'manager', 'cashier', 'technician', 'salesman'] &&
+        data.active is bool &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 100)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 50)) &&
+        (!('password' in data) || (data.password is string && data.password.size() <= 200)) &&
+        (!('pin' in data) || (data.pin is string && data.pin.size() <= 20)) &&
+        (!('avatarColor' in data) || (data.avatarColor is string && data.avatarColor.size() <= 60)) &&
+        (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 128)) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
+    }
+
+    function isValidShopBranch(data) {
+      return data.keys().hasAll(['id', 'name', 'location', 'active']) &&
+        data.keys().hasOnly(['id', 'name', 'location', 'phone', 'email', 'crNumber', 'vatNumber', 'isMain', 'active', 'createdAt', 'updatedAt', 'settings']) &&
+        data.id is string && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.location is string && data.location.size() >= 1 && data.location.size() <= 200 &&
+        data.active is bool &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 50)) &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+        (!('crNumber' in data) || (data.crNumber is string && data.crNumber.size() <= 50)) &&
+        (!('vatNumber' in data) || (data.vatNumber is string && data.vatNumber.size() <= 50)) &&
+        (!('isMain' in data) || data.isMain is bool) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60)) &&
+        (!('settings' in data) || data.settings is map);
+    }
+
+    function isValidStoreSyncSnapshot(data) {
+      return data.keys().hasAll(['id', 'ownerId']) &&
+        data.keys().hasOnly(['id', 'shopId', 'ownerId', 'updatedByEmail', 'payload', 'updatedAt']) &&
+        data.id is string && isValidId(data.id) &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        (!('shopId' in data) || (data.shopId is string && data.shopId.size() <= 128)) &&
+        (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 200)) &&
+        (!('payload' in data) || data.payload is map) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
+    }
+
+    // ----------------------------------------------------
+    // Collection Rules
+    // ----------------------------------------------------
+
+    // Super Admin Registry
+    match /admins/{adminId} {
+      allow get: if isVerifiedUser() && isValidId(adminId) && (request.auth.uid == adminId || isSuperAdmin());
+      allow create, update, delete: if isSuperAdmin() && isValidId(adminId);
+    }
+
+    // Shop Branches (Multi-Shop Management)
+    match /shops/{shopId} {
+      // Super Admin can read all shops; Shop Admin / Staff can only read their authorized shop
+      allow get: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
+      allow list: if isVerifiedUser() && (isSuperAdmin() || resource.data.id == getUserShopId() || getUserShopId() == 'all');
+      
+      // Super Admin creates and deletes shops
+      allow create: if isSuperAdmin() && isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == shopId;
+      
+      // Super Admin can update any shop; Shop Admin can update their shop settings but cannot alter main branch flag
+      allow update: if isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() || (
+          isShopAdmin(shopId) &&
+          (!('isMain' in incoming()) || incoming().isMain == existing().isMain)
+        )
+      );
+      
+      allow delete: if isSuperAdmin() && isValidId(shopId);
+
+      // Scoped Subcollections per Shop (Products, Sales, Repairs, etc.)
+      match /{subcollection}/{docId} {
+        allow read: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
+        
+        allow create, update: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (
+          isShopManager(shopId) ||
+          (isCashier(shopId) && subcollection == 'sales') ||
+          (isTechnician(shopId) && subcollection == 'repairs')
+        );
+        
+        allow delete: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && isShopAdmin(shopId);
+      }
+    }
+
+    // Users & Staff Management
+    match /users/{userId} {
+      // Super Admin can read all; Users can read self; Shop Admin/staff can read users in their shop
+      allow get: if isVerifiedUser() && isValidId(userId) && (
+        request.auth.uid == userId ||
+        isSuperAdmin() ||
+        (existing().shopId != null && canAccessShop(existing().shopId))
+      );
+      
+      allow list: if isVerifiedUser() && (
+        isSuperAdmin() ||
+        resource.data.id == request.auth.uid ||
+        (resource.data.shopId != null && resource.data.shopId == getUserShopId())
+      );
+      
+      // Super Admin can create any user; Shop Admin can only create users for their assigned shop (cannot create super_admin)
+      allow create: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == userId && (
+        isSuperAdmin() || (
+          isShopAdmin(incoming().shopId) &&
+          incoming().role != 'super_admin'
+        )
+      );
+      
+      // Super Admin can update any user; Shop Admin can only update users in their shop (cannot promote to super_admin or edit super_admin)
+      allow update: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == existing().id && (
+        isSuperAdmin() || (
+          isShopAdmin(existing().shopId) &&
+          incoming().shopId == existing().shopId &&
+          incoming().role != 'super_admin' &&
+          existing().role != 'super_admin'
+        )
+      );
+      
+      // Super Admin can delete any user; Shop Admin can only delete users in their shop (cannot delete super_admin or self)
+      allow delete: if isValidId(userId) && (
+        isSuperAdmin() || (
+          isShopAdmin(existing().shopId) &&
+          existing().role != 'super_admin' &&
+          existing().id != request.auth.uid
+        )
+      );
+    }
+
+    // Store Sync Snapshots (Cloud Persistence)
+    match /store_sync/{docId} {
+      allow get: if isVerifiedUser() && isValidId(docId) && (
+        existing().ownerId == request.auth.uid ||
+        isSuperAdmin() ||
+        (('shopId' in existing()) && canAccessShop(existing().shopId))
+      );
+      
+      allow list: if isVerifiedUser() && (
+        isSuperAdmin() ||
+        resource.data.ownerId == request.auth.uid ||
+        (('shopId' in resource.data) && resource.data.shopId == getUserShopId())
+      );
+      
+      allow create: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) && incoming().id == docId && (
+        isSuperAdmin() || (
+          ('shopId' in incoming()) &&
+          (isShopManager(incoming().shopId) || incoming().ownerId == request.auth.uid)
+        )
+      );
+      
+      allow update: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) &&
+        incoming().id == existing().id && incoming().ownerId == existing().ownerId && (
+          isSuperAdmin() || (
+            ('shopId' in existing()) &&
+            isShopManager(existing().shopId) &&
+            incoming().shopId == existing().shopId
+          ) ||
+          existing().ownerId == request.auth.uid
+        );
+      
+      allow delete: if isValidId(docId) && (
+        isSuperAdmin() || (
+          ('shopId' in existing()) &&
+          isShopAdmin(existing().shopId)
+        )
+      );
+    }
+
+    // Atomic Sequence Counters (Concurrent invoice reservation per shop)
+    match /store_sequences/{docId} {
+      allow get, list: if isVerifiedUser() && isValidId(docId) && (
+        isSuperAdmin() ||
+        (('shopId' in resource.data) && canAccessShop(resource.data.shopId)) ||
+        resource.data.ownerId == request.auth.uid
+      );
+      
+      allow create, update: if isVerifiedUser() && isValidId(docId) && (
+        isSuperAdmin() || (
+          ('shopId' in incoming()) &&
+          (canAccessShop(incoming().shopId) || incoming().ownerId == request.auth.uid)
+        )
+      );
+    }
+  }
+}

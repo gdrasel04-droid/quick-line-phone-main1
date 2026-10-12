@@ -1,0 +1,732 @@
+import React, { useState, useMemo } from 'react';
+import {
+  Smartphone,
+  Search,
+  Plus,
+  Filter,
+  CheckCircle2,
+  Tag,
+  ShieldCheck,
+  Calendar,
+  Building2,
+  Receipt,
+  User,
+  ExternalLink,
+  Edit,
+  Trash2,
+  Barcode,
+} from 'lucide-react';
+import { IMEIPhone, PhoneCondition, PhoneStatus } from '../../types';
+import { useStorage } from '../../hooks/useStorage';
+import { formatBHD } from '../../services/storage';
+
+interface IMEIViewProps {
+  onNavigate?: (mod: any, tabOrId?: string) => void;
+}
+
+export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
+  const { state, storage } = useStorage();
+  const formRef = React.useRef<HTMLFormElement>(null);
+
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('in_stock');
+  const [brandFilter, setBrandFilter] = useState<string>('all');
+  const [conditionFilter, setConditionFilter] = useState<string>('all');
+
+  // Modals
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [selectedPhoneDetails, setSelectedPhoneDetails] = useState<IMEIPhone | null>(null);
+
+  // Add form fields
+  const [brand, setBrand] = useState('Apple');
+  const [model, setModel] = useState('');
+  const [color, setColor] = useState('Natural Titanium');
+  const [storageCap, setStorageCap] = useState('256GB');
+  const [imei1, setImei1] = useState('');
+  const [imei2, setImei2] = useState('');
+  const [serialNumber, setSerialNumber] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [condition, setCondition] = useState<PhoneCondition>('new');
+  const [purchaseCost, setPurchaseCost] = useState('');
+  const [sellingPrice, setSellingPrice] = useState('');
+  const [supplierId, setSupplierId] = useState('');
+  const [warrantyPeriod, setWarrantyPeriod] = useState('1 Year Official Warranty');
+  const [notes, setNotes] = useState('');
+
+  // Filter phones
+  const filteredPhones = useMemo(() => {
+    return state.imeiPhones.filter((phone) => {
+      const matchStatus = statusFilter === 'all' || phone.status === statusFilter;
+      const matchBrand = brandFilter === 'all' || phone.brand.toLowerCase() === brandFilter.toLowerCase();
+      const matchCondition = conditionFilter === 'all' || phone.condition === conditionFilter;
+
+      const query = searchTerm.toLowerCase().trim();
+      const matchSearch =
+        !query ||
+        (phone.imei1 && phone.imei1.toLowerCase().includes(query)) ||
+        (phone.imei2 && phone.imei2.toLowerCase().includes(query)) ||
+        (phone.serialNumber && phone.serialNumber.toLowerCase().includes(query)) ||
+        (phone.barcode && phone.barcode.toLowerCase().includes(query)) ||
+        (phone.productName && phone.productName.toLowerCase().includes(query)) ||
+        (phone.model && phone.model.toLowerCase().includes(query)) ||
+        (phone.brand && phone.brand.toLowerCase().includes(query)) ||
+        (phone.soldCustomerName && phone.soldCustomerName.toLowerCase().includes(query)) ||
+        (phone.soldInvoiceNo && phone.soldInvoiceNo.toLowerCase().includes(query));
+
+      return matchStatus && matchBrand && matchCondition && matchSearch;
+    });
+  }, [state.imeiPhones, statusFilter, brandFilter, conditionFilter, searchTerm]);
+
+  // Quick stats
+  const totalInStock = state.imeiPhones.filter((p) => p.status === 'in_stock').length;
+  const inStockValuation = state.imeiPhones
+    .filter((p) => p.status === 'in_stock')
+    .reduce((sum, p) => sum + (p.purchasePrice ?? p.purchaseCost ?? 0), 0);
+
+  const matchedInventoryItem = useMemo(() => {
+    if (!model.trim() && !barcode.trim()) return undefined;
+    return storage.findMatchingInventoryProductForPhone({
+      brand: brand.trim(),
+      model: model.trim(),
+      storage: storageCap,
+      color: color.trim(),
+      barcode: barcode.trim() || undefined,
+    });
+  }, [storage, brand, model, storageCap, color, barcode, state.products]);
+
+  const submitPhoneData = (generateBarcodeAfterSave: boolean) => {
+    if (formRef.current && !formRef.current.reportValidity()) {
+      return;
+    }
+    if (!imei1.trim() || !model.trim()) return;
+
+    const supplierObj = state.suppliers.find((s) => s.id === supplierId);
+    const costVal = parseFloat(purchaseCost) || 0;
+    const sellVal = parseFloat(sellingPrice) || 0;
+    const resolvedBarcode =
+      barcode.trim() ||
+      (generateBarcodeAfterSave ? imei1.trim() || storage.generateUniqueBarcode() : undefined);
+
+    const created = storage.addIMEIPhone({
+      brand: brand.trim(),
+      model: model.trim(),
+      color: color.trim(),
+      storage: storageCap,
+      imei1: imei1.trim(),
+      imei2: imei2.trim() || undefined,
+      serialNumber: serialNumber.trim() || undefined,
+      barcode: resolvedBarcode,
+      condition,
+      purchasePrice: costVal,
+      purchaseCost: costVal,
+      sellingPrice: sellVal,
+      status: 'in_stock',
+      supplierId: supplierId || undefined,
+      supplierName: supplierObj ? supplierObj.companyName : undefined,
+      purchaseDate: new Date().toISOString().split('T')[0],
+      warranty: warrantyPeriod,
+      warrantyPeriod,
+      notes: notes || undefined,
+    });
+
+    setAddModalOpen(false);
+    // Reset
+    setImei1('');
+    setImei2('');
+    setSerialNumber('');
+    setBarcode('');
+    setModel('');
+    setPurchaseCost('');
+    setSellingPrice('');
+    setNotes('');
+
+    if (generateBarcodeAfterSave && onNavigate) {
+      onNavigate('barcode_generator', created.id);
+    }
+  };
+
+  const handleCreatePhone = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitPhoneData(false);
+  };
+
+  return (
+    <div className="space-y-5 pb-12">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
+            Mobile Phone IMEI Management
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Individual device serial tracking, warranty ledger, and history for Sitra inventory
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setAddModalOpen(true)}
+          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition-all"
+        >
+          <Plus className="w-4 h-4" />
+          <span>Add Phone with IMEI</span>
+        </button>
+      </div>
+
+      {/* KPI summary cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <div className="text-slate-400 text-xs font-semibold">Total Tracked Handsets</div>
+          <div className="text-lg font-bold text-slate-900 font-mono mt-1">
+            {state.imeiPhones.length} Devices
+          </div>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-purple-200 bg-purple-50/30">
+          <div className="text-purple-800 text-xs font-semibold">In Stock Right Now</div>
+          <div className="text-lg font-bold text-purple-900 font-mono mt-1">
+            {totalInStock} Available
+          </div>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+          <div className="text-slate-400 text-xs font-semibold">In-Stock Capital Value</div>
+          <div className="text-lg font-bold text-slate-900 font-mono mt-1">
+            {formatBHD(inStockValuation)}
+          </div>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30">
+          <div className="text-emerald-800 text-xs font-semibold">Sold Devices</div>
+          <div className="text-lg font-bold text-emerald-900 font-mono mt-1">
+            {state.imeiPhones.filter((p) => p.status === 'sold').length} Handsets
+          </div>
+        </div>
+      </div>
+
+      {/* Search & Filters */}
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+        <div className="flex flex-col md:flex-row items-center gap-3">
+          <div className="relative flex-1 w-full">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search by 15-digit IMEI number, phone model, customer name or invoice..."
+              className="w-full pl-10 pr-4 py-2 border border-slate-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-purple-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+            {/* Status Filter */}
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-700 font-semibold focus:outline-none"
+            >
+              <option value="all">All Status</option>
+              <option value="in_stock">In Stock (Available)</option>
+              <option value="sold">Sold</option>
+              <option value="in_repair">In Repair</option>
+              <option value="reserved">Reserved</option>
+            </select>
+
+            {/* Brand Filter */}
+            <select
+              value={brandFilter}
+              onChange={(e) => setBrandFilter(e.target.value)}
+              className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-700 font-semibold focus:outline-none"
+            >
+              <option value="all">All Brands</option>
+              <option value="Apple">Apple</option>
+              <option value="Samsung">Samsung</option>
+              <option value="Xiaomi">Xiaomi</option>
+              <option value="Honor">Honor</option>
+            </select>
+
+            {/* Condition Filter */}
+            <select
+              value={conditionFilter}
+              onChange={(e) => setConditionFilter(e.target.value)}
+              className="px-3 py-2 border border-slate-300 rounded-xl text-xs bg-white text-slate-700 font-semibold focus:outline-none"
+            >
+              <option value="all">All Conditions</option>
+              <option value="new">Brand New (Sealed)</option>
+              <option value="used_grade_a">Used Grade A</option>
+              <option value="used_grade_b">Used Grade B</option>
+            </select>
+          </div>
+        </div>
+
+        {/* Devices Table */}
+        <div className="overflow-x-auto rounded-xl border border-slate-200">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                <th className="p-3">Device Model &amp; Specs</th>
+                <th className="p-3 font-mono">IMEI 1 &amp; IMEI 2</th>
+                <th className="p-3">Condition</th>
+                <th className="p-3 text-right">Cost</th>
+                <th className="p-3 text-right">Sell Price</th>
+                <th className="p-3 text-center">Status</th>
+                <th className="p-3">Supplier / Sold To</th>
+                <th className="p-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {filteredPhones.map((phone) => {
+                const isSold = phone.status === 'sold';
+                return (
+                  <tr key={phone.id} className="hover:bg-slate-50/80 transition-colors">
+                    <td className="p-3">
+                      <div className="font-bold text-slate-900">
+                        {phone.brand} {phone.model}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-medium">
+                        {phone.color} • {phone.storage}
+                      </div>
+                    </td>
+
+                    <td className="p-3">
+                      <div className="font-mono font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded inline-block text-[11px]">
+                        {phone.imei1}
+                      </div>
+                      {phone.imei2 && (
+                        <div className="font-mono text-slate-400 text-[10px] mt-0.5">
+                          IMEI 2: {phone.imei2}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="p-3">
+                      <span
+                        className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold capitalize ${
+                          phone.condition === 'new'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-blue-100 text-blue-800'
+                        }`}
+                      >
+                        {phone.condition.replace('_', ' ')}
+                      </span>
+                    </td>
+
+                    <td className="p-3 text-right font-mono text-slate-600">
+                      {formatBHD(phone.purchaseCost)}
+                    </td>
+
+                    <td className="p-3 text-right font-mono font-bold text-slate-900">
+                      {formatBHD(phone.sellingPrice)}
+                    </td>
+
+                    <td className="p-3 text-center">
+                      <span
+                        className={`inline-block px-2.5 py-1 rounded-full font-bold text-[10px] uppercase tracking-wider ${
+                          isSold
+                            ? 'bg-slate-100 text-slate-600'
+                            : phone.status === 'in_stock'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {phone.status.replace('_', ' ')}
+                      </span>
+                    </td>
+
+                    <td className="p-3">
+                      {isSold ? (
+                        <div className="text-[11px]">
+                          <div className="font-semibold text-slate-900">
+                            {phone.soldCustomerName}
+                          </div>
+                          <div className="text-slate-400 font-mono text-[10px]">
+                            Inv: {phone.soldInvoiceNo} ({phone.soldDate})
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-slate-600">
+                          {phone.supplierName || 'Wholesale Stock'}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="p-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPhoneDetails(phone)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-purple-50 hover:text-purple-700 text-slate-700 text-[11px] font-semibold transition-colors"
+                      >
+                        Details
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          {filteredPhones.length === 0 && (
+            <div className="text-center py-12 text-slate-400 text-xs">
+              No IMEI phones match the current filters.
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* MODAL 1: Add New Phone with IMEI */}
+      {addModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 my-8">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-5 h-5 text-purple-600" />
+                <h3 className="font-bold text-base text-slate-900">Register Phone with IMEI</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form ref={formRef} onSubmit={handleCreatePhone} className="space-y-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Brand *
+                  </label>
+                  <select
+                    value={brand}
+                    onChange={(e) => setBrand(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold"
+                  >
+                    <option value="Apple">Apple</option>
+                    <option value="Samsung">Samsung</option>
+                    <option value="Xiaomi">Xiaomi</option>
+                    <option value="Honor">Honor</option>
+                    <option value="Huawei">Huawei</option>
+                    <option value="Google Pixel">Google Pixel</option>
+                    <option value="OnePlus">OnePlus</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Condition *
+                  </label>
+                  <select
+                    value={condition}
+                    onChange={(e) => setCondition(e.target.value as PhoneCondition)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold"
+                  >
+                    <option value="new">Brand New Sealed</option>
+                    <option value="used_grade_a">Used Grade A (Pristine)</option>
+                    <option value="used_grade_b">Used Grade B (Minor wear)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Model Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="e.g. iPhone 15 Pro Max / Galaxy S24 Ultra"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Color
+                  </label>
+                  <input
+                    type="text"
+                    value={color}
+                    onChange={(e) => setColor(e.target.value)}
+                    placeholder="e.g. Natural Titanium / Black"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Storage Capacity
+                  </label>
+                  <select
+                    value={storageCap}
+                    onChange={(e) => setStorageCap(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+                  >
+                    <option value="64GB">64GB</option>
+                    <option value="128GB">128GB</option>
+                    <option value="256GB">256GB</option>
+                    <option value="512GB">512GB</option>
+                    <option value="1TB">1TB</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Primary IMEI 1 (15 digits) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={18}
+                    value={imei1}
+                    onChange={(e) => setImei1(e.target.value)}
+                    placeholder="e.g. 358920114829104"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold text-purple-800"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Secondary IMEI 2 (eSIM)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={18}
+                    value={imei2}
+                    onChange={(e) => setImei2(e.target.value)}
+                    placeholder="e.g. 358920114829112"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Serial Number (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={serialNumber}
+                    onChange={(e) => setSerialNumber(e.target.value)}
+                    placeholder="e.g. F2LLQ08GP0W1"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Barcode / SKU (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    placeholder="e.g. 195949042829"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              {model.trim() && (
+                <div className="px-3 py-2 rounded-xl bg-purple-50 border border-purple-200 text-[11px] text-purple-900 flex items-center justify-between">
+                  <span className="font-semibold">
+                    {matchedInventoryItem
+                      ? `Links to Inventory Item: ${matchedInventoryItem.name} (Current Stock: ${matchedInventoryItem.stock})`
+                      : `Auto-creates & links Inventory Item: ${storage.buildPhoneProductName({ brand, model })}`}
+                  </span>
+                  <CheckCircle2 className="w-4 h-4 text-purple-600 shrink-0" />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Purchase Cost (BHD) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    required
+                    value={purchaseCost}
+                    onChange={(e) => setPurchaseCost(e.target.value)}
+                    placeholder="425.000"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Selling Price (BHD) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    required
+                    value={sellingPrice}
+                    onChange={(e) => setSellingPrice(e.target.value)}
+                    placeholder="469.000"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Supplier Wholesaler
+                  </label>
+                  <select
+                    value={supplierId}
+                    onChange={(e) => setSupplierId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+                  >
+                    <option value="">Select Supplier (Optional)</option>
+                    {state.suppliers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.companyName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Warranty Period
+                  </label>
+                  <input
+                    type="text"
+                    value={warrantyPeriod}
+                    onChange={(e) => setWarrantyPeriod(e.target.value)}
+                    placeholder="e.g. 1 Year Apple Official"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setAddModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  Save Handset with IMEI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitPhoneData(true)}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Barcode className="w-3.5 h-3.5" />
+                  <span>Save &amp; Generate Barcode</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: View Phone Timeline / Details */}
+      {selectedPhoneDetails && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <Smartphone className="w-5 h-5 text-purple-600" />
+                <h3 className="font-bold text-base text-slate-900">
+                  {selectedPhoneDetails.brand} {selectedPhoneDetails.model}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedPhoneDetails(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="bg-purple-50 p-3 rounded-xl border border-purple-200 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-purple-800 font-semibold">IMEI 1:</span>
+                  <span className="font-mono font-bold text-purple-950">{selectedPhoneDetails.imei1}</span>
+                </div>
+                {selectedPhoneDetails.imei2 && (
+                  <div className="flex justify-between">
+                    <span className="text-purple-800">IMEI 2:</span>
+                    <span className="font-mono text-purple-950">{selectedPhoneDetails.imei2}</span>
+                  </div>
+                )}
+                <div className="flex justify-between pt-1 border-t border-purple-200">
+                  <span className="text-purple-800">Condition / Status:</span>
+                  <span className="capitalize font-bold text-purple-950">
+                    {selectedPhoneDetails.condition.replace('_', ' ')} • {selectedPhoneDetails.status.replace('_', ' ')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                <div className="flex justify-between text-slate-600">
+                  <span>Color &amp; Storage:</span>
+                  <span className="font-semibold text-slate-900">{selectedPhoneDetails.color} ({selectedPhoneDetails.storage})</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Purchase Date:</span>
+                  <span className="font-mono">{selectedPhoneDetails.purchaseDate}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Wholesale Supplier:</span>
+                  <span>{selectedPhoneDetails.supplierName || 'Not linked'}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Purchase Cost:</span>
+                  <span className="font-mono font-semibold">{formatBHD(selectedPhoneDetails.purchaseCost)}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Retail Price:</span>
+                  <span className="font-mono font-bold text-slate-900">{formatBHD(selectedPhoneDetails.sellingPrice)}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Warranty:</span>
+                  <span className="font-medium text-emerald-700">{selectedPhoneDetails.warrantyPeriod}</span>
+                </div>
+
+                {selectedPhoneDetails.status === 'sold' && (
+                  <div className="mt-3 p-2.5 rounded-xl bg-slate-100 border border-slate-200 space-y-1">
+                    <div className="font-bold text-slate-800">Sale History Details</div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Customer:</span>
+                      <span className="font-semibold">{selectedPhoneDetails.soldCustomerName}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Invoice:</span>
+                      <span className="font-mono font-semibold text-blue-700">{selectedPhoneDetails.soldInvoiceNo}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Sale Date:</span>
+                      <span className="font-mono">{selectedPhoneDetails.soldDate}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-4 border-t border-slate-200 mt-4">
+              <button
+                type="button"
+                onClick={() => setSelectedPhoneDetails(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

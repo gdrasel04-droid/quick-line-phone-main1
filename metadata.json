@@ -1,0 +1,6 @@
+{
+  "name": "Quick Line Phone - POS & Inventory System",
+  "description": "Professional Mobile Phone Sales, Accessories, Repair Management and Inventory POS System for Quick Line Phone in Sitra, Bahrain.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,1605 @@
+import React, { useState, useMemo } from 'react';
+import {
+  Briefcase,
+  Plus,
+  Search,
+  Filter,
+  Phone,
+  Mail,
+  DollarSign,
+  TrendingUp,
+  AlertCircle,
+  CheckCircle2,
+  X,
+  Edit2,
+  Trash2,
+  Printer,
+  FileText,
+  UserCheck,
+  UserX,
+  ArrowDownLeft,
+  ChevronRight,
+  ShieldCheck,
+  ShieldAlert,
+  ArrowUpRight,
+  Calendar,
+  Layers,
+  Banknote,
+  Clock,
+  RotateCcw,
+} from 'lucide-react';
+import { Salesman, Sale, CashHandover } from '../../types';
+import { useStorage } from '../../hooks/useStorage';
+import { formatBHD, getSaleCost, getSaleProfit } from '../../services/storage';
+import { formatDateTime12h } from '../../utils/dateUtils';
+
+interface SalesmenViewProps {
+  onPrintSale?: (sale: Sale) => void;
+  onOpenNewSale?: () => void;
+}
+
+export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenNewSale }) => {
+  const { state, storage, activeUser } = useStorage();
+
+  // Search & Filter
+  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+
+  // Modals state
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [editingSalesman, setEditingSalesman] = useState<Salesman | null>(null);
+  const [selectedSalesmanForHistory, setSelectedSalesmanForHistory] = useState<Salesman | null>(null);
+  const [historyActiveTab, setHistoryActiveTab] = useState<'sales' | 'handovers'>('sales');
+
+  // Handover creation modal state
+  const [handoverModalSalesman, setHandoverModalSalesman] = useState<Salesman | null>(null);
+  const [handoverAmount, setHandoverAmount] = useState('');
+  const [handoverDate, setHandoverDate] = useState('');
+  const [handoverReceivedBy, setHandoverReceivedBy] = useState(activeUser?.name || 'Shop Admin');
+  const [handoverNotes, setHandoverNotes] = useState('');
+
+  // Handover editing modal state (Admin only)
+  const [editingHandoverSalesmanId, setEditingHandoverSalesmanId] = useState<string | null>(null);
+  const [editingHandover, setEditingHandover] = useState<CashHandover | null>(null);
+  const [editHandoverAmount, setEditHandoverAmount] = useState('');
+  const [editHandoverDate, setEditHandoverDate] = useState('');
+  const [editHandoverReceivedBy, setEditHandoverReceivedBy] = useState('');
+  const [editHandoverNotes, setEditHandoverNotes] = useState('');
+
+  // Salesman Form state
+  const [formName, setFormName] = useState('');
+  const [formPhone, setFormPhone] = useState('+973 ');
+  const [formEmail, setFormEmail] = useState('');
+  const [formNationalId, setFormNationalId] = useState('');
+  const [formCommissionRate, setFormCommissionRate] = useState('');
+  const [formOpeningBalance, setFormOpeningBalance] = useState('0.000');
+  const [formNotes, setFormNotes] = useState('');
+  const [formActive, setFormActive] = useState(true);
+
+  // Notification / Toast
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const showFeedback = (type: 'success' | 'error', message: string) => {
+    setFeedback({ type, message });
+    setTimeout(() => setFeedback(null), 4000);
+  };
+
+  // Check admin authorization: admins/managers can correct/edit handovers
+  const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+
+  const salesmenList = state.salesmen || [];
+
+  // Filtered salesmen
+  const filteredSalesmen = useMemo(() => {
+    return salesmenList.filter((sm) => {
+      const matchQuery =
+        !searchTerm.trim() ||
+        sm.name.toLowerCase().includes(searchTerm.toLowerCase().trim()) ||
+        (sm.phone && sm.phone.includes(searchTerm.trim())) ||
+        (sm.nationalId && sm.nationalId.includes(searchTerm.trim()));
+
+      const matchStatus =
+        statusFilter === 'all' ||
+        (statusFilter === 'active' && sm.active) ||
+        (statusFilter === 'inactive' && !sm.active);
+
+      return matchQuery && matchStatus;
+    });
+  }, [salesmenList, searchTerm, statusFilter]);
+
+  // Overall Field Sales Metrics
+  const aggregateMetrics = useMemo(() => {
+    let totalInvoices = 0;
+    let totalSales = 0;
+    let totalCashCollected = 0;
+    let totalHandovers = 0;
+    let totalCurrentHandCash = 0;
+
+    salesmenList.forEach((sm) => {
+      const stats = storage.getSalesmanStats(sm.id);
+      totalInvoices += stats.totalInvoices;
+      totalSales += stats.totalSales;
+      totalCashCollected += stats.cashCollected;
+      totalHandovers += stats.totalHandovers;
+      totalCurrentHandCash += stats.currentHandCash;
+    });
+
+    return {
+      totalSalesmen: salesmenList.length,
+      activeSalesmen: salesmenList.filter((s) => s.active).length,
+      totalInvoices,
+      totalSales: Number(totalSales.toFixed(3)),
+      totalCashCollected: Number(totalCashCollected.toFixed(3)),
+      totalHandovers: Number(totalHandovers.toFixed(3)),
+      totalCurrentHandCash: Number(totalCurrentHandCash.toFixed(3)),
+    };
+  }, [salesmenList, state.sales, storage]);
+
+  // Main Shop Cash & System Cash synchronization
+  const shopCashData = useMemo(() => {
+    return storage.getMainShopCash();
+  }, [state.sales, state.salesmen, state.payments, state.expenses, storage]);
+
+  const openAddModal = () => {
+    setEditingSalesman(null);
+    setFormName('');
+    setFormPhone('+973 ');
+    setFormEmail('');
+    setFormNationalId('');
+    setFormCommissionRate('');
+    setFormOpeningBalance('0.000');
+    setFormNotes('');
+    setFormActive(true);
+    setAddModalOpen(true);
+  };
+
+  const openEditModal = (sm: Salesman) => {
+    setEditingSalesman(sm);
+    setFormName(sm.name);
+    setFormPhone(sm.phone || '+973 ');
+    setFormEmail(sm.email || '');
+    setFormNationalId(sm.nationalId || '');
+    setFormCommissionRate(sm.commissionRate !== undefined ? String(sm.commissionRate) : '');
+    setFormOpeningBalance(sm.openingBalance !== undefined ? String(sm.openingBalance) : '0.000');
+    setFormNotes(sm.notes || '');
+    setFormActive(sm.active);
+    setAddModalOpen(true);
+  };
+
+  const handleSaveSalesman = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formName.trim()) {
+      showFeedback('error', 'Salesman name is required.');
+      return;
+    }
+    if (!formPhone.trim()) {
+      showFeedback('error', 'Salesman phone number is required.');
+      return;
+    }
+
+    const commRate = formCommissionRate ? parseFloat(formCommissionRate) : undefined;
+    const openingBal = parseFloat(formOpeningBalance) || 0;
+
+    if (editingSalesman) {
+      storage.updateSalesman(editingSalesman.id, {
+        name: formName.trim(),
+        phone: formPhone.trim(),
+        email: formEmail.trim() || undefined,
+        nationalId: formNationalId.trim() || undefined,
+        commissionRate: commRate,
+        openingBalance: openingBal,
+        notes: formNotes.trim() || undefined,
+        active: formActive,
+      });
+      showFeedback('success', `Salesman "${formName.trim()}" updated successfully.`);
+    } else {
+      const created = storage.addSalesman({
+        name: formName.trim(),
+        phone: formPhone.trim(),
+        email: formEmail.trim() || undefined,
+        nationalId: formNationalId.trim() || undefined,
+        commissionRate: commRate,
+        openingBalance: openingBal,
+        notes: formNotes.trim() || undefined,
+        active: formActive,
+      });
+      showFeedback('success', `New Field Salesman "${created.name}" created successfully.`);
+    }
+
+    setAddModalOpen(false);
+  };
+
+  const handleToggleStatus = (sm: Salesman) => {
+    const updated = storage.toggleSalesmanStatus(sm.id);
+    showFeedback(
+      'success',
+      `Salesman "${updated.name}" is now ${updated.active ? 'Active' : 'Inactive'}.`
+    );
+  };
+
+  const handleDeleteSalesman = (sm: Salesman) => {
+    const res = storage.deleteSalesman(sm.id);
+    if (!res.success) {
+      showFeedback('error', res.error || 'Cannot delete salesman.');
+    } else {
+      showFeedback('success', `Salesman "${sm.name}" removed successfully.`);
+      if (selectedSalesmanForHistory?.id === sm.id) {
+        setSelectedSalesmanForHistory(null);
+      }
+    }
+  };
+
+  // Open Handover creation modal
+  const openHandoverModal = (sm: Salesman) => {
+    const stats = storage.getSalesmanStats(sm.id);
+    setHandoverModalSalesman(sm);
+    setHandoverAmount(stats.currentHandCash > 0 ? stats.currentHandCash.toFixed(3) : '');
+    const now = new Date();
+    const localIso = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
+      .toISOString()
+      .slice(0, 16);
+    setHandoverDate(localIso);
+    setHandoverReceivedBy(activeUser?.name || 'Shop Admin');
+    setHandoverNotes('');
+  };
+
+  // Submit Handover creation
+  const handleSaveHandover = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!handoverModalSalesman) return;
+    const amountNum = parseFloat(handoverAmount);
+    if (isNaN(amountNum) || amountNum <= 0) {
+      showFeedback('error', 'Enter a valid handover amount.');
+      return;
+    }
+
+    const formattedDate = handoverDate ? handoverDate.replace('T', ' ') : undefined;
+
+    storage.addCashHandover(handoverModalSalesman.id, {
+      amount: amountNum,
+      date: formattedDate,
+      receivedBy: handoverReceivedBy.trim() || 'Shop Admin',
+      notes: handoverNotes.trim() || undefined,
+    });
+
+    showFeedback(
+      'success',
+      `Recorded cash handover of ${formatBHD(amountNum)} from ${handoverModalSalesman.name}. Main Shop Cash increased by ${formatBHD(amountNum)}.`
+    );
+    setHandoverModalSalesman(null);
+  };
+
+  // Open Handover edit modal (Admin only)
+  const openEditHandoverModal = (salesmanId: string, handover: CashHandover) => {
+    if (!isAdmin) {
+      showFeedback('error', 'Only Administrators can edit or correct Cash Handover records.');
+      return;
+    }
+    setEditingHandoverSalesmanId(salesmanId);
+    setEditingHandover(handover);
+    setEditHandoverAmount(handover.amount.toFixed(3));
+    setEditHandoverDate(handover.date.replace(' ', 'T').slice(0, 16));
+    setEditHandoverReceivedBy(handover.receivedBy);
+    setEditHandoverNotes(handover.notes || '');
+  };
+
+  // Submit Handover correction (Admin only)
+  const handleSaveEditedHandover = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingHandoverSalesmanId || !editingHandover) return;
+    const amountNum = parseFloat(editHandoverAmount);
+    if (isNaN(amountNum) || amountNum <= 0) {
+      showFeedback('error', 'Enter a valid handover amount.');
+      return;
+    }
+
+    const formattedDate = editHandoverDate ? editHandoverDate.replace('T', ' ') : undefined;
+
+    storage.updateCashHandover(editingHandoverSalesmanId, editingHandover.id, {
+      amount: amountNum,
+      date: formattedDate,
+      receivedBy: editHandoverReceivedBy.trim() || 'Shop Admin',
+      notes: editHandoverNotes.trim() || undefined,
+    });
+
+    showFeedback(
+      'success',
+      `Handover record corrected to ${formatBHD(amountNum)}. Main Shop Cash and Salesman Hand Cash updated.`
+    );
+    setEditingHandover(null);
+    setEditingHandoverSalesmanId(null);
+  };
+
+  // Delete Handover record (Admin only)
+  const handleDeleteHandover = (salesmanId: string, handover: CashHandover) => {
+    if (!isAdmin) {
+      showFeedback('error', 'Only Administrators can delete Cash Handover records.');
+      return;
+    }
+    if (
+      confirm(
+        `Are you sure you want to delete this handover of ${formatBHD(handover.amount)} recorded on ${formatDateTime12h(handover.date)}? This will return ${formatBHD(handover.amount)} back to the salesman's hand cash.`
+      )
+    ) {
+      storage.deleteCashHandover(salesmanId, handover.id);
+      showFeedback(
+        'success',
+        `Handover record deleted. ${formatBHD(handover.amount)} restored to Salesman Hand Cash.`
+      );
+    }
+  };
+
+  // Selected salesman details for history drilldown
+  const activeSalesmanStats = useMemo(() => {
+    if (!selectedSalesmanForHistory) return null;
+    return storage.getSalesmanStats(selectedSalesmanForHistory.id);
+  }, [selectedSalesmanForHistory, state.sales, state.salesmen, storage]);
+
+  return (
+    <div className="space-y-6 pb-12">
+      {/* Toast Alert */}
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-xl border flex items-center justify-between shadow-md animate-in fade-in slide-in-from-top-2 ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+              : 'bg-rose-50 text-rose-900 border-rose-300'
+          }`}
+        >
+          <div className="flex items-center gap-2 text-xs font-semibold">
+            {feedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            )}
+            <span>{feedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            className="text-slate-400 hover:text-slate-700 p-1"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-xs">
+              <Briefcase className="w-5 h-5" />
+            </div>
+            <h1 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
+              Field Sales &amp; Cash Handover Ledger
+            </h1>
+          </div>
+          <p className="text-xs text-slate-500 mt-1">
+            Real-time tracking of Field Salesmen Hand Cash, Collections, and Main Shop Cash Handovers
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {onOpenNewSale && (
+            <button
+              type="button"
+              id="btn-salesmen-new-sale"
+              onClick={onOpenNewSale}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 transition-colors shadow-2xs cursor-pointer"
+            >
+              <ArrowUpRight className="w-4 h-4 text-indigo-600" />
+              <span>New Sale / POS</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            id="btn-add-salesman-trigger"
+            onClick={openAddModal}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Salesman</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Cash Synchronization Banner: Main Shop Cash vs Salesmen Hand Cash */}
+      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-5 shadow-lg border border-slate-800">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
+                Cash Balances Synchronized
+              </span>
+              <span className="text-xs text-slate-400">Real-time ledger audit</span>
+            </div>
+            <h2 className="text-base sm:text-lg font-black tracking-tight text-white">
+              Main Shop Cash &amp; Field Salesmen Hand Cash
+            </h2>
+            <p className="text-xs text-slate-300 max-w-xl">
+              Salesmen collect cash on the road. When handed over to the shop, Hand Cash decreases and Main Shop Cash increases without creating duplicate sales or profit.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {/* Main Shop Cash */}
+            <div className="bg-white/10 backdrop-blur-xs p-3.5 rounded-2xl border border-white/10">
+              <div className="text-[10px] uppercase font-bold text-slate-300">
+                1. Main Shop Cash
+              </div>
+              <div className="text-xl font-black font-mono text-emerald-300 mt-1">
+                {formatBHD(shopCashData.mainShopCash)}
+              </div>
+              <div className="text-[10px] text-slate-300 mt-0.5">
+                Includes {formatBHD(shopCashData.handoversReceived)} from handovers
+              </div>
+            </div>
+
+            {/* Total Salesmen Hand Cash */}
+            <div className="bg-white/10 backdrop-blur-xs p-3.5 rounded-2xl border border-white/10">
+              <div className="text-[10px] uppercase font-bold text-slate-300">
+                2. Field Salesmen Hand Cash
+              </div>
+              <div className="text-xl font-black font-mono text-amber-300 mt-1">
+                {formatBHD(shopCashData.totalSalesmenHandCash)}
+              </div>
+              <div className="text-[10px] text-slate-300 mt-0.5">
+                Held by {salesmenList.filter((s) => s.active).length} active agent(s)
+              </div>
+            </div>
+
+            {/* Total System Cash */}
+            <div className="bg-white/10 backdrop-blur-xs p-3.5 rounded-2xl border border-white/10">
+              <div className="text-[10px] uppercase font-bold text-slate-300">
+                Total System Cash
+              </div>
+              <div className="text-xl font-black font-mono text-cyan-300 mt-1">
+                {formatBHD(shopCashData.totalSystemCash)}
+              </div>
+              <div className="text-[10px] text-slate-300 mt-0.5">
+                Shop Cash + Agent Hand Cash
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* KPI Overview Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        {/* Total Salesmen */}
+        <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Field Agents
+            </span>
+            <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+              <Briefcase className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-slate-900">
+              {aggregateMetrics.activeSalesmen}
+              <span className="text-xs font-normal text-slate-400 ml-1">/ {aggregateMetrics.totalSalesmen} total</span>
+            </div>
+            <div className="text-[11px] text-emerald-600 font-semibold mt-0.5">
+              {aggregateMetrics.activeSalesmen} Active on Duty
+            </div>
+          </div>
+        </div>
+
+        {/* Total Field Sales */}
+        <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Total Field Sales
+            </span>
+            <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+              <TrendingUp className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-blue-700 font-mono">
+              {formatBHD(aggregateMetrics.totalSales)}
+            </div>
+            <div className="text-[11px] text-slate-500 font-medium mt-0.5">
+              Across {aggregateMetrics.totalInvoices} Invoices
+            </div>
+          </div>
+        </div>
+
+        {/* Cash Collected */}
+        <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Total Cash Collected
+            </span>
+            <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <Banknote className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-emerald-700 font-mono">
+              {formatBHD(aggregateMetrics.totalCashCollected)}
+            </div>
+            <div className="text-[11px] text-slate-500 font-medium mt-0.5">
+              Total Handovers: {formatBHD(aggregateMetrics.totalHandovers)}
+            </div>
+          </div>
+        </div>
+
+        {/* Current Hand Cash */}
+        <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Total Hand Cash Held
+            </span>
+            <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
+              <DollarSign className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-2">
+            <div className="text-2xl font-black text-amber-700 font-mono">
+              {formatBHD(aggregateMetrics.totalCurrentHandCash)}
+            </div>
+            <div className="text-[11px] text-amber-700 font-medium mt-0.5">
+              Available with field salesmen
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Search & Status Filters */}
+      <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            id="salesmen-search-input"
+            value={searchTerm}
+            onChange={(e) => setSearchTerm(e.target.value)}
+            placeholder="Search by salesman name, phone or CPR..."
+            className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 hover:bg-slate-100/70 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+        </div>
+
+        <div className="flex items-center gap-1.5 self-end sm:self-auto">
+          <Filter className="w-3.5 h-3.5 text-slate-400 ml-1" />
+          <div className="inline-flex p-1 bg-slate-100 rounded-xl">
+            <button
+              type="button"
+              onClick={() => setStatusFilter('all')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                statusFilter === 'all'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              All ({salesmenList.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('active')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                statusFilter === 'active'
+                  ? 'bg-white text-emerald-700 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Active
+            </button>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('inactive')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                statusFilter === 'inactive'
+                  ? 'bg-white text-slate-700 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Inactive
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Salesmen Cards List */}
+      {filteredSalesmen.length === 0 ? (
+        <div className="p-12 text-center bg-white rounded-2xl border border-dashed border-slate-300">
+          <Briefcase className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+          <h3 className="text-sm font-bold text-slate-800">
+            {salesmenList.length === 0 ? 'No Salesmen Registered Yet' : 'No Salesmen Match Your Filter'}
+          </h3>
+          <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+            {salesmenList.length === 0
+              ? 'Add your first field sales representative to track road sales, customer dues, and cash collections.'
+              : 'Try clearing your search query or switching status filters.'}
+          </p>
+          {salesmenList.length === 0 && (
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add First Salesman</span>
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filteredSalesmen.map((sm) => {
+            const stats = storage.getSalesmanStats(sm.id);
+
+            return (
+              <div
+                key={sm.id}
+                className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs hover:shadow-md transition-shadow overflow-hidden flex flex-col justify-between"
+              >
+                {/* Top Salesman Info: Name & Current Hand Cash Beside Name (Requirement 9) */}
+                <div className="p-4 border-b border-slate-100">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center flex-wrap gap-1.5">
+                        <span className="font-extrabold text-slate-900 text-base">
+                          {sm.name}
+                        </span>
+
+                        {/* Hand Cash Badge beside name */}
+                        <span className="inline-flex items-center gap-1 text-[11px] font-mono font-black px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300">
+                          Hand Cash: {formatBHD(stats.currentHandCash)}
+                        </span>
+
+                        {sm.active ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+                            Active
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 border border-slate-200">
+                            Inactive
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col gap-0.5 mt-2 text-xs text-slate-500">
+                        <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                          <Phone className="w-3 h-3 text-slate-400" />
+                          <span>{sm.phone}</span>
+                        </div>
+                        {sm.email && (
+                          <div className="flex items-center gap-1.5 text-[11px] truncate">
+                            <Mail className="w-3 h-3 text-slate-400" />
+                            <span>{sm.email}</span>
+                          </div>
+                        )}
+                        {sm.nationalId && (
+                          <div className="text-[11px] text-slate-400 font-mono">
+                            CPR: {sm.nationalId}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Action buttons */}
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(sm)}
+                        className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
+                        title="Edit Salesman"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleStatus(sm)}
+                        className={`p-1.5 rounded-lg cursor-pointer ${
+                          sm.active
+                            ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
+                            : 'text-slate-400 hover:text-emerald-600 hover:bg-emerald-50'
+                        }`}
+                        title={sm.active ? 'Deactivate Salesman' : 'Activate Salesman'}
+                      >
+                        {sm.active ? <UserX className="w-3.5 h-3.5" /> : <UserCheck className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSalesman(sm)}
+                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                        title="Delete (Safe check)"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Performance & Financial Figures */}
+                <div className="p-4 bg-slate-50/60 space-y-2.5 text-xs">
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-white p-2 rounded-xl border border-slate-200">
+                      <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                        Total Invoices
+                      </span>
+                      <span className="text-base font-black text-slate-900 font-mono">
+                        {stats.totalInvoices}
+                      </span>
+                    </div>
+
+                    <div className="bg-white p-2 rounded-xl border border-slate-200">
+                      <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                        Total Sales
+                      </span>
+                      <span className="text-base font-black text-blue-700 font-mono">
+                        {formatBHD(stats.totalSales)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Cash Sales, Due Sales, Partial Sales */}
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-slate-600">
+                      <span>Cash Sales:</span>
+                      <span className="font-mono font-bold text-slate-900">{formatBHD(stats.cashSales)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-600">
+                      <span>Due Sales (Credit):</span>
+                      <span className="font-mono font-bold text-rose-700">{formatBHD(stats.dueSales)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-slate-600">
+                      <span>Partial Sales:</span>
+                      <span className="font-mono font-bold text-amber-700">{formatBHD(stats.partialSales)}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-emerald-800 font-medium pt-1 border-t border-slate-200">
+                      <span>Cash Collected:</span>
+                      <span className="font-mono font-bold">{formatBHD(stats.cashCollected)}</span>
+                    </div>
+                  </div>
+
+                  {/* Hand Cash Box & Handover Trigger (Requirements 1, 5, 7) */}
+                  <div className="p-3 rounded-xl border bg-amber-50/90 border-amber-300 text-amber-950 flex items-center justify-between">
+                    <div>
+                      <span className="text-[10px] uppercase font-bold tracking-wider block text-amber-800">
+                        Current Hand Cash
+                      </span>
+                      <span className="text-base font-black font-mono">
+                        {formatBHD(stats.currentHandCash)}
+                      </span>
+                      <span className="text-[10px] text-amber-700 block mt-0.5">
+                        Handovers: {formatBHD(stats.totalHandovers)}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openHandoverModal(sm)}
+                      className="px-3 py-1.5 text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-xl transition-colors cursor-pointer shadow-xs"
+                      title="Record Cash Handover to Shop"
+                    >
+                      Cash Handover
+                    </button>
+                  </div>
+                </div>
+
+                {/* Footer Drilldown Button */}
+                <div className="p-3 bg-white border-t border-slate-100 flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSalesmanForHistory(sm);
+                      setHistoryActiveTab('handovers');
+                    }}
+                    className="text-xs font-semibold text-slate-600 hover:text-indigo-600 transition-colors flex items-center gap-1 cursor-pointer"
+                  >
+                    <ArrowDownLeft className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Handovers ({stats.handovers.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSalesmanForHistory(sm);
+                      setHistoryActiveTab('sales');
+                    }}
+                    className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 transition-colors cursor-pointer"
+                  >
+                    <span>Sales History ({stats.totalInvoices})</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* DETAILED SALESMAN HISTORY MODAL (Requirements 10 & 11) */}
+      {selectedSalesmanForHistory && activeSalesmanStats && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95">
+            {/* Modal Header: Salesman name with Current Hand Cash beside name */}
+            <div className="p-5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-xs">
+                  <Briefcase className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center flex-wrap gap-2">
+                    <h2 className="text-lg font-black text-slate-900">
+                      {selectedSalesmanForHistory.name}
+                    </h2>
+                    <span className="inline-flex items-center gap-1 text-xs font-mono font-black px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300">
+                      Current Hand Cash: {formatBHD(activeSalesmanStats.currentHandCash)}
+                    </span>
+                    {selectedSalesmanForHistory.active ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                        Active Field Agent
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                        Inactive
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 flex items-center gap-3 mt-1">
+                    <span>Phone: {selectedSalesmanForHistory.phone}</span>
+                    {selectedSalesmanForHistory.nationalId && (
+                      <span>• CPR: {selectedSalesmanForHistory.nationalId}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openHandoverModal(selectedSalesmanForHistory)}
+                  className="px-3 py-1.5 text-xs font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-xl shadow-xs transition-colors cursor-pointer"
+                >
+                  Record Handover
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedSalesmanForHistory(null)}
+                  className="p-2 text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-200/60 transition-colors"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Core Hand Cash & Performance Summary Cards (Requirement 10) */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-4 bg-slate-100/70 border-b border-slate-200 text-xs">
+              {/* 1. Opening / Previous Hand Cash */}
+              <div className="bg-white p-3 rounded-xl border border-slate-200 shadow-2xs">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                  Opening / Prev Hand Cash
+                </span>
+                <span className="text-base font-black text-slate-800 font-mono mt-0.5 block">
+                  {formatBHD(activeSalesmanStats.openingHandCash)}
+                </span>
+                <span className="text-[10px] text-slate-400 mt-0.5 block">Initial / carried forward</span>
+              </div>
+
+              {/* 2. Cash Collected */}
+              <div className="bg-white p-3 rounded-xl border border-emerald-200 bg-emerald-50/20 shadow-2xs">
+                <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
+                  Cash Collected (+)
+                </span>
+                <span className="text-base font-black text-emerald-700 font-mono mt-0.5 block">
+                  {formatBHD(activeSalesmanStats.cashCollected)}
+                </span>
+                <span className="text-[10px] text-emerald-600 mt-0.5 block">Actual cash received</span>
+              </div>
+
+              {/* 3. Total Handovers */}
+              <div className="bg-white p-3 rounded-xl border border-indigo-200 bg-indigo-50/20 shadow-2xs">
+                <span className="text-[10px] font-bold text-indigo-800 uppercase tracking-wider block">
+                  Total Handovers (-)
+                </span>
+                <span className="text-base font-black text-indigo-700 font-mono mt-0.5 block">
+                  {formatBHD(activeSalesmanStats.totalHandovers)}
+                </span>
+                <span className="text-[10px] text-indigo-600 mt-0.5 block">Handed over to shop</span>
+              </div>
+
+              {/* 4. Current Hand Cash */}
+              <div className="bg-white p-3 rounded-xl border border-amber-300 bg-amber-50/40 shadow-2xs">
+                <span className="text-[10px] font-bold text-amber-900 uppercase tracking-wider block">
+                  Current Hand Cash (=)
+                </span>
+                <span className="text-base font-black text-amber-800 font-mono mt-0.5 block">
+                  {formatBHD(activeSalesmanStats.currentHandCash)}
+                </span>
+                <span className="text-[10px] text-amber-700 mt-0.5 block">Remaining balance in hand</span>
+              </div>
+            </div>
+
+            {/* Navigation Tabs inside Salesman */}
+            <div className="px-5 pt-3 border-b border-slate-200 bg-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHistoryActiveTab('sales')}
+                  className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer ${
+                    historyActiveTab === 'sales'
+                      ? 'border-indigo-600 text-indigo-600'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Sales Invoices ({activeSalesmanStats.sales.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHistoryActiveTab('handovers')}
+                  className={`px-4 py-2 border-b-2 text-xs font-bold transition-all cursor-pointer ${
+                    historyActiveTab === 'handovers'
+                      ? 'border-amber-600 text-amber-700'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  Cash Handover History ({activeSalesmanStats.handovers.length})
+                </button>
+              </div>
+
+              <div className="text-[11px] text-slate-400">
+                {isAdmin ? (
+                  <span className="text-emerald-700 font-semibold flex items-center gap-1">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Admin Mode: Editing Allowed
+                  </span>
+                ) : (
+                  <span className="text-slate-400">View Only</span>
+                )}
+              </div>
+            </div>
+
+            {/* History Table Body */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {/* TAB 1: SALES INVOICE HISTORY */}
+              {historyActiveTab === 'sales' && (
+                <div>
+                  {activeSalesmanStats.sales.length === 0 ? (
+                    <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                      <FileText className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                      <p className="text-xs font-bold text-slate-700">No sales recorded under this salesman yet.</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Select this salesman during POS checkout or Field Sale creation.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase">
+                          <tr>
+                            <th className="py-2.5 px-3">Date</th>
+                            <th className="py-2.5 px-3">Invoice #</th>
+                            <th className="py-2.5 px-3">Customer</th>
+                            <th className="py-2.5 px-3">Items Sold</th>
+                            <th className="py-2.5 px-3 text-right">Total Sale</th>
+                            <th className="py-2.5 px-3 text-right">Paid</th>
+                            <th className="py-2.5 px-3 text-right">Due</th>
+                            <th className="py-2.5 px-3 text-right">Cost (COGS)</th>
+                            <th className="py-2.5 px-3 text-right">Gross Profit</th>
+                            <th className="py-2.5 px-3 text-center">Payment</th>
+                            <th className="py-2.5 px-3 text-center">Receipt</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-normal">
+                          {activeSalesmanStats.sales.map((sale) => {
+                            const cost = getSaleCost(sale);
+                            const profit = getSaleProfit(sale);
+
+                            return (
+                              <tr key={sale.id} className="hover:bg-slate-50/80 transition-colors">
+                                <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap font-mono text-[11px]">
+                                  {formatDateTime12h(sale.date || sale.createdAt)}
+                                </td>
+                                <td className="py-2.5 px-3 font-mono font-bold text-blue-700 whitespace-nowrap">
+                                  {sale.invoiceNumber}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <span className="font-semibold text-slate-900 block truncate max-w-[140px]">
+                                    {sale.customerName}
+                                  </span>
+                                  {sale.customerPhone && (
+                                    <span className="text-[10px] text-slate-400 font-mono block">
+                                      {sale.customerPhone}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 max-w-[200px]">
+                                  <div className="truncate text-slate-700 font-medium">
+                                    {sale.items.map((it) => `${it.quantity}x ${it.productName}`).join(', ')}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                                  {formatBHD(sale.grandTotal)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-emerald-700 font-semibold whitespace-nowrap">
+                                  {formatBHD(sale.paidAmount)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
+                                  {sale.dueAmount > 0 ? (
+                                    <span className="text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
+                                      {formatBHD(sale.dueAmount)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400">0.000 BD</span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono text-slate-600 whitespace-nowrap">
+                                  {formatBHD(cost)}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
+                                  <span className={profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                                    {formatBHD(profit)}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                                  <span className="text-[10px] uppercase font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
+                                    {sale.paymentMethod}
+                                  </span>
+                                </td>
+                                <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                                  {onPrintSale && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onPrintSale(sale)}
+                                      className="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                                      title="Print Invoice Receipt"
+                                    >
+                                      <Printer className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: CASH HANDOVER HISTORY (Requirements 6, 10, 11) */}
+              {historyActiveTab === 'handovers' && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                        Cash Handover Records
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        Handovers transfer money from Salesman Hand Cash into Main Shop Cash. Never affects sales revenue or profit.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => openHandoverModal(selectedSalesmanForHistory)}
+                      className="px-3 py-1.5 text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer"
+                    >
+                      + Record New Handover
+                    </button>
+                  </div>
+
+                  {activeSalesmanStats.handovers.length === 0 ? (
+                    <div className="p-8 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                      <Banknote className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                      <p className="text-xs font-bold text-slate-700">No cash handovers recorded yet.</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        When this agent deposits cash at the counter, click "Record Handover".
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                      <table className="w-full text-left text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 uppercase">
+                          <tr>
+                            <th className="py-2.5 px-3">Date &amp; Time</th>
+                            <th className="py-2.5 px-3 text-right">Handover Amount</th>
+                            <th className="py-2.5 px-3">Received By (Staff)</th>
+                            <th className="py-2.5 px-3">Notes / Reference</th>
+                            {isAdmin && <th className="py-2.5 px-3 text-center">Admin Correction</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-normal">
+                          {activeSalesmanStats.handovers.map((handover) => (
+                            <tr key={handover.id} className="hover:bg-slate-50/80 transition-colors">
+                              <td className="py-2.5 px-3 text-slate-700 font-mono text-[11px] whitespace-nowrap">
+                                <div className="flex items-center gap-1.5">
+                                  <Clock className="w-3.5 h-3.5 text-slate-400" />
+                                  <span>{formatDateTime12h(handover.date || handover.createdAt)}</span>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono font-black text-amber-800 text-sm whitespace-nowrap">
+                                {formatBHD(handover.amount)}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-900 font-semibold whitespace-nowrap">
+                                {handover.receivedBy}
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-600 max-w-[250px]">
+                                {handover.notes || <span className="text-slate-300 italic">No notes</span>}
+                                {handover.updatedAt && (
+                                  <span className="block text-[10px] text-slate-400 italic">
+                                    Corrected at {formatDateTime12h(handover.updatedAt)}
+                                  </span>
+                                )}
+                              </td>
+                              {isAdmin && (
+                                <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                                  <div className="flex items-center justify-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditHandoverModal(selectedSalesmanForHistory.id, handover)}
+                                      className="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                                      title="Admin: Edit/Correct Handover Record"
+                                    >
+                                      <Edit2 className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteHandover(selectedSalesmanForHistory.id, handover)}
+                                      className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                      title="Admin: Delete Handover Record"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADD / EDIT SALESMAN MODAL */}
+      {addModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Briefcase className="w-5 h-5 text-indigo-600" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingSalesman ? 'Edit Field Salesman' : 'Add New Field Salesman'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSalesman} className="p-5 space-y-3.5 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Salesman Full Name <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  id="salesman-form-name"
+                  value={formName}
+                  onChange={(e) => setFormName(e.target.value)}
+                  placeholder="e.g. Husain Jaffar"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900 font-semibold"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Phone / WhatsApp <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    id="salesman-form-phone"
+                    value={formPhone}
+                    onChange={(e) => setFormPhone(e.target.value)}
+                    placeholder="+973 3611 2233"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900 font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">CPR / National ID</label>
+                  <input
+                    type="text"
+                    id="salesman-form-cpr"
+                    value={formNationalId}
+                    onChange={(e) => setFormNationalId(e.target.value)}
+                    placeholder="e.g. 920512345"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    Opening / Previous Hand Cash (BHD)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0"
+                    id="salesman-form-opening-balance"
+                    value={formOpeningBalance}
+                    onChange={(e) => setFormOpeningBalance(e.target.value)}
+                    placeholder="0.000"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono font-bold text-slate-900"
+                  />
+                  <span className="text-[10px] text-slate-400 mt-0.5 block">
+                    Cash balance held prior to recording
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">Commission Rate (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="100"
+                    id="salesman-form-commission"
+                    value={formCommissionRate}
+                    onChange={(e) => setFormCommissionRate(e.target.value)}
+                    placeholder="e.g. 3.5"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Email Address (Optional)</label>
+                <input
+                  type="email"
+                  id="salesman-form-email"
+                  value={formEmail}
+                  onChange={(e) => setFormEmail(e.target.value)}
+                  placeholder="salesman@example.com"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Notes / Sales Route / Area</label>
+                <textarea
+                  rows={2}
+                  id="salesman-form-notes"
+                  value={formNotes}
+                  onChange={(e) => setFormNotes(e.target.value)}
+                  placeholder="e.g. Assigned to Sitra Industrial Area & Riffa mobile shops"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <input
+                  type="checkbox"
+                  id="salesman-form-active"
+                  checked={formActive}
+                  onChange={(e) => setFormActive(e.target.checked)}
+                  className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 border-slate-300 cursor-pointer"
+                />
+                <label htmlFor="salesman-form-active" className="text-xs font-semibold text-slate-700 cursor-pointer">
+                  Active (Allowed to be selected on new sales)
+                </label>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAddModalOpen(false)}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  id="btn-save-salesman-submit"
+                  className="px-4 py-2 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer"
+                >
+                  {editingSalesman ? 'Update Salesman' : 'Save Salesman'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* RECORD CASH HANDOVER MODAL (Requirements 5, 6, 7, 8) */}
+      {handoverModalSalesman && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-4 border-b border-slate-200 bg-amber-50/70 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <DollarSign className="w-5 h-5 text-amber-600" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Record Cash Handover to Main Shop
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Agent: <strong className="text-slate-800">{handoverModalSalesman.name}</strong>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHandoverModalSalesman(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveHandover} className="p-5 space-y-3.5 text-xs">
+              {/* Hand Cash Overview */}
+              <div className="p-3 bg-amber-50/50 rounded-xl border border-amber-200 flex items-center justify-between">
+                <div>
+                  <span className="text-[10px] uppercase font-bold text-amber-800 block">
+                    Current Hand Cash
+                  </span>
+                  <span className="font-mono font-black text-amber-900 text-base">
+                    {formatBHD(storage.getSalesmanStats(handoverModalSalesman.id).currentHandCash)}
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] uppercase font-bold text-slate-500 block">
+                    Estimated Remaining
+                  </span>
+                  <span className="font-mono font-bold text-slate-700 text-sm">
+                    {formatBHD(
+                      Math.max(
+                        0,
+                        storage.getSalesmanStats(handoverModalSalesman.id).currentHandCash -
+                          (parseFloat(handoverAmount) || 0)
+                      )
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {/* Handover Amount with Quick Buttons */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700">
+                    Handover Amount (BHD) <span className="text-rose-500">*</span>
+                  </label>
+                  {storage.getSalesmanStats(handoverModalSalesman.id).currentHandCash > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setHandoverAmount(
+                          storage.getSalesmanStats(handoverModalSalesman.id).currentHandCash.toFixed(3)
+                        )
+                      }
+                      className="text-[10px] text-indigo-600 font-bold hover:underline"
+                    >
+                      All (
+                      {formatBHD(
+                        storage.getSalesmanStats(handoverModalSalesman.id).currentHandCash
+                      )}
+                      )
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="number"
+                  step="0.001"
+                  min="0.001"
+                  required
+                  id="handover-amount-input"
+                  value={handoverAmount}
+                  onChange={(e) => setHandoverAmount(e.target.value)}
+                  placeholder="0.000"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono text-base font-bold text-slate-900"
+                />
+              </div>
+
+              {/* Date & Time */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700">
+                    Date and Time <span className="text-rose-500">*</span>
+                  </label>
+                  {handoverDate && (
+                    <span className="text-[10px] font-mono font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                      {formatDateTime12h(handoverDate)}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="datetime-local"
+                  required
+                  id="handover-date-input"
+                  value={handoverDate}
+                  onChange={(e) => setHandoverDate(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-slate-900 font-mono"
+                />
+              </div>
+
+              {/* Received By */}
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Received by (Shop Staff / Cashier) <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  id="handover-received-by-input"
+                  value={handoverReceivedBy}
+                  onChange={(e) => setHandoverReceivedBy(e.target.value)}
+                  placeholder="Cashier Name"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-slate-900"
+                />
+              </div>
+
+              {/* Note / Reference */}
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Note / Reference</label>
+                <input
+                  type="text"
+                  id="handover-notes-input"
+                  value={handoverNotes}
+                  onChange={(e) => setHandoverNotes(e.target.value)}
+                  placeholder="e.g. Mid-day till settlement, Sitra route cash"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500 text-slate-900"
+                />
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHandoverModalSalesman(null)}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  id="btn-confirm-handover-submit"
+                  className="px-4 py-2 text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer"
+                >
+                  Confirm Handover
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN EDIT / CORRECT HANDOVER MODAL (Requirement 11) */}
+      {editingHandover && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-4 border-b border-slate-200 bg-indigo-50/80 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-indigo-700" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Admin: Correct Handover Record
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Adjust handover details and recalculate balances
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingHandover(null);
+                  setEditingHandoverSalesmanId(null);
+                }}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedHandover} className="p-5 space-y-3.5 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Corrected Amount (BHD) <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="number"
+                  step="0.001"
+                  min="0.001"
+                  required
+                  id="edit-handover-amount-input"
+                  value={editHandoverAmount}
+                  onChange={(e) => setEditHandoverAmount(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono text-base font-bold text-slate-900"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700">
+                    Date and Time <span className="text-rose-500">*</span>
+                  </label>
+                  {editHandoverDate && (
+                    <span className="text-[10px] font-mono font-bold text-indigo-800 bg-indigo-100 px-1.5 py-0.5 rounded">
+                      {formatDateTime12h(editHandoverDate)}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="datetime-local"
+                  required
+                  id="edit-handover-date-input"
+                  value={editHandoverDate}
+                  onChange={(e) => setEditHandoverDate(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Received by (Shop Staff / Cashier) <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  id="edit-handover-received-by-input"
+                  value={editHandoverReceivedBy}
+                  onChange={(e) => setEditHandoverReceivedBy(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">Note / Audit Correction Reason</label>
+                <input
+                  type="text"
+                  id="edit-handover-notes-input"
+                  value={editHandoverNotes}
+                  onChange={(e) => setEditHandoverNotes(e.target.value)}
+                  placeholder="e.g. Audit correction after register recount"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-900"
+                />
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingHandover(null);
+                    setEditingHandoverSalesmanId(null);
+                  }}
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  id="btn-save-edited-handover-submit"
+                  className="px-4 py-2 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer"
+                >
+                  Save Correction
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
