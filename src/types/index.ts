@@ -604,6 +604,7 @@ export interface ShopBranch {
   isMain?: boolean;
   active: boolean;
   createdAt?: string;
+  updatedAt?: string;
   settings?: Partial<StoreSettings>;
   adminEmail?: string;
   adminName?: string;
@@ -623,6 +624,7 @@ export interface UserStaff {
   avatarColor?: string;
   shopId?: string; // Assigned shop branch for tenant isolation
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export type User = UserStaff;

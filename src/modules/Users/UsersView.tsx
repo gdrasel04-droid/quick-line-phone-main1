@@ -33,6 +33,7 @@ import { UserStaff, UserRole, ShopBranch } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { isSuperAdminEmail } from '../../services/authService';
+import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
 
 export const UsersView: React.FC = () => {
@@ -93,6 +94,7 @@ export const UsersView: React.FC = () => {
 
   // Remove confirmation modal
   const [deleteConfirmUser, setDeleteConfirmUser] = useState<UserStaff | null>(null);
+  const [deleteConfirmShop, setDeleteConfirmShop] = useState<ShopBranch | null>(null);
 
   // Shop Branches State (Managed by Super Admin)
   const [addShopModalOpen, setAddShopModalOpen] = useState(false);
@@ -536,7 +538,32 @@ export const UsersView: React.FC = () => {
       if (viewingShop?.id === shop.id) {
         setViewingShop({ ...viewingShop, active: nextStatus });
       }
+      try {
+        syncService.triggerSync(50);
+      } catch {}
     }
+  };
+
+  const handleConfirmDeleteShop = () => {
+    if (!deleteConfirmShop || !canManageShops) return;
+    const shopToDelete = deleteConfirmShop;
+    const sName = shopToDelete.name;
+    const success = storage.deleteShop(shopToDelete.id);
+    if (success) {
+      setToast({
+        message: `Shop "${sName}" and all its records have been permanently deleted.`,
+        type: 'success',
+      });
+      if (viewingShop?.id === shopToDelete.id) {
+        setViewingShop(null);
+      }
+    } else {
+      setToast({
+        message: `Failed to delete shop "${sName}". Primary headquarters branch cannot be deleted.`,
+        type: 'info',
+      });
+    }
+    setDeleteConfirmShop(null);
   };
 
   const handleSaveAddShop = async (e: React.FormEvent) => {
@@ -1558,9 +1585,9 @@ export const UsersView: React.FC = () => {
                               {!branch.isMain && shopBranches.length > 1 && (
                                 <button
                                   type="button"
-                                  onClick={() => storage.deleteShop(branch.id)}
+                                  onClick={() => setDeleteConfirmShop(branch)}
                                   className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
-                                  title="Delete Branch"
+                                  title="Permanently Delete Shop"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -2118,6 +2145,52 @@ export const UsersView: React.FC = () => {
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Confirm Remove</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permanently Delete Shop Confirmation Modal */}
+      {deleteConfirmShop && canManageShops && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center border border-rose-200 shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-slate-900">Permanently Delete Shop</h3>
+                <p className="text-xs text-rose-600 font-semibold">Irreversible Shop & Data Removal</p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs mb-4 space-y-2">
+              <div className="flex items-center gap-2">
+                <Store className="w-4 h-4 text-purple-600 shrink-0" />
+                <div className="font-bold text-slate-900 text-sm">{deleteConfirmShop.name}</div>
+              </div>
+              <p className="text-[11px] text-slate-500 font-medium">{deleteConfirmShop.location}</p>
+              <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-medium leading-relaxed">
+                <strong>WARNING:</strong> This action permanently deletes this shop branch, all its assigned admin and staff user accounts, and all products, IMEI inventory, sales, purchases, invoices, repairs, and records scoped to this shop. This action cannot be undone.
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmShop(null)}
+                className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteShop}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs cursor-pointer flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Permanently Delete</span>
               </button>
             </div>
           </div>
@@ -2823,6 +2896,20 @@ export const UsersView: React.FC = () => {
                       <Edit2 className="w-3.5 h-3.5" />
                       <span>Edit Shop</span>
                     </button>
+                    {!viewingShop.isMain && shopBranches.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = viewingShop;
+                          setViewingShop(null);
+                          setDeleteConfirmShop(target);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Shop</span>
+                      </button>
+                    )}
                   </div>
                 ) : <div />}
 

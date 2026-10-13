@@ -1076,6 +1076,16 @@ class StorageRepository {
           : (userList[0]?.id || 'usr_1');
 
         let branchesList: ShopBranch[] = [];
+        let deletedShopIds = new Set<string>();
+        try {
+          const delRaw = localStorage.getItem('quickline_deleted_shops_v1');
+          if (delRaw) {
+            deletedShopIds = new Set(JSON.parse(delRaw));
+          }
+        } catch {
+          // ignore
+        }
+
         try {
           const dedicatedBranches = localStorage.getItem('quickline_shop_branches_v1');
           if (dedicatedBranches) {
@@ -1089,6 +1099,9 @@ class StorageRepository {
         }
         if (!branchesList.length && Array.isArray(parsed.branches) && parsed.branches.length > 0) {
           branchesList = parsed.branches;
+        }
+        if (deletedShopIds.size > 0) {
+          branchesList = branchesList.filter((b) => !deletedShopIds.has(b.id));
         }
         if (!branchesList.length) {
           branchesList = [
@@ -1119,6 +1132,23 @@ class StorageRepository {
             settings: bSettings,
           };
         });
+
+        try {
+          const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+          if (statusMapRaw) {
+            const statusMap = JSON.parse(statusMapRaw);
+            branchesList = branchesList.map((b) => {
+              if (b.id && statusMap[b.id] && statusMap[b.id].active !== undefined) {
+                return {
+                  ...b,
+                  active: statusMap[b.id].active,
+                  updatedAt: statusMap[b.id].updatedAt || b.updatedAt,
+                };
+              }
+              return b;
+            });
+          }
+        } catch {}
 
         const defaultShopId = 'branch_1';
         const initialShopId = branchesList.find((b) => b.isMain)?.id || branchesList[0]?.id || 'branch_1';
@@ -1816,11 +1846,14 @@ class StorageRepository {
           const lDate = existingItem.updatedAt || existingItem.date || existingItem.createdAt || '';
 
           if (cDate && (!lDate || cDate > lDate)) {
-            // Cloud version is newer; merge in-place preserving local ID
+            // Cloud version is strictly newer; merge in-place preserving local ID
             map.set(existingId, { ...existingItem, ...cItem, id: existingId });
             updatedCount++;
+          } else if (lDate && (!cDate || lDate > cDate)) {
+            // Local version is strictly newer; preserve local item and do not overwrite with stale cloud data
+            map.set(existingId, existingItem);
           } else {
-            // If timestamps match or are omitted, compare fields to merge any edits made on another device
+            // If timestamps match or are omitted, compare fields to merge any edits without overwriting local active edits
             let hasDifference = false;
             const cKeys = Object.keys(cItem);
             for (let i = 0; i < cKeys.length; i++) {
@@ -1832,7 +1865,8 @@ class StorageRepository {
               }
             }
             if (hasDifference) {
-              map.set(existingId, { ...existingItem, ...cItem, id: existingId });
+              // Local is primary working copy: base with cloud, but local properties take precedence
+              map.set(existingId, { ...cItem, ...existingItem, id: existingId });
               updatedCount++;
             }
           }
@@ -1929,8 +1963,35 @@ class StorageRepository {
       this.state.staff = this.state.users;
     }
     if (cloudData.branches) {
+      let deletedIds = new Set<string>();
+      try {
+        const delRaw = localStorage.getItem('quickline_deleted_shops_v1');
+        if (delRaw) deletedIds = new Set(JSON.parse(delRaw));
+      } catch {}
+
+      let statusMap: Record<string, { active: boolean; updatedAt: string }> = {};
+      try {
+        const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+        if (statusMapRaw) statusMap = JSON.parse(statusMapRaw);
+      } catch {}
+
       this.state.branches = mergeRecords(this.state.branches || [], cloudData.branches, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
+      if (deletedIds.size > 0) {
+        this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
+      }
       this.state.branches = this.state.branches.map((b) => {
+        const localStatus = statusMap[b.id];
+        const cloudBranch = Array.isArray(cloudData.branches)
+          ? cloudData.branches.find((cb: any) => cb && cb.id === b.id)
+          : null;
+        if (cloudBranch && cloudBranch.updatedAt && (!localStatus || cloudBranch.updatedAt > localStatus.updatedAt)) {
+          b.active = cloudBranch.active !== false;
+          b.updatedAt = cloudBranch.updatedAt;
+          statusMap[b.id] = { active: b.active, updatedAt: cloudBranch.updatedAt };
+        } else if (localStatus) {
+          b.active = localStatus.active;
+        }
+
         let bSettings = b.settings || {};
         try {
           const localSaved = localStorage.getItem(`quickline_shop_settings_${b.id}_v1`);
@@ -1940,6 +2001,10 @@ class StorageRepository {
         } catch {}
         return { ...b, settings: bSettings };
       });
+      try {
+        localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
+        localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+      } catch {}
     }
     if (cloudData.shopId && cloudData.settings && cloudData.shopId !== 'all') {
       const targetId = cloudData.shopId;
@@ -7426,6 +7491,22 @@ class StorageRepository {
     if (deletedIds.size > 0) {
       this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
     }
+    try {
+      const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+      if (statusMapRaw) {
+        const statusMap = JSON.parse(statusMapRaw);
+        this.state.branches = this.state.branches.map((b) => {
+          if (b.id && statusMap[b.id] && statusMap[b.id].active !== undefined) {
+            return {
+              ...b,
+              active: statusMap[b.id].active,
+              updatedAt: statusMap[b.id].updatedAt || b.updatedAt,
+            };
+          }
+          return b;
+        });
+      }
+    } catch {}
     return this.state.branches;
   }
 
@@ -7443,10 +7524,12 @@ class StorageRepository {
     if (!this.isSuperAdmin()) return null;
     const current = this.getAllShopsRaw();
     const newShopId = `branch_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const nowIso = new Date().toISOString();
     const newShop: ShopBranch = {
       ...shop,
       id: newShopId,
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: nowIso.split('T')[0],
+      updatedAt: nowIso,
       isMain: false, // Newly created shops are always clean branches and never inherit main demo data
       active: shop.active !== undefined ? shop.active : true,
       settings: {
@@ -7491,6 +7574,10 @@ class StorageRepository {
     try {
       localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
       localStorage.setItem(`quickline_shop_settings_${newShopId}_v1`, JSON.stringify(newShop.settings));
+      const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+      const statusMap = statusMapRaw ? JSON.parse(statusMapRaw) : {};
+      statusMap[newShopId] = { active: newShop.active, updatedAt: nowIso };
+      localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
     } catch {}
     this.persist();
 
@@ -7565,9 +7652,10 @@ class StorageRepository {
         if (b.id !== id) b.isMain = false;
       });
     }
+    const nowIso = new Date().toISOString();
     this.state.branches = current.map((b) => {
       if (b.id !== id) return b;
-      const updated = { ...b, ...updates };
+      const updated = { ...b, ...updates, updatedAt: nowIso };
       if (updates.name || updates.location || updates.phone !== undefined || updates.email !== undefined || updates.crNumber !== undefined || updates.vatNumber !== undefined) {
         const bSettings = { ...(b.settings || {}) };
         if (updates.name) {
@@ -7589,6 +7677,19 @@ class StorageRepository {
       }
       return updated;
     });
+
+    if (updates.active !== undefined) {
+      try {
+        const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+        const statusMap = statusMapRaw ? JSON.parse(statusMapRaw) : {};
+        statusMap[id] = {
+          active: updates.active,
+          updatedAt: nowIso,
+        };
+        localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
+      } catch {}
+    }
+
     try {
       localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
     } catch {}
@@ -7602,6 +7703,7 @@ class StorageRepository {
     const target = current.find((b) => b.id === id);
     if (!target || target.isMain) return false;
     const nextStatus = target.active === false; // If currently false, activate; else deactivate
+    const nowIso = new Date().toISOString();
     this.updateShop(id, { active: nextStatus });
 
     if (nextStatus) {
@@ -7611,7 +7713,7 @@ class StorageRepository {
         const isAdminOfShop = target.adminEmail && uEmail === target.adminEmail.trim().toLowerCase();
         const isStaffOfShop = u.shopId === id;
         if (isAdminOfShop || isStaffOfShop) {
-          return { ...u, active: true };
+          return { ...u, active: true, updatedAt: nowIso };
         }
         return u;
       });
@@ -7639,7 +7741,8 @@ class StorageRepository {
             phone: target.phone || '',
             active: true,
             avatarColor: 'bg-purple-600',
-            createdAt: new Date().toISOString().split('T')[0],
+            createdAt: nowIso.split('T')[0],
+            updatedAt: nowIso,
           };
           this.state.users = [...this.state.users, newAdminUser];
         }
@@ -7759,6 +7862,12 @@ class StorageRepository {
       const deletedSet = new Set(deletedRaw ? JSON.parse(deletedRaw) : []);
       deletedSet.add(id);
       localStorage.setItem('quickline_deleted_shops_v1', JSON.stringify(Array.from(deletedSet)));
+      const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+      if (statusMapRaw) {
+        const statusMap = JSON.parse(statusMapRaw);
+        delete statusMap[id];
+        localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
+      }
     } catch {}
 
     this.persist();

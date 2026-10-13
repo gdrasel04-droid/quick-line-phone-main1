@@ -8,7 +8,8 @@ import {
   getAuth,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { auth } from '../firebase';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db } from '../firebase';
 import { storage } from './storage';
 import { UserRole } from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -141,6 +142,27 @@ export async function loginWithEmailAndPassword(
 
   try {
     const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+
+    // Pull latest cloud snapshot to ensure cross-browser/device shop and user status synchronization
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+        const snap = await getDoc(globalSnapRef);
+        if (snap.exists()) {
+          const payload = snap.data()?.payload;
+          if (payload) {
+            storage.mergeFromCloud({
+              branches: payload.branches,
+              users: payload.users,
+              settings: payload.settings,
+            });
+          }
+        }
+      }
+    } catch (pullErr) {
+      console.warn('Login cloud status sync note:', pullErr);
+    }
+
     // Find matching local user and set active user session
     const users = storage.getAllUsersRaw();
     const matched = users.find(
@@ -531,9 +553,25 @@ export function subscribeToFirebaseAuthState(
     callback(initialUser, initialRole);
   }
 
-  const unsubscribeFirebase = onAuthStateChanged(auth, (u) => {
+  const unsubscribeFirebase = onAuthStateChanged(auth, async (u) => {
     if (u) {
       const email = (u.email || '').trim().toLowerCase();
+      try {
+        if (typeof navigator !== 'undefined' && navigator.onLine) {
+          const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+          const snap = await getDoc(globalSnapRef);
+          if (snap.exists()) {
+            const payload = snap.data()?.payload;
+            if (payload) {
+              storage.mergeFromCloud({
+                branches: payload.branches,
+                users: payload.users,
+                settings: payload.settings,
+              });
+            }
+          }
+        }
+      } catch {}
       const users = storage.getAllUsersRaw();
       const isSuper = isSuperAdminEmail(email);
       const matched = users.find(
