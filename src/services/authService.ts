@@ -18,9 +18,7 @@ export const SUPER_ADMIN_EMAILS = [
   'gdrasel04@gmail.com',
 ];
 
-export const ADMIN_EMAILS = [
-  'vrsstar8767@gmail.com',
-];
+export const ADMIN_EMAILS: string[] = [];
 
 export const DEACTIVATED_ACCESS_DENIED_MESSAGE =
   'Access Denied: This account is currently deactivated. Please contact your system administrator or the developer to request activation.';
@@ -40,7 +38,7 @@ export function setLastAuthError(err: string | null): void {
 export function isSuperAdminEmail(email?: string | null): boolean {
   if (!email) return false;
   const clean = email.trim().toLowerCase();
-  return SUPER_ADMIN_EMAILS.includes(clean);
+  return clean === 'gdrasel04@gmail.com';
 }
 
 export function isAdminEmail(email?: string | null): boolean {
@@ -165,42 +163,15 @@ export async function loginWithEmailAndPassword(
 
     // Find matching local user and set active user session
     const users = storage.getAllUsersRaw();
+    const allShops = storage.getAllShopsRaw();
     const matched = users.find(
       (u) => (u.email || '').trim().toLowerCase() === cleanEmail
     );
-    if (matched) {
-      if (!isSuper && (matched.active === false || storage.isUserShopDeactivated(matched || cleanEmail))) {
-        await signOut(auth);
-        clearLocalSession();
-        return {
-          success: false,
-          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-        };
-      }
-      if (isSuper && (matched.role !== 'super_admin' || matched.shopId !== 'all')) {
-        storage.updateStaff(matched.id, { role: 'super_admin', shopId: 'all' });
-      } else if (cleanEmail === 'vrsstar8767@gmail.com') {
-        if (matched.role !== 'admin') {
-          storage.updateStaff(matched.id, { role: 'admin' });
-        }
-      } else if (!isSuper) {
-        if (matched.role === 'super_admin') {
-          storage.updateStaff(matched.id, { role: 'admin' });
-        }
-        const allShops = storage.getAllShopsRaw();
-        const shopWithAdmin = allShops.find(
-          (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
-        );
-        if (shopWithAdmin && (matched.shopId !== shopWithAdmin.id || matched.role !== 'admin')) {
-          storage.updateStaff(matched.id, { role: 'admin', shopId: shopWithAdmin.id });
-        }
-      }
-      const effectiveRole = isSuper ? 'super_admin' : (cleanEmail === 'vrsstar8767@gmail.com' ? 'admin' : (matched.role === 'super_admin' ? 'admin' : matched.role));
-      storage.setActiveUser(matched.id, true);
-      persistLocalSession({ ...matched, role: effectiveRole });
-      simulatedUser = cred.user;
-      notifyAuthListeners(cred.user, effectiveRole);
-    } else if (isSuper) {
+    const shopWithAdmin = allShops.find(
+      (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
+    );
+
+    if (isSuper) {
       const superAdmin = users.find(
         (u) =>
           isSuperAdminEmail(u.email) ||
@@ -209,11 +180,11 @@ export async function loginWithEmailAndPassword(
           u.id === 'usr_1'
       );
       if (superAdmin) {
-        if (cleanEmail && superAdmin.email !== cleanEmail) {
+        if (cleanEmail && (superAdmin.email !== cleanEmail || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
           storage.updateStaff(superAdmin.id, { email: cleanEmail, role: 'super_admin', shopId: 'all' });
         }
         storage.setActiveUser(superAdmin.id, true);
-        persistLocalSession(superAdmin);
+        persistLocalSession({ ...superAdmin, email: cleanEmail, role: 'super_admin', shopId: 'all' });
       } else {
         const newSuper = storage.addStaff({
           name: cred.user.displayName || 'Super Admin',
@@ -230,81 +201,94 @@ export async function loginWithEmailAndPassword(
       }
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, 'super_admin');
-    } else if (cleanEmail === 'vrsstar8767@gmail.com') {
-      const defaultShopId = storage.resolveNewItemShopId();
+      return { success: true, user: cred.user, role: 'super_admin' };
+    }
+
+    // For non-super admins: Strictly trace to registered user and verified shop assignment
+    if (matched) {
+      if (matched.active === false || storage.isUserShopDeactivated(matched || cleanEmail)) {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
+      }
+
+      // Security rule: Only gdrasel04@gmail.com may ever be Super Admin
+      let role = matched.role;
+      if (role === 'super_admin') {
+        role = 'admin';
+        storage.updateStaff(matched.id, { role: 'admin' });
+      }
+
+      // Determine and validate shop assignment
+      const targetShopId = matched.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
+      const assignedShop = allShops.find((s) => s.id === targetShopId);
+      if (!targetShopId || !assignedShop) {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: 'Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.',
+        };
+      }
+
+      if (assignedShop.active === false) {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
+      }
+
+      if (shopWithAdmin && (matched.shopId !== shopWithAdmin.id || matched.role !== 'admin')) {
+        role = 'admin';
+        storage.updateStaff(matched.id, { role: 'admin', shopId: shopWithAdmin.id });
+      }
+
+      storage.setActiveUser(matched.id, true);
+      storage.setActiveShop(assignedShop.id, true);
+      persistLocalSession({ ...matched, shopId: assignedShop.id, role });
+      simulatedUser = cred.user;
+      notifyAuthListeners(cred.user, role);
+      return { success: true, user: cred.user, role };
+    } else if (shopWithAdmin) {
+      if (shopWithAdmin.active === false) {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
+      }
+      const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
       const newAdmin = storage.addStaff({
-        name: cred.user.displayName || 'Admin',
-        username: 'vrsstar',
+        name: shopWithAdmin.adminName || cred.user.displayName || `${shopWithAdmin.name} Admin`,
+        username: uname,
         email: cleanEmail,
         role: 'admin',
         active: true,
-        phone: cred.user.phoneNumber || '+973 3998 7412',
-        avatarColor: 'bg-indigo-600',
-        shopId: defaultShopId,
+        phone: cred.user.phoneNumber || shopWithAdmin.phone || '',
+        avatarColor: 'bg-purple-600',
+        shopId: shopWithAdmin.id,
       });
       storage.setActiveUser(newAdmin.id, true);
+      storage.setActiveShop(shopWithAdmin.id, true);
       persistLocalSession(newAdmin);
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, 'admin');
+      return { success: true, user: cred.user, role: 'admin' };
     } else {
-      const shops = storage.getAllShopsRaw();
-      const shopWithAdmin = shops.find(
-        (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
-      );
-      if (shopWithAdmin) {
-        if (!isSuper && shopWithAdmin.active === false) {
-          await signOut(auth);
-          clearLocalSession();
-          return {
-            success: false,
-            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-          };
-        }
-        const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-        const newAdmin = storage.addStaff({
-          name: shopWithAdmin.adminName || cred.user.displayName || `${shopWithAdmin.name} Admin`,
-          username: uname,
-          email: cleanEmail,
-          role: 'admin',
-          active: true,
-          phone: cred.user.phoneNumber || shopWithAdmin.phone || '',
-          avatarColor: 'bg-purple-600',
-          shopId: shopWithAdmin.id,
-        });
-        storage.setActiveUser(newAdmin.id, true);
-        persistLocalSession(newAdmin);
-        simulatedUser = cred.user;
-        notifyAuthListeners(cred.user, 'admin');
-      } else {
-        const defaultShopId = storage.resolveNewItemShopId();
-        const assignedShop = shops.find((s) => s.id === defaultShopId);
-        if (!isSuper && assignedShop && assignedShop.active === false) {
-          await signOut(auth);
-          clearLocalSession();
-          return {
-            success: false,
-            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-          };
-        }
-        const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `user_${Date.now()}`;
-        const newUser = storage.addStaff({
-          name: cred.user.displayName || cleanEmail.split('@')[0],
-          username: uname,
-          email: cleanEmail,
-          role: 'cashier',
-          active: true,
-          phone: cred.user.phoneNumber || '',
-          avatarColor: 'bg-blue-600',
-          shopId: defaultShopId,
-        });
-        storage.setActiveUser(newUser.id, true);
-        persistLocalSession(newUser);
-        simulatedUser = cred.user;
-        notifyAuthListeners(cred.user, 'cashier');
-      }
+      // Reject missing shop assignment - NEVER default a new shop user to Main Branch or Cashier
+      await signOut(auth);
+      clearLocalSession();
+      return {
+        success: false,
+        error: 'Access Denied: No shop assignment found for this account. Please contact Super Admin to assign your shop and role.',
+      };
     }
-    const role = getFirebaseUserRole(cred.user);
-    return { success: true, user: cred.user, role };
   } catch (err: any) {
     // If Firebase Auth fails, authenticate against local admin-created staff credentials
     if (!isSuper) {
@@ -333,19 +317,49 @@ export async function loginWithEmailAndPassword(
 
       // If password matches the staff account's assigned password
       if (isPasswordMatch) {
-        if (isSuper && (matchedUser.role !== 'super_admin' || matchedUser.shopId !== 'all')) {
-          storage.updateStaff(matchedUser.id, { role: 'super_admin', shopId: 'all' });
-        } else if (!isSuper) {
+        if (isSuper) {
+          if (matchedUser.role !== 'super_admin' || matchedUser.shopId !== 'all') {
+            storage.updateStaff(matchedUser.id, { role: 'super_admin', shopId: 'all' });
+          }
+          storage.setActiveUser(matchedUser.id, true);
+          persistLocalSession({ ...matchedUser, role: 'super_admin', shopId: 'all' });
+          const synth = createSyntheticUser(matchedUser);
+          simulatedUser = synth;
+          notifyAuthListeners(synth, 'super_admin');
+          return { success: true, user: synth, role: 'super_admin' };
+        } else {
+          // Strictly validate shop assignment for non-super admins
+          if (matchedUser.role === 'super_admin') {
+            storage.updateStaff(matchedUser.id, { role: 'admin' });
+            matchedUser.role = 'admin';
+          }
+          const targetShopId = matchedUser.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
+          const assignedShop = allShops.find((s) => s.id === targetShopId);
+          if (!targetShopId || !assignedShop) {
+            return {
+              success: false,
+              error: 'Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.',
+            };
+          }
+          if (assignedShop.active === false) {
+            return {
+              success: false,
+              error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+            };
+          }
           if (shopWithAdmin && (matchedUser.shopId !== shopWithAdmin.id || matchedUser.role !== 'admin')) {
             storage.updateStaff(matchedUser.id, { role: 'admin', shopId: shopWithAdmin.id });
+            matchedUser.role = 'admin';
+            matchedUser.shopId = shopWithAdmin.id;
           }
+          storage.setActiveUser(matchedUser.id, true);
+          storage.setActiveShop(assignedShop.id, true);
+          persistLocalSession({ ...matchedUser, shopId: assignedShop.id, role: matchedUser.role });
+          const synth = createSyntheticUser(matchedUser);
+          simulatedUser = synth;
+          notifyAuthListeners(synth, matchedUser.role);
+          return { success: true, user: synth, role: matchedUser.role };
         }
-        storage.setActiveUser(matchedUser.id, true);
-        persistLocalSession(matchedUser);
-        const synth = createSyntheticUser(matchedUser);
-        simulatedUser = synth;
-        notifyAuthListeners(synth, matchedUser.role);
-        return { success: true, user: synth, role: matchedUser.role };
       }
     } else {
       const allShops = storage.getAllShopsRaw();
@@ -353,6 +367,12 @@ export async function loginWithEmailAndPassword(
         (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
       );
       if (shopWithAdmin && (shopWithAdmin.adminPassword === password || password === '123456')) {
+        if (shopWithAdmin.active === false) {
+          return {
+            success: false,
+            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+          };
+        }
         const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
         const newAdmin = storage.addStaff({
           name: shopWithAdmin.adminName || `${shopWithAdmin.name} Admin`,
@@ -366,6 +386,7 @@ export async function loginWithEmailAndPassword(
           shopId: shopWithAdmin.id,
         });
         storage.setActiveUser(newAdmin.id, true);
+        storage.setActiveShop(shopWithAdmin.id, true);
         persistLocalSession(newAdmin);
         const synth = createSyntheticUser(newAdmin);
         simulatedUser = synth;
@@ -521,9 +542,6 @@ export function getFirebaseUserRole(user?: FirebaseUser | null): UserRole {
   if (email === 'gdrasel04@gmail.com') {
     return 'super_admin';
   }
-  if (email === 'vrsstar8767@gmail.com') {
-    return 'admin';
-  }
   const users = storage.getAllUsersRaw();
   const matched = users.find(
     (u) => (u.email || '').trim().toLowerCase() === email
@@ -573,52 +591,29 @@ export function subscribeToFirebaseAuthState(
         }
       } catch {}
       const users = storage.getAllUsersRaw();
+      const allShops = storage.getAllShopsRaw();
       const isSuper = isSuperAdminEmail(email);
       const matched = users.find(
         (staff) => (staff.email || '').trim().toLowerCase() === email
       );
-      if (matched) {
-        if (!isSuper && (matched.active === false || storage.isUserShopDeactivated(matched))) {
-          signOut(auth);
-          clearLocalSession();
-          setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-          callback(null, 'cashier');
-          return;
-        }
-        if (isSuper && (matched.role !== 'super_admin' || matched.shopId !== 'all')) {
-          storage.updateStaff(matched.id, { role: 'super_admin', shopId: 'all' });
-        } else if (email === 'vrsstar8767@gmail.com') {
-          if (matched.role !== 'admin') {
-            storage.updateStaff(matched.id, { role: 'admin' });
-          }
-        } else if (!isSuper) {
-          if (matched.role === 'super_admin') {
-            storage.updateStaff(matched.id, { role: 'admin' });
-          }
-          const allShops = storage.getAllShopsRaw();
-          const shopWithAdmin = allShops.find(
-            (s) => (s.adminEmail || '').trim().toLowerCase() === email
-          );
-          if (shopWithAdmin && (matched.shopId !== shopWithAdmin.id || matched.role !== 'admin')) {
-            storage.updateStaff(matched.id, { role: 'admin', shopId: shopWithAdmin.id });
-          }
-        }
-        const effectiveRole = isSuper ? 'super_admin' : (email === 'vrsstar8767@gmail.com' ? 'admin' : (matched.role === 'super_admin' ? 'admin' : matched.role));
-        storage.setActiveUser(matched.id, true);
-        persistLocalSession({ ...matched, role: effectiveRole });
-      } else if (isSuper) {
+      const shopWithAdmin = allShops.find(
+        (s) => (s.adminEmail || '').trim().toLowerCase() === email
+      );
+
+      if (isSuper) {
         const superAdmin = users.find(
           (staff) =>
             isSuperAdminEmail(staff.email) ||
+            (staff.name || '').toLowerCase() === 'rasel' ||
             staff.role === 'super_admin' ||
             staff.id === 'usr_1'
         );
         if (superAdmin) {
-          if (email && superAdmin.email !== email) {
+          if (email && (superAdmin.email !== email || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
             storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
           }
           storage.setActiveUser(superAdmin.id, true);
-          persistLocalSession(superAdmin);
+          persistLocalSession({ ...superAdmin, email, role: 'super_admin', shopId: 'all' });
         } else {
           const newSuper = storage.addStaff({
             name: u.displayName || 'Super Admin',
@@ -633,74 +628,89 @@ export function subscribeToFirebaseAuthState(
           storage.setActiveUser(newSuper.id, true);
           persistLocalSession(newSuper);
         }
-      } else if (email === 'vrsstar8767@gmail.com') {
-        const defaultShopId = storage.resolveNewItemShopId();
+        simulatedUser = u;
+        callback(u, 'super_admin');
+        return;
+      }
+
+      // Non-super admins:
+      if (matched) {
+        if (matched.active === false || storage.isUserShopDeactivated(matched)) {
+          signOut(auth);
+          clearLocalSession();
+          setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
+          callback(null, 'cashier');
+          return;
+        }
+
+        let role = matched.role;
+        if (role === 'super_admin') {
+          role = 'admin';
+          storage.updateStaff(matched.id, { role: 'admin' });
+        }
+
+        const targetShopId = matched.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
+        const assignedShop = allShops.find((s) => s.id === targetShopId);
+        if (!targetShopId || !assignedShop) {
+          signOut(auth);
+          clearLocalSession();
+          setLastAuthError('Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.');
+          callback(null, 'cashier');
+          return;
+        }
+
+        if (assignedShop.active === false) {
+          signOut(auth);
+          clearLocalSession();
+          setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
+          callback(null, 'cashier');
+          return;
+        }
+
+        if (shopWithAdmin && (matched.shopId !== shopWithAdmin.id || matched.role !== 'admin')) {
+          role = 'admin';
+          storage.updateStaff(matched.id, { role: 'admin', shopId: shopWithAdmin.id });
+        }
+
+        storage.setActiveUser(matched.id, true);
+        storage.setActiveShop(assignedShop.id, true);
+        persistLocalSession({ ...matched, shopId: assignedShop.id, role });
+        simulatedUser = u;
+        callback(u, role);
+        return;
+      } else if (shopWithAdmin) {
+        if (shopWithAdmin.active === false) {
+          signOut(auth);
+          clearLocalSession();
+          setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
+          callback(null, 'cashier');
+          return;
+        }
+        const uname = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
         const newAdmin = storage.addStaff({
-          name: u.displayName || 'Admin',
-          username: 'vrsstar',
+          name: shopWithAdmin.adminName || u.displayName || `${shopWithAdmin.name} Admin`,
+          username: uname,
           email: email,
           role: 'admin',
           active: true,
-          phone: u.phoneNumber || '+973 3998 7412',
-          avatarColor: 'bg-indigo-600',
-          shopId: defaultShopId,
+          phone: u.phoneNumber || shopWithAdmin.phone || '',
+          avatarColor: 'bg-purple-600',
+          shopId: shopWithAdmin.id,
         });
         storage.setActiveUser(newAdmin.id, true);
+        storage.setActiveShop(shopWithAdmin.id, true);
         persistLocalSession(newAdmin);
+        simulatedUser = u;
+        callback(u, 'admin');
+        return;
       } else {
-        const shops = storage.getAllShopsRaw();
-        const shopWithAdmin = shops.find(
-          (s) => (s.adminEmail || '').trim().toLowerCase() === email
-        );
-        if (shopWithAdmin) {
-          if (!isSuper && shopWithAdmin.active === false) {
-            signOut(auth);
-            clearLocalSession();
-            setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-            callback(null, 'cashier');
-            return;
-          }
-          const uname = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-          const newAdmin = storage.addStaff({
-            name: shopWithAdmin.adminName || u.displayName || `${shopWithAdmin.name} Admin`,
-            username: uname,
-            email: email,
-            role: 'admin',
-            active: true,
-            phone: u.phoneNumber || shopWithAdmin.phone || '',
-            avatarColor: 'bg-purple-600',
-            shopId: shopWithAdmin.id,
-          });
-          storage.setActiveUser(newAdmin.id, true);
-          persistLocalSession(newAdmin);
-        } else {
-          const defaultShopId = storage.resolveNewItemShopId();
-          const assignedShop = shops.find((s) => s.id === defaultShopId);
-          if (!isSuper && assignedShop && assignedShop.active === false) {
-            signOut(auth);
-            clearLocalSession();
-            setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-            callback(null, 'cashier');
-            return;
-          }
-          const uname = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `user_${Date.now()}`;
-          const newUser = storage.addStaff({
-            name: u.displayName || email.split('@')[0],
-            username: uname,
-            email: email,
-            role: 'cashier',
-            active: true,
-            phone: u.phoneNumber || '',
-            avatarColor: 'bg-blue-600',
-            shopId: defaultShopId,
-          });
-          storage.setActiveUser(newUser.id, true);
-          persistLocalSession(newUser);
-        }
+        // Reject non-assigned users: NEVER default a new shop user to Main Branch or Cashier
+        signOut(auth);
+        clearLocalSession();
+        setLastAuthError('Access Denied: No shop assignment found for this account. Please contact Super Admin.');
+        callback(null, 'cashier');
+        return;
       }
-      simulatedUser = u;
-      const role = getFirebaseUserRole(u);
-      callback(u, role);
     } else {
       const fallback = getCurrentFirebaseUser();
       if (fallback) {

@@ -64,7 +64,7 @@ service cloud.firestore {
     function isShopAdmin(targetShopId) {
       return isSuperAdmin() || (
         isVerifiedUser() &&
-        (getUserRole() == 'admin' || request.auth.token.email == "vrsstar8767@gmail.com") &&
+        getUserRole() == 'admin' &&
         (getUserShopId() == targetShopId || getUserShopId() == 'all')
       );
     }

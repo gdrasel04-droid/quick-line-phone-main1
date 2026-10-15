@@ -65,6 +65,7 @@ import {
 } from './mockData';
 import { doc, runTransaction } from 'firebase/firestore';
 import { db, auth } from '../firebase';
+import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
 // 18 Collections State Definition
 export interface DatabaseState {
@@ -971,8 +972,6 @@ function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
       let role = normalizeUserRole(u.role);
       if (email === 'gdrasel04@gmail.com') {
         role = 'super_admin';
-      } else if (email === 'vrsstar8767@gmail.com') {
-        role = 'admin';
       } else if (role === 'super_admin') {
         role = 'admin';
       }
@@ -1221,7 +1220,7 @@ class StorageRepository {
           })),
           users: userList.map((u: UserStaff) => ({
             ...u,
-            shopId: u.shopId || (u.role === 'super_admin' ? undefined : defaultShopId),
+            shopId: u.shopId || (u.role === 'super_admin' ? 'all' : defaultShopId),
           })),
           stock_movements: (parsed.stock_movements || initialStockMovements).map((m: StockMovement) => ({
             ...m,
@@ -1750,6 +1749,34 @@ class StorageRepository {
     return this.state;
   }
 
+  private sanitizeSettingsForSync(settings: Partial<StoreSettings>): Partial<StoreSettings> {
+    if (!settings || typeof settings !== 'object') return {};
+    const clean: Record<string, any> = { ...settings };
+    // Avoid storing duplicate Base64 image fields in sync payloads while preserving display and prints
+    if (clean.logoUrl && clean.logo) {
+      delete clean.logo;
+    } else if (!clean.logoUrl && clean.logo) {
+      clean.logoUrl = clean.logo;
+      delete clean.logo;
+    }
+    if (clean.qrCodeUrl && clean.qrCode) {
+      delete clean.qrCode;
+    } else if (!clean.qrCodeUrl && clean.qrCode) {
+      clean.qrCodeUrl = clean.qrCode;
+      delete clean.qrCode;
+    }
+    return clean;
+  }
+
+  private sanitizeBranchForSync(branch: ShopBranch): ShopBranch {
+    if (!branch) return branch;
+    const cleanBranch: ShopBranch = { ...branch };
+    if (cleanBranch.settings) {
+      cleanBranch.settings = this.sanitizeSettingsForSync(cleanBranch.settings);
+    }
+    return cleanBranch;
+  }
+
   public getShopDataForSync(targetShopId: string): Record<string, any> {
     const raw = this.state;
     const isAll = targetShopId === 'all';
@@ -1763,7 +1790,16 @@ class StorageRepository {
       return list.filter((item) => item.shopId === targetShopId);
     };
 
-    return {
+    // Requirement 3: Make each shop's snapshot include only that shop's private data.
+    // Do not bundle all branches, unrelated shop settings, or other shops' Base64 logos/QR codes into every shop snapshot.
+    const currentBranch = raw.branches.find((b) => b.id === targetShopId);
+    const syncBranches = isAll
+      ? raw.branches.map((b) => this.sanitizeBranchForSync(b))
+      : currentBranch
+      ? [this.sanitizeBranchForSync(currentBranch)]
+      : [];
+
+    const payload: Record<string, any> = {
       shopId: targetShopId,
       products: filterByShop(raw.products),
       product_imei: filterByShop(raw.product_imei),
@@ -1785,13 +1821,19 @@ class StorageRepository {
       consignment_logs: filterByShop(raw.consignment_logs || []),
       heldCarts: filterByShop(raw.heldCarts || []),
       users: isAll ? raw.users : filterByShop(raw.users),
-      branches: raw.branches,
-      settings: this.getShopSettings(targetShopId),
-      product_categories: raw.product_categories,
-      product_brands: raw.product_brands,
+      branches: syncBranches,
+      settings: this.sanitizeSettingsForSync(this.getShopSettings(targetShopId)),
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
     };
+
+    // Requirement 6: Keep shared/global catalogs in snapshot_all without copying them repeatedly into every shop snapshot
+    if (isAll) {
+      payload.product_categories = raw.product_categories;
+      payload.product_brands = raw.product_brands;
+    }
+
+    return payload;
   }
 
   public mergeFromCloud(cloudData: any): { updated: boolean; count: number } {
@@ -1826,18 +1868,22 @@ class StorageRepository {
 
       // Merge incoming cloud items without creating duplicates
       for (const cItem of cloudList) {
-        if (!cItem || !cItem.id) continue;
+        if (!cItem) continue;
 
         let existingId = cItem.id;
-        let existingItem = map.get(existingId);
+        let existingItem = existingId ? map.get(existingId) : undefined;
 
         // Check secondary key if not matched by direct ID
-        if (!existingItem && secondaryKeyFn) {
-          const sk = secondaryKeyFn(cItem);
-          if (sk && secMap.has(sk)) {
-            existingId = secMap.get(sk)!;
-            existingItem = map.get(existingId);
-          }
+        const sk = secondaryKeyFn ? secondaryKeyFn(cItem) : undefined;
+        if (!existingItem && sk && secMap.has(sk)) {
+          existingId = secMap.get(sk)!;
+          existingItem = map.get(existingId);
+        }
+
+        // If cItem lacks a stable id, deterministically assign one
+        if (!existingId) {
+          existingId = sk ? generateStableUniqueId('rec', sk) : generateStableUniqueId('rec');
+          cItem.id = existingId;
         }
 
         if (existingItem) {
@@ -1872,10 +1918,9 @@ class StorageRepository {
           }
         } else {
           // New record from cloud; add without duplicate
-          map.set(cItem.id, cItem);
-          if (secondaryKeyFn) {
-            const sk = secondaryKeyFn(cItem);
-            if (sk) secMap.set(sk, cItem.id);
+          map.set(existingId, cItem);
+          if (sk) {
+            secMap.set(sk, existingId);
           }
           updatedCount++;
         }
@@ -1884,77 +1929,79 @@ class StorageRepository {
       return Array.from(map.values());
     };
 
-    // Apply deduplicating merge to all database collections
+    const shopPrefix = (item: any) => item?.shopId || 'branch_1';
+
+    // Apply deduplicating merge to all database collections with shopId-aware keys
     if (cloudData.sales) {
-      this.state.sales = mergeRecords(this.state.sales || [], cloudData.sales, (s) => s.invoiceNumber);
+      this.state.sales = mergeRecords(this.state.sales || [], cloudData.sales, (s) => `${shopPrefix(s)}_${s.invoiceNumber || s.id}`);
     }
     if (cloudData.sale_items) {
       this.state.sale_items = mergeRecords(
         this.state.sale_items || [],
         cloudData.sale_items,
-        (si) => (si.invoiceNumber && si.productId ? `${si.invoiceNumber}_${si.productId}_${si.sku || ''}` : (si.saleId && si.productId ? `${si.saleId}_${si.productId}` : undefined))
+        (si) => (si.invoiceNumber && si.productId ? `${shopPrefix(si)}_${si.invoiceNumber}_${si.productId}_${si.sku || ''}` : (si.saleId && si.productId ? `${shopPrefix(si)}_${si.saleId}_${si.productId}` : `${shopPrefix(si)}_${si.id}`))
       );
     }
     if (cloudData.purchases) {
-      this.state.purchases = mergeRecords(this.state.purchases || [], cloudData.purchases, (p) => p.purchaseNumber);
+      this.state.purchases = mergeRecords(this.state.purchases || [], cloudData.purchases, (p) => `${shopPrefix(p)}_${p.purchaseNumber || p.id}`);
     }
     if (cloudData.purchase_items) {
       this.state.purchase_items = mergeRecords(
         this.state.purchase_items || [],
         cloudData.purchase_items,
-        (pi) => (pi.purchaseNumber && pi.productId ? `${pi.purchaseNumber}_${pi.productId}` : (pi.purchaseId && pi.productId ? `${pi.purchaseId}_${pi.productId}` : undefined))
+        (pi) => (pi.purchaseNumber && pi.productId ? `${shopPrefix(pi)}_${pi.purchaseNumber}_${pi.productId}` : (pi.purchaseId && pi.productId ? `${shopPrefix(pi)}_${pi.purchaseId}_${pi.productId}` : `${shopPrefix(pi)}_${pi.id}`))
       );
     }
     if (cloudData.repairs) {
-      this.state.repairs = mergeRecords(this.state.repairs || [], cloudData.repairs, (r) => r.ticketNumber);
+      this.state.repairs = mergeRecords(this.state.repairs || [], cloudData.repairs, (r) => `${shopPrefix(r)}_${r.ticketNumber || r.id}`);
       this.state.repairTickets = this.state.repairs;
     }
     if (cloudData.repair_parts) {
       this.state.repair_parts = mergeRecords(
         this.state.repair_parts || [],
         cloudData.repair_parts,
-        (rp) => (rp.repairId && (rp.productId || rp.partName) ? `${rp.repairId}_${rp.productId || rp.partName}` : undefined)
+        (rp) => (rp.repairId && (rp.productId || rp.partName) ? `${shopPrefix(rp)}_${rp.repairId}_${rp.productId || rp.partName}` : `${shopPrefix(rp)}_${rp.id}`)
       );
     }
     if (cloudData.products) {
-      this.state.products = mergeRecords(this.state.products || [], cloudData.products, (p) => p.barcode || p.sku);
+      this.state.products = mergeRecords(this.state.products || [], cloudData.products, (p) => `${shopPrefix(p)}_${p.barcode || p.sku || p.id}`);
     }
     if (cloudData.product_imei) {
-      this.state.product_imei = mergeRecords(this.state.product_imei || [], cloudData.product_imei, (i) => i.imei1);
+      this.state.product_imei = mergeRecords(this.state.product_imei || [], cloudData.product_imei, (i) => (i.imei1 ? i.imei1.replace(/\D/g, '') : `${shopPrefix(i)}_${i.id}`));
       this.state.imeiPhones = this.state.product_imei;
     }
     if (cloudData.customers) {
-      this.state.customers = mergeRecords(this.state.customers || [], cloudData.customers, (c) => (c.phone && c.phone.trim().length > 3 ? c.phone.trim() : undefined));
+      this.state.customers = mergeRecords(this.state.customers || [], cloudData.customers, (c) => (c.phone && c.phone.trim().length > 3 ? `${shopPrefix(c)}_${c.phone.trim().replace(/\D/g, '')}` : `${shopPrefix(c)}_${c.id}`));
     }
     if (cloudData.suppliers) {
-      this.state.suppliers = mergeRecords(this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase()));
+      this.state.suppliers = mergeRecords(this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? `${shopPrefix(s)}_${s.phone.replace(/\D/g, '')}` : `${shopPrefix(s)}_${(s.companyName || s.name || s.id).trim().toLowerCase()}`));
     }
     if (cloudData.invoices) {
       this.state.invoices = mergeRecords(
         this.state.invoices || [],
         cloudData.invoices,
-        (inv) => inv.invoiceNumber || (inv.referenceId ? `inv_${inv.referenceId}` : undefined)
+        (inv) => `${shopPrefix(inv)}_${inv.invoiceNumber || (inv.referenceId ? `inv_${inv.referenceId}` : inv.id)}`
       );
     }
     if (cloudData.payments) {
       this.state.payments = mergeRecords(
         this.state.payments || [],
         cloudData.payments,
-        (pay) => pay.voucherNo || (pay.referenceInvoice ? `${pay.referenceInvoice}_${pay.type}_${pay.paymentMethod || ''}_${pay.amount}` : undefined)
+        (pay) => `${shopPrefix(pay)}_${pay.voucherNo || (pay.referenceInvoice ? `${pay.referenceInvoice}_${pay.type}_${pay.paymentMethod || ''}_${pay.amount}` : pay.id)}`
       );
     }
     if (cloudData.expenses) {
       this.state.expenses = mergeRecords(
         this.state.expenses || [],
         cloudData.expenses,
-        (e) => (e as any).voucherNo || e.referenceNo || e.receiptNumber || (e.title ? `${e.date}_${e.category}_${e.amount}_${e.title}` : undefined)
+        (e) => `${shopPrefix(e)}_${(e as any).voucherNo || e.referenceNo || e.receiptNumber || (e.title ? `${e.date}_${e.category}_${e.amount}_${e.title}` : e.id)}`
       );
     }
     if (cloudData.stock_movements) {
       this.state.stock_movements = mergeRecords(
         this.state.stock_movements || [],
         cloudData.stock_movements,
-        (sm) => (sm.referenceId && sm.productId ? `${sm.referenceId}_${sm.productId}_${sm.movementType}` : (sm.referenceNumber && sm.productId ? `${sm.referenceNumber}_${sm.productId}_${sm.movementType}` : undefined))
+        (sm) => `${shopPrefix(sm)}_${sm.referenceId && sm.productId ? `${sm.referenceId}_${sm.productId}_${sm.movementType}` : (sm.referenceNumber && sm.productId ? `${sm.referenceNumber}_${sm.productId}_${sm.movementType}` : sm.id)}`
       );
     }
     if (cloudData.users) {
@@ -1975,6 +2022,18 @@ class StorageRepository {
         if (statusMapRaw) statusMap = JSON.parse(statusMapRaw);
       } catch {}
 
+      // Ensure logo and qrCode aliases are mutually set in any incoming branch settings
+      if (Array.isArray(cloudData.branches)) {
+        for (const b of cloudData.branches) {
+          if (b && b.settings) {
+            if (b.settings.logoUrl && !b.settings.logo) b.settings.logo = b.settings.logoUrl;
+            if (b.settings.logo && !b.settings.logoUrl) b.settings.logoUrl = b.settings.logo;
+            if (b.settings.qrCodeUrl && !b.settings.qrCode) b.settings.qrCode = b.settings.qrCodeUrl;
+            if (b.settings.qrCode && !b.settings.qrCodeUrl) b.settings.qrCodeUrl = b.settings.qrCode;
+          }
+        }
+      }
+
       this.state.branches = mergeRecords(this.state.branches || [], cloudData.branches, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
       if (deletedIds.size > 0) {
         this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
@@ -1984,12 +2043,29 @@ class StorageRepository {
         const cloudBranch = Array.isArray(cloudData.branches)
           ? cloudData.branches.find((cb: any) => cb && cb.id === b.id)
           : null;
-        if (cloudBranch && cloudBranch.updatedAt && (!localStatus || cloudBranch.updatedAt > localStatus.updatedAt)) {
-          b.active = cloudBranch.active !== false;
-          b.updatedAt = cloudBranch.updatedAt;
-          statusMap[b.id] = { active: b.active, updatedAt: cloudBranch.updatedAt };
+
+        if (cloudBranch) {
+          const cloudActive = cloudBranch.active === false ? false : true;
+          const cloudUpdated = cloudBranch.updatedAt || '';
+          const localUpdated = localStatus?.updatedAt || b.updatedAt || '';
+
+          if (localStatus !== undefined && localUpdated) {
+            if (cloudUpdated && cloudUpdated > localUpdated) {
+              b.active = cloudActive;
+              b.updatedAt = cloudUpdated;
+              statusMap[b.id] = { active: b.active, updatedAt: cloudUpdated };
+            } else {
+              b.active = localStatus.active === true;
+            }
+          } else {
+            b.active = cloudActive;
+            b.updatedAt = cloudUpdated || new Date().toISOString();
+            statusMap[b.id] = { active: b.active, updatedAt: b.updatedAt };
+          }
         } else if (localStatus) {
-          b.active = localStatus.active;
+          b.active = localStatus.active === true;
+        } else {
+          b.active = b.active !== false;
         }
 
         let bSettings = b.settings || {};
@@ -2008,28 +2084,49 @@ class StorageRepository {
     }
     if (cloudData.shopId && cloudData.settings && cloudData.shopId !== 'all') {
       const targetId = cloudData.shopId;
-      const targetBranch = (this.state.branches || []).find((b) => b.id === targetId);
-      if (targetBranch) {
-        targetBranch.settings = { ...(targetBranch.settings || {}), ...cloudData.settings };
-        if (cloudData.settings.storeName || cloudData.settings.shopName) {
-          targetBranch.name = cloudData.settings.shopName || cloudData.settings.storeName;
-        }
-        if (cloudData.settings.address || cloudData.settings.location) {
-          targetBranch.location = cloudData.settings.address || cloudData.settings.location;
-        }
-        if (cloudData.settings.phone) targetBranch.phone = cloudData.settings.phone;
-        if (cloudData.settings.email) targetBranch.email = cloudData.settings.email;
-        if (cloudData.settings.crNumber) targetBranch.crNumber = cloudData.settings.crNumber;
-        if (cloudData.settings.vatNumber) targetBranch.vatNumber = cloudData.settings.vatNumber;
-        try {
-          localStorage.setItem(`quickline_shop_settings_${targetId}_v1`, JSON.stringify(targetBranch.settings));
-          localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
-        } catch {}
-        if (targetId === 'branch_1') {
-          this.state.settings = { ...this.state.settings, ...cloudData.settings };
-        }
-        updatedCount++;
+      let targetBranch = (this.state.branches || []).find((b) => b.id === targetId);
+      if (!targetBranch) {
+        targetBranch = {
+          id: targetId,
+          name: cloudData.settings.shopName || cloudData.settings.storeName || `Shop ${targetId}`,
+          location: cloudData.settings.address || cloudData.settings.location || 'Branch',
+          phone: cloudData.settings.phone,
+          email: cloudData.settings.email,
+          crNumber: cloudData.settings.crNumber,
+          vatNumber: cloudData.settings.vatNumber,
+          active: true,
+          isMain: targetId === 'branch_1',
+          settings: cloudData.settings,
+        };
+        this.state.branches.push(targetBranch);
       }
+
+      // Ensure both logoUrl and logo, qrCodeUrl and qrCode are mutually set
+      const s = cloudData.settings;
+      if (s.logoUrl && !s.logo) s.logo = s.logoUrl;
+      if (s.logo && !s.logoUrl) s.logoUrl = s.logo;
+      if (s.qrCodeUrl && !s.qrCode) s.qrCode = s.qrCodeUrl;
+      if (s.qrCode && !s.qrCodeUrl) s.qrCodeUrl = s.qrCode;
+
+      targetBranch.settings = { ...(targetBranch.settings || {}), ...s };
+      if (s.storeName || s.shopName) {
+        targetBranch.name = s.shopName || s.storeName;
+      }
+      if (s.address || s.location) {
+        targetBranch.location = s.address || s.location;
+      }
+      if (s.phone) targetBranch.phone = s.phone;
+      if (s.email) targetBranch.email = s.email;
+      if (s.crNumber) targetBranch.crNumber = s.crNumber;
+      if (s.vatNumber) targetBranch.vatNumber = s.vatNumber;
+      try {
+        localStorage.setItem(`quickline_shop_settings_${targetId}_v1`, JSON.stringify(targetBranch.settings));
+        localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+      } catch {}
+      if (targetId === 'branch_1') {
+        this.state.settings = { ...this.state.settings, ...s };
+      }
+      updatedCount++;
     }
     if (cloudData.product_categories) {
       this.state.product_categories = mergeRecords(this.state.product_categories || [], cloudData.product_categories, (c) => (c.name ? c.name.trim().toLowerCase() : undefined));
@@ -2047,35 +2144,35 @@ class StorageRepository {
       this.state.consignment_stocks = mergeRecords(
         this.state.consignment_stocks || [],
         cloudData.consignment_stocks,
-        (cs) => (cs.supplierId && cs.productId ? `${cs.supplierId}_${cs.productId}` : undefined)
+        (cs) => (cs.supplierId && cs.productId ? `${shopPrefix(cs)}_${cs.supplierId}_${cs.productId}` : `${shopPrefix(cs)}_${cs.id}`)
       );
     }
     if (cloudData.consignment_sales) {
       this.state.consignment_sales = mergeRecords(
         this.state.consignment_sales || [],
         cloudData.consignment_sales,
-        (csl) => (csl.saleId && csl.consignmentStockId ? `${csl.saleId}_${csl.consignmentStockId}` : (csl.invoiceNumber && csl.consignmentStockId ? `${csl.invoiceNumber}_${csl.consignmentStockId}` : undefined))
+        (csl) => (csl.saleId && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.saleId}_${csl.consignmentStockId}` : (csl.invoiceNumber && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.invoiceNumber}_${csl.consignmentStockId}` : `${shopPrefix(csl)}_${csl.id}`))
       );
     }
     if (cloudData.consignment_settlements) {
       this.state.consignment_settlements = mergeRecords(
         this.state.consignment_settlements || [],
         cloudData.consignment_settlements,
-        (css) => css.settlementNumber
+        (css) => `${shopPrefix(css)}_${css.settlementNumber || css.id}`
       );
     }
     if (cloudData.consignment_logs) {
       this.state.consignment_logs = mergeRecords(
         this.state.consignment_logs || [],
         cloudData.consignment_logs,
-        (csl) => (csl.consignmentStockId && csl.type && csl.quantity && csl.date ? `${csl.consignmentStockId}_${csl.type}_${csl.date}_${csl.quantity}` : undefined)
+        (csl) => (csl.consignmentStockId && csl.type && csl.quantity && csl.date ? `${shopPrefix(csl)}_${csl.consignmentStockId}_${csl.type}_${csl.date}_${csl.quantity}` : `${shopPrefix(csl)}_${csl.id}`)
       );
     }
     if (cloudData.heldCarts) {
       this.state.heldCarts = mergeRecords(
         this.state.heldCarts || [],
         cloudData.heldCarts,
-        (hc) => (hc.timestamp && hc.customerName ? `${hc.timestamp}_${hc.customerName}` : undefined)
+        (hc) => (hc.timestamp && hc.customerName ? `${shopPrefix(hc)}_${hc.timestamp}_${hc.customerName}` : `${shopPrefix(hc)}_${hc.id}`)
       );
       this.state.held_sales = this.state.heldCarts;
     }
@@ -2095,9 +2192,28 @@ class StorageRepository {
 
     // Non-super-admins are strictly locked to their assigned shop
     // They can NEVER access or switch to another shop's data
+    // NEVER silently fall back to Main Branch for an assigned shop!
     if (!isSuper) {
-      if (activeUser?.shopId && shops.some((s) => s.id === activeUser.shopId)) {
+      if (activeUser?.shopId && activeUser.shopId !== 'all') {
+        // Ensure assigned shop branch exists in local state so lookups succeed
+        if (!shops.some((s) => s.id === activeUser.shopId)) {
+          const fallbackBranch: ShopBranch = {
+            id: activeUser.shopId,
+            name: `Branch (${activeUser.shopId})`,
+            location: 'Assigned Shop Location',
+            active: true,
+            isMain: false,
+          };
+          this.state.branches.push(fallbackBranch);
+          try {
+            localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+          } catch {}
+        }
         return activeUser.shopId;
+      }
+      const savedShopId = localStorage.getItem('quickline_active_shop_id_v1');
+      if (savedShopId && savedShopId !== 'all') {
+        return savedShopId;
       }
       return mainShop.id;
     }
@@ -2129,15 +2245,21 @@ class StorageRepository {
     return found || shops.find((s) => s.isMain) || shops[0];
   }
 
-  public setActiveShop(shopId: string): boolean {
+  public setActiveShop(shopId: string, force: boolean = false): boolean {
     const activeUser = this.getActiveUser();
     const isSuper = this.isSuperAdmin(activeUser);
-    if (!isSuper) {
-      return false; // Forbidden for non-super-admins
+    if (!force && !isSuper && activeUser?.shopId && activeUser.shopId !== shopId) {
+      return false; // Forbidden for non-super-admins to switch away from assigned shop
     }
     const shops = this.getAllShopsRaw();
     if (shopId !== 'all' && !shops.some((s) => s.id === shopId)) {
-      return false;
+      this.state.branches.push({
+        id: shopId,
+        name: `Shop (${shopId})`,
+        location: 'Branch Location',
+        active: true,
+        isMain: false,
+      });
     }
     this.state.activeShopId = shopId;
     try {
@@ -2347,11 +2469,10 @@ class StorageRepository {
       initialStaff[0];
     const email = (resolved.email || '').trim().toLowerCase();
     const isSuperAdminAccount = email === 'gdrasel04@gmail.com';
-    const isVrsAdmin = email === 'vrsstar8767@gmail.com';
     const normalizedRole = normalizeUserRole(resolved.role);
     const effectiveRole = isSuperAdminAccount
       ? 'super_admin'
-      : (isVrsAdmin || normalizedRole === 'super_admin' ? 'admin' : normalizedRole);
+      : (normalizedRole === 'super_admin' ? 'admin' : normalizedRole);
     return {
       ...resolved,
       role: effectiveRole,
@@ -3406,6 +3527,11 @@ class StorageRepository {
       ...existing,
       ...updates,
     };
+    for (const key of Object.keys(updates) as (keyof ProductIMEI)[]) {
+      if (updates[key] === undefined) {
+        delete (updatedPhone as any)[key];
+      }
+    }
     if (updates.purchasePrice !== undefined && updates.purchaseCost === undefined) {
       updatedPhone.purchaseCost = updates.purchasePrice;
     } else if (updates.purchaseCost !== undefined && updates.purchasePrice === undefined) {
@@ -3947,13 +4073,13 @@ class StorageRepository {
 
           transaction.set(
             seqDocRef,
-            {
+            sanitizeForFirestore({
               id: `invoice_${cleanShopId}`,
               shopId: cleanShopId,
               ownerId: ownerId,
               lastSeq: nextSeq,
               updatedAt: new Date().toISOString(),
-            },
+            }),
             { merge: true }
           );
 
@@ -7499,11 +7625,14 @@ class StorageRepository {
           if (b.id && statusMap[b.id] && statusMap[b.id].active !== undefined) {
             return {
               ...b,
-              active: statusMap[b.id].active,
+              active: statusMap[b.id].active === true,
               updatedAt: statusMap[b.id].updatedAt || b.updatedAt,
             };
           }
-          return b;
+          return {
+            ...b,
+            active: b.active !== false,
+          };
         });
       }
     } catch {}
@@ -7655,7 +7784,12 @@ class StorageRepository {
     const nowIso = new Date().toISOString();
     this.state.branches = current.map((b) => {
       if (b.id !== id) return b;
-      const updated = { ...b, ...updates, updatedAt: nowIso };
+      const updated = {
+        ...b,
+        ...updates,
+        active: updates.active !== undefined ? (updates.active === true) : (b.active !== false),
+        updatedAt: nowIso,
+      };
       if (updates.name || updates.location || updates.phone !== undefined || updates.email !== undefined || updates.crNumber !== undefined || updates.vatNumber !== undefined) {
         const bSettings = { ...(b.settings || {}) };
         if (updates.name) {
@@ -7683,7 +7817,7 @@ class StorageRepository {
         const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
         const statusMap = statusMapRaw ? JSON.parse(statusMapRaw) : {};
         statusMap[id] = {
-          active: updates.active,
+          active: updates.active === true,
           updatedAt: nowIso,
         };
         localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));

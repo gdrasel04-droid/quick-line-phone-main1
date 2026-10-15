@@ -1,6 +1,7 @@
 import { doc, getDoc, setDoc, onSnapshot, Unsubscribe } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { storage } from './storage';
+import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
 export interface SyncStatusState {
   isOnline: boolean;
@@ -86,8 +87,11 @@ class SyncService {
     try {
       auth.onAuthStateChanged((user) => {
         if (user && this.isOnline) {
-          this.setupRealtimeListeners();
-          this.triggerSync(500);
+          // Allow authService to finalize assigned shop selection before triggering sync
+          setTimeout(() => {
+            this.setupRealtimeListeners();
+            this.triggerSync(400);
+          }, 350);
         }
       });
     } catch {}
@@ -295,6 +299,7 @@ class SyncService {
       const isSuper = storage.isSuperAdmin();
 
       let existingOwnerId: string | null = null;
+      let existingGlobalOwnerId: string | null = null;
 
       // 1. PULL FROM FIRESTORE (Non-duplicating merge into local storage)
       try {
@@ -320,13 +325,14 @@ class SyncService {
           }
         }
 
-        // If not 'all', also check global snapshot for catalog and branch records
-        if (cleanShopId !== 'all') {
-          const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
-          const globalSnap = await getDoc(globalSnapRef);
-          if (globalSnap.exists()) {
-            const gData = globalSnap.data();
-            if (gData && gData.payload) {
+        // Check global snapshot for catalog, users, and branch records
+        const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+        const globalSnap = await getDoc(globalSnapRef);
+        if (globalSnap.exists()) {
+          const gData = globalSnap.data();
+          if (gData) {
+            existingGlobalOwnerId = gData.ownerId || null;
+            if (gData.payload && cleanShopId !== 'all') {
               const senderClientId = gData.payload?._syncMeta?.clientId;
               if (!senderClientId || senderClientId !== this.clientId) {
                 this.isMergingFromCloud = true;
@@ -334,6 +340,7 @@ class SyncService {
                   // Merge global branches, catalog
                   storage.mergeFromCloud({
                     branches: gData.payload.branches,
+                    users: gData.payload.users,
                     product_categories: gData.payload.product_categories,
                     product_brands: gData.payload.product_brands,
                   });
@@ -360,16 +367,19 @@ class SyncService {
       const ownerId = existingOwnerId || currentUid;
       const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
 
-      const snapshotDoc = {
-        id: `snapshot_${cleanShopId}`,
-        shopId: activeShopId,
-        ownerId: ownerId,
-        updatedByEmail: currentUserEmail,
-        payload: shopData,
-        updatedAt: new Date().toISOString(),
-      };
+      if (cleanShopId !== 'all') {
+        const snapshotDoc = {
+          id: `snapshot_${cleanShopId}`,
+          shopId: activeShopId,
+          ownerId: ownerId,
+          updatedByEmail: currentUserEmail,
+          payload: shopData,
+          updatedAt: new Date().toISOString(),
+        };
 
-      await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), snapshotDoc, { merge: true });
+        const cleanSnapshotDoc = sanitizeForFirestore(snapshotDoc);
+        await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), cleanSnapshotDoc, { merge: true });
+      }
 
       // If Super Admin, also publish consolidated global snapshot
       if (isSuper) {
@@ -381,12 +391,13 @@ class SyncService {
         const globalDoc = {
           id: 'snapshot_all',
           shopId: 'all',
-          ownerId: ownerId,
+          ownerId: existingGlobalOwnerId || ownerId,
           updatedByEmail: currentUserEmail,
           payload: globalData,
           updatedAt: new Date().toISOString(),
         };
-        await setDoc(doc(db, 'store_sync', 'snapshot_all'), globalDoc, { merge: true });
+        const cleanGlobalDoc = sanitizeForFirestore(globalDoc);
+        await setDoc(doc(db, 'store_sync', 'snapshot_all'), cleanGlobalDoc, { merge: true });
       }
 
       // Sync successful: mark local state as synced
