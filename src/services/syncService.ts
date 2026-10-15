@@ -92,6 +92,9 @@ class SyncService {
             this.setupRealtimeListeners();
             this.triggerSync(400);
           }, 350);
+        } else if (!user) {
+          // Clean up real-time Firestore listeners on logout
+          this.cleanupRealtimeListeners();
         }
       });
     } catch {}
@@ -108,20 +111,9 @@ class SyncService {
   }
 
   /**
-   * Subscribes to real-time Firestore changes for the active shop.
-   * When data is created on PC, it instantly pushes to Firestore,
-   * which fires this real-time listener on Mobile (and vice versa).
+   * Cleans up active real-time Firestore snapshot listeners on logout or shop switching.
    */
-  public setupRealtimeListeners() {
-    if (typeof window === 'undefined') return;
-
-    const activeShopId = storage.getActiveShopId() || 'branch_1';
-    const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
-
-    if (this.currentListenedShopId === cleanShopId && this.unsubscribeSnapshot) {
-      return;
-    }
-
+  public cleanupRealtimeListeners() {
     if (this.unsubscribeSnapshot) {
       try {
         this.unsubscribeSnapshot();
@@ -134,7 +126,31 @@ class SyncService {
       } catch {}
       this.unsubscribeGlobalSnapshot = null;
     }
+    this.currentListenedShopId = null;
+  }
 
+  /**
+   * Subscribes to real-time Firestore changes for the active shop.
+   * When data is created on PC, it instantly pushes to Firestore,
+   * which fires this real-time listener on Mobile (and vice versa).
+   */
+  public setupRealtimeListeners() {
+    if (typeof window === 'undefined') return;
+
+    // Only attach authenticated snapshot listeners to avoid permission errors
+    if (!auth.currentUser) {
+      this.cleanupRealtimeListeners();
+      return;
+    }
+
+    const activeShopId = storage.getActiveShopId() || 'branch_1';
+    const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+
+    if (this.currentListenedShopId === cleanShopId && this.unsubscribeSnapshot) {
+      return;
+    }
+
+    this.cleanupRealtimeListeners();
     this.currentListenedShopId = cleanShopId;
 
     try {
@@ -193,9 +209,9 @@ class SyncService {
 
             this.isMergingFromCloud = true;
             try {
+              // Merge shared global branches & product catalog (without overwriting shop-specific settings)
               const result = storage.mergeFromCloud({
                 branches: data.payload.branches,
-                settings: data.payload.settings,
                 product_categories: data.payload.product_categories,
                 product_brands: data.payload.product_brands,
               });

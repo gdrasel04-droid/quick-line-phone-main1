@@ -1126,8 +1126,27 @@ class StorageRepository {
               bSettings = { ...bSettings, ...JSON.parse(dedicated) };
             }
           } catch {}
+
+          if (bSettings.logoUrl && !bSettings.logo) bSettings.logo = bSettings.logoUrl;
+          if (bSettings.logo && !bSettings.logoUrl) bSettings.logoUrl = bSettings.logo;
+          if (bSettings.qrCodeUrl && !bSettings.qrCode) bSettings.qrCode = bSettings.qrCodeUrl;
+          if (bSettings.qrCode && !bSettings.qrCodeUrl) bSettings.qrCodeUrl = bSettings.qrCode;
+
+          const resolvedName = bSettings.shopName || bSettings.storeName || b.name;
+          const resolvedLocation = bSettings.address || bSettings.location || b.location;
+          const resolvedPhone = bSettings.phone !== undefined ? bSettings.phone : b.phone;
+          const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
+          const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
+          const resolvedVat = bSettings.vatNumber !== undefined ? bSettings.vatNumber : b.vatNumber;
+
           return {
             ...b,
+            name: resolvedName,
+            location: resolvedLocation,
+            phone: resolvedPhone,
+            email: resolvedEmail,
+            crNumber: resolvedCr,
+            vatNumber: resolvedVat,
             settings: bSettings,
           };
         });
@@ -2075,7 +2094,40 @@ class StorageRepository {
             bSettings = { ...JSON.parse(localSaved), ...bSettings };
           }
         } catch {}
-        return { ...b, settings: bSettings };
+
+        if (bSettings.logoUrl && !bSettings.logo) bSettings.logo = bSettings.logoUrl;
+        if (bSettings.logo && !bSettings.logoUrl) bSettings.logoUrl = bSettings.logo;
+        if (bSettings.qrCodeUrl && !bSettings.qrCode) bSettings.qrCode = bSettings.qrCodeUrl;
+        if (bSettings.qrCode && !bSettings.qrCodeUrl) bSettings.qrCodeUrl = bSettings.qrCode;
+
+        try {
+          localStorage.setItem(`quickline_shop_settings_${b.id}_v1`, JSON.stringify(bSettings));
+        } catch {}
+
+        const resolvedName = bSettings.shopName || bSettings.storeName || b.name;
+        const resolvedLocation = bSettings.address || bSettings.location || b.location;
+        const resolvedPhone = bSettings.phone !== undefined ? bSettings.phone : b.phone;
+        const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
+        const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
+        const resolvedVat = bSettings.vatNumber !== undefined ? bSettings.vatNumber : b.vatNumber;
+
+        if (b.id === 'branch_1') {
+          this.state.settings = { ...this.state.settings, ...bSettings };
+          try {
+            localStorage.setItem('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
+          } catch {}
+        }
+
+        return {
+          ...b,
+          name: resolvedName,
+          location: resolvedLocation,
+          phone: resolvedPhone,
+          email: resolvedEmail,
+          crNumber: resolvedCr,
+          vatNumber: resolvedVat,
+          settings: bSettings,
+        };
       });
       try {
         localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
@@ -7619,22 +7671,43 @@ class StorageRepository {
     }
     try {
       const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
-      if (statusMapRaw) {
-        const statusMap = JSON.parse(statusMapRaw);
-        this.state.branches = this.state.branches.map((b) => {
-          if (b.id && statusMap[b.id] && statusMap[b.id].active !== undefined) {
-            return {
-              ...b,
-              active: statusMap[b.id].active === true,
-              updatedAt: statusMap[b.id].updatedAt || b.updatedAt,
-            };
+      const statusMap = statusMapRaw ? JSON.parse(statusMapRaw) : null;
+      this.state.branches = this.state.branches.map((b) => {
+        let active = b.active !== false;
+        let updatedAt = b.updatedAt;
+        if (statusMap && b.id && statusMap[b.id] && statusMap[b.id].active !== undefined) {
+          active = statusMap[b.id].active === true;
+          updatedAt = statusMap[b.id].updatedAt || b.updatedAt;
+        }
+
+        let bSettings = b.settings || {};
+        try {
+          const dedicated = localStorage.getItem(`quickline_shop_settings_${b.id}_v1`);
+          if (dedicated) {
+            bSettings = { ...bSettings, ...JSON.parse(dedicated) };
           }
-          return {
-            ...b,
-            active: b.active !== false,
-          };
-        });
-      }
+        } catch {}
+
+        const resolvedName = bSettings.shopName || bSettings.storeName || b.name;
+        const resolvedLocation = bSettings.address || bSettings.location || b.location;
+        const resolvedPhone = bSettings.phone !== undefined ? bSettings.phone : b.phone;
+        const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
+        const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
+        const resolvedVat = bSettings.vatNumber !== undefined ? bSettings.vatNumber : b.vatNumber;
+
+        return {
+          ...b,
+          name: resolvedName,
+          location: resolvedLocation,
+          phone: resolvedPhone,
+          email: resolvedEmail,
+          crNumber: resolvedCr,
+          vatNumber: resolvedVat,
+          active,
+          updatedAt,
+          settings: bSettings,
+        };
+      });
     } catch {}
     return this.state.branches;
   }
@@ -8043,6 +8116,19 @@ class StorageRepository {
     } catch {}
 
     if (isMainShop) {
+      const logoUrl =
+        bSettings.logoUrl !== undefined
+          ? bSettings.logoUrl
+          : bSettings.logo !== undefined
+          ? bSettings.logo
+          : (this.state.settings?.logoUrl || this.state.settings?.logo || '');
+      const qrCodeUrl =
+        bSettings.qrCodeUrl !== undefined
+          ? bSettings.qrCodeUrl
+          : bSettings.qrCode !== undefined
+          ? bSettings.qrCode
+          : (this.state.settings?.qrCodeUrl || this.state.settings?.qrCode || '');
+
       return {
         ...initialStoreSettings,
         ...this.state.settings,
@@ -8055,6 +8141,10 @@ class StorageRepository {
         crNumber: bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber || this.state.settings.crNumber),
         vatNumber: bSettings.vatNumber !== undefined ? bSettings.vatNumber : (currentShop.vatNumber || this.state.settings.vatNumber),
         ...bSettings,
+        logoUrl,
+        logo: logoUrl,
+        qrCodeUrl,
+        qrCode: qrCodeUrl,
       };
     }
 
@@ -8104,6 +8194,7 @@ class StorageRepository {
     const tagline = bSettings.tagline !== undefined ? bSettings.tagline : '';
 
     return {
+      ...initialStoreSettings,
       currency: 'BHD',
       currencySymbol: 'BD',
       autoPrintReceipt,
@@ -8163,7 +8254,7 @@ class StorageRepository {
   }
 
   public updateSettings(settings: Partial<StoreSettings>, targetShopId?: string) {
-    const activeShopId = targetShopId || this.getActiveShopId();
+    const rawTargetShopId = targetShopId || this.getActiveShopId();
     const shops = this.getAllShopsRaw();
     const fallbackShop: ShopBranch = {
       id: 'branch_1',
@@ -8176,137 +8267,166 @@ class StorageRepository {
       isMain: true,
     };
     const mainShop: ShopBranch = shops.find((s) => s.isMain) || shops[0] || fallbackShop;
-    const targetShop =
-      activeShopId === 'all'
-        ? mainShop
-        : (shops.find((s) => s.id === activeShopId) || mainShop);
+    const resolvedShopId = (rawTargetShopId === 'all' || !rawTargetShopId) ? mainShop.id : rawTargetShopId;
+
+    let targetShop = shops.find((s) => s.id === resolvedShopId);
+    if (!targetShop) {
+      targetShop = {
+        id: resolvedShopId,
+        name: settings.shopName || settings.storeName || `Shop ${resolvedShopId}`,
+        location: settings.address || settings.location || 'Branch Location',
+        phone: settings.phone || '',
+        email: settings.email || '',
+        crNumber: settings.crNumber || '',
+        vatNumber: settings.vatNumber || '',
+        active: true,
+        isMain: resolvedShopId === 'branch_1',
+      };
+      shops.push(targetShop);
+    }
     const shopId = targetShop.id;
     const isMainShop = shopId === 'branch_1';
 
-    // 1. Update ShopBranch identity fields
-    if (settings.shopName !== undefined || settings.storeName !== undefined) {
-      targetShop.name = ((settings.shopName || settings.storeName) ?? '').trim();
-    }
-    if (settings.address !== undefined || settings.location !== undefined) {
-      targetShop.location = ((settings.address || settings.location) ?? '').trim();
-    }
-    if (settings.phone !== undefined) {
-      targetShop.phone = settings.phone.trim();
-    }
-    if (settings.email !== undefined) {
-      targetShop.email = settings.email.trim();
-    }
-    if (settings.crNumber !== undefined) {
-      targetShop.crNumber = settings.crNumber.trim();
-    }
-    if (settings.vatNumber !== undefined) {
-      targetShop.vatNumber = settings.vatNumber.trim();
-    }
+    // 1. Fetch complete existing settings for this shop (resolves defaults + dedicated localStorage + branch)
+    const existingSettings = this.getShopSettings(shopId);
 
-    // 2. Resolve scoped settings for this branch
-    const prevShopSettings = targetShop.settings || {};
-    const storeName = targetShop.name;
-    const shopName = storeName;
-    const address = targetShop.location;
-    const location = address;
-    const phone = targetShop.phone || '';
-    const email = targetShop.email || '';
-    const crNumber = targetShop.crNumber || '';
-    const vatNumber = targetShop.vatNumber || '';
-    const tagline = settings.tagline !== undefined ? settings.tagline.trim() : (prevShopSettings.tagline ?? '');
+    // 2. Identity fields resolution: only overwrite if explicitly provided and not undefined
+    const cleanShopName =
+      settings.shopName !== undefined
+        ? settings.shopName.trim()
+        : settings.storeName !== undefined
+        ? settings.storeName.trim()
+        : (existingSettings.shopName || existingSettings.storeName || targetShop.name || '');
 
-    const receiptFooterText =
-      settings.invoiceFooter !== undefined
-        ? settings.invoiceFooter
-        : settings.receiptFooterText !== undefined
-        ? settings.receiptFooterText
-        : (prevShopSettings.invoiceFooter ?? prevShopSettings.receiptFooterText ?? (isMainShop ? this.state.settings.invoiceFooter ?? this.state.settings.receiptFooterText ?? '' : ''));
-    const invoiceFooter = receiptFooterText;
+    const cleanAddress =
+      settings.address !== undefined
+        ? settings.address.trim()
+        : settings.location !== undefined
+        ? settings.location.trim()
+        : (existingSettings.address || existingSettings.location || targetShop.location || '');
 
-    const invoiceTermsAndConditions =
-      settings.invoiceTermsAndConditions !== undefined
-        ? settings.invoiceTermsAndConditions
-        : (prevShopSettings.invoiceTermsAndConditions ?? (isMainShop ? this.state.settings.invoiceTermsAndConditions ?? '' : ''));
+    const cleanPhone =
+      settings.phone !== undefined
+        ? settings.phone.trim()
+        : (existingSettings.phone !== undefined ? existingSettings.phone : (targetShop.phone || ''));
 
-    const vatEnabled =
-      typeof settings.vatEnabled === 'boolean'
-        ? settings.vatEnabled
-        : typeof settings.enableVat === 'boolean'
-        ? settings.enableVat
-        : (prevShopSettings.vatEnabled ?? prevShopSettings.enableVat ?? true);
+    const cleanEmail =
+      settings.email !== undefined
+        ? settings.email.trim()
+        : (existingSettings.email !== undefined ? existingSettings.email : (targetShop.email || ''));
 
-    const logoUrl =
+    const cleanCrNumber =
+      settings.crNumber !== undefined
+        ? settings.crNumber.trim()
+        : (existingSettings.crNumber !== undefined ? existingSettings.crNumber : (targetShop.crNumber || ''));
+
+    const cleanVatNumber =
+      settings.vatNumber !== undefined
+        ? settings.vatNumber.trim()
+        : (existingSettings.vatNumber !== undefined ? existingSettings.vatNumber : (targetShop.vatNumber || ''));
+
+    const cleanTagline =
+      settings.tagline !== undefined
+        ? settings.tagline.trim()
+        : (existingSettings.tagline !== undefined ? existingSettings.tagline : '');
+
+    // 3. Logo and Payment QR resolution: preserve existing if undefined
+    const cleanLogoUrl =
       settings.logoUrl !== undefined
         ? settings.logoUrl
         : settings.logo !== undefined
         ? settings.logo
-        : (prevShopSettings.logoUrl || prevShopSettings.logo || (isMainShop ? this.state.settings.logoUrl || this.state.settings.logo || '' : ''));
+        : (existingSettings.logoUrl !== undefined ? existingSettings.logoUrl : (existingSettings.logo || ''));
 
-    const qrCodeUrl =
+    const cleanQrCodeUrl =
       settings.qrCodeUrl !== undefined
         ? settings.qrCodeUrl
         : settings.qrCode !== undefined
         ? settings.qrCode
-        : (prevShopSettings.qrCodeUrl || prevShopSettings.qrCode || (isMainShop ? this.state.settings.qrCodeUrl || this.state.settings.qrCode || '' : ''));
+        : (existingSettings.qrCodeUrl !== undefined ? existingSettings.qrCodeUrl : (existingSettings.qrCode || ''));
 
-    const qrCodeSize =
-      settings.qrCodeSize ||
-      settings.thermalQrSize ||
-      prevShopSettings.qrCodeSize ||
-      prevShopSettings.thermalQrSize ||
-      'medium';
+    // 4. Receipt / Invoice footer, terms & BenefitPay
+    const cleanReceiptFooter =
+      settings.invoiceFooter !== undefined
+        ? settings.invoiceFooter
+        : settings.receiptFooterText !== undefined
+        ? settings.receiptFooterText
+        : (existingSettings.invoiceFooter ?? existingSettings.receiptFooterText ?? '');
 
-    const whatsappCustomMessage =
-      settings.whatsappCustomMessage !== undefined
-        ? settings.whatsappCustomMessage
-        : (prevShopSettings.whatsappCustomMessage ?? (isMainShop ? this.state.settings.whatsappCustomMessage ?? '' : ''));
+    const cleanTerms =
+      settings.invoiceTermsAndConditions !== undefined
+        ? settings.invoiceTermsAndConditions
+        : (existingSettings.invoiceTermsAndConditions ?? '');
 
-    const whatsappBusinessPhone =
-      settings.whatsappBusinessPhone !== undefined
-        ? settings.whatsappBusinessPhone.trim()
-        : (prevShopSettings.whatsappBusinessPhone || phone);
-
-    const benefitPayIban =
+    const cleanBenefitPayIban =
       settings.benefitPayIban !== undefined
         ? settings.benefitPayIban.trim()
-        : (prevShopSettings.benefitPayIban || '');
+        : (existingSettings.benefitPayIban || '');
 
+    // 5. VAT config
+    const cleanVatEnabled =
+      typeof settings.vatEnabled === 'boolean'
+        ? settings.vatEnabled
+        : typeof settings.enableVat === 'boolean'
+        ? settings.enableVat
+        : (existingSettings.vatEnabled ?? existingSettings.enableVat ?? true);
+
+    const cleanTaxRate =
+      typeof settings.taxRate === 'number'
+        ? settings.taxRate
+        : (typeof existingSettings.taxRate === 'number' ? existingSettings.taxRate : 10);
+
+    const cleanPricesIncludeTax =
+      typeof settings.pricesIncludeTax === 'boolean'
+        ? settings.pricesIncludeTax
+        : (existingSettings.pricesIncludeTax ?? true);
+
+    // 6. Update ShopBranch identity
+    targetShop.name = cleanShopName;
+    targetShop.location = cleanAddress;
+    targetShop.phone = cleanPhone;
+    targetShop.email = cleanEmail;
+    targetShop.crNumber = cleanCrNumber;
+    targetShop.vatNumber = cleanVatNumber;
+    targetShop.updatedAt = new Date().toISOString();
+
+    // 7. Assemble updated settings
     const updatedShopSettings: StoreSettings = {
-      ...this.getShopSettings(shopId),
-      ...prevShopSettings,
+      ...existingSettings,
       ...settings,
-      storeName,
-      shopName,
-      tagline,
-      address,
-      location,
-      phone,
-      email,
-      crNumber,
-      vatNumber,
-      receiptFooterText,
-      invoiceFooter,
-      invoiceTermsAndConditions,
-      benefitPayIban,
-      vatEnabled,
-      enableVat: vatEnabled,
-      logoUrl,
-      logo: logoUrl,
-      qrCodeUrl,
-      qrCode: qrCodeUrl,
-      qrCodeSize,
-      thermalQrSize: qrCodeSize,
-      whatsappCustomMessage,
-      whatsappBusinessPhone,
+      storeName: cleanShopName,
+      shopName: cleanShopName,
+      tagline: cleanTagline,
+      address: cleanAddress,
+      location: cleanAddress,
+      phone: cleanPhone,
+      email: cleanEmail,
+      crNumber: cleanCrNumber,
+      vatNumber: cleanVatNumber,
+      vatEnabled: cleanVatEnabled,
+      enableVat: cleanVatEnabled,
+      taxRate: cleanTaxRate,
+      pricesIncludeTax: cleanPricesIncludeTax,
+      logoUrl: cleanLogoUrl,
+      logo: cleanLogoUrl,
+      qrCodeUrl: cleanQrCodeUrl,
+      qrCode: cleanQrCodeUrl,
+      receiptFooterText: cleanReceiptFooter,
+      invoiceFooter: cleanReceiptFooter,
+      invoiceTermsAndConditions: cleanTerms,
+      benefitPayIban: cleanBenefitPayIban,
       updatedAt: new Date().toISOString(),
     };
 
     targetShop.settings = updatedShopSettings;
 
-    // 3. Update branches array in state
+    // 8. Update branches array in state
     this.state.branches = shops.map((s) => (s.id === targetShop.id ? { ...targetShop, settings: updatedShopSettings } : s));
+    if (!this.state.branches.some((s) => s.id === targetShop.id)) {
+      this.state.branches.push({ ...targetShop, settings: updatedShopSettings });
+    }
 
-    // 4. Persistence
+    // 9. Persist to localStorage
     try {
       localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
       localStorage.setItem(`quickline_shop_settings_${shopId}_v1`, JSON.stringify(updatedShopSettings));
@@ -8318,16 +8438,16 @@ class StorageRepository {
         };
         localStorage.setItem('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
         if (settings.whatsappBusinessPhone !== undefined) {
-          localStorage.setItem('quickline_whatsapp_test_phone_v1', whatsappBusinessPhone);
+          localStorage.setItem('quickline_whatsapp_test_phone_v1', updatedShopSettings.whatsappBusinessPhone || '');
         }
         if (settings.invoiceFooter !== undefined || settings.receiptFooterText !== undefined) {
-          localStorage.setItem('quickline_invoice_footer_v1', receiptFooterText);
+          localStorage.setItem('quickline_invoice_footer_v1', cleanReceiptFooter);
         }
         if (settings.invoiceTermsAndConditions !== undefined) {
-          localStorage.setItem('quickline_invoice_terms_v1', invoiceTermsAndConditions);
+          localStorage.setItem('quickline_invoice_terms_v1', cleanTerms);
         }
         if (settings.qrCodeUrl !== undefined || settings.qrCode !== undefined) {
-          localStorage.setItem('quickline_qr_code_url_v1', qrCodeUrl);
+          localStorage.setItem('quickline_qr_code_url_v1', cleanQrCodeUrl);
         }
       }
     } catch (err) {

@@ -11,6 +11,7 @@ import {
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 import { storage } from './storage';
+import { syncService } from './syncService';
 import { UserRole } from '../types';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -523,6 +524,9 @@ export async function sendFirebasePasswordReset(
  */
 export async function logoutFirebaseAuth(): Promise<void> {
   clearLocalSession();
+  try {
+    syncService.cleanupRealtimeListeners();
+  } catch {}
   try {
     await signOut(auth);
   } catch (err) {

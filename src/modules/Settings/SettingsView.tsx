@@ -61,8 +61,18 @@ import {
 export const SettingsView: React.FC = () => {
   const { state, storage } = useStorage();
   const isAdmin = storage.isAdmin();
-  const currentShop = storage.getActiveShop();
-  const isMainShop = currentShop?.id === 'branch_1';
+  const isSuper = storage.isSuperAdmin();
+  const shops = storage.getAllShopsRaw();
+  const activeShopId = storage.getActiveShopId();
+  const defaultShopId =
+    activeShopId === 'all'
+      ? (shops.find((s) => s.isMain)?.id || shops[0]?.id || 'branch_1')
+      : (activeShopId || 'branch_1');
+
+  const [selectedShopId, setSelectedShopId] = useState<string>(defaultShopId);
+  const currentShop = shops.find((s) => s.id === selectedShopId) || shops.find((s) => s.isMain) || shops[0];
+  const isMainShop = selectedShopId === 'branch_1';
+  const initialConfig = storage.getShopSettings(defaultShopId);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const qrFileInputRef = useRef<HTMLInputElement>(null);
@@ -70,119 +80,119 @@ export const SettingsView: React.FC = () => {
 
   // Shop Details State
   const [shopName, setShopName] = useState(
-    state.settings.shopName || state.settings.storeName || currentShop?.name || ''
+    initialConfig.shopName || initialConfig.storeName || currentShop?.name || ''
   );
-  const [tagline, setTagline] = useState(state.settings.tagline || '');
-  const [address, setAddress] = useState(state.settings.address || state.settings.location || currentShop?.location || '');
-  const [phone, setPhone] = useState(state.settings.phone || currentShop?.phone || '');
-  const [email, setEmail] = useState(state.settings.email || currentShop?.email || '');
-  const [crNumber, setCrNumber] = useState(state.settings.crNumber || currentShop?.crNumber || '');
+  const [tagline, setTagline] = useState(initialConfig.tagline || '');
+  const [address, setAddress] = useState(initialConfig.address || initialConfig.location || currentShop?.location || '');
+  const [phone, setPhone] = useState(initialConfig.phone !== undefined ? initialConfig.phone : (currentShop?.phone || ''));
+  const [email, setEmail] = useState(initialConfig.email !== undefined ? initialConfig.email : (currentShop?.email || ''));
+  const [crNumber, setCrNumber] = useState(initialConfig.crNumber !== undefined ? initialConfig.crNumber : (currentShop?.crNumber || ''));
 
   // VAT Configuration State
-  const [vatEnabled, setVatEnabled] = useState(state.settings.vatEnabled !== false);
-  const [vatNumber, setVatNumber] = useState(state.settings.vatNumber || currentShop?.vatNumber || '');
-  const [taxRate, setTaxRate] = useState((state.settings.taxRate ?? 10).toString());
+  const [vatEnabled, setVatEnabled] = useState(initialConfig.vatEnabled !== false);
+  const [vatNumber, setVatNumber] = useState(initialConfig.vatNumber !== undefined ? initialConfig.vatNumber : (currentShop?.vatNumber || ''));
+  const [taxRate, setTaxRate] = useState((initialConfig.taxRate ?? 10).toString());
   const [pricesIncludeTax, setPricesIncludeTax] = useState(
-    state.settings.pricesIncludeTax ?? true
+    initialConfig.pricesIncludeTax ?? true
   );
 
   // Logo & Optional QR Code State
-  const [logoUrl, setLogoUrl] = useState(state.settings.logoUrl || state.settings.logo || '');
+  const [logoUrl, setLogoUrl] = useState(initialConfig.logoUrl || initialConfig.logo || '');
   const [logoError, setLogoError] = useState<string | null>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState(
-    state.settings.qrCodeUrl || state.settings.qrCode || ''
+    initialConfig.qrCodeUrl || initialConfig.qrCode || ''
   );
   const [qrCodeError, setQrCodeError] = useState<string | null>(null);
 
   // Receipt & Payment Details State
   const [invoiceFooter, setInvoiceFooter] = useState(
-    state.settings.invoiceFooter ?? state.settings.receiptFooterText ?? ''
+    initialConfig.invoiceFooter ?? initialConfig.receiptFooterText ?? ''
   );
   const [invoiceTermsAndConditions, setInvoiceTermsAndConditions] = useState(
-    state.settings.invoiceTermsAndConditions ?? ''
+    initialConfig.invoiceTermsAndConditions ?? ''
   );
   const [benefitPayIban, setBenefitPayIban] = useState(
-    state.settings.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : '')
+    initialConfig.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : '')
   );
   const [thermalWidth, setThermalWidth] = useState<'80mm' | '58mm' | 'a4'>(
-    state.settings.thermalWidth || '80mm'
+    initialConfig.thermalWidth || '80mm'
   );
   const [invoiceTheme, setInvoiceTheme] = useState<InvoiceThemeOption>(
-    (state.settings.invoiceTheme as InvoiceThemeOption) || 'green'
+    (initialConfig.invoiceTheme as InvoiceThemeOption) || 'green'
   );
   const [thermalLogoSize, setThermalLogoSize] = useState<ThermalLogoSizeOption>(
-    (state.settings.thermalLogoSize as ThermalLogoSizeOption) || 'medium'
+    (initialConfig.thermalLogoSize as ThermalLogoSizeOption) || 'medium'
   );
   const [thermalLogoCustomWidthMm, setThermalLogoCustomWidthMm] = useState<number>(
-    state.settings.thermalLogoCustomWidthMm || 44
+    initialConfig.thermalLogoCustomWidthMm || 44
   );
   const [thermalLogoCustomHeightMm, setThermalLogoCustomHeightMm] = useState<number>(
-    state.settings.thermalLogoCustomHeightMm || 18
+    initialConfig.thermalLogoCustomHeightMm || 18
   );
   const [qrCodeSize, setQrCodeSize] = useState<QrCodeSizeOption>(
-    ((state.settings.qrCodeSize || state.settings.thermalQrSize) as QrCodeSizeOption) || 'medium'
+    ((initialConfig.qrCodeSize || initialConfig.thermalQrSize) as QrCodeSizeOption) || 'medium'
   );
   const [thermalQrCustomSizeMm, setThermalQrCustomSizeMm] = useState<number>(
-    state.settings.thermalQrCustomSizeMm || 24
+    initialConfig.thermalQrCustomSizeMm || 24
   );
   const [thermalLogoDarkness, setThermalLogoDarkness] = useState<number>(
-    typeof state.settings.thermalLogoDarkness === 'number' ? state.settings.thermalLogoDarkness : 100
+    typeof initialConfig.thermalLogoDarkness === 'number' ? initialConfig.thermalLogoDarkness : 100
   );
   const [thermalQrDarkness, setThermalQrDarkness] = useState<number>(
-    typeof state.settings.thermalQrDarkness === 'number' ? state.settings.thermalQrDarkness : 100
+    typeof initialConfig.thermalQrDarkness === 'number' ? initialConfig.thermalQrDarkness : 100
   );
   const [thermalTextDarkness, setThermalTextDarkness] = useState<number>(
-    typeof state.settings.thermalTextDarkness === 'number' ? state.settings.thermalTextDarkness : 100
+    typeof initialConfig.thermalTextDarkness === 'number' ? initialConfig.thermalTextDarkness : 100
   );
   const [themeSavedFeedback, setThemeSavedFeedback] = useState<string | null>(null);
 
   // Dedicated Printer Settings State (Thermal Receipt vs Barcode Label vs A4 stored separately)
   const [thermalPrinterName, setThermalPrinterName] = useState<string>(() =>
-    getSavedThermalPrinter(state.settings)
+    getSavedThermalPrinter(initialConfig)
   );
   const [barcodePrinterName, setBarcodePrinterName] = useState<string>(() =>
-    getSavedBarcodePrinter(state.settings)
+    getSavedBarcodePrinter(initialConfig)
   );
   const [a4PrinterName, setA4PrinterName] = useState<string>(
-    state.settings.a4PrinterName || DEFAULT_A4_PRINTER
+    initialConfig.a4PrinterName || DEFAULT_A4_PRINTER
   );
   const [directThermalPrint, setDirectThermalPrint] = useState<boolean>(
-    state.settings.directThermalPrint !== false
+    initialConfig.directThermalPrint !== false
   );
   const [directBarcodePrint, setDirectBarcodePrint] = useState<boolean>(
-    state.settings.directBarcodePrint !== false
+    initialConfig.directBarcodePrint !== false
   );
   const [detectedPrinters, setDetectedPrinters] = useState<PrinterDeviceOption[]>([]);
   const [printerError, setPrinterError] = useState<string | null>(null);
   const [printerSavedMessage, setPrinterSavedMessage] = useState<string | null>(null);
 
-  // WhatsApp Business & One-Click Invoice Workflow State (Requirements 8, 9, 10, 14, 15)
+  // WhatsApp Business & One-Click Invoice Workflow State
   const [whatsappBusinessPhone, setWhatsappBusinessPhone] = useState<string>(
-    state.settings.whatsappBusinessPhone ?? ''
+    initialConfig.whatsappBusinessPhone ?? ''
   );
   const [isEditingTestPhone, setIsEditingTestPhone] = useState<boolean>(false);
   const [showDeleteTestPhoneConfirm, setShowDeleteTestPhoneConfirm] = useState<boolean>(false);
   const [testPhoneFeedback, setTestPhoneFeedback] = useState<string | null>(null);
   const [whatsappApiEnabled, setWhatsappApiEnabled] = useState<boolean>(
-    Boolean(state.settings.whatsappApiEnabled)
+    Boolean(initialConfig.whatsappApiEnabled)
   );
   const [whatsappPhoneNumberId, setWhatsappPhoneNumberId] = useState<string>(
-    state.settings.whatsappPhoneNumberId || ''
+    initialConfig.whatsappPhoneNumberId || ''
   );
   const [whatsappBusinessAccountId, setWhatsappBusinessAccountId] = useState<string>(
-    state.settings.whatsappBusinessAccountId || ''
+    initialConfig.whatsappBusinessAccountId || ''
   );
   const [whatsappAccessToken, setWhatsappAccessToken] = useState<string>(
-    state.settings.whatsappAccessToken || ''
+    initialConfig.whatsappAccessToken || ''
   );
   const [whatsappAutoDownloadPdf, setWhatsappAutoDownloadPdf] = useState<boolean>(
-    state.settings.whatsappAutoDownloadPdf !== false
+    initialConfig.whatsappAutoDownloadPdf !== false
   );
   const [whatsappCopyImageToClipboard, setWhatsappCopyImageToClipboard] = useState<boolean>(
-    state.settings.whatsappCopyImageToClipboard !== false
+    initialConfig.whatsappCopyImageToClipboard !== false
   );
   const [whatsappCustomMessage, setWhatsappCustomMessage] = useState<string>(
-    state.settings.whatsappCustomMessage ?? ''
+    initialConfig.whatsappCustomMessage ?? ''
   );
   const [customMsgSavedNotice, setCustomMsgSavedNotice] = useState<boolean>(false);
   const [whatsappTestResult, setWhatsappTestResult] = useState<WhatsAppDispatchRecord | null>(null);
@@ -202,61 +212,53 @@ export const SettingsView: React.FC = () => {
     handleRefreshPrinters();
   }, []);
 
-  // Keep local state in sync if settings update externally
+  // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
+  const currentSettings = storage.getShopSettings(selectedShopId);
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}`;
+
+  // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
-    setShopName(state.settings.shopName || state.settings.storeName || currentShop?.name || '');
-    setTagline(state.settings.tagline || '');
-    setAddress(state.settings.address || state.settings.location || currentShop?.location || '');
-    setPhone(state.settings.phone || currentShop?.phone || '');
-    setEmail(state.settings.email || currentShop?.email || '');
-    setCrNumber(state.settings.crNumber || currentShop?.crNumber || '');
-    setVatEnabled(state.settings.vatEnabled !== false);
-    setVatNumber(state.settings.vatNumber || currentShop?.vatNumber || '');
-    setTaxRate((state.settings.taxRate ?? 10).toString());
-    setPricesIncludeTax(state.settings.pricesIncludeTax ?? true);
-    setLogoUrl(state.settings.logoUrl || state.settings.logo || '');
-    setQrCodeUrl(state.settings.qrCodeUrl || state.settings.qrCode || '');
-    setInvoiceFooter(state.settings.invoiceFooter ?? state.settings.receiptFooterText ?? '');
-    setInvoiceTermsAndConditions(state.settings.invoiceTermsAndConditions ?? '');
-    setBenefitPayIban(state.settings.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : ''));
-    setThermalWidth(state.settings.thermalWidth || '80mm');
-    setInvoiceTheme((state.settings.invoiceTheme as InvoiceThemeOption) || 'green');
-    setThermalLogoSize((state.settings.thermalLogoSize as ThermalLogoSizeOption) || 'medium');
-    setThermalLogoCustomWidthMm(state.settings.thermalLogoCustomWidthMm || 44);
-    setThermalLogoCustomHeightMm(state.settings.thermalLogoCustomHeightMm || 18);
-    setQrCodeSize(
-      ((state.settings.qrCodeSize || state.settings.thermalQrSize) as QrCodeSizeOption) || 'medium'
-    );
-    setThermalQrCustomSizeMm(state.settings.thermalQrCustomSizeMm || 24);
-    setThermalLogoDarkness(
-      typeof state.settings.thermalLogoDarkness === 'number'
-        ? state.settings.thermalLogoDarkness
-        : 100
-    );
-    setThermalQrDarkness(
-      typeof state.settings.thermalQrDarkness === 'number'
-        ? state.settings.thermalQrDarkness
-        : 100
-    );
-    setThermalTextDarkness(
-      typeof state.settings.thermalTextDarkness === 'number'
-        ? state.settings.thermalTextDarkness
-        : 100
-    );
-    setThermalPrinterName(getSavedThermalPrinter(state.settings));
-    setBarcodePrinterName(getSavedBarcodePrinter(state.settings));
-    setA4PrinterName(state.settings.a4PrinterName || DEFAULT_A4_PRINTER);
-    setDirectThermalPrint(state.settings.directThermalPrint !== false);
-    setDirectBarcodePrint(state.settings.directBarcodePrint !== false);
-    setWhatsappBusinessPhone(state.settings.whatsappBusinessPhone ?? '');
-    setWhatsappApiEnabled(Boolean(state.settings.whatsappApiEnabled));
-    setWhatsappPhoneNumberId(state.settings.whatsappPhoneNumberId || '');
-    setWhatsappBusinessAccountId(state.settings.whatsappBusinessAccountId || '');
-    setWhatsappAccessToken(state.settings.whatsappAccessToken || '');
-    setWhatsappAutoDownloadPdf(state.settings.whatsappAutoDownloadPdf !== false);
-    setWhatsappCopyImageToClipboard(state.settings.whatsappCopyImageToClipboard !== false);
-    setWhatsappCustomMessage(state.settings.whatsappCustomMessage ?? '');
-  }, [state.settings]);
+    const config = storage.getShopSettings(selectedShopId);
+    const branch = shops.find((s) => s.id === selectedShopId);
+    setShopName(config.shopName || config.storeName || branch?.name || '');
+    setTagline(config.tagline || '');
+    setAddress(config.address || config.location || branch?.location || '');
+    setPhone(config.phone !== undefined ? config.phone : (branch?.phone || ''));
+    setEmail(config.email !== undefined ? config.email : (branch?.email || ''));
+    setCrNumber(config.crNumber !== undefined ? config.crNumber : (branch?.crNumber || ''));
+    setVatEnabled(config.vatEnabled !== false);
+    setVatNumber(config.vatNumber !== undefined ? config.vatNumber : (branch?.vatNumber || ''));
+    setTaxRate((config.taxRate ?? 10).toString());
+    setPricesIncludeTax(config.pricesIncludeTax ?? true);
+    setLogoUrl(config.logoUrl || config.logo || '');
+    setQrCodeUrl(config.qrCodeUrl || config.qrCode || '');
+    setInvoiceFooter(config.invoiceFooter ?? config.receiptFooterText ?? '');
+    setInvoiceTermsAndConditions(config.invoiceTermsAndConditions ?? '');
+    setBenefitPayIban(config.benefitPayIban || (selectedShopId === 'branch_1' ? 'BH29AABB00000012345678' : ''));
+    setThermalWidth(config.thermalWidth || '80mm');
+    setInvoiceTheme((config.invoiceTheme as InvoiceThemeOption) || 'green');
+    setThermalLogoSize((config.thermalLogoSize as ThermalLogoSizeOption) || 'medium');
+    setThermalLogoCustomWidthMm(config.thermalLogoCustomWidthMm || 44);
+    setThermalLogoCustomHeightMm(config.thermalLogoCustomHeightMm || 18);
+    setQrCodeSize(((config.qrCodeSize || config.thermalQrSize) as QrCodeSizeOption) || 'medium');
+    setThermalQrCustomSizeMm(config.thermalQrCustomSizeMm || 24);
+    setThermalLogoDarkness(typeof config.thermalLogoDarkness === 'number' ? config.thermalLogoDarkness : 100);
+    setThermalQrDarkness(typeof config.thermalQrDarkness === 'number' ? config.thermalQrDarkness : 100);
+    setThermalTextDarkness(typeof config.thermalTextDarkness === 'number' ? config.thermalTextDarkness : 100);
+    setThermalPrinterName(getSavedThermalPrinter(config));
+    setBarcodePrinterName(getSavedBarcodePrinter(config));
+    setA4PrinterName(config.a4PrinterName || DEFAULT_A4_PRINTER);
+    setDirectThermalPrint(config.directThermalPrint !== false);
+    setDirectBarcodePrint(config.directBarcodePrint !== false);
+    setWhatsappBusinessPhone(config.whatsappBusinessPhone ?? '');
+    setWhatsappApiEnabled(Boolean(config.whatsappApiEnabled));
+    setWhatsappPhoneNumberId(config.whatsappPhoneNumberId || '');
+    setWhatsappBusinessAccountId(config.whatsappBusinessAccountId || '');
+    setWhatsappAccessToken(config.whatsappAccessToken || '');
+    setWhatsappAutoDownloadPdf(config.whatsappAutoDownloadPdf !== false);
+    setWhatsappCopyImageToClipboard(config.whatsappCopyImageToClipboard !== false);
+    setWhatsappCustomMessage(config.whatsappCustomMessage ?? '');
+  }, [selectedShopId, settingsVersion]);
 
   // Handle Logo File Upload with safe canvas resizing for optimal storage footprint
   const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -279,7 +281,7 @@ export const SettingsView: React.FC = () => {
       // For SVGs, store directly
       if (file.type.includes('svg')) {
         setLogoUrl(result);
-        storage.updateSettings({ logoUrl: result, logo: result });
+        storage.updateSettings({ logoUrl: result, logo: result }, selectedShopId);
         return;
       }
 
@@ -307,15 +309,15 @@ export const SettingsView: React.FC = () => {
           ctx.drawImage(img, 0, 0, width, height);
           const compressedDataUrl = canvas.toDataURL(file.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.9);
           setLogoUrl(compressedDataUrl);
-          storage.updateSettings({ logoUrl: compressedDataUrl, logo: compressedDataUrl });
+          storage.updateSettings({ logoUrl: compressedDataUrl, logo: compressedDataUrl }, selectedShopId);
         } else {
           setLogoUrl(result);
-          storage.updateSettings({ logoUrl: result, logo: result });
+          storage.updateSettings({ logoUrl: result, logo: result }, selectedShopId);
         }
       };
       img.onerror = () => {
         setLogoUrl(result);
-        storage.updateSettings({ logoUrl: result, logo: result });
+        storage.updateSettings({ logoUrl: result, logo: result }, selectedShopId);
       };
       img.src = result;
     };
@@ -330,7 +332,7 @@ export const SettingsView: React.FC = () => {
   const handleRemoveLogo = () => {
     setLogoUrl('');
     setLogoError(null);
-    storage.updateSettings({ logoUrl: '', logo: '' });
+    storage.updateSettings({ logoUrl: '', logo: '' }, selectedShopId);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -355,7 +357,7 @@ export const SettingsView: React.FC = () => {
 
       if (file.type.includes('svg')) {
         setQrCodeUrl(result);
-        storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+        storage.updateSettings({ qrCodeUrl: result, qrCode: result }, selectedShopId);
         return;
       }
 
@@ -385,15 +387,15 @@ export const SettingsView: React.FC = () => {
             0.92
           );
           setQrCodeUrl(compressedDataUrl);
-          storage.updateSettings({ qrCodeUrl: compressedDataUrl, qrCode: compressedDataUrl });
+          storage.updateSettings({ qrCodeUrl: compressedDataUrl, qrCode: compressedDataUrl }, selectedShopId);
         } else {
           setQrCodeUrl(result);
-          storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+          storage.updateSettings({ qrCodeUrl: result, qrCode: result }, selectedShopId);
         }
       };
       img.onerror = () => {
         setQrCodeUrl(result);
-        storage.updateSettings({ qrCodeUrl: result, qrCode: result });
+        storage.updateSettings({ qrCodeUrl: result, qrCode: result }, selectedShopId);
       };
       img.src = result;
     };
@@ -408,7 +410,7 @@ export const SettingsView: React.FC = () => {
   const handleRemoveQrCode = () => {
     setQrCodeUrl('');
     setQrCodeError(null);
-    storage.updateSettings({ qrCodeUrl: '', qrCode: '' });
+    storage.updateSettings({ qrCodeUrl: '', qrCode: '' }, selectedShopId);
     if (qrFileInputRef.current) {
       qrFileInputRef.current.value = '';
     }
@@ -453,7 +455,7 @@ export const SettingsView: React.FC = () => {
       a4PrinterName: cleanA4Printer,
       directThermalPrint: nextDirectThermal,
       directBarcodePrint: nextDirectBarcode,
-    });
+    }, selectedShopId);
 
     return true;
   };
@@ -477,7 +479,8 @@ export const SettingsView: React.FC = () => {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
 
-    const cleanShopName = shopName.trim() || state.settings.shopName || state.settings.storeName || currentShop?.name || 'Shop';
+    const currentConfig = storage.getShopSettings(selectedShopId);
+    const cleanShopName = shopName.trim() || currentConfig.shopName || currentConfig.storeName || currentShop?.name || 'Shop';
     const cleanFooter = invoiceFooter.trim();
     const cleanThermalPrinter = thermalPrinterName.trim() || DEFAULT_THERMAL_PRINTER;
     const cleanBarcodePrinter = barcodePrinterName.trim() || DEFAULT_BARCODE_PRINTER;
@@ -527,23 +530,23 @@ export const SettingsView: React.FC = () => {
       invoiceTermsAndConditions: invoiceTermsAndConditions.trim(),
       benefitPayIban: benefitPayIban.trim(),
       thermalWidth,
-      invoiceTheme: isAdmin ? invoiceTheme : (state.settings.invoiceTheme || 'green'),
-      thermalLogoSize: isAdmin ? thermalLogoSize : (state.settings.thermalLogoSize || 'medium'),
+      invoiceTheme: isAdmin ? invoiceTheme : (currentConfig.invoiceTheme || 'green'),
+      thermalLogoSize: isAdmin ? thermalLogoSize : (currentConfig.thermalLogoSize || 'medium'),
       thermalLogoCustomWidthMm: isAdmin
         ? thermalLogoCustomWidthMm
-        : (state.settings.thermalLogoCustomWidthMm || 44),
+        : (currentConfig.thermalLogoCustomWidthMm || 44),
       thermalLogoCustomHeightMm: isAdmin
         ? thermalLogoCustomHeightMm
-        : (state.settings.thermalLogoCustomHeightMm || 18),
+        : (currentConfig.thermalLogoCustomHeightMm || 18),
       qrCodeSize: isAdmin
         ? qrCodeSize
-        : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+        : (currentConfig.qrCodeSize || currentConfig.thermalQrSize || 'medium'),
       thermalQrSize: isAdmin
         ? qrCodeSize
-        : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
+        : (currentConfig.qrCodeSize || currentConfig.thermalQrSize || 'medium'),
       thermalQrCustomSizeMm: isAdmin
         ? thermalQrCustomSizeMm
-        : (state.settings.thermalQrCustomSizeMm || 24),
+        : (currentConfig.thermalQrCustomSizeMm || 24),
       thermalLogoDarkness,
       thermalQrDarkness,
       thermalTextDarkness,
@@ -554,7 +557,7 @@ export const SettingsView: React.FC = () => {
       directBarcodePrint,
       whatsappBusinessPhone: isAdmin
         ? whatsappBusinessPhone.trim()
-        : (state.settings.whatsappBusinessPhone ?? ''),
+        : (currentConfig.whatsappBusinessPhone ?? ''),
       whatsappApiEnabled,
       whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
       whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
@@ -562,8 +565,11 @@ export const SettingsView: React.FC = () => {
       whatsappAutoDownloadPdf,
       whatsappCopyImageToClipboard,
       whatsappCustomMessage: whatsappCustomMessage.trim(),
-    });
+    }, selectedShopId);
 
+    setShopName(cleanShopName);
+    setLogoUrl(logoUrl.trim());
+    setQrCodeUrl(qrCodeUrl.trim());
     setIsEditingTestPhone(false);
     setShowDeleteTestPhoneConfirm(false);
     setSavedSuccess(true);
@@ -576,7 +582,7 @@ export const SettingsView: React.FC = () => {
     setWhatsappBusinessPhone(cleaned);
     storage.updateSettings({
       whatsappBusinessPhone: cleaned,
-    });
+    }, selectedShopId);
     setIsEditingTestPhone(false);
     setShowDeleteTestPhoneConfirm(false);
     setTestPhoneFeedback(
@@ -592,7 +598,7 @@ export const SettingsView: React.FC = () => {
     setWhatsappBusinessPhone('');
     storage.updateSettings({
       whatsappBusinessPhone: '',
-    });
+    }, selectedShopId);
     setWhatsappTestResult(null);
     setIsEditingTestPhone(false);
     setShowDeleteTestPhoneConfirm(false);
@@ -605,7 +611,7 @@ export const SettingsView: React.FC = () => {
     setWhatsappCustomMessage(structured);
     storage.updateSettings({
       whatsappCustomMessage: structured,
-    });
+    }, selectedShopId);
     setCustomMsgSavedNotice(true);
     setTimeout(() => setCustomMsgSavedNotice(false), 3500);
   };
@@ -716,6 +722,42 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {isSuper && shops.length > 1 && (
+        <div className="bg-purple-50/80 border border-purple-200 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-purple-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
+              <Store className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="font-bold text-xs sm:text-sm text-purple-950">
+                Super Admin Shop Selector
+              </h3>
+              <p className="text-[11px] text-purple-700">
+                Configure isolated settings, logo branding, Bahrain CR/VAT &amp; receipt layout per branch
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="select-configure-shop" className="text-xs font-semibold text-purple-900 shrink-0">
+              Active Branch:
+            </label>
+            <select
+              id="select-configure-shop"
+              value={selectedShopId}
+              onChange={(e) => setSelectedShopId(e.target.value)}
+              className="px-3 py-1.5 rounded-xl bg-white border border-purple-300 text-xs font-bold text-purple-900 shadow-2xs focus:ring-2 focus:ring-purple-500 focus:outline-hidden cursor-pointer"
+            >
+              {shops.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} {s.isMain ? '(Main Branch)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
 
       <form onSubmit={handleSave} className="space-y-6">
         {/* 1. Official Logo Branding Section */}
