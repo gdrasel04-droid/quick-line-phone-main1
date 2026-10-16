@@ -67,6 +67,15 @@ import { doc, runTransaction } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
+export interface DeletionMarker {
+  id: string;
+  collection: string;
+  shopId: string;
+  deletedAt: string;
+  deletedBy?: string;
+  secondaryKey?: string;
+}
+
 // 18 Collections State Definition
 export interface DatabaseState {
   // Table 1: products
@@ -134,9 +143,13 @@ export interface DatabaseState {
   consignment_sales: ConsignmentSaleLink[];
   consignment_settlements: ConsignmentSettlement[];
   consignment_logs: ConsignmentStockLog[];
+
+  // Permanent Deletion Tombstone Tracking
+  deleted_markers?: DeletionMarker[];
 }
 
 const STORAGE_KEY = 'quick_line_phone_db_v2';
+const DELETED_MARKERS_KEY = 'quickline_deleted_markers_v1';
 
 export const formatBHD = (amount: number): string => {
   const safeNum = isNaN(amount) ? 0 : amount;
@@ -1172,79 +1185,165 @@ class StorageRepository {
         const initialShopId = branchesList.find((b) => b.isMain)?.id || branchesList[0]?.id || 'branch_1';
         const savedActiveShopId = localStorage.getItem('quickline_active_shop_id_v1') || parsed.activeShopId || initialShopId;
 
+        let deletedMarkers: DeletionMarker[] = [];
+        try {
+          const rawMarkers = localStorage.getItem(DELETED_MARKERS_KEY);
+          if (rawMarkers) {
+            const parsedMarkers = JSON.parse(rawMarkers);
+            if (Array.isArray(parsedMarkers)) {
+              deletedMarkers = parsedMarkers;
+            }
+          }
+        } catch {}
+        if (Array.isArray(parsed.deleted_markers)) {
+          const map = new Map<string, DeletionMarker>();
+          for (const m of deletedMarkers) {
+            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
+          }
+          for (const m of parsed.deleted_markers) {
+            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
+          }
+          deletedMarkers = Array.from(map.values()).slice(0, 5000);
+        }
+
+        const isDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string): boolean => {
+          if (!id && !secKey) return false;
+          const cleanId = (id || '').trim();
+          const cleanSec = (secKey || '').trim();
+          return deletedMarkers.some((m) => {
+            if (collection && m.collection !== collection) return false;
+            if (
+              itemShopId &&
+              itemShopId !== 'all' &&
+              m.shopId &&
+              m.shopId !== 'all' &&
+              m.shopId !== itemShopId
+            ) {
+              return false;
+            }
+            if (cleanId && (m.id === cleanId || m.secondaryKey === cleanId)) return true;
+            if (cleanSec) {
+              if (m.secondaryKey === cleanSec || m.id === cleanSec) return true;
+              const secWithoutPrefix = cleanSec.includes('_') ? cleanSec.split('_').slice(1).join('_') : cleanSec;
+              const markerSecWithoutPrefix = m.secondaryKey && m.secondaryKey.includes('_') ? m.secondaryKey.split('_').slice(1).join('_') : m.secondaryKey;
+              if (secWithoutPrefix && (secWithoutPrefix === markerSecWithoutPrefix || secWithoutPrefix === m.secondaryKey || secWithoutPrefix === m.id)) {
+                return true;
+              }
+              if (markerSecWithoutPrefix && (markerSecWithoutPrefix === cleanSec || markerSecWithoutPrefix === cleanId)) {
+                return true;
+              }
+            }
+            return false;
+          });
+        };
+
         return {
-          products: (parsed.products || initialProducts).map((p: Product) => ({
-            ...p,
-            shopId: p.shopId || defaultShopId,
-          })),
-          product_categories: parsed.product_categories || initialCategories,
-          product_brands: parsed.product_brands || initialBrands,
-          product_imei: imeiList.map((i: ProductIMEI) => ({
-            ...i,
-            shopId: i.shopId || defaultShopId,
-          })),
-          purchases: (parsed.purchases || initialPurchases).map((p: PurchaseOrder) => ({
-            ...p,
-            shopId: p.shopId || defaultShopId,
-          })),
-          purchase_items: (parsed.purchase_items || initialPurchaseItems).map((pi: PurchaseItem) => ({
-            ...pi,
-            shopId: pi.shopId || defaultShopId,
-          })),
-          sales: (parsed.sales || initialSales).map((s: Sale) => {
-            const cost = getSaleCost(s);
-            const profit = getSaleProfit(s);
-            const rev = getSaleRevenue(s);
-            return {
+          products: (parsed.products || initialProducts)
+            .filter((p: Product) => !isDeleted(p.id, 'products', p.barcode || p.sku, p.shopId))
+            .map((p: Product) => ({
+              ...p,
+              shopId: p.shopId || defaultShopId,
+            })),
+          product_categories: (parsed.product_categories || initialCategories).filter(
+            (c: ProductCategoryItem) => !isDeleted(c.id, 'product_categories', c.name)
+          ),
+          product_brands: (parsed.product_brands || initialBrands).filter(
+            (b: ProductBrand) => !isDeleted(b.id, 'product_brands', b.name)
+          ),
+          product_imei: imeiList
+            .filter((i: ProductIMEI) => !isDeleted(i.id, 'product_imei', i.imei1, i.shopId))
+            .map((i: ProductIMEI) => ({
+              ...i,
+              shopId: i.shopId || defaultShopId,
+            })),
+          purchases: (parsed.purchases || initialPurchases)
+            .filter((p: PurchaseOrder) => !isDeleted(p.id, 'purchases', p.purchaseNumber, p.shopId))
+            .map((p: PurchaseOrder) => ({
+              ...p,
+              shopId: p.shopId || defaultShopId,
+            })),
+          purchase_items: (parsed.purchase_items || initialPurchaseItems)
+            .filter((pi: PurchaseItem) => !isDeleted(pi.id, 'purchase_items', undefined, pi.shopId))
+            .map((pi: PurchaseItem) => ({
+              ...pi,
+              shopId: pi.shopId || defaultShopId,
+            })),
+          sales: (parsed.sales || initialSales)
+            .filter((s: Sale) => !isDeleted(s.id, 'sales', s.invoiceNumber, s.shopId))
+            .map((s: Sale) => {
+              const cost = getSaleCost(s);
+              const profit = getSaleProfit(s);
+              const rev = getSaleRevenue(s);
+              return {
+                ...s,
+                shopId: s.shopId || defaultShopId,
+                totalCost: cost,
+                grossProfit: profit,
+                netProfit: profit,
+                profitMargin: rev > 0 ? (profit / rev) * 100 : 0,
+              };
+            }),
+          sale_items: (parsed.sale_items || initialSaleItems)
+            .filter((si: SaleItemRecord) => !isDeleted(si.id, 'sale_items', undefined, si.shopId))
+            .map((si: SaleItemRecord) => ({
+              ...si,
+              shopId: si.shopId || defaultShopId,
+            })),
+          customers: (parsed.customers || initialCustomers)
+            .filter((c: any) => !isDeleted(c.id, 'customers', c.phone ? c.phone.replace(/\D/g, '') : undefined, c.shopId))
+            .map((c: any) => ({
+              ...c,
+              shopId: c.shopId || defaultShopId,
+              totalPaid: typeof c.totalPaid === 'number' ? c.totalPaid : Math.max(0, (c.totalPurchases || 0) - (c.dueBalance ?? c.balanceDue ?? 0)),
+            })),
+          suppliers: (parsed.suppliers || initialSuppliers)
+            .filter((s: Supplier) => !isDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId))
+            .map((s: Supplier) => ({
               ...s,
               shopId: s.shopId || defaultShopId,
-              totalCost: cost,
-              grossProfit: profit,
-              netProfit: profit,
-              profitMargin: rev > 0 ? (profit / rev) * 100 : 0,
-            };
-          }),
-          sale_items: (parsed.sale_items || initialSaleItems).map((si: SaleItemRecord) => ({
-            ...si,
-            shopId: si.shopId || defaultShopId,
-          })),
-          customers: (parsed.customers || initialCustomers).map((c: any) => ({
-            ...c,
-            shopId: c.shopId || defaultShopId,
-            totalPaid: typeof c.totalPaid === 'number' ? c.totalPaid : Math.max(0, (c.totalPurchases || 0) - (c.dueBalance ?? c.balanceDue ?? 0)),
-          })),
-          suppliers: (parsed.suppliers || initialSuppliers).map((s: Supplier) => ({
-            ...s,
-            shopId: s.shopId || defaultShopId,
-          })),
-          repairs: repList.map((r: RepairTicket) => ({
-            ...r,
-            shopId: r.shopId || defaultShopId,
-          })),
-          repair_parts: (parsed.repair_parts || initialRepairParts).map((rp: RepairPartRecord) => ({
-            ...rp,
-            shopId: rp.shopId || defaultShopId,
-          })),
-          expenses: (parsed.expenses || initialExpenses).map((e: Expense) => ({
-            ...e,
-            shopId: e.shopId || defaultShopId,
-          })),
-          payments: (parsed.payments || initialPaymentTransactions).map((p: PaymentTransaction) => ({
-            ...p,
-            shopId: p.shopId || defaultShopId,
-          })),
-          invoices: (parsed.invoices || initialInvoices).map((inv: InvoiceRecord) => ({
-            ...inv,
-            shopId: inv.shopId || defaultShopId,
-          })),
-          users: userList.map((u: UserStaff) => ({
-            ...u,
-            shopId: u.shopId || (u.role === 'super_admin' ? 'all' : defaultShopId),
-          })),
-          stock_movements: (parsed.stock_movements || initialStockMovements).map((m: StockMovement) => ({
-            ...m,
-            shopId: m.shopId || defaultShopId,
-          })),
+            })),
+          repairs: repList
+            .filter((r: RepairTicket) => !isDeleted(r.id, 'repairs', r.ticketNumber, r.shopId))
+            .map((r: RepairTicket) => ({
+              ...r,
+              shopId: r.shopId || defaultShopId,
+            })),
+          repair_parts: (parsed.repair_parts || initialRepairParts)
+            .filter((rp: RepairPartRecord) => !isDeleted(rp.id, 'repair_parts', undefined, rp.shopId))
+            .map((rp: RepairPartRecord) => ({
+              ...rp,
+              shopId: rp.shopId || defaultShopId,
+            })),
+          expenses: (parsed.expenses || initialExpenses)
+            .filter((e: Expense) => !isDeleted(e.id, 'expenses', (e as any).voucherNo || e.referenceNo, e.shopId))
+            .map((e: Expense) => ({
+              ...e,
+              shopId: e.shopId || defaultShopId,
+            })),
+          payments: (parsed.payments || initialPaymentTransactions)
+            .filter((p: PaymentTransaction) => !isDeleted(p.id, 'payments', p.voucherNo, p.shopId))
+            .map((p: PaymentTransaction) => ({
+              ...p,
+              shopId: p.shopId || defaultShopId,
+            })),
+          invoices: (parsed.invoices || initialInvoices)
+            .filter((inv: InvoiceRecord) => !isDeleted(inv.id, 'invoices', inv.invoiceNumber, inv.shopId))
+            .map((inv: InvoiceRecord) => ({
+              ...inv,
+              shopId: inv.shopId || defaultShopId,
+            })),
+          users: userList
+            .filter((u: UserStaff) => !isDeleted(u.id, 'users', u.email ? u.email.trim().toLowerCase() : undefined, u.shopId))
+            .map((u: UserStaff) => ({
+              ...u,
+              shopId: u.shopId || (u.role === 'super_admin' ? 'all' : defaultShopId),
+            })),
+          stock_movements: (parsed.stock_movements || initialStockMovements)
+            .filter((m: StockMovement) => !isDeleted(m.id, 'stock_movements', m.referenceNumber || m.referenceId, m.shopId))
+            .map((m: StockMovement) => ({
+              ...m,
+              shopId: m.shopId || defaultShopId,
+            })),
           branches: branchesList,
           activeShopId: savedActiveShopId,
           settings: (() => {
@@ -1441,13 +1540,15 @@ class StorageRepository {
           })(),
 
           // Field Salesmen
-          salesmen: (Array.isArray(parsed.salesmen) ? parsed.salesmen : []).map((sm: any) => ({
-            ...sm,
-            shopId: sm.shopId || defaultShopId,
-            openingBalance: typeof sm.openingBalance === 'number' ? sm.openingBalance : 0,
-            handovers: sm.handovers || sm.remittances || [],
-            remittances: sm.handovers || sm.remittances || [],
-          })),
+          salesmen: (Array.isArray(parsed.salesmen) ? parsed.salesmen : [])
+            .filter((sm: any) => !isDeleted(sm.id, 'salesmen', sm.name ? sm.name.trim().toLowerCase() : undefined, sm.shopId))
+            .map((sm: any) => ({
+              ...sm,
+              shopId: sm.shopId || defaultShopId,
+              openingBalance: typeof sm.openingBalance === 'number' ? sm.openingBalance : 0,
+              handovers: sm.handovers || sm.remittances || [],
+              remittances: sm.handovers || sm.remittances || [],
+            })),
 
           // Cash & Bank Opening Balances
           cashOpeningBalance: typeof parsed.cashOpeningBalance === 'number' ? parsed.cashOpeningBalance : 0,
@@ -1458,13 +1559,19 @@ class StorageRepository {
           bankOpeningBalanceDate: parsed.bankOpeningBalanceDate || '',
 
           // Aliases
-          imeiPhones: imeiList.map((i: ProductIMEI) => ({ ...i, shopId: i.shopId || defaultShopId })),
-          repairTickets: repList.map((r: RepairTicket) => ({ ...r, shopId: r.shopId || defaultShopId })),
+          imeiPhones: imeiList
+            .filter((i: ProductIMEI) => !isDeleted(i.id, 'product_imei', i.imei1, i.shopId))
+            .map((i: ProductIMEI) => ({ ...i, shopId: i.shopId || defaultShopId })),
+          repairTickets: repList
+            .filter((r: RepairTicket) => !isDeleted(r.id, 'repairs', r.ticketNumber, r.shopId))
+            .map((r: RepairTicket) => ({ ...r, shopId: r.shopId || defaultShopId })),
           staff: userList,
-          accessories: (parsed.accessories || initialAccessories).map((a: AccessoryItem) => ({
-            ...a,
-            shopId: a.shopId || defaultShopId,
-          })),
+          accessories: (parsed.accessories || initialAccessories)
+            .filter((a: AccessoryItem) => !isDeleted(a.id, 'accessories', a.barcode || a.name, a.shopId))
+            .map((a: AccessoryItem) => ({
+              ...a,
+              shopId: a.shopId || defaultShopId,
+            })),
           cloudConfig: { ...initialCloudConfig, ...(parsed.cloudConfig || {}) },
           activeUserId: validActiveUserId,
           heldCarts: (Array.isArray(parsed.heldCarts)
@@ -1472,26 +1579,34 @@ class StorageRepository {
             : Array.isArray(parsed.held_sales)
             ? parsed.held_sales
             : []
-          ).map((hc: any) => ({ ...hc, shopId: hc.shopId || defaultShopId })),
+          )
+            .filter((hc: any) => !isDeleted(hc.id, 'heldCarts', undefined, hc.shopId))
+            .map((hc: any) => ({ ...hc, shopId: hc.shopId || defaultShopId })),
           held_sales: (Array.isArray(parsed.heldCarts)
             ? parsed.heldCarts
             : Array.isArray(parsed.held_sales)
             ? parsed.held_sales
             : []
-          ).map((hc: any) => ({ ...hc, shopId: hc.shopId || defaultShopId })),
-          consignment_stocks: (Array.isArray(parsed.consignment_stocks) ? parsed.consignment_stocks : []).map(
-            (cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })
-          ),
-          consignment_sales: (Array.isArray(parsed.consignment_sales) ? parsed.consignment_sales : []).map(
-            (cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })
-          ),
+          )
+            .filter((hc: any) => !isDeleted(hc.id, 'heldCarts', undefined, hc.shopId))
+            .map((hc: any) => ({ ...hc, shopId: hc.shopId || defaultShopId })),
+          consignment_stocks: (Array.isArray(parsed.consignment_stocks) ? parsed.consignment_stocks : [])
+            .filter((cs: any) => !isDeleted(cs.id, 'consignment_stocks', undefined, cs.shopId))
+            .map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
+          consignment_sales: (Array.isArray(parsed.consignment_sales) ? parsed.consignment_sales : [])
+            .filter((cs: any) => !isDeleted(cs.id, 'consignment_sales', undefined, cs.shopId))
+            .map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
           consignment_settlements: (Array.isArray(parsed.consignment_settlements)
             ? parsed.consignment_settlements
             : []
-          ).map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
-          consignment_logs: (Array.isArray(parsed.consignment_logs) ? parsed.consignment_logs : []).map(
-            (cl: any) => ({ ...cl, shopId: cl.shopId || defaultShopId })
-          ),
+          )
+            .filter((cs: any) => !isDeleted(cs.id, 'consignment_settlements', cs.settlementNumber, cs.shopId))
+            .map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
+          consignment_logs: (Array.isArray(parsed.consignment_logs) ? parsed.consignment_logs : [])
+            .filter((cl: any) => !isDeleted(cl.id, 'consignment_logs', undefined, cl.shopId))
+            .map((cl: any) => ({ ...cl, shopId: cl.shopId || defaultShopId })),
+
+          deleted_markers: deletedMarkers,
         };
       }
     } catch (e) {
@@ -1741,10 +1856,165 @@ class StorageRepository {
       if (this.state.activeShopId) {
         localStorage.setItem('quickline_active_shop_id_v1', this.state.activeShopId);
       }
+      if (Array.isArray(this.state.deleted_markers)) {
+        localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers));
+      }
     } catch (err) {
       console.error('Error saving state to localStorage', err);
     }
     this.notify();
+  }
+
+  public getDeletedMarkers(): DeletionMarker[] {
+    const map = new Map<string, DeletionMarker>();
+    try {
+      const raw = localStorage.getItem(DELETED_MARKERS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const m of parsed) {
+            if (m?.id && m?.collection) {
+              const k = `${m.collection}_${m.shopId || 'all'}_${m.id}`;
+              map.set(k, m);
+            }
+          }
+        }
+      }
+    } catch {}
+
+    if (Array.isArray(this.state?.deleted_markers)) {
+      for (const m of this.state.deleted_markers) {
+        if (m?.id && m?.collection) {
+          const k = `${m.collection}_${m.shopId || 'all'}_${m.id}`;
+          map.set(k, m);
+        }
+      }
+    }
+
+    const merged = Array.from(map.values());
+    if (this.state) {
+      this.state.deleted_markers = merged;
+    }
+    return merged;
+  }
+
+  public isRecordDeleted(
+    id?: string,
+    collection?: string,
+    secondaryKey?: string,
+    itemShopId?: string
+  ): boolean {
+    if (!id && !secondaryKey) return false;
+    const cleanId = (id || '').trim();
+    const cleanSec = (secondaryKey || '').trim();
+    const markers = this.getDeletedMarkers();
+
+    return markers.some((m) => {
+      // 1. Collection check
+      if (collection && m.collection !== collection) return false;
+
+      // 2. Shop isolation check
+      if (
+        itemShopId &&
+        itemShopId !== 'all' &&
+        m.shopId &&
+        m.shopId !== 'all' &&
+        m.shopId !== itemShopId
+      ) {
+        return false;
+      }
+
+      // 3. ID match or secondary key match
+      if (cleanId && (m.id === cleanId || m.secondaryKey === cleanId)) return true;
+
+      // 4. Secondary key match (with or without shop prefix)
+      if (cleanSec) {
+        if (m.secondaryKey === cleanSec || m.id === cleanSec) return true;
+        const secWithoutPrefix = cleanSec.includes('_') ? cleanSec.split('_').slice(1).join('_') : cleanSec;
+        const markerSecWithoutPrefix = m.secondaryKey && m.secondaryKey.includes('_') ? m.secondaryKey.split('_').slice(1).join('_') : m.secondaryKey;
+
+        if (secWithoutPrefix && (secWithoutPrefix === markerSecWithoutPrefix || secWithoutPrefix === m.secondaryKey || secWithoutPrefix === m.id)) {
+          return true;
+        }
+        if (markerSecWithoutPrefix && (markerSecWithoutPrefix === cleanSec || markerSecWithoutPrefix === cleanId)) {
+          return true;
+        }
+      }
+
+      return false;
+    });
+  }
+
+  public recordDeletion(params: {
+    id: string;
+    collection: string;
+    shopId?: string;
+    secondaryKey?: string;
+  }): void {
+    if (!params.id) return;
+    this.recordDeletions([params]);
+  }
+
+  public recordDeletions(
+    items: Array<{
+      id: string;
+      collection: string;
+      shopId?: string;
+      secondaryKey?: string;
+    }>
+  ): void {
+    if (!items || items.length === 0) return;
+    const existing = this.getDeletedMarkers();
+    const map = new Map<string, DeletionMarker>();
+    for (const m of existing) {
+      if (m?.id && m?.collection) {
+        const k = `${m.collection}_${m.shopId || 'all'}_${m.id}`;
+        map.set(k, m);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    const defaultShop = this.getActiveShopId() || 'branch_1';
+
+    for (const item of items) {
+      if (!item.id) continue;
+      const sId = item.shopId || defaultShop;
+      const marker: DeletionMarker = {
+        id: item.id,
+        collection: item.collection,
+        shopId: sId,
+        deletedAt: nowIso,
+        deletedBy: activeUser?.email || activeUser?.name || 'admin',
+        secondaryKey: item.secondaryKey,
+      };
+      const k = `${marker.collection}_${marker.shopId}_${marker.id}`;
+      map.set(k, marker);
+    }
+
+    const updated = Array.from(map.values()).slice(0, 5000);
+    if (this.state) {
+      this.state.deleted_markers = updated;
+    }
+    try {
+      localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(updated));
+    } catch {}
+  }
+
+  public removeDeletion(id: string, collection?: string): void {
+    if (!id) return;
+    const existing = this.getDeletedMarkers();
+    const filtered = existing.filter((m) => {
+      if (collection && m.collection !== collection) return true;
+      if (m.id === id || m.secondaryKey === id) return false;
+      return true;
+    });
+    if (this.state) {
+      this.state.deleted_markers = filtered;
+    }
+    try {
+      localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(filtered));
+    } catch {}
   }
 
   public subscribe(callback: () => void): () => void {
@@ -1844,6 +2114,9 @@ class StorageRepository {
       settings: this.sanitizeSettingsForSync(this.getShopSettings(targetShopId)),
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
+      deleted_markers: this.getDeletedMarkers().filter(
+        (m) => isAll || m.shopId === targetShopId || m.shopId === 'all'
+      ),
     };
 
     // Requirement 6: Keep shared/global catalogs in snapshot_all without copying them repeatedly into every shop snapshot
@@ -1862,22 +2135,34 @@ class StorageRepository {
 
     let updatedCount = 0;
 
-    // Helper for safe non-duplicating entity merge
+    // 1. Ingest incoming cloud deleted markers/tombstones first
+    if (Array.isArray(cloudData.deleted_markers) && cloudData.deleted_markers.length > 0) {
+      this.recordDeletions(cloudData.deleted_markers);
+    }
+
+    // Helper for safe non-duplicating entity merge that respects tombstones
     const mergeRecords = <T extends { id: string; updatedAt?: string; date?: string; createdAt?: string }>(
+      collectionName: string,
       localList: T[],
       cloudList: any[],
       secondaryKeyFn?: (item: T) => string | undefined
     ): T[] => {
+      // Step A: Purge local items that have been marked as deleted
+      const sanitizedLocal = (localList || []).filter((item) => {
+        if (!item || !item.id) return false;
+        const sk = secondaryKeyFn ? secondaryKeyFn(item) : undefined;
+        return !this.isRecordDeleted(item.id, collectionName, sk);
+      });
+
       if (!Array.isArray(cloudList) || cloudList.length === 0) {
-        return localList;
+        return sanitizedLocal;
       }
 
       const map = new Map<string, T>();
       const secMap = new Map<string, string>();
 
-      // Seed with existing local items
-      for (const item of localList) {
-        if (!item || !item.id) continue;
+      // Seed with existing sanitized local items
+      for (const item of sanitizedLocal) {
         map.set(item.id, item);
         if (secondaryKeyFn) {
           const sk = secondaryKeyFn(item);
@@ -1885,21 +2170,27 @@ class StorageRepository {
         }
       }
 
-      // Merge incoming cloud items without creating duplicates
+      // Merge incoming cloud items without creating duplicates and NEVER resurrecting deleted items
       for (const cItem of cloudList) {
         if (!cItem) continue;
 
         let existingId = cItem.id;
-        let existingItem = existingId ? map.get(existingId) : undefined;
-
-        // Check secondary key if not matched by direct ID
         const sk = secondaryKeyFn ? secondaryKeyFn(cItem) : undefined;
+
+        // Skip if this record was permanently deleted
+        if (
+          (existingId && this.isRecordDeleted(existingId, collectionName, sk)) ||
+          (sk && this.isRecordDeleted(sk, collectionName))
+        ) {
+          continue;
+        }
+
+        let existingItem = existingId ? map.get(existingId) : undefined;
         if (!existingItem && sk && secMap.has(sk)) {
           existingId = secMap.get(sk)!;
           existingItem = map.get(existingId);
         }
 
-        // If cItem lacks a stable id, deterministically assign one
         if (!existingId) {
           existingId = sk ? generateStableUniqueId('rec', sk) : generateStableUniqueId('rec');
           cItem.id = existingId;
@@ -1952,51 +2243,55 @@ class StorageRepository {
 
     // Apply deduplicating merge to all database collections with shopId-aware keys
     if (cloudData.sales) {
-      this.state.sales = mergeRecords(this.state.sales || [], cloudData.sales, (s) => `${shopPrefix(s)}_${s.invoiceNumber || s.id}`);
+      this.state.sales = mergeRecords('sales', this.state.sales || [], cloudData.sales, (s) => `${shopPrefix(s)}_${s.invoiceNumber || s.id}`);
     }
     if (cloudData.sale_items) {
       this.state.sale_items = mergeRecords(
+        'sale_items',
         this.state.sale_items || [],
         cloudData.sale_items,
         (si) => (si.invoiceNumber && si.productId ? `${shopPrefix(si)}_${si.invoiceNumber}_${si.productId}_${si.sku || ''}` : (si.saleId && si.productId ? `${shopPrefix(si)}_${si.saleId}_${si.productId}` : `${shopPrefix(si)}_${si.id}`))
       );
     }
     if (cloudData.purchases) {
-      this.state.purchases = mergeRecords(this.state.purchases || [], cloudData.purchases, (p) => `${shopPrefix(p)}_${p.purchaseNumber || p.id}`);
+      this.state.purchases = mergeRecords('purchases', this.state.purchases || [], cloudData.purchases, (p) => `${shopPrefix(p)}_${p.purchaseNumber || p.id}`);
     }
     if (cloudData.purchase_items) {
       this.state.purchase_items = mergeRecords(
+        'purchase_items',
         this.state.purchase_items || [],
         cloudData.purchase_items,
         (pi) => (pi.purchaseNumber && pi.productId ? `${shopPrefix(pi)}_${pi.purchaseNumber}_${pi.productId}` : (pi.purchaseId && pi.productId ? `${shopPrefix(pi)}_${pi.purchaseId}_${pi.productId}` : `${shopPrefix(pi)}_${pi.id}`))
       );
     }
     if (cloudData.repairs) {
-      this.state.repairs = mergeRecords(this.state.repairs || [], cloudData.repairs, (r) => `${shopPrefix(r)}_${r.ticketNumber || r.id}`);
+      this.state.repairs = mergeRecords('repairs', this.state.repairs || [], cloudData.repairs, (r) => `${shopPrefix(r)}_${r.ticketNumber || r.id}`);
       this.state.repairTickets = this.state.repairs;
     }
     if (cloudData.repair_parts) {
       this.state.repair_parts = mergeRecords(
+        'repair_parts',
         this.state.repair_parts || [],
         cloudData.repair_parts,
         (rp) => (rp.repairId && (rp.productId || rp.partName) ? `${shopPrefix(rp)}_${rp.repairId}_${rp.productId || rp.partName}` : `${shopPrefix(rp)}_${rp.id}`)
       );
     }
     if (cloudData.products) {
-      this.state.products = mergeRecords(this.state.products || [], cloudData.products, (p) => `${shopPrefix(p)}_${p.barcode || p.sku || p.id}`);
+      this.state.products = mergeRecords('products', this.state.products || [], cloudData.products, (p) => `${shopPrefix(p)}_${p.barcode || p.sku || p.id}`);
     }
     if (cloudData.product_imei) {
-      this.state.product_imei = mergeRecords(this.state.product_imei || [], cloudData.product_imei, (i) => (i.imei1 ? i.imei1.replace(/\D/g, '') : `${shopPrefix(i)}_${i.id}`));
+      this.state.product_imei = mergeRecords('product_imei', this.state.product_imei || [], cloudData.product_imei, (i) => (i.imei1 ? i.imei1.replace(/\D/g, '') : `${shopPrefix(i)}_${i.id}`));
       this.state.imeiPhones = this.state.product_imei;
     }
     if (cloudData.customers) {
-      this.state.customers = mergeRecords(this.state.customers || [], cloudData.customers, (c) => (c.phone && c.phone.trim().length > 3 ? `${shopPrefix(c)}_${c.phone.trim().replace(/\D/g, '')}` : `${shopPrefix(c)}_${c.id}`));
+      this.state.customers = mergeRecords('customers', this.state.customers || [], cloudData.customers, (c) => (c.phone && c.phone.trim().length > 3 ? `${shopPrefix(c)}_${c.phone.trim().replace(/\D/g, '')}` : `${shopPrefix(c)}_${c.id}`));
     }
     if (cloudData.suppliers) {
-      this.state.suppliers = mergeRecords(this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? `${shopPrefix(s)}_${s.phone.replace(/\D/g, '')}` : `${shopPrefix(s)}_${(s.companyName || s.name || s.id).trim().toLowerCase()}`));
+      this.state.suppliers = mergeRecords('suppliers', this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? `${shopPrefix(s)}_${s.phone.replace(/\D/g, '')}` : `${shopPrefix(s)}_${(s.companyName || s.name || s.id).trim().toLowerCase()}`));
     }
     if (cloudData.invoices) {
       this.state.invoices = mergeRecords(
+        'invoices',
         this.state.invoices || [],
         cloudData.invoices,
         (inv) => `${shopPrefix(inv)}_${inv.invoiceNumber || (inv.referenceId ? `inv_${inv.referenceId}` : inv.id)}`
@@ -2004,6 +2299,7 @@ class StorageRepository {
     }
     if (cloudData.payments) {
       this.state.payments = mergeRecords(
+        'payments',
         this.state.payments || [],
         cloudData.payments,
         (pay) => `${shopPrefix(pay)}_${pay.voucherNo || (pay.referenceInvoice ? `${pay.referenceInvoice}_${pay.type}_${pay.paymentMethod || ''}_${pay.amount}` : pay.id)}`
@@ -2011,6 +2307,7 @@ class StorageRepository {
     }
     if (cloudData.expenses) {
       this.state.expenses = mergeRecords(
+        'expenses',
         this.state.expenses || [],
         cloudData.expenses,
         (e) => `${shopPrefix(e)}_${(e as any).voucherNo || e.referenceNo || e.receiptNumber || (e.title ? `${e.date}_${e.category}_${e.amount}_${e.title}` : e.id)}`
@@ -2018,13 +2315,14 @@ class StorageRepository {
     }
     if (cloudData.stock_movements) {
       this.state.stock_movements = mergeRecords(
+        'stock_movements',
         this.state.stock_movements || [],
         cloudData.stock_movements,
         (sm) => `${shopPrefix(sm)}_${sm.referenceId && sm.productId ? `${sm.referenceId}_${sm.productId}_${sm.movementType}` : (sm.referenceNumber && sm.productId ? `${sm.referenceNumber}_${sm.productId}_${sm.movementType}` : sm.id)}`
       );
     }
     if (cloudData.users) {
-      this.state.users = mergeRecords(this.state.users || [], cloudData.users, (u) => (u.email ? u.email.trim().toLowerCase() : undefined));
+      this.state.users = mergeRecords('users', this.state.users || [], cloudData.users, (u) => (u.email ? u.email.trim().toLowerCase() : undefined));
       this.state.users = sanitizeUsersList(this.state.users);
       this.state.staff = this.state.users;
     }
@@ -2364,10 +2662,10 @@ class StorageRepository {
     const salesTotal = Number(shopSales.reduce((sum, s) => sum + getSaleRevenue(s), 0).toFixed(3));
     const staffCount = (this.state.users || []).filter((u) => {
       const uEmail = (u.email || '').trim().toLowerCase();
-      if (!isSuper && (u.role === 'super_admin' || uEmail === 'gdrasel04@gmail.com')) {
+      if (u.role === 'super_admin' || uEmail === 'gdrasel04@gmail.com') {
         return false;
       }
-      return matches(u.shopId);
+      return matches(u.shopId) || (shopId === 'branch_1' && u.shopId === 'all');
     }).length;
     const activeRepairsCount = (this.state.repairs || []).filter(
       (r) => matches(r.shopId) && r.status !== 'delivered' && r.status !== 'cancelled'
@@ -7660,6 +7958,10 @@ class StorageRepository {
           phone: this.state.settings.phone || '+973 3458 6629',
           crNumber: this.state.settings.crNumber || '154823-1',
           vatNumber: this.state.settings.vatNumber || '200014582300002',
+          email: this.state.settings.email || '',
+          logo: this.state.settings.logoUrl || this.state.settings.logo || '',
+          logoUrl: this.state.settings.logoUrl || this.state.settings.logo || '',
+          adminEmail: 'gdrasel04@gmail.com',
           isMain: true,
           active: true,
           createdAt: '2024-01-01',
@@ -7694,6 +7996,20 @@ class StorageRepository {
         const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
         const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
         const resolvedVat = bSettings.vatNumber !== undefined ? bSettings.vatNumber : b.vatNumber;
+        const resolvedLogo =
+          bSettings.logoUrl ||
+          bSettings.logo ||
+          b.logo ||
+          b.logoUrl ||
+          (b.id === 'branch_1' ? (this.state.settings.logoUrl || this.state.settings.logo) : '') ||
+          '';
+
+        const assignedAdmin = (this.state.users || []).find((u) => {
+          const uShop = u.shopId || 'branch_1';
+          return (uShop === b.id || (b.isMain && uShop === 'all')) && (u.role === 'admin' || u.role === 'manager');
+        });
+        const resolvedAdminEmail = b.adminEmail || assignedAdmin?.email || (b.isMain ? 'gdrasel04@gmail.com' : undefined);
+        const resolvedAdminName = b.adminName || assignedAdmin?.name || (b.isMain ? 'Super Admin' : undefined);
 
         return {
           ...b,
@@ -7703,9 +8019,17 @@ class StorageRepository {
           email: resolvedEmail,
           crNumber: resolvedCr,
           vatNumber: resolvedVat,
+          logo: resolvedLogo,
+          logoUrl: resolvedLogo,
+          adminEmail: resolvedAdminEmail,
+          adminName: resolvedAdminName,
           active,
           updatedAt,
-          settings: bSettings,
+          settings: {
+            ...bSettings,
+            logoUrl: resolvedLogo,
+            logo: resolvedLogo,
+          },
         };
       });
     } catch {}
@@ -8388,6 +8712,8 @@ class StorageRepository {
     targetShop.email = cleanEmail;
     targetShop.crNumber = cleanCrNumber;
     targetShop.vatNumber = cleanVatNumber;
+    targetShop.logo = cleanLogoUrl;
+    targetShop.logoUrl = cleanLogoUrl;
     targetShop.updatedAt = new Date().toISOString();
 
     // 7. Assemble updated settings

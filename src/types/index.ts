@@ -601,6 +601,8 @@ export interface ShopBranch {
   crNumber?: string;
   vatNumber?: string;
   email?: string;
+  logo?: string;
+  logoUrl?: string;
   isMain?: boolean;
   active: boolean;
   createdAt?: string;
