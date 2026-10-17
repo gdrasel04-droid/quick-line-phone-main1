@@ -151,6 +151,7 @@ export async function loginWithEmailAndPassword(
           const payload = snap.data()?.payload;
           if (payload) {
             storage.mergeFromCloud({
+              deleted_markers: payload.deleted_markers,
               branches: payload.branches,
               users: payload.users,
               settings: payload.settings,
@@ -586,6 +587,7 @@ export function subscribeToFirebaseAuthState(
             const payload = snap.data()?.payload;
             if (payload) {
               storage.mergeFromCloud({
+                deleted_markers: payload.deleted_markers,
                 branches: payload.branches,
                 users: payload.users,
                 settings: payload.settings,

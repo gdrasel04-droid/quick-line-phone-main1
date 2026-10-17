@@ -211,6 +211,7 @@ class SyncService {
             try {
               // Merge shared global branches & product catalog (without overwriting shop-specific settings)
               const result = storage.mergeFromCloud({
+                deleted_markers: data.payload.deleted_markers,
                 branches: data.payload.branches,
                 product_categories: data.payload.product_categories,
                 product_brands: data.payload.product_brands,
@@ -355,6 +356,7 @@ class SyncService {
                 try {
                   // Merge global branches, catalog
                   storage.mergeFromCloud({
+                    deleted_markers: gData.payload.deleted_markers,
                     branches: gData.payload.branches,
                     users: gData.payload.users,
                     product_categories: gData.payload.product_categories,

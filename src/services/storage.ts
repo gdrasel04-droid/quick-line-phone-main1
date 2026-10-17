@@ -1613,23 +1613,80 @@ class StorageRepository {
       console.warn('Failed to load storage, initializing fresh store state', e);
     }
 
+    let fallbackMarkers: DeletionMarker[] = [];
+    try {
+      const rawMarkers = localStorage.getItem(DELETED_MARKERS_KEY);
+      if (rawMarkers) {
+        const parsedMarkers = JSON.parse(rawMarkers);
+        if (Array.isArray(parsedMarkers)) {
+          fallbackMarkers = parsedMarkers;
+        }
+      }
+    } catch {}
+
+    const isFallbackDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string): boolean => {
+      if (!id && !secKey) return false;
+      const cleanId = (id || '').trim();
+      const cleanSec = (secKey || '').trim();
+      return fallbackMarkers.some((m) => {
+        if (collection && m.collection !== collection) return false;
+        if (
+          itemShopId &&
+          itemShopId !== 'all' &&
+          m.shopId &&
+          m.shopId !== 'all' &&
+          m.shopId !== itemShopId
+        ) {
+          return false;
+        }
+        if (cleanId && (m.id === cleanId || m.secondaryKey === cleanId)) return true;
+        if (cleanSec) {
+          if (m.secondaryKey === cleanSec || m.id === cleanSec) return true;
+          const secWithoutPrefix = cleanSec.includes('_') ? cleanSec.split('_').slice(1).join('_') : cleanSec;
+          const markerSecWithoutPrefix = m.secondaryKey && m.secondaryKey.includes('_') ? m.secondaryKey.split('_').slice(1).join('_') : m.secondaryKey;
+          if (secWithoutPrefix && (secWithoutPrefix === markerSecWithoutPrefix || secWithoutPrefix === m.secondaryKey || secWithoutPrefix === m.id)) {
+            return true;
+          }
+        }
+        return false;
+      });
+    };
+
+    const filteredInitialProducts = initialProducts.filter((p) => !isFallbackDeleted(p.id, 'products', p.barcode || p.sku || p.code, p.shopId));
+    const filteredInitialCategories = initialCategories.filter((c) => !isFallbackDeleted(c.id, 'product_categories', c.name, c.shopId));
+    const filteredInitialBrands = initialBrands.filter((b) => !isFallbackDeleted(b.id, 'product_brands', b.name, b.shopId));
+    const filteredInitialIMEIPhones = initialIMEIPhones.filter((i) => !isFallbackDeleted(i.id, 'product_imei', i.imei1, i.shopId));
+    const filteredInitialPurchases = initialPurchases.filter((p) => !isFallbackDeleted(p.id, 'purchases', p.purchaseNumber, p.shopId));
+    const filteredInitialPurchaseItems = initialPurchaseItems.filter((pi) => !isFallbackDeleted(pi.id, 'purchase_items', undefined, pi.shopId));
+    const filteredInitialSales = initialSales.filter((s) => !isFallbackDeleted(s.id, 'sales', s.invoiceNumber, s.shopId));
+    const filteredInitialSaleItems = initialSaleItems.filter((si) => !isFallbackDeleted(si.id, 'sale_items', undefined, si.shopId));
+    const filteredInitialCustomers = initialCustomers.filter((c) => !isFallbackDeleted(c.id, 'customers', c.phone ? c.phone.replace(/\D/g, '') : undefined, c.shopId));
+    const filteredInitialSuppliers = initialSuppliers.filter((s) => !isFallbackDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId));
+    const filteredInitialRepairs = initialRepairTickets.filter((r) => !isFallbackDeleted(r.id, 'repairs', r.ticketNumber, r.shopId));
+    const filteredInitialRepairParts = initialRepairParts.filter((rp) => !isFallbackDeleted(rp.id, 'repair_parts', undefined, rp.shopId));
+    const filteredInitialExpenses = initialExpenses.filter((e) => !isFallbackDeleted(e.id, 'expenses', (e as any).voucherNo || e.referenceNo, e.shopId));
+    const filteredInitialPayments = initialPaymentTransactions.filter((p) => !isFallbackDeleted(p.id, 'payments', p.voucherNo, p.shopId));
+    const filteredInitialInvoices = initialInvoices.filter((inv) => !isFallbackDeleted(inv.id, 'invoices', inv.invoiceNumber, inv.shopId));
+    const filteredInitialStaff = initialStaff.filter((u) => !isFallbackDeleted(u.id, 'users', u.email, u.shopId));
+    const filteredInitialAccessories = initialAccessories.filter((a) => !isFallbackDeleted(a.id, 'accessories', a.barcode || a.name, a.shopId));
+
     return {
-      products: initialProducts,
-      product_categories: initialCategories,
-      product_brands: initialBrands,
-      product_imei: initialIMEIPhones,
-      purchases: initialPurchases,
-      purchase_items: initialPurchaseItems,
-      sales: initialSales,
-      sale_items: initialSaleItems,
-      customers: initialCustomers,
-      suppliers: initialSuppliers,
-      repairs: initialRepairTickets,
-      repair_parts: initialRepairParts,
-      expenses: initialExpenses,
-      payments: initialPaymentTransactions,
-      invoices: initialInvoices,
-      users: initialStaff,
+      products: filteredInitialProducts,
+      product_categories: filteredInitialCategories,
+      product_brands: filteredInitialBrands,
+      product_imei: filteredInitialIMEIPhones,
+      purchases: filteredInitialPurchases,
+      purchase_items: filteredInitialPurchaseItems,
+      sales: filteredInitialSales,
+      sale_items: filteredInitialSaleItems,
+      customers: filteredInitialCustomers,
+      suppliers: filteredInitialSuppliers,
+      repairs: filteredInitialRepairs,
+      repair_parts: filteredInitialRepairParts,
+      expenses: filteredInitialExpenses,
+      payments: filteredInitialPayments,
+      invoices: filteredInitialInvoices,
+      users: filteredInitialStaff,
       stock_movements: initialStockMovements,
       settings: (() => {
         let loaded: StoreSettings = { ...initialStoreSettings };
@@ -1806,10 +1863,10 @@ class StorageRepository {
       bankOpeningBalanceDate: '',
 
       // Aliases
-      imeiPhones: initialIMEIPhones,
-      repairTickets: initialRepairTickets,
-      staff: initialStaff,
-      accessories: initialAccessories,
+      imeiPhones: filteredInitialIMEIPhones,
+      repairTickets: filteredInitialRepairs,
+      staff: filteredInitialStaff,
+      accessories: filteredInitialAccessories,
       cloudConfig: initialCloudConfig,
       activeUserId: 'usr_1',
       heldCarts: [],
@@ -1818,6 +1875,7 @@ class StorageRepository {
       consignment_sales: [],
       consignment_settlements: [],
       consignment_logs: [],
+      deleted_markers: fallbackMarkers,
       branches: [
         {
           id: 'branch_1',
@@ -2151,8 +2209,11 @@ class StorageRepository {
       const sanitizedLocal = (localList || []).filter((item) => {
         if (!item || !item.id) return false;
         const sk = secondaryKeyFn ? secondaryKeyFn(item) : undefined;
-        return !this.isRecordDeleted(item.id, collectionName, sk);
+        return !this.isRecordDeleted(item.id, collectionName, sk, (item as any).shopId);
       });
+      if (sanitizedLocal.length < (localList || []).length) {
+        updatedCount += ((localList || []).length - sanitizedLocal.length);
+      }
 
       if (!Array.isArray(cloudList) || cloudList.length === 0) {
         return sanitizedLocal;
@@ -2179,8 +2240,8 @@ class StorageRepository {
 
         // Skip if this record was permanently deleted
         if (
-          (existingId && this.isRecordDeleted(existingId, collectionName, sk)) ||
-          (sk && this.isRecordDeleted(sk, collectionName))
+          (existingId && this.isRecordDeleted(existingId, collectionName, sk, cItem.shopId)) ||
+          (sk && this.isRecordDeleted(sk, collectionName, undefined, cItem.shopId))
         ) {
           continue;
         }
@@ -2351,7 +2412,7 @@ class StorageRepository {
         }
       }
 
-      this.state.branches = mergeRecords(this.state.branches || [], cloudData.branches, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
+      this.state.branches = mergeRecords('branches', this.state.branches || [], cloudData.branches, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
       if (deletedIds.size > 0) {
         this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
       }
@@ -2479,19 +2540,20 @@ class StorageRepository {
       updatedCount++;
     }
     if (cloudData.product_categories) {
-      this.state.product_categories = mergeRecords(this.state.product_categories || [], cloudData.product_categories, (c) => (c.name ? c.name.trim().toLowerCase() : undefined));
+      this.state.product_categories = mergeRecords('product_categories', this.state.product_categories || [], cloudData.product_categories, (c) => (c.name ? c.name.trim().toLowerCase() : undefined));
     }
     if (cloudData.product_brands) {
-      this.state.product_brands = mergeRecords(this.state.product_brands || [], cloudData.product_brands, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
+      this.state.product_brands = mergeRecords('product_brands', this.state.product_brands || [], cloudData.product_brands, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
     }
     if (cloudData.salesmen) {
-      this.state.salesmen = mergeRecords(this.state.salesmen || [], cloudData.salesmen, (sm) => (sm.phone ? sm.phone.replace(/\D/g, '') : (sm.name || '').trim().toLowerCase()));
+      this.state.salesmen = mergeRecords('salesmen', this.state.salesmen || [], cloudData.salesmen, (sm) => (sm.phone ? sm.phone.replace(/\D/g, '') : (sm.name || '').trim().toLowerCase()));
     }
     if (cloudData.accessories) {
-      this.state.accessories = mergeRecords(this.state.accessories || [], cloudData.accessories, (a) => a.barcode || (a.name ? a.name.trim().toLowerCase() : undefined));
+      this.state.accessories = mergeRecords('accessories', this.state.accessories || [], cloudData.accessories, (a) => a.barcode || (a.name ? a.name.trim().toLowerCase() : undefined));
     }
     if (cloudData.consignment_stocks) {
       this.state.consignment_stocks = mergeRecords(
+        'consignment_stocks',
         this.state.consignment_stocks || [],
         cloudData.consignment_stocks,
         (cs) => (cs.supplierId && cs.productId ? `${shopPrefix(cs)}_${cs.supplierId}_${cs.productId}` : `${shopPrefix(cs)}_${cs.id}`)
@@ -2499,6 +2561,7 @@ class StorageRepository {
     }
     if (cloudData.consignment_sales) {
       this.state.consignment_sales = mergeRecords(
+        'consignment_sales',
         this.state.consignment_sales || [],
         cloudData.consignment_sales,
         (csl) => (csl.saleId && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.saleId}_${csl.consignmentStockId}` : (csl.invoiceNumber && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.invoiceNumber}_${csl.consignmentStockId}` : `${shopPrefix(csl)}_${csl.id}`))
@@ -2506,6 +2569,7 @@ class StorageRepository {
     }
     if (cloudData.consignment_settlements) {
       this.state.consignment_settlements = mergeRecords(
+        'consignment_settlements',
         this.state.consignment_settlements || [],
         cloudData.consignment_settlements,
         (css) => `${shopPrefix(css)}_${css.settlementNumber || css.id}`
@@ -2513,6 +2577,7 @@ class StorageRepository {
     }
     if (cloudData.consignment_logs) {
       this.state.consignment_logs = mergeRecords(
+        'consignment_logs',
         this.state.consignment_logs || [],
         cloudData.consignment_logs,
         (csl) => (csl.consignmentStockId && csl.type && csl.quantity && csl.date ? `${shopPrefix(csl)}_${csl.consignmentStockId}_${csl.type}_${csl.date}_${csl.quantity}` : `${shopPrefix(csl)}_${csl.id}`)
@@ -2520,6 +2585,7 @@ class StorageRepository {
     }
     if (cloudData.heldCarts) {
       this.state.heldCarts = mergeRecords(
+        'heldCarts',
         this.state.heldCarts || [],
         cloudData.heldCarts,
         (hc) => (hc.timestamp && hc.customerName ? `${shopPrefix(hc)}_${hc.timestamp}_${hc.customerName}` : `${shopPrefix(hc)}_${hc.id}`)
@@ -3107,7 +3173,33 @@ class StorageRepository {
   public deleteProduct(id: string) {
     const prod = this.state.products.find((p) => p.id === id);
     if (!prod || !this.isItemAccessible(prod.shopId)) return;
+    const prodShopId = prod.shopId || this.getActiveShopId() || 'branch_1';
+
+    // Also remove and mark associated IMEIs for this product if still in_stock
+    const linkedImeis = (this.state.product_imei || []).filter((ph) => ph.productId === id);
+    const imeiMarkers = linkedImeis.map((ph) => ({
+      id: ph.id,
+      collection: 'product_imei',
+      shopId: ph.shopId || prodShopId,
+      secondaryKey: ph.imei1,
+    }));
+
+    this.recordDeletions([
+      {
+        id: prod.id,
+        collection: 'products',
+        shopId: prodShopId,
+        secondaryKey: prod.barcode || prod.sku || prod.code,
+      },
+      ...imeiMarkers,
+    ]);
+
     this.state.products = this.state.products.filter((p) => p.id !== id);
+    if (linkedImeis.length > 0) {
+      const linkedIds = new Set(linkedImeis.map((ph) => ph.id));
+      this.state.product_imei = (this.state.product_imei || []).filter((ph) => !linkedIds.has(ph.id));
+      this.state.imeiPhones = this.state.product_imei;
+    }
     this.persist();
   }
 
@@ -3337,6 +3429,12 @@ class StorageRepository {
   public deleteCategory(id: string) {
     const cat = this.state.product_categories.find((c) => c.id === id);
     if (!cat || (cat.shopId && !this.isItemAccessible(cat.shopId))) return;
+    this.recordDeletion({
+      id: cat.id,
+      collection: 'product_categories',
+      shopId: cat.shopId || 'all',
+      secondaryKey: cat.name,
+    });
     this.state.product_categories = this.state.product_categories.filter((c) => c.id !== id);
     this.persist();
   }
@@ -3383,6 +3481,12 @@ class StorageRepository {
   public deleteBrand(id: string) {
     const b = this.state.product_brands.find((brand) => brand.id === id);
     if (!b || (b.shopId && !this.isItemAccessible(b.shopId))) return;
+    this.recordDeletion({
+      id: b.id,
+      collection: 'product_brands',
+      shopId: b.shopId || 'all',
+      secondaryKey: b.name,
+    });
     this.state.product_brands = this.state.product_brands.filter((brand) => brand.id !== id);
     this.persist();
   }
@@ -3925,6 +4029,15 @@ class StorageRepository {
   public deleteIMEIPhone(id: string) {
     const target = this.state.product_imei.find((p) => p.id === id);
     if (!target || !this.isItemAccessible(target.shopId)) return;
+    const imeiShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+
+    this.recordDeletion({
+      id: target.id,
+      collection: 'product_imei',
+      shopId: imeiShopId,
+      secondaryKey: target.imei1,
+    });
+
     if (target.status === 'in_stock') {
       const prod = this.findMatchingInventoryProductForPhone(target);
       if (prod && prod.stock > 0) {
@@ -4251,6 +4364,9 @@ class StorageRepository {
 
     const po = this.state.purchases[poIndex];
     if (!this.isItemAccessible(po.shopId)) return false;
+    const poShopId = po.shopId || this.getActiveShopId() || 'branch_1';
+    const removedPurchaseItems = (this.state.purchase_items || []).filter((pi) => pi.purchaseId === po.id);
+    const removedImeis: ProductIMEI[] = [];
 
     // 1. Revert inventory stock for each item in the purchase
     po.items.forEach((item) => {
@@ -4289,6 +4405,7 @@ class StorageRepository {
         const imeisToRemove = new Set(item.imeis.map((s) => s.trim().toLowerCase()));
         this.state.product_imei = this.state.product_imei.filter((ph) => {
           if (imeisToRemove.has(ph.imei1.trim().toLowerCase()) && ph.status === 'in_stock') {
+            removedImeis.push(ph);
             return false;
           }
           return true;
@@ -4308,6 +4425,40 @@ class StorageRepository {
         balanceDue: newDueBalance,
       });
     }
+
+    // Record tombstones for purchase order, purchase items, and removed IMEIs
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: po.id,
+        collection: 'purchases',
+        shopId: poShopId,
+        secondaryKey: `${poShopId}_${po.purchaseNumber}`,
+      },
+    ];
+    if (po.purchaseNumber) {
+      markers.push({
+        id: po.purchaseNumber,
+        collection: 'purchases',
+        shopId: poShopId,
+        secondaryKey: po.purchaseNumber,
+      });
+    }
+    for (const pi of removedPurchaseItems) {
+      markers.push({
+        id: pi.id,
+        collection: 'purchase_items',
+        shopId: pi.shopId || poShopId,
+      });
+    }
+    for (const ph of removedImeis) {
+      markers.push({
+        id: ph.id,
+        collection: 'product_imei',
+        shopId: ph.shopId || poShopId,
+        secondaryKey: ph.imei1,
+      });
+    }
+    this.recordDeletions(markers);
 
     // 3. Remove purchase items and the purchase order
     this.state.purchase_items = this.state.purchase_items.filter((pi) => pi.purchaseId !== po.id);
@@ -5094,6 +5245,69 @@ class StorageRepository {
       }
     }
 
+    const saleShopId = sale.shopId || this.getActiveShopId() || 'branch_1';
+    const saleInvoiceNo = sale.invoiceNumber;
+
+    // Identify linked items to record tombstones before filtering
+    const linkedPayments = (this.state.payments || []).filter(
+      (p) => p.referenceInvoice === saleInvoiceNo
+    );
+    const linkedSaleItems = (this.state.sale_items || []).filter(
+      (si) => si.saleId === sale.id || si.invoiceNumber === saleInvoiceNo
+    );
+    const linkedInvoices = (this.state.invoices || []).filter(
+      (inv) => inv.invoiceNumber === saleInvoiceNo || inv.referenceId === sale.id
+    );
+
+    const saleMarkers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: sale.id,
+        collection: 'sales',
+        shopId: saleShopId,
+        secondaryKey: `${saleShopId}_${saleInvoiceNo}`,
+      },
+    ];
+    if (saleInvoiceNo) {
+      saleMarkers.push({
+        id: saleInvoiceNo,
+        collection: 'sales',
+        shopId: saleShopId,
+        secondaryKey: saleInvoiceNo,
+      });
+    }
+    for (const inv of linkedInvoices) {
+      saleMarkers.push({
+        id: inv.id,
+        collection: 'invoices',
+        shopId: inv.shopId || saleShopId,
+        secondaryKey: `${inv.shopId || saleShopId}_${inv.invoiceNumber}`,
+      });
+      if (inv.invoiceNumber) {
+        saleMarkers.push({
+          id: inv.invoiceNumber,
+          collection: 'invoices',
+          shopId: inv.shopId || saleShopId,
+          secondaryKey: inv.invoiceNumber,
+        });
+      }
+    }
+    for (const p of linkedPayments) {
+      saleMarkers.push({
+        id: p.id,
+        collection: 'payments',
+        shopId: p.shopId || saleShopId,
+        secondaryKey: p.voucherNo ? `${p.shopId || saleShopId}_${p.voucherNo}` : undefined,
+      });
+    }
+    for (const si of linkedSaleItems) {
+      saleMarkers.push({
+        id: si.id,
+        collection: 'sale_items',
+        shopId: si.shopId || saleShopId,
+      });
+    }
+    this.recordDeletions(saleMarkers);
+
     // 5. Remove linked payment records from payments table (Table 14) (Requirement 3 & 8)
     // Deletes the checkout payment voucher AND any subsequent debt collection vouchers tied to this invoice
     this.state.payments = (this.state.payments || []).filter(
@@ -5425,6 +5639,18 @@ class StorageRepository {
     );
 
     // Update sale_items table
+    const oldSaleItems = (this.state.sale_items || []).filter(
+      (si) => si.saleId === saleId || si.invoiceNumber === sale.invoiceNumber
+    );
+    if (oldSaleItems.length > 0) {
+      this.recordDeletions(
+        oldSaleItems.map((si) => ({
+          id: si.id,
+          collection: 'sale_items',
+          shopId: (si as any).shopId || sale.shopId || this.getActiveShopId() || 'branch_1',
+        }))
+      );
+    }
     const filteredSaleItems = (this.state.sale_items || []).filter(
       (si) => si.saleId !== saleId && si.invoiceNumber !== sale.invoiceNumber
     );
@@ -5567,6 +5793,11 @@ class StorageRepository {
   public deleteHeldSale(id: string): void {
     const held = (this.state.heldCarts || []).find((h) => h.id === id);
     if (!held || !this.isItemAccessible(held.shopId)) return;
+    this.recordDeletion({
+      id: held.id,
+      collection: 'heldCarts',
+      shopId: held.shopId || this.getActiveShopId() || 'branch_1',
+    });
     this.state.heldCarts = (this.state.heldCarts || []).filter((h) => h.id !== id);
     this.persist();
   }
@@ -5822,6 +6053,15 @@ class StorageRepository {
       };
     }
 
+    const custShopId = cust.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = cust.phone ? cust.phone.replace(/\D/g, '') : undefined;
+    this.recordDeletion({
+      id: cust.id,
+      collection: 'customers',
+      shopId: custShopId,
+      secondaryKey: cleanPhone ? `${custShopId}_${cleanPhone}` : undefined,
+    });
+
     this.state.customers = this.state.customers.filter((c) => c.id !== id);
     this.persist();
     return {
@@ -5834,6 +6074,10 @@ class StorageRepository {
   public restoreCustomer(id: string): void {
     const cust = this.state.customers.find((c) => c.id === id);
     if (!cust || !this.isItemAccessible(cust.shopId)) return;
+    this.removeDeletion(id, 'customers');
+    if (cust.phone) {
+      this.removeDeletion(cust.phone.replace(/\D/g, ''), 'customers');
+    }
     this.state.customers = this.state.customers.map((c) =>
       c.id === id ? { ...c, status: 'active', archivedAt: undefined } : c
     );
@@ -6052,6 +6296,16 @@ class StorageRepository {
       };
     }
 
+    const supShopId = sup.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = sup.phone ? sup.phone.replace(/\D/g, '') : undefined;
+    const cleanCompany = (sup.companyName || sup.name || '').trim().toLowerCase();
+    this.recordDeletion({
+      id: sup.id,
+      collection: 'suppliers',
+      shopId: supShopId,
+      secondaryKey: cleanPhone ? `${supShopId}_${cleanPhone}` : (cleanCompany ? `${supShopId}_${cleanCompany}` : undefined),
+    });
+
     this.state.suppliers = this.state.suppliers.filter((s) => s.id !== id);
     this.persist();
     return {
@@ -6064,6 +6318,10 @@ class StorageRepository {
   public restoreSupplier(id: string): void {
     const sup = this.state.suppliers.find((s) => s.id === id);
     if (!sup || !this.isItemAccessible(sup.shopId)) return;
+    this.removeDeletion(id, 'suppliers');
+    if (sup.phone) {
+      this.removeDeletion(sup.phone.replace(/\D/g, ''), 'suppliers');
+    }
     this.state.suppliers = this.state.suppliers.map((s) =>
       s.id === id ? { ...s, status: 'active', archivedAt: undefined } : s
     );
@@ -6832,6 +7090,66 @@ class StorageRepository {
       });
     }
 
+    const repShopId = ticket.shopId || this.getActiveShopId() || 'branch_1';
+    const removedParts = (this.state.repair_parts || []).filter(
+      (rp) => rp.repairId === id || rp.ticketNumber === ticket.ticketNumber
+    );
+    const removedPayments = (this.state.payments || []).filter(
+      (p) =>
+        p.referenceInvoice === ticket.ticketNumber ||
+        p.id === `pay_rep_adv_${id}` ||
+        p.id === `pay_rep_settle_${id}`
+    );
+    const removedInvoices = (this.state.invoices || []).filter(
+      (inv) =>
+        inv.repairTicketId === id ||
+        inv.referenceId === id ||
+        inv.repairTicketNumber === ticket.ticketNumber ||
+        inv.id === `inv_rep_${id}` ||
+        (ticket.invoiceNumber && inv.invoiceNumber === ticket.invoiceNumber)
+    );
+
+    const repMarkers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: ticket.id,
+        collection: 'repairs',
+        shopId: repShopId,
+        secondaryKey: `${repShopId}_${ticket.ticketNumber}`,
+      },
+    ];
+    if (ticket.ticketNumber) {
+      repMarkers.push({
+        id: ticket.ticketNumber,
+        collection: 'repairs',
+        shopId: repShopId,
+        secondaryKey: ticket.ticketNumber,
+      });
+    }
+    for (const rp of removedParts) {
+      repMarkers.push({
+        id: rp.id,
+        collection: 'repair_parts',
+        shopId: rp.shopId || repShopId,
+      });
+    }
+    for (const p of removedPayments) {
+      repMarkers.push({
+        id: p.id,
+        collection: 'payments',
+        shopId: p.shopId || repShopId,
+        secondaryKey: p.voucherNo,
+      });
+    }
+    for (const inv of removedInvoices) {
+      repMarkers.push({
+        id: inv.id,
+        collection: 'invoices',
+        shopId: inv.shopId || repShopId,
+        secondaryKey: `${inv.shopId || repShopId}_${inv.invoiceNumber}`,
+      });
+    }
+    this.recordDeletions(repMarkers);
+
     // Remove from repair_parts if any
     this.state.repair_parts = (this.state.repair_parts || []).filter(
       (rp) => rp.repairId !== id && rp.ticketNumber !== ticket.ticketNumber
@@ -7000,6 +7318,14 @@ class StorageRepository {
           notes: `Restored stock: removed "${partName}" from repair ticket ${ticketNumber}`,
         });
       }
+    }
+
+    if (partRecord) {
+      this.recordDeletion({
+        id: partRecord.id,
+        collection: 'repair_parts',
+        shopId: partRecord.shopId || currentTicket?.shopId || this.getActiveShopId() || 'branch_1',
+      });
     }
 
     // Remove from repair_parts collection
@@ -7188,6 +7514,16 @@ class StorageRepository {
   public deleteExpense(id: string) {
     const target = this.state.expenses.find((e) => e.id === id);
     if (!target || !this.isItemAccessible(target.shopId)) return;
+    const expShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    const voucher = (target as any).voucherNo || target.referenceNo;
+
+    this.recordDeletion({
+      id: target.id,
+      collection: 'expenses',
+      shopId: expShopId,
+      secondaryKey: voucher ? `${expShopId}_${voucher}` : undefined,
+    });
+
     this.state.expenses = this.state.expenses.filter((e) => e.id !== id);
     this.persist();
   }
@@ -7897,6 +8233,14 @@ class StorageRepository {
     if (isTargetSuperAdmin) return;
     if (!isSuper && target.shopId && target.shopId !== activeShopId) return;
 
+    const staffShopId = target.shopId || 'all';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'users',
+      shopId: staffShopId,
+      secondaryKey: targetEmail || undefined,
+    });
+
     this.state.users = this.state.users.filter((u) => u.id !== id);
     this.state.staff = this.state.users;
     if (!this.state.users.some((u) => u.id === this.state.activeUserId)) {
@@ -8324,6 +8668,12 @@ class StorageRepository {
     if (!target || target.isMain || current.length <= 1) return false;
 
     // 1. Permanently remove the shop from branches
+    this.recordDeletion({
+      id: target.id,
+      collection: 'branches',
+      shopId: 'all',
+      secondaryKey: target.name ? target.name.trim().toLowerCase() : undefined,
+    });
     this.state.branches = current.filter((b) => b.id !== id);
 
     // 2. Remove its shop-scoped users/accounts (protecting Super Admin)
@@ -8907,6 +9257,13 @@ class StorageRepository {
   public deleteAccessory(id: string) {
     const existing = this.state.accessories.find((a) => a.id === id);
     if (!existing || !this.isItemAccessible(existing.shopId)) return;
+    const accShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: existing.id,
+      collection: 'accessories',
+      shopId: accShopId,
+      secondaryKey: existing.barcode || (existing.name ? existing.name.trim().toLowerCase() : undefined),
+    });
     this.state.accessories = this.state.accessories.filter((a) => a.id !== id);
     this.persist();
   }
@@ -9870,6 +10227,15 @@ class StorageRepository {
         error: `Cannot delete "${salesman.name}" because historical sales invoices are linked to this salesman. Deactivate the salesman instead to preserve accounting and audit records.`,
       };
     }
+
+    const smShopId = salesman.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = salesman.phone ? salesman.phone.replace(/\D/g, '') : undefined;
+    this.recordDeletion({
+      id: salesman.id,
+      collection: 'salesmen',
+      shopId: smShopId,
+      secondaryKey: cleanPhone ? `${smShopId}_${cleanPhone}` : (salesman.name ? `${smShopId}_${salesman.name.trim().toLowerCase()}` : undefined),
+    });
 
     this.state.salesmen = (this.state.salesmen || []).filter((s) => s.id !== id);
     this.persist();
@@ -10847,6 +11213,13 @@ class StorageRepository {
       }
       const pAmount = p.amount || 0;
       const account: 'cash' | 'bank' = p.paymentMethod === 'cash' ? 'cash' : 'bank';
+      const payShopId = p.shopId || this.getActiveShopId() || 'branch_1';
+      this.recordDeletion({
+        id: p.id,
+        collection: 'payments',
+        shopId: payShopId,
+        secondaryKey: p.voucherNo ? `${payShopId}_${p.voucherNo}` : undefined,
+      });
 
       // If it's a customer due collection linked to an invoice
       if (p.type === 'customer_receipt') {
@@ -11726,6 +12099,34 @@ class StorageRepository {
       return { success: false, message: 'Forbidden: Access denied to consignment item from another shop.' };
     }
 
+    const csShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    const removedLinks = (this.state.consignment_sales || []).filter((link) => link.consignmentStockId === id);
+    const removedLogs = (this.state.consignment_logs || []).filter((log) => log.consignmentStockId === id);
+    const markers: Array<{ id: string; collection: string; shopId?: string; secondaryKey?: string }> = [
+      {
+        id: existing.id,
+        collection: 'consignment_stocks',
+        shopId: csShopId,
+        secondaryKey: existing.supplierId && existing.productId ? `${csShopId}_${existing.supplierId}_${existing.productId}` : `${csShopId}_${existing.id}`,
+      },
+    ];
+    for (const link of removedLinks) {
+      markers.push({
+        id: link.id,
+        collection: 'consignment_sales',
+        shopId: link.shopId || csShopId,
+        secondaryKey: link.saleId && link.consignmentStockId ? `${link.shopId || csShopId}_${link.saleId}_${link.consignmentStockId}` : `${link.shopId || csShopId}_${link.id}`,
+      });
+    }
+    for (const log of removedLogs) {
+      markers.push({
+        id: log.id,
+        collection: 'consignment_logs',
+        shopId: log.shopId || csShopId,
+      });
+    }
+    this.recordDeletions(markers);
+
     // Remove only this consignment item and its consignment linkages; never touch normal sales/purchases/inventory
     this.state.consignment_stocks = (this.state.consignment_stocks || []).filter((cs) => cs.id !== id);
     this.state.consignment_sales = (this.state.consignment_sales || []).filter(
@@ -11907,6 +12308,14 @@ class StorageRepository {
         this.state.consignment_logs = [logEntry, ...(this.state.consignment_logs || [])];
       }
     });
+
+    const markers: Array<{ id: string; collection: string; shopId?: string; secondaryKey?: string }> = matchingLinks.map((link) => ({
+      id: link.id,
+      collection: 'consignment_sales',
+      shopId: link.shopId || this.getActiveShopId() || 'branch_1',
+      secondaryKey: link.saleId && link.consignmentStockId ? `${link.shopId || 'branch_1'}_${link.saleId}_${link.consignmentStockId}` : undefined,
+    }));
+    this.recordDeletions(markers);
 
     this.state.consignment_sales = this.state.consignment_sales.filter(
       (link) => !(link.saleId === saleId || (invoiceNumber && link.invoiceNumber === invoiceNumber))
