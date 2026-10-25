@@ -63,18 +63,29 @@ export const POSView: React.FC<POSViewProps> = ({
   // Today's Date in YYYY-MM-DD
   const todayStr = new Date().toISOString().split('T')[0];
 
-  // Daily POS Metrics
+  // Daily POS Financial Metrics (attributing Card POS sales to their selected settlement/accounting date)
+  const getSaleAttributionDate = (s: Sale): string => {
+    if (s.paymentMethod === 'card' && s.settlementDate) {
+      return s.settlementDate.trim().split('T')[0].split(' ')[0].slice(0, 10);
+    }
+    return (s.date || s.createdAt || '').trim().split('T')[0].split(' ')[0].slice(0, 10);
+  };
+
   const todaySales = useMemo(() => {
     return state.sales.filter((s) => s.date && s.date.startsWith(todayStr));
   }, [state.sales, todayStr]);
 
+  const todayFinancialSales = useMemo(() => {
+    return state.sales.filter((s) => getSaleAttributionDate(s) === todayStr);
+  }, [state.sales, todayStr]);
+
   const todayRevenue = useMemo(() => {
-    return todaySales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
-  }, [todaySales]);
+    return todayFinancialSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  }, [todayFinancialSales]);
 
   const todayVat = useMemo(() => {
-    return todaySales.reduce((acc, s) => acc + s.taxAmount, 0);
-  }, [todaySales]);
+    return todayFinancialSales.reduce((acc, s) => acc + s.taxAmount, 0);
+  }, [todayFinancialSales]);
 
   const heldCount = (state.heldCarts || state.held_sales || []).length;
 
@@ -323,6 +334,16 @@ export const POSView: React.FC<POSViewProps> = ({
                         ? `Partial (${sale.paymentMethod.replace('_', ' ')})`
                         : sale.paymentMethod.replace('_', ' ')}
                     </span>
+                    {sale.paymentMethod === 'card' && sale.settlementDate && (
+                      <div className="text-[10px] text-indigo-700 font-mono font-medium">
+                        Settled: {sale.settlementDate}
+                      </div>
+                    )}
+                    {sale.paymentMethod === 'card' && Boolean(sale.cardFeeAmount && sale.cardFeeAmount > 0) && (
+                      <div className="text-[10px] text-rose-600 font-mono">
+                        Fee: -{formatBHD(sale.cardFeeAmount)}
+                      </div>
+                    )}
                   </td>
                   <td className="py-3 px-4 text-right font-mono font-bold text-slate-900">
                     {formatBHD(sale.grandTotal)}

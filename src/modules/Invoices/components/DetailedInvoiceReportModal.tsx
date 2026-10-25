@@ -1062,6 +1062,11 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                             {selectedFields.date && (
                               <span className="text-slate-700 font-mono">
                                 <strong>Date:</strong> {dateStr}
+                                {sale.paymentMethod === 'card' && sale.settlementDate && (
+                                  <span className="ml-1 text-[9px] text-indigo-700 font-bold bg-indigo-50 px-1 py-0.2 rounded border border-indigo-200">
+                                    Settled: {sale.settlementDate}
+                                  </span>
+                                )}
                               </span>
                             )}
                             {selectedFields.time && (

@@ -96,6 +96,12 @@ export const SettingsView: React.FC = () => {
     initialConfig.pricesIncludeTax ?? true
   );
 
+  // Card POS Surcharge Fee State (Per-Shop)
+  const [cardFeeEnabled, setCardFeeEnabled] = useState<boolean>(initialConfig.cardFeeEnabled ?? false);
+  const [cardFeePercentage, setCardFeePercentage] = useState<string>(
+    (initialConfig.cardFeePercentage ?? 2.5).toString()
+  );
+
   // Logo & Optional QR Code State
   const [logoUrl, setLogoUrl] = useState(initialConfig.logoUrl || initialConfig.logo || '');
   const [logoError, setLogoError] = useState<string | null>(null);
@@ -214,7 +220,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -230,6 +236,8 @@ export const SettingsView: React.FC = () => {
     setVatNumber(config.vatNumber !== undefined ? config.vatNumber : (branch?.vatNumber || ''));
     setTaxRate((config.taxRate ?? 10).toString());
     setPricesIncludeTax(config.pricesIncludeTax ?? true);
+    setCardFeeEnabled(Boolean(config.cardFeeEnabled));
+    setCardFeePercentage((config.cardFeePercentage ?? 2.5).toString());
     setLogoUrl(config.logoUrl || config.logo || '');
     setQrCodeUrl(config.qrCodeUrl || config.qrCode || '');
     setInvoiceFooter(config.invoiceFooter ?? config.receiptFooterText ?? '');
@@ -507,6 +515,9 @@ export const SettingsView: React.FC = () => {
       a4PrinterName: cleanA4Printer,
     });
 
+    const parsedCardFeePct = parseFloat(cardFeePercentage);
+    const cleanCardFeePct = !isNaN(parsedCardFeePct) && parsedCardFeePct >= 0 ? parsedCardFeePct : 2.5;
+
     storage.updateSettings({
       shopName: cleanShopName,
       storeName: cleanShopName,
@@ -521,6 +532,8 @@ export const SettingsView: React.FC = () => {
       vatNumber: vatNumber.trim(),
       taxRate: parseFloat(taxRate) || 10,
       pricesIncludeTax,
+      cardFeeEnabled,
+      cardFeePercentage: cleanCardFeePct,
       logoUrl: logoUrl.trim(),
       logo: logoUrl.trim(),
       qrCodeUrl: qrCodeUrl.trim(),
@@ -1136,6 +1149,160 @@ export const SettingsView: React.FC = () => {
                   Retail shelf prices already include VAT
                 </span>
               </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Card POS Fee Settings (Per-Shop Isolation & Decimal Percentage) */}
+        <div
+          id="card-pos-fee-settings-section"
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <div className="p-2 bg-indigo-50 text-indigo-600 rounded-xl">
+                <CreditCard className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-bold text-sm text-slate-900">
+                    Card POS Fee Settings
+                  </h3>
+                  <span className="text-[10px] bg-indigo-100 text-indigo-800 font-semibold px-2 py-0.5 rounded-full">
+                    Shop-Specific
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Configure credit / debit card machine surcharge commission rate for{' '}
+                  <strong className="text-slate-700">{currentShop?.name || 'this shop'}</strong>.
+                </p>
+              </div>
+            </div>
+
+            <div className="text-[11px] text-slate-400 font-mono">
+              Branch ID: <span className="text-slate-600 font-bold">{selectedShopId}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl border border-slate-200 bg-slate-50/70">
+            <div>
+              <div className="font-bold text-xs text-slate-900">
+                Enable Card POS Fee Surcharge
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {cardFeeEnabled
+                  ? `Card POS surcharge of ${cardFeePercentage}% is active for card payment transactions in this shop.`
+                  : 'Card POS fee is deactivated (0%). No extra surcharge applied for card payments in this shop.'}
+              </p>
+            </div>
+
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                id="toggle-card-fee-enabled"
+                type="checkbox"
+                checked={cardFeeEnabled}
+                onChange={(e) => {
+                  const nextVal = e.target.checked;
+                  setCardFeeEnabled(nextVal);
+                  const parsedRate = parseFloat(cardFeePercentage);
+                  storage.updateSettings(
+                    {
+                      cardFeeEnabled: nextVal,
+                      cardFeePercentage: !isNaN(parsedRate) && parsedRate >= 0 ? parsedRate : 2.5,
+                    },
+                    selectedShopId
+                  );
+                }}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+              <span className="ml-2 text-xs font-bold text-slate-800">
+                {cardFeeEnabled ? 'Enabled' : 'Disabled'}
+              </span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Card POS Fee Percentage (%)
+              </label>
+              <div className="relative">
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  max="100"
+                  placeholder="e.g. 2.5"
+                  value={cardFeePercentage}
+                  onChange={(e) => {
+                    setCardFeePercentage(e.target.value);
+                    const val = parseFloat(e.target.value);
+                    if (!isNaN(val) && val >= 0) {
+                      storage.updateSettings(
+                        {
+                          cardFeeEnabled,
+                          cardFeePercentage: val,
+                        },
+                        selectedShopId
+                      );
+                    }
+                  }}
+                  disabled={!cardFeeEnabled}
+                  className={`w-full pr-8 pl-3 py-2.5 border rounded-xl font-mono font-bold transition-colors ${
+                    cardFeeEnabled
+                      ? 'border-indigo-300 text-slate-900 bg-white focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500'
+                      : 'border-slate-200 text-slate-400 bg-slate-100 cursor-not-allowed'
+                  }`}
+                />
+                <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-3.5" />
+              </div>
+              <p className="text-[10px] text-slate-400 mt-1">
+                Supports decimal percentages such as 2%, 2.25%, 2.5%, etc.
+              </p>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Quick Preset Rates
+              </label>
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {[
+                  { label: '1.5%', value: '1.5' },
+                  { label: '2.0%', value: '2.0' },
+                  { label: '2.25%', value: '2.25' },
+                  { label: '2.5%', value: '2.5' },
+                  { label: '3.0%', value: '3.0' },
+                ].map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    disabled={!cardFeeEnabled}
+                    onClick={() => {
+                      setCardFeePercentage(preset.value);
+                      storage.updateSettings(
+                        {
+                          cardFeeEnabled,
+                          cardFeePercentage: parseFloat(preset.value),
+                        },
+                        selectedShopId
+                      );
+                    }}
+                    className={`px-3 py-2 rounded-lg text-xs font-mono font-semibold transition-all ${
+                      cardFeeEnabled && parseFloat(cardFeePercentage) === parseFloat(preset.value)
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : cardFeeEnabled
+                        ? 'bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200'
+                        : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[10px] text-slate-400 mt-1.5">
+                Click a preset button or enter any custom decimal percentage above.
+              </p>
             </div>
           </div>
         </div>

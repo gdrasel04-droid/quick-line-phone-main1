@@ -1,6 +1,6 @@
 import { Sale, RepairTicket, StoreSettings, Customer, Salesman } from '../types';
 import { formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
-import { formatTime12h, getCurrentTime12h } from './dateUtils';
+import { formatTime12h, getCurrentTime12h, sanitizeCustomerNotes } from './dateUtils';
 import {
   generateInvoicePdfBlob,
   downloadPdfBlob,
@@ -1458,10 +1458,11 @@ export async function generateInvoiceImageBlob(params: {
         }
 
         // Order Notes if present
-        if (sale.notes) {
+        const cleanNotes = sanitizeCustomerNotes(sale.notes);
+        if (cleanNotes) {
           y += 10;
           ctx.font = '400 11.5px Inter, system-ui, sans-serif';
-          const noteLines = wrapCanvasMultilineText(ctx, sale.notes, contentW - 28);
+          const noteLines = wrapCanvasMultilineText(ctx, cleanNotes, contentW - 28);
           const noteBoxH = 30 + noteLines.length * 16;
           if (!dryRun) {
             ctx.fillStyle = '#eff6ff';

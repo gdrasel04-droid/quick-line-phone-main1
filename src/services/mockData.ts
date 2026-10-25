@@ -67,6 +67,8 @@ export const initialStoreSettings: StoreSettings = {
   autoPrintReceipt: true,
   lowStockAlertThreshold: 5,
   enableSound: true,
+  cardFeeEnabled: false,
+  cardFeePercentage: 2.5,
 };
 
 export const initialStaff: UserStaff[] = [

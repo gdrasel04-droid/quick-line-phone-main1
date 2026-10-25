@@ -12,7 +12,8 @@ import {
   ArrowRight,
   AlertCircle,
   Banknote,
-  CheckCircle2
+  CheckCircle2,
+  Calendar
 } from 'lucide-react';
 
 interface POSPaymentPanelProps {
@@ -29,6 +30,12 @@ interface POSPaymentPanelProps {
     dueAmount: number;
     notes?: string;
     splitDetails?: { cash?: number; benefitPay?: number; card?: number };
+    cardFeePercentage?: number;
+    cardFeeAmount?: number;
+    grossSaleAmount?: number;
+    netSalesAmount?: number;
+    settlementDate?: string;
+    expectedSettlementAmount?: number;
   }) => void;
   isProcessing?: boolean;
 }
@@ -44,7 +51,7 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   onCompleteSale,
   isProcessing = false,
 }) => {
-  const { state } = useStorage();
+  const { state, storage } = useStorage();
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [isPartialPayment, setIsPartialPayment] = useState<boolean>(false);
@@ -55,6 +62,26 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   const [benefitRef, setBenefitRef] = useState('');
   const [cardAuthRef, setCardAuthRef] = useState('');
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
+  const [settlementDate, setSettlementDate] = useState<string>(todayStr);
+
+  const addDaysToDate = (baseDateStr: string, days: number): string => {
+    try {
+      const parts = baseDateStr.split('-');
+      if (parts.length === 3) {
+        const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+        d.setDate(d.getDate() + days);
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+      }
+    } catch {
+      // fallback
+    }
+    return baseDateStr;
+  };
 
   // Split payment state
   const [splitMethod1, setSplitMethod1] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
@@ -95,6 +122,21 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   // Cash change calculation
   const tenderedNum = parseFloat(cashTendered) || grandTotal;
   const changeDue = Math.max(0, Number((tenderedNum - grandTotal).toFixed(3)));
+
+  // Card POS Fee calculations (Shop-specific & applied ONLY when paymentMethod === 'card')
+  const currentShopId = storage.isSuperAdmin()
+    ? storage.resolveNewItemShopId()
+    : storage.getActiveShopId();
+  const shopSettings = storage.getShopSettings(currentShopId);
+  const isCardFeeEnabled = Boolean(shopSettings.cardFeeEnabled);
+  const cardFeePercentage = shopSettings.cardFeePercentage ?? 2.5;
+  const isCardPayment = !isPartialPayment && paymentMethod === 'card';
+  const cardFeeAmount = isCardPayment && isCardFeeEnabled
+    ? Number(((grandTotal * cardFeePercentage) / 100).toFixed(3))
+    : 0;
+  const netSalesAmount = isCardPayment && isCardFeeEnabled
+    ? Number(Math.max(0, grandTotal - cardFeeAmount).toFixed(3))
+    : grandTotal;
 
   // Filtered customer list
   const filteredCustomers = useMemo(() => {
@@ -189,6 +231,12 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
       dueAmount,
       notes: notes || undefined,
       splitDetails,
+      cardFeePercentage: isCardPayment && isCardFeeEnabled ? cardFeePercentage : undefined,
+      cardFeeAmount: isCardPayment && isCardFeeEnabled ? cardFeeAmount : undefined,
+      grossSaleAmount: grandTotal,
+      netSalesAmount: isCardPayment && isCardFeeEnabled ? netSalesAmount : grandTotal,
+      settlementDate: isCardPayment ? settlementDate : undefined,
+      expectedSettlementAmount: isCardPayment ? (isCardFeeEnabled ? netSalesAmount : grandTotal) : undefined,
     });
   };
 
@@ -342,11 +390,34 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
 
         {/* Grand Total */}
         <div className="pt-2 border-t border-slate-200 flex justify-between items-baseline">
-          <span className="font-extrabold text-sm text-slate-900">Grand Total:</span>
+          <span className="font-extrabold text-sm text-slate-900">
+            Grand Total {isCardPayment && isCardFeeEnabled ? '(Gross)' : ''}:
+          </span>
           <span className="font-mono font-black text-xl text-blue-600">
             {formatBHD(grandTotal)}
           </span>
         </div>
+
+        {/* Card POS Fee Deduction Breakdown */}
+        {isCardPayment && isCardFeeEnabled && (
+          <div className="p-2.5 bg-indigo-50/85 border border-indigo-200 rounded-xl space-y-1 text-xs animate-in fade-in">
+            <div className="flex justify-between text-indigo-900 font-semibold">
+              <span className="flex items-center gap-1.5">
+                <CreditCard className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Card POS Fee ({cardFeePercentage}%):</span>
+              </span>
+              <span className="font-mono font-bold text-rose-600">
+                -{formatBHD(cardFeeAmount)}
+              </span>
+            </div>
+            <div className="pt-1 border-t border-indigo-200/70 flex justify-between font-bold">
+              <span className="text-indigo-950 font-extrabold">Recognized Net Sales:</span>
+              <span className="font-mono font-black text-indigo-700">
+                {formatBHD(netSalesAmount)}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Payment Method Selector */}
@@ -514,15 +585,152 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
       )}
 
       {paymentMethod === 'card' && (
-        <div className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-1.5 text-xs">
-          <span className="font-bold text-slate-700">Card POS Terminal Reference:</span>
-          <input
-            type="text"
-            value={cardAuthRef}
-            onChange={(e) => setCardAuthRef(e.target.value)}
-            placeholder="Auth Code / Terminal Ref # (Optional)..."
-            className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
-          />
+        <div className="p-3 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-2.5 text-xs animate-in fade-in">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5 font-bold text-indigo-950">
+              <CreditCard className="w-4 h-4 text-indigo-600" />
+              <span>Card / POS Surcharge</span>
+            </div>
+            {isCardFeeEnabled ? (
+              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-600 text-white font-mono">
+                {cardFeePercentage}% Active
+              </span>
+            ) : (
+              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-200 text-slate-600">
+                Fee Disabled (0%)
+              </span>
+            )}
+          </div>
+
+          {isCardFeeEnabled ? (
+            <div className="p-2.5 bg-white border border-indigo-100 rounded-lg space-y-1.5 text-xs shadow-2xs">
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Card POS Fee Rate:</span>
+                <span className="font-mono font-bold text-indigo-900">{cardFeePercentage}%</span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Gross Sale Amount:</span>
+                <span className="font-mono font-semibold text-slate-900">{formatBHD(grandTotal)}</span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>Card POS Fee:</span>
+                <span className="font-mono font-bold text-rose-600">-{formatBHD(cardFeeAmount)}</span>
+              </div>
+              <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between font-bold">
+                <span className="text-indigo-950 font-extrabold">Net Sales Amount:</span>
+                <span className="font-mono font-black text-indigo-700">{formatBHD(netSalesAmount)}</span>
+              </div>
+              <p className="text-[10px] text-slate-400 pt-0.5 leading-tight">
+                Customer pays {formatBHD(grandTotal)}. Card POS fee {formatBHD(cardFeeAmount)} is deducted once from net sales and recognized profit.
+              </p>
+            </div>
+          ) : (
+            <p className="text-[11px] text-slate-500 leading-tight">
+              Card POS fee is deactivated in Settings. Customer pays gross amount {formatBHD(grandTotal)} with zero surcharge.
+            </p>
+          )}
+
+          <div className="space-y-1 pt-0.5">
+            <span className="font-bold text-slate-700">Card POS Terminal Reference:</span>
+            <input
+              type="text"
+              value={cardAuthRef}
+              onChange={(e) => setCardAuthRef(e.target.value)}
+              placeholder="Auth Code / Terminal Ref # (Optional)..."
+              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono focus:outline-none focus:ring-1 focus:ring-blue-500"
+            />
+          </div>
+
+          {/* Settlement / Accounting Date Selector */}
+          <div className="p-2.5 bg-white border border-indigo-200 rounded-lg space-y-2 text-xs shadow-2xs">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-indigo-950 flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Settlement / Accounting Date:</span>
+              </span>
+              <span className="text-[10px] font-mono text-indigo-600 font-bold bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-100">
+                Card Attribution
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={settlementDate}
+                onChange={(e) => setSettlementDate(e.target.value)}
+                className="flex-1 px-2.5 py-1.5 bg-white border border-indigo-300 rounded-lg text-xs font-mono font-bold text-indigo-950 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+              />
+            </div>
+
+            {/* Delay Presets for weekends and bank holidays */}
+            <div className="flex items-center gap-1 flex-wrap text-[10px]">
+              <span className="text-slate-400 font-medium mr-0.5">Delay:</span>
+              <button
+                type="button"
+                onClick={() => setSettlementDate(todayStr)}
+                className={`px-2 py-0.5 rounded font-mono font-semibold border transition-colors cursor-pointer ${
+                  settlementDate === todayStr
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                    : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-50'
+                }`}
+                title="Same calendar day as actual sale transaction"
+              >
+                Same Day (T+0)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettlementDate(addDaysToDate(todayStr, 1))}
+                className={`px-2 py-0.5 rounded font-mono font-semibold border transition-colors cursor-pointer ${
+                  settlementDate === addDaysToDate(todayStr, 1)
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                    : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-50'
+                }`}
+                title="Next calendar day bank deposit (Standard POS T+1)"
+              >
+                Next Day (T+1)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettlementDate(addDaysToDate(todayStr, 2))}
+                className={`px-2 py-0.5 rounded font-mono font-semibold border transition-colors cursor-pointer ${
+                  settlementDate === addDaysToDate(todayStr, 2)
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                    : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-50'
+                }`}
+                title="Weekend delay (Friday/Saturday) settlement"
+              >
+                +2 Days (Weekend)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettlementDate(addDaysToDate(todayStr, 3))}
+                className={`px-2 py-0.5 rounded font-mono font-semibold border transition-colors cursor-pointer ${
+                  settlementDate === addDaysToDate(todayStr, 3)
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                    : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-50'
+                }`}
+                title="Bank holiday or long weekend delay settlement"
+              >
+                +3 Days (Holiday)
+              </button>
+            </div>
+
+            <div className="pt-1.5 border-t border-indigo-100 text-[11px] text-slate-600 space-y-1">
+              <div className="flex justify-between">
+                <span>Actual Sale Date:</span>
+                <strong className="font-mono text-slate-800">{todayStr}</strong>
+              </div>
+              <div className="flex justify-between">
+                <span>Expected Bank Settlement:</span>
+                <strong className="font-mono text-indigo-700">
+                  {formatBHD(isCardFeeEnabled ? netSalesAmount : grandTotal)} on {settlementDate}
+                </strong>
+              </div>
+              <p className="text-slate-500 pt-0.5 text-[10px] leading-tight">
+                Stock deduction and original transaction record stay on actual sale date ({todayStr}). Net revenue and profit are attributed to {settlementDate} in accounting reports.
+              </p>
+            </div>
+          </div>
         </div>
       )}
 

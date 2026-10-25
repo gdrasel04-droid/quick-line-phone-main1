@@ -18,6 +18,7 @@ class SyncService {
   private isSyncing: boolean = false;
   private lastSyncTime: Date | null = null;
   private hasPendingChanges: boolean = false;
+  private hasPendingSyncRequest: boolean = false;
   private error: string | null = null;
   private listeners: Set<SyncListener> = new Set();
   private debounceTimer: any = null;
@@ -60,14 +61,10 @@ class SyncService {
         this.notify();
       });
 
-      // Periodic check: sync every 60s if online and pending or idle
+      // Periodic check: sync every 60s only if online and pending changes exist
       this.periodicTimer = setInterval(() => {
-        if (this.isOnline && !this.isSyncing) {
-          if (this.hasPendingChanges) {
-            this.syncWithFirebase();
-          } else if (!this.lastSyncTime || Date.now() - this.lastSyncTime.getTime() > 5 * 60 * 1000) {
-            this.syncWithFirebase();
-          }
+        if (this.isOnline && !this.isSyncing && this.hasPendingChanges) {
+          this.syncWithFirebase();
         }
       }, 60000);
     }
@@ -297,6 +294,7 @@ class SyncService {
    */
   public async syncWithFirebase(): Promise<{ success: boolean; error?: string }> {
     if (this.isSyncing) {
+      this.hasPendingSyncRequest = true;
       return { success: true };
     }
 
@@ -309,6 +307,9 @@ class SyncService {
     this.isSyncing = true;
     this.error = null;
     this.notify();
+
+    const hadPendingChanges = this.hasPendingChanges;
+    let shopSnapExists = false;
 
     try {
       const activeShopId = storage.getActiveShopId() || 'branch_1';
@@ -325,6 +326,7 @@ class SyncService {
         const shopSnap = await getDoc(shopSnapRef);
 
         if (shopSnap.exists()) {
+          shopSnapExists = true;
           const data = shopSnap.data();
           if (data) {
             existingOwnerId = data.ownerId || null;
@@ -374,58 +376,64 @@ class SyncService {
         console.warn('Sync pull note:', pullErr?.message || pullErr);
       }
 
-      // 2. PUSH TO FIRESTORE (Broadcast current local shop data snapshot to other devices)
-      const shopData = storage.getShopDataForSync(activeShopId);
-      shopData._syncMeta = {
-        clientId: this.clientId,
-        timestamp: Date.now(),
-      };
+      // 2. PUSH TO FIRESTORE (Only if we have pending local changes or bootstrapping missing cloud document)
+      const shouldPush = hadPendingChanges || !shopSnapExists;
 
-      const currentUid = auth.currentUser?.uid || `staff_${cleanShopId}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
-      const ownerId = existingOwnerId || currentUid;
-      const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
-
-      if (cleanShopId !== 'all') {
-        const snapshotDoc = {
-          id: `snapshot_${cleanShopId}`,
-          shopId: activeShopId,
-          ownerId: ownerId,
-          updatedByEmail: currentUserEmail,
-          payload: shopData,
-          updatedAt: new Date().toISOString(),
-        };
-
-        const cleanSnapshotDoc = sanitizeForFirestore(snapshotDoc);
-        await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), cleanSnapshotDoc, { merge: true });
-      }
-
-      // If Super Admin, also publish consolidated global snapshot
-      if (isSuper) {
-        const globalData = storage.getShopDataForSync('all');
-        globalData._syncMeta = {
+      if (shouldPush) {
+        const shopData = storage.getShopDataForSync(activeShopId);
+        shopData._syncMeta = {
           clientId: this.clientId,
           timestamp: Date.now(),
         };
-        const globalDoc = {
-          id: 'snapshot_all',
-          shopId: 'all',
-          ownerId: existingGlobalOwnerId || ownerId,
-          updatedByEmail: currentUserEmail,
-          payload: globalData,
-          updatedAt: new Date().toISOString(),
-        };
-        const cleanGlobalDoc = sanitizeForFirestore(globalDoc);
-        await setDoc(doc(db, 'store_sync', 'snapshot_all'), cleanGlobalDoc, { merge: true });
+
+        const currentUid = auth.currentUser?.uid || `staff_${cleanShopId}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const ownerId = existingOwnerId || currentUid;
+        const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
+
+        if (cleanShopId !== 'all') {
+          const snapshotDoc = {
+            id: `snapshot_${cleanShopId}`,
+            shopId: activeShopId,
+            ownerId: ownerId,
+            updatedByEmail: currentUserEmail,
+            payload: shopData,
+            updatedAt: new Date().toISOString(),
+          };
+
+          const cleanSnapshotDoc = sanitizeForFirestore(snapshotDoc);
+          await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), cleanSnapshotDoc, { merge: true });
+        }
+
+        // If Super Admin, also publish consolidated global snapshot
+        if (isSuper) {
+          const globalData = storage.getShopDataForSync('all');
+          globalData._syncMeta = {
+            clientId: this.clientId,
+            timestamp: Date.now(),
+          };
+          const globalDoc = {
+            id: 'snapshot_all',
+            shopId: 'all',
+            ownerId: existingGlobalOwnerId || ownerId,
+            updatedByEmail: currentUserEmail,
+            payload: globalData,
+            updatedAt: new Date().toISOString(),
+          };
+          const cleanGlobalDoc = sanitizeForFirestore(globalDoc);
+          await setDoc(doc(db, 'store_sync', 'snapshot_all'), cleanGlobalDoc, { merge: true });
+        }
       }
 
-      // Sync successful: mark local state as synced
-      this.hasPendingChanges = false;
+      // Sync successful: mark local state as synced if no queued request arrived during push
       this.lastSyncTime = new Date();
       this.error = null;
-      try {
-        localStorage.removeItem('quickline_pending_sync_v1');
-        localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
-      } catch {}
+      if (!this.hasPendingSyncRequest) {
+        this.hasPendingChanges = false;
+        try {
+          localStorage.removeItem('quickline_pending_sync_v1');
+          localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
+        } catch {}
+      }
 
       return { success: true };
     } catch (err: any) {
@@ -438,6 +446,11 @@ class SyncService {
       return { success: false, error: errMsg };
     } finally {
       this.isSyncing = false;
+      if (this.hasPendingSyncRequest) {
+        this.hasPendingSyncRequest = false;
+        this.hasPendingChanges = true;
+        setTimeout(() => this.triggerSync(100), 50);
+      }
       this.notify();
     }
   }

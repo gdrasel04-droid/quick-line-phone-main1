@@ -32,6 +32,7 @@ import { SalesmenView } from './modules/Salesmen/SalesmenView';
 import { CashBankView } from './modules/CashBank/CashBankView';
 import { BarcodeGeneratorView } from './modules/BarcodeGenerator/BarcodeGeneratorView';
 import { ConsignmentView } from './modules/Consignment/ConsignmentView';
+import { ItemHistoryAdjustmentView } from './modules/Inventory/components/ItemHistoryAdjustmentView';
 
 import { CheckCircle2, X } from 'lucide-react';
 
@@ -41,6 +42,7 @@ export default function App() {
   const [inventoryInitialTab, setInventoryInitialTab] = useState<any>(undefined);
   const [barcodeInitialProductId, setBarcodeInitialProductId] = useState<string | undefined>(undefined);
   const [barcodeSessionKey, setBarcodeSessionKey] = useState<number>(0);
+  const [itemHistoryInitialProductId, setItemHistoryInitialProductId] = useState<string | undefined>(undefined);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [globalNewSaleOpen, setGlobalNewSaleOpen] = useState(false);
@@ -90,6 +92,9 @@ export default function App() {
     }
     if (mod === 'inventory' && tabOrId) {
       setInventoryInitialTab(tabOrId);
+    }
+    if (mod === 'item_history_adjustment' && tabOrId) {
+      setItemHistoryInitialProductId(tabOrId);
     }
     setCurrentModule(mod);
   };
@@ -380,6 +385,21 @@ export default function App() {
               setBarcodeInitialProductId(undefined);
               setCurrentModule(previousModule || 'dashboard');
             }}
+          />
+        );
+      case 'item_history_adjustment':
+        return (
+          <ItemHistoryAdjustmentView
+            products={state.products}
+            movements={state.stock_movements || []}
+            sales={state.sales || []}
+            purchases={state.purchases || []}
+            selectedProductId={itemHistoryInitialProductId}
+            onSelectProduct={(id) => setItemHistoryInitialProductId(id)}
+            onStartAdjustment={() => {}}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
+            onOpenNewSale={handleOpenNewSale}
+            onOpenNewPurchase={handleOpenNewPurchase}
           />
         );
       default:

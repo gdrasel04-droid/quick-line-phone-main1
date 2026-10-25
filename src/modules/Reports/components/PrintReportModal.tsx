@@ -805,7 +805,17 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
                               {s.customerName || 'Walk-in Customer'}
                             </td>
                             <td className="py-1 px-1.5 capitalize text-slate-600">
-                              {s.paymentMethod?.replace('_', ' ')}
+                              <div>{s.paymentMethod?.replace('_', ' ')}</div>
+                              {s.paymentMethod === 'card' && s.settlementDate && (
+                                <div className="text-[8.5px] font-mono text-slate-500">
+                                  Settled: {s.settlementDate}
+                                </div>
+                              )}
+                              {s.paymentMethod === 'card' && Boolean(s.cardFeeAmount && s.cardFeeAmount > 0) && (
+                                <div className="text-[8.5px] font-mono text-rose-600">
+                                  Fee: -{formatBHD(s.cardFeeAmount)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-1 px-1.5 text-right font-mono">
                               {(s.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0)}

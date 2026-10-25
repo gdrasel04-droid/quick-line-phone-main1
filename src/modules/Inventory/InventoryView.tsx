@@ -37,6 +37,8 @@ import { PhoneModal } from './components/PhoneModal';
 import { StockAdjustmentModal } from './components/StockAdjustmentModal';
 import { StockTransferModal } from './components/StockTransferModal';
 import { SparePartsView, isSparePartProduct } from './components/SparePartsView';
+import { ItemHistoryAdjustmentView } from './components/ItemHistoryAdjustmentView';
+import { ItemHistoryModal } from './components/ItemHistoryModal';
 
 export type InventoryTabType =
   | 'all_products'
@@ -45,6 +47,7 @@ export type InventoryTabType =
   | 'spare_parts'
   | 'low_stock'
   | 'out_of_stock'
+  | 'item_history_adjustment'
   | 'stock_adjustment'
   | 'stock_transfer'
   | 'movement_history';
@@ -99,6 +102,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [transferProduct, setTransferProduct] = useState<Product | null>(null);
+
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
+  const [historySelectedProductId, setHistorySelectedProductId] = useState<string | undefined>(undefined);
+
+  const handleOpenItemHistory = (product: Product) => {
+    setHistoryProduct(product);
+    setHistoryModalOpen(true);
+  };
 
   // Derive unique suppliers for filters
   const availableSuppliers = useMemo(() => {
@@ -376,8 +388,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   };
 
   // Stock Adjustment commit
-  const handleCommitAdjustment = (productId: string, newStock: number, reason: string) => {
-    storage.adjustProductStock(productId, newStock, reason);
+  const handleCommitAdjustment = (
+    productId: string,
+    newStock: number,
+    reasonOrOptions?: any
+  ) => {
+    storage.adjustProductStock(productId, newStock, reasonOrOptions);
   };
 
   // Stock Transfer commit
@@ -713,21 +729,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
         <button
           type="button"
-          onClick={() => setActiveTab('stock_adjustment')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'stock_adjustment'
-              ? 'bg-purple-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Sliders className="w-3.5 h-3.5" />
-          <span>Stock Adjustment</span>
-        </button>
-
-        <button
-          type="button"
           onClick={() => setActiveTab('stock_transfer')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
             activeTab === 'stock_transfer'
               ? 'bg-teal-600 text-white shadow-sm'
               : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
@@ -736,26 +739,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <ArrowRightLeft className="w-3.5 h-3.5" />
           <span>Stock Transfer</span>
         </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('movement_history')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'movement_history'
-              ? 'bg-blue-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <History className="w-3.5 h-3.5" />
-          <span>Stock Movement History</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'movement_history' ? 'bg-blue-700 text-blue-100' : 'bg-slate-100 text-slate-600'
-            }`}
-          >
-            {state.stock_movements?.length || 0}
-          </span>
-        </button>
       </div>
 
       {/* =========================================================================
@@ -763,6 +746,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           ========================================================================= */}
       {activeTab !== 'mobile_phones' &&
         activeTab !== 'spare_parts' &&
+        activeTab !== 'item_history_adjustment' &&
         activeTab !== 'stock_adjustment' &&
         activeTab !== 'stock_transfer' &&
         activeTab !== 'movement_history' && (
@@ -951,10 +935,25 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             <button
                               type="button"
                               onClick={() => {
+                                if (onNavigate) {
+                                  onNavigate('item_history_adjustment', p.id);
+                                } else {
+                                  handleOpenItemHistory(p);
+                                }
+                              }}
+                              className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors flex items-center gap-1 cursor-pointer"
+                              title="View Item History & Adjustment ledger"
+                            >
+                              <History className="w-3 h-3" />
+                              <span>History</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
                                 setAdjustProduct(p);
                                 setAdjustModalOpen(true);
                               }}
-                              className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors"
+                              className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors cursor-pointer"
                               title="Adjust stock quantity"
                             >
                               Adjust
@@ -1290,83 +1289,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
 
       {/* =========================================================================
-          VIEW 3: STOCK ADJUSTMENT OPERATIONS VIEW
+          VIEW 3: ITEM HISTORY & ADJUSTMENT (Comprehensive audit ledger & reconciliation)
           ========================================================================= */}
-      {activeTab === 'stock_adjustment' && (
-        <div className="space-y-4">
-          <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 text-purple-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="font-bold text-sm text-purple-950 flex items-center gap-2">
-                <Sliders className="w-4 h-4 text-purple-700" />
-                Physical Stock Count &amp; Reconciliation
-              </h3>
-              <p className="text-xs text-purple-700 mt-0.5">
-                Perform inventory audits, reconcile physical counts against system recorded quantities, and log traceable variances.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (state.products.length > 0) {
-                  setAdjustProduct(state.products[0]);
-                  setAdjustModalOpen(true);
-                }
-              }}
-              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-xs transition-colors shrink-0"
-            >
-              Start Quick Adjustment
-            </button>
-          </div>
-
-          {/* Quick Adjustment Table */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-3.5 border-b border-slate-100 flex items-center justify-between">
-              <span className="font-bold text-xs text-slate-800">Products Catalog for Audit</span>
-              <span className="text-[11px] text-slate-500">
-                Click &quot;Adjust Stock&quot; to change quantity and create an audit movement log
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                    <th className="p-3">Product Name</th>
-                    <th className="p-3">SKU</th>
-                    <th className="p-3">Category</th>
-                    <th className="p-3 text-right">Cost Price</th>
-                    <th className="p-3 text-center">System Recorded Stock</th>
-                    <th className="p-3 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {state.products.map((p) => (
-                    <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="p-3 font-bold text-slate-900">{p.name}</td>
-                      <td className="p-3 font-mono font-semibold text-slate-700">{p.sku || p.code}</td>
-                      <td className="p-3 capitalize text-slate-600">{p.category.replace('_', ' ')}</td>
-                      <td className="p-3 text-right font-mono">{formatBHD(p.purchasePrice ?? p.costPrice)}</td>
-                      <td className="p-3 text-center font-mono font-bold text-slate-900">
-                        {p.quantity ?? p.stock} {p.unit || 'pcs'}
-                      </td>
-                      <td className="p-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdjustProduct(p);
-                            setAdjustModalOpen(true);
-                          }}
-                          className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors"
-                        >
-                          Adjust Stock
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+      {(activeTab === 'item_history_adjustment' ||
+        activeTab === 'stock_adjustment' ||
+        activeTab === 'movement_history') && (
+        <ItemHistoryAdjustmentView
+          products={state.products}
+          movements={state.stock_movements || []}
+          sales={state.sales || []}
+          purchases={state.purchases || []}
+          selectedProductId={historySelectedProductId}
+          onSelectProduct={(id) => setHistorySelectedProductId(id)}
+          onStartAdjustment={(product) => {
+            setAdjustProduct(product);
+            setAdjustModalOpen(true);
+          }}
+        />
       )}
 
       {/* =========================================================================
@@ -1625,6 +1564,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         allProducts={state.products}
         onClose={() => setTransferModalOpen(false)}
         onTransfer={handleCommitTransfer}
+      />
+
+      {/* Item History & Adjustment Modal */}
+      <ItemHistoryModal
+        isOpen={historyModalOpen}
+        product={historyProduct}
+        movements={state.stock_movements || []}
+        sales={state.sales || []}
+        purchases={state.purchases || []}
+        onClose={() => {
+          setHistoryModalOpen(false);
+          setHistoryProduct(null);
+        }}
+        onAdjust={(prod) => {
+          setHistoryModalOpen(false);
+          setAdjustProduct(prod);
+          setAdjustModalOpen(true);
+        }}
       />
     </div>
   );

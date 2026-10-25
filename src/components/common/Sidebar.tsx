@@ -23,6 +23,7 @@ import {
   Landmark,
   Barcode,
   Handshake,
+  History,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -87,6 +88,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
           badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
         },
         { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode },
+        {
+          id: 'item_history_adjustment',
+          label: 'Item History & Adjustments',
+          icon: History,
+        },
       ],
     },
     {

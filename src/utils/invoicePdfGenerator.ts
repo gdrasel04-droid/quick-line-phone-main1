@@ -11,7 +11,7 @@ import {
   ConsignmentSettlement,
 } from '../types';
 import { formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
-import { formatTime12h, splitDateTime12h } from './dateUtils';
+import { formatTime12h, splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
 
 export type InvoiceThemeOption = 'green' | 'blue' | 'white' | 'slate' | 'classic';
 export type ThermalLogoSizeOption = 'small' | 'medium' | 'large' | 'custom';
@@ -1313,10 +1313,11 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           sale.dueAmount > 0
         );
 
-        if (sale.notes) {
+        const cleanNotes = sanitizeCustomerNotes(sale.notes);
+        if (cleanNotes) {
           y += 1;
           const noteLines: string[] = doc.splitTextToSize(
-            `Notes: ${safePdfText(sale.notes)}`,
+            `Notes: ${safePdfText(cleanNotes)}`,
             contentW - 2
           );
           if (!dryRun) {
@@ -2236,10 +2237,11 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     y += 3;
 
     // Order Notes if present
-    if (sale.notes) {
+    const cleanNotes = sanitizeCustomerNotes(sale.notes);
+    if (cleanNotes) {
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7.5);
-      const noteLines: string[] = doc.splitTextToSize(safePdfText(sale.notes), contentW - 6);
+      const noteLines: string[] = doc.splitTextToSize(safePdfText(cleanNotes), contentW - 6);
       const noteBoxH = noteLines.length * 3.6 + 7;
       if (y + noteBoxH > bottomLimit) {
         doc.addPage();
@@ -3262,7 +3264,8 @@ export async function generateDetailedReportPdfBlob(params: {
       headerSegments.push(`#${sIdx + 1}`);
     }
     if (fields.date) {
-      headerSegments.push(`Date: ${safePdfText(dateStr)}`);
+      const settleBadge = sale.paymentMethod === 'card' && sale.settlementDate ? ` (Settled: ${sale.settlementDate})` : '';
+      headerSegments.push(`Date: ${safePdfText(dateStr + settleBadge)}`);
     }
     if (fields.time) {
       headerSegments.push(`Time: ${safePdfText(timeStr)}`);

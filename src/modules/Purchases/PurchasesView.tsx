@@ -87,6 +87,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   // Delete / Cancel PO Modal State (Admin Only)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [poToDelete, setPoToDelete] = useState<PurchaseOrder | null>(null);
+  const [deleteError, setDeleteError] = useState<string>('');
 
   // Filtered Purchases list
   const filteredPurchases = state.purchases.filter((po) => {
@@ -160,17 +161,23 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
 
   const handleOpenDeleteModal = (po: PurchaseOrder) => {
     setPoToDelete(po);
+    setDeleteError('');
     setDeleteModalOpen(true);
   };
 
   const handleConfirmDeletePurchase = () => {
     if (!poToDelete) return;
-    if (activeUser?.role !== 'admin') {
-      alert('Only Admin users can permanently delete purchase records and roll back stock.');
+    if (activeUser?.role !== 'admin' && activeUser?.role !== 'manager') {
+      setDeleteError('Only Admin or Manager users can permanently delete purchase records and roll back stock.');
       return;
     }
 
-    storage.deletePurchaseOrder(poToDelete.id);
+    const res = storage.deletePurchaseOrder(poToDelete.id);
+    if (!res.success) {
+      setDeleteError(res.message);
+      return;
+    }
+
     setDeleteModalOpen(false);
     setPoToDelete(null);
   };
@@ -938,7 +945,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
       {deleteModalOpen && poToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
-            {activeUser?.role === 'admin' ? (
+            {activeUser?.role === 'admin' || activeUser?.role === 'manager' ? (
               <div className="space-y-4 text-xs">
                 <div className="flex items-start gap-3">
                   <div className="p-2.5 bg-rose-100 text-rose-700 rounded-xl">
@@ -957,6 +964,13 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                     </p>
                   </div>
                 </div>
+
+                {deleteError && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-[11px] font-semibold flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{deleteError}</span>
+                  </div>
+                )}
 
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 space-y-1 text-[11px]">
                   <div className="font-bold flex items-center gap-1 text-amber-800">

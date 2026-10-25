@@ -139,3 +139,16 @@ export function getCurrentTime12h(includeSeconds: boolean = false): string {
   const h12 = h24 % 12 || 12;
   return includeSeconds ? `${h12}:${m}:${s} ${ampm}` : `${h12}:${m} ${ampm}`;
 }
+
+/**
+ * Sanitizes invoice notes for customer-facing displays (Thermal, A4, PDF, PNG, WhatsApp).
+ * Ensures internal backend accounting tags such as settlement dates or card fee calculations
+ * are never shown to the customer, while preserving original customer notes, auth references, etc.
+ */
+export function sanitizeCustomerNotes(notes?: string | null): string {
+  if (!notes) return '';
+  return String(notes)
+    .replace(/\[Settlement Date:\s*[^\]]+\]/gi, '')
+    .replace(/\[Card POS Fee:[^\]]+\]/gi, '')
+    .trim();
+}

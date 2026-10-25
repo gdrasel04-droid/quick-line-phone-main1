@@ -319,15 +319,17 @@ export const getSaleConsignmentBreakdown = (sale: Sale): SaleConsignmentBreakdow
 
 // Main Shop Total Sales contribution:
 // - Normal items contribute their full sale amount.
+// - If Card POS Fee is applied, net sales = gross total - cardFeeAmount (deducted exactly once).
 // - Consignment items contribute ONLY their Consignment Profit (Selling Price - Supplier Cost).
 // - Customer invoice (sale.grandTotal) still displays the full invoice amount to the customer.
 export const getSaleRevenue = (sale: Sale): number => {
   if (!sale) return 0;
+  const cardFee = typeof sale.cardFeeAmount === 'number' && sale.cardFeeAmount > 0 ? sale.cardFeeAmount : 0;
   const breakdown = getSaleConsignmentBreakdown(sale);
   if (breakdown.hasConsignmentItems) {
-    return Number(Math.max(0, (sale.grandTotal || 0) - breakdown.consignmentCostTotal).toFixed(3));
+    return Number(Math.max(0, (sale.grandTotal || 0) - breakdown.consignmentCostTotal - cardFee).toFixed(3));
   }
-  return Number((sale.grandTotal || 0).toFixed(3));
+  return Number(Math.max(0, (sale.grandTotal || 0) - cardFee).toFixed(3));
 };
 
 // Main Shop COGS:
@@ -352,6 +354,7 @@ export const getSaleCost = (sale: Sale): number => {
 
 // Main Shop Total Profit:
 // - Includes normal item profit + consignment profit (never double-counted).
+// - Deducts Card POS Fee exactly once from net profit if applied.
 export const getSaleProfit = (sale: Sale): number => {
   if (!sale) return 0;
   const breakdown = getSaleConsignmentBreakdown(sale);
@@ -362,7 +365,22 @@ export const getSaleProfit = (sale: Sale): number => {
     return sale.grossProfit;
   }
   const cost = getSaleCost(sale);
-  return Number(((sale.grandTotal || 0) - cost).toFixed(3));
+  const cardFee = typeof sale.cardFeeAmount === 'number' && sale.cardFeeAmount > 0 ? sale.cardFeeAmount : 0;
+  return Number(Math.max(0, (sale.grandTotal || 0) - cost - cardFee).toFixed(3));
+};
+
+/**
+ * Resolves the financial attribution date for a sale in reports and daily summaries.
+ * Card POS sales attribute to their selected settlement/accounting date (settlementDate).
+ * Non-card sales (Cash, BenefitPay, Customer Credit) attribute to the actual transaction date.
+ */
+export const getSaleAttributionDate = (sale: Sale): string => {
+  if (!sale) return '';
+  if (sale.paymentMethod === 'card' && sale.settlementDate) {
+    return sale.settlementDate.trim().split('T')[0].split(' ')[0].slice(0, 10);
+  }
+  const raw = sale.date || sale.createdAt || '';
+  return raw.trim().split('T')[0].split(' ')[0].slice(0, 10);
 };
 
 export interface RepairFinancialSummary {
@@ -903,7 +921,8 @@ export function isModuleAllowedForUser(
         moduleId === 'expenses' ||
         moduleId === 'payments' ||
         moduleId === 'invoices' ||
-        moduleId === 'reports'
+        moduleId === 'reports' ||
+        moduleId === 'item_history_adjustment'
       );
 
     case 'cashier':
@@ -1043,7 +1062,7 @@ export function generateStableUniqueId(prefix: string, seed?: string): string {
   return `${prefix}_${timestamp}_${perfPart}_${randomPart}`;
 }
 
-class StorageRepository {
+export class StorageRepository {
   private state: DatabaseState;
   private listeners: Set<() => void> = new Set();
 
@@ -1532,6 +1551,14 @@ class StorageRepository {
                   loaded.barcodeLabelHeightMm = parsedSize.heightMm;
                   loaded.barcodeLabelPresetId = parsedSize.presetId || 'custom';
                 }
+              }
+              const savedCardFeeEnabled = localStorage.getItem('quickline_card_fee_enabled_v1');
+              if (savedCardFeeEnabled !== null) {
+                loaded.cardFeeEnabled = savedCardFeeEnabled === 'true';
+              }
+              const savedCardFeePct = localStorage.getItem('quickline_card_fee_percentage_v1');
+              if (savedCardFeePct !== null && !isNaN(parseFloat(savedCardFeePct))) {
+                loaded.cardFeePercentage = parseFloat(savedCardFeePct);
               }
             } catch {
               // ignore
@@ -2282,8 +2309,8 @@ class StorageRepository {
               }
             }
             if (hasDifference) {
-              // Local is primary working copy: base with cloud, but local properties take precedence
-              map.set(existingId, { ...cItem, ...existingItem, id: existingId });
+              // Cloud update takes precedence for remote modifications while preserving local entity ID
+              map.set(existingId, { ...existingItem, ...cItem, id: existingId });
               updatedCount++;
             }
           }
@@ -2790,9 +2817,12 @@ class StorageRepository {
     const filteredSuppliers = (this.state.suppliers || []).filter((s) => matchesShop(s.shopId));
     const filteredExpenses = (this.state.expenses || []).filter((e) => matchesShop(e.shopId));
     const filteredPayments = (this.state.payments || []).filter((p) => matchesShop(p.shopId));
-    const filteredInvoices = (this.state.invoices || []).filter(
-      (inv) => matchesShop(inv.shopId) || (inv.saleId && filteredSaleIds.has(inv.saleId))
-    );
+    const filteredInvoices = (this.state.invoices || []).filter((inv) => {
+      if (!matchesShop(inv.shopId)) return false;
+      if (inv.saleId && !filteredSaleIds.has(inv.saleId)) return false;
+      if (inv.repairTicketId && !filteredRepairIds.has(inv.repairTicketId)) return false;
+      return true;
+    });
     const filteredStockMovements = (this.state.stock_movements || []).filter((m) => matchesShop(m.shopId));
     const filteredSalesmen = (this.state.salesmen || []).filter((s) => matchesShop(s.shopId));
     const filteredHeldCarts = (this.state.heldCarts || []).filter((h) => matchesShop(h.shopId));
@@ -2839,11 +2869,11 @@ class StorageRepository {
       accessories: filteredAccessories,
       purchases: filteredPurchases,
       purchase_items: (this.state.purchase_items || []).filter(
-        (pi) => filteredPurchaseIds.has(pi.purchaseId || '') || matchesShop(pi.shopId)
+        (pi) => filteredPurchaseIds.has(pi.purchaseId || '') && (matchesShop(pi.shopId) || !pi.shopId)
       ),
       sales: filteredSales,
       sale_items: (this.state.sale_items || []).filter(
-        (si) => filteredSaleIds.has(si.saleId) || matchesShop(si.shopId)
+        (si) => filteredSaleIds.has(si.saleId) && (matchesShop(si.shopId) || !si.shopId)
       ),
       customers: filteredCustomers,
       suppliers: filteredSuppliers,
@@ -2851,9 +2881,9 @@ class StorageRepository {
       repairTickets: filteredRepairs,
       repair_parts: (this.state.repair_parts || []).filter(
         (rp) =>
-          (rp.repairId && filteredRepairIds.has(rp.repairId)) ||
-          (rp.repairTicketId && filteredRepairIds.has(rp.repairTicketId)) ||
-          matchesShop(rp.shopId)
+          ((rp.repairId && filteredRepairIds.has(rp.repairId)) ||
+            (rp.ticketNumber && filteredRepairs.some((r) => r.ticketNumber === rp.ticketNumber))) &&
+          (matchesShop(rp.shopId) || !rp.shopId)
       ),
       expenses: filteredExpenses,
       payments: filteredPayments,
@@ -3086,7 +3116,7 @@ class StorageRepository {
   }
 
   public addProduct(product: Omit<Product, 'id' | 'createdAt' | 'updatedAt'>): Product {
-    const now = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
     const initialQty = product.quantity ?? product.stock ?? 0;
     const assignedShopId = this.isSuperAdmin()
       ? (product.shopId || this.resolveNewItemShopId())
@@ -3114,8 +3144,8 @@ class StorageRepository {
       minimumStock: product.minimumStock ?? product.reorderLevel ?? 2,
       reorderLevel: product.minimumStock ?? product.reorderLevel ?? 2,
       productType: product.productType || (product.hasImei ? 'phone' : 'accessory'),
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     this.state.products = [newProduct, ...this.state.products];
 
@@ -3158,7 +3188,7 @@ class StorageRepository {
         ...p,
         ...updates,
         shopId: this.isSuperAdmin() ? (updates.shopId || p.shopId) : p.shopId,
-        updatedAt: new Date().toISOString().split('T')[0],
+        updatedAt: new Date().toISOString(),
       };
       if (updates.quantity !== undefined && updates.stock === undefined) {
         updated.stock = updates.quantity;
@@ -3301,7 +3331,22 @@ class StorageRepository {
     return undefined;
   }
 
-  public adjustProductStock(id: string, newStock: number, reason?: string) {
+  public adjustProductStock(
+    id: string,
+    newStock: number,
+    reasonOrOptions?:
+      | string
+      | {
+          reason?: string;
+          costPrice?: number;
+          sellingPrice?: number;
+          dateTime?: string;
+          performedById?: string;
+          performedByName?: string;
+          referenceNumber?: string;
+          shopId?: string;
+        }
+  ) {
     const prod = this.state.products.find((p) => p.id === id);
     if (!prod || !this.isItemAccessible(prod.shopId)) return;
 
@@ -3311,34 +3356,57 @@ class StorageRepository {
 
     const safeNewStock = Math.max(0, newStock);
 
+    const isObj = typeof reasonOrOptions === 'object' && reasonOrOptions !== null;
+    const reason = isObj ? reasonOrOptions.reason : (reasonOrOptions as string | undefined);
+    const newCostPrice =
+      isObj && typeof reasonOrOptions.costPrice === 'number' && reasonOrOptions.costPrice >= 0
+        ? reasonOrOptions.costPrice
+        : (prod.purchasePrice ?? prod.costPrice);
+    const newSellingPrice =
+      isObj && typeof reasonOrOptions.sellingPrice === 'number' && reasonOrOptions.sellingPrice >= 0
+        ? reasonOrOptions.sellingPrice
+        : prod.sellingPrice;
+    const customDateTime = isObj ? reasonOrOptions.dateTime : undefined;
+    const customRefNumber =
+      isObj && reasonOrOptions.referenceNumber
+        ? reasonOrOptions.referenceNumber
+        : `ADJ-${Date.now().toString().slice(-6)}`;
+    const assignedShopId =
+      isObj && reasonOrOptions.shopId ? reasonOrOptions.shopId : (prod.shopId || this.getActiveShopId());
+
     this.state.products = this.state.products.map((p) =>
       p.id === id
         ? {
             ...p,
             stock: safeNewStock,
             quantity: safeNewStock,
-            updatedAt: new Date().toISOString().split('T')[0],
+            costPrice: newCostPrice,
+            purchasePrice: newCostPrice,
+            sellingPrice: newSellingPrice,
+            updatedAt: new Date().toISOString(),
           }
         : p
     );
 
-    // Record traceable movement
+    // Record traceable movement as a separate history record (never touches sales/purchases)
     this.recordStockMovement({
       productId: prod.id,
       productName: prod.name,
       sku: prod.sku || prod.code,
-      shopId: prod.shopId,
+      shopId: assignedShopId,
       movementType: diff > 0 ? 'adjustment_in' : 'adjustment_out',
       quantity: diff,
       previousStock: prevStock,
       newStock: safeNewStock,
       referenceType: 'manual_adjustment',
-      referenceNumber: `ADJ-${Date.now().toString().slice(-6)}`,
-      unitCost: prod.costPrice,
-      totalValue: Math.abs(diff) * prod.costPrice,
-      performedById: this.getActiveUser().id,
-      performedByName: this.getActiveUser().name,
+      referenceNumber: customRefNumber,
+      unitCost: newCostPrice,
+      unitPrice: newSellingPrice,
+      totalValue: Math.abs(diff) * newCostPrice,
+      performedById: (isObj && reasonOrOptions.performedById) || this.getActiveUser().id,
+      performedByName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser().name,
       notes: reason || `Manual stock level adjustment (${diff > 0 ? '+' : ''}${diff})`,
+      createdAt: customDateTime || new Date().toISOString().replace('T', ' ').slice(0, 16),
     });
 
     this.persist();
@@ -3360,7 +3428,7 @@ class StorageRepository {
         ? {
             ...p,
             location: toLocation,
-            updatedAt: new Date().toISOString().split('T')[0],
+            updatedAt: new Date().toISOString(),
           }
         : p
     );
@@ -3854,6 +3922,7 @@ class StorageRepository {
         warrantyPeriod:
           phone.warranty || phone.warrantyPeriod || existing.warrantyPeriod || '1 Year Warranty',
         shopId: phone.shopId || existing.shopId || this.resolveNewItemShopId(),
+        updatedAt: new Date().toISOString(),
       };
 
       this.state.product_imei = this.state.product_imei.map((p) =>
@@ -3977,9 +4046,17 @@ class StorageRepository {
     if (!existing || !this.isItemAccessible(existing.shopId)) return;
     if (!this.isSuperAdmin()) delete updates.shopId;
 
+    const oldImei1 = existing.imei1;
+    const oldImei2 = existing.imei2;
+    const newImei1 = updates.imei1 !== undefined ? updates.imei1.trim() : existing.imei1;
+    const newImei2 = updates.imei2 !== undefined ? updates.imei2.trim() : existing.imei2;
+
     const updatedPhone: ProductIMEI = {
       ...existing,
       ...updates,
+      imei1: newImei1,
+      imei2: newImei2,
+      updatedAt: new Date().toISOString(),
     };
     for (const key of Object.keys(updates) as (keyof ProductIMEI)[]) {
       if (updates[key] === undefined) {
@@ -3990,6 +4067,61 @@ class StorageRepository {
       updatedPhone.purchaseCost = updates.purchasePrice;
     } else if (updates.purchaseCost !== undefined && updates.purchasePrice === undefined) {
       updatedPhone.purchasePrice = updates.purchaseCost;
+    }
+
+    // Reconcile stock if status changed between in_stock and non-stock states
+    if (updates.status && updates.status !== existing.status) {
+      if (existing.status === 'in_stock' && updates.status !== 'in_stock' && updates.status !== 'sold') {
+        const prod = this.findMatchingInventoryProductForPhone(existing);
+        if (prod && prod.stock > 0) {
+          const newStock = Math.max(0, prod.stock - 1);
+          this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        }
+      } else if (existing.status !== 'in_stock' && updates.status === 'in_stock' && existing.status !== 'sold') {
+        const prod = this.findMatchingInventoryProductForPhone(updatedPhone);
+        if (prod) {
+          const newStock = (prod.stock || 0) + 1;
+          this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        }
+      }
+    }
+
+    // If IMEI was corrected, maintain referential integrity in linked records
+    if (oldImei1 && newImei1 && oldImei1 !== newImei1) {
+      // Update sales items
+      this.state.sales = (this.state.sales || []).map((sale) => ({
+        ...sale,
+        items: (sale.items || []).map((item) => ({
+          ...item,
+          imei: item.imei === oldImei1 ? newImei1 : item.imei,
+          imeiNumbers: item.imeiNumbers ? item.imeiNumbers.map((im) => (im === oldImei1 ? newImei1 : im)) : item.imeiNumbers,
+        })),
+      }));
+      this.state.sale_items = (this.state.sale_items || []).map((item) => ({
+        ...item,
+        imei: item.imei === oldImei1 ? newImei1 : item.imei,
+        imeiNumbers: item.imeiNumbers ? item.imeiNumbers.map((im) => (im === oldImei1 ? newImei1 : im)) : item.imeiNumbers,
+      }));
+      // Update purchase items
+      this.state.purchase_items = (this.state.purchase_items || []).map((item) => ({
+        ...item,
+        imeis: item.imeis ? item.imeis.map((im) => (im === oldImei1 ? newImei1 : im)) : item.imeis,
+      }));
+      // Update repair tickets
+      const repairs = (this.state as any).repair_tickets || (this.state as any).repairs || [];
+      const updatedRepairs = repairs.map((rep: any) => ({
+        ...rep,
+        deviceImei: rep.deviceImei === oldImei1 ? newImei1 : rep.deviceImei,
+        imeiOrSerial: rep.imeiOrSerial === oldImei1 ? newImei1 : rep.imeiOrSerial,
+      }));
+      if ((this.state as any).repair_tickets) (this.state as any).repair_tickets = updatedRepairs;
+      if ((this.state as any).repairs) (this.state as any).repairs = updatedRepairs;
+      // Update stock movements
+      this.state.stock_movements = (this.state.stock_movements || []).map((mov) => ({
+        ...mov,
+        referenceNumber: mov.referenceNumber === oldImei1 ? newImei1 : mov.referenceNumber,
+        imeis: mov.imeis ? mov.imeis.map((im) => (im === oldImei1 ? newImei1 : im)) : mov.imeis,
+      }));
     }
 
     const prod = this.findMatchingInventoryProductForPhone(updatedPhone);
@@ -4024,11 +4156,193 @@ class StorageRepository {
     );
     this.state.imeiPhones = this.state.product_imei;
     this.persist();
+    return updatedPhone;
   }
 
-  public deleteIMEIPhone(id: string) {
+  public checkIMEIDeviceLinks(target: ProductIMEI): {
+    isLinked: boolean;
+    reasons: string[];
+    links: {
+      sales: Array<{ id: string; invoiceNumber: string; customerName: string; date?: string }>;
+      purchases: Array<{ id: string; purchaseNumber: string; supplierName: string; date?: string }>;
+      repairs: Array<{ id: string; ticketNumber: string; customerName: string; status?: string }>;
+      invoices: Array<{ id: string; invoiceNumber: string }>;
+    };
+  } {
+    const cleanImei1 = (target.imei1 || '').trim().toLowerCase();
+    const cleanImei2 = (target.imei2 || '').trim().toLowerCase();
+    const cleanSerial = (target.serialNumber || '').trim().toLowerCase();
+
+    const matchesImei = (val?: string) => {
+      if (!val) return false;
+      const c = val.trim().toLowerCase();
+      if (!c) return false;
+      return (cleanImei1 && c === cleanImei1) || (cleanImei2 && c === cleanImei2);
+    };
+
+    const arrayMatchesImei = (arr?: string[]) => {
+      if (!Array.isArray(arr) || arr.length === 0) return false;
+      return arr.some((im) => matchesImei(im));
+    };
+
+    const salesLinks: Array<{ id: string; invoiceNumber: string; customerName: string; date?: string }> = [];
+    if (target.status === 'sold' || target.soldInvoiceNo) {
+      salesLinks.push({
+        id: target.soldInvoiceNo || target.id,
+        invoiceNumber: target.soldInvoiceNo || 'Sales Invoice Record',
+        customerName: target.soldCustomerName || 'Walk-in Customer',
+        date: target.soldDate,
+      });
+    }
+
+    const sales = this.state.sales || [];
+    for (const s of sales) {
+      if (salesLinks.some((l) => l.invoiceNumber.toLowerCase() === (s.invoiceNumber || '').trim().toLowerCase())) continue;
+      const hasItem = (s.items || []).some((it) => matchesImei(it.imei) || arrayMatchesImei(it.imeiNumbers));
+      if (hasItem) {
+        salesLinks.push({
+          id: s.id,
+          invoiceNumber: s.invoiceNumber,
+          customerName: s.customerName || 'Customer',
+          date: s.date,
+        });
+      }
+    }
+
+    const purchaseLinks: Array<{ id: string; purchaseNumber: string; supplierName: string; date?: string }> = [];
+    if (target.purchaseInvoiceNo) {
+      purchaseLinks.push({
+        id: target.purchaseInvoiceNo,
+        purchaseNumber: target.purchaseInvoiceNo,
+        supplierName: target.supplierName || 'Wholesale Supplier',
+        date: target.purchaseDate,
+      });
+    }
+
+    const purchases = this.state.purchases || [];
+    for (const po of purchases) {
+      const poNumLower = (po.purchaseNumber || '').trim().toLowerCase();
+      const supInvLower = (po.supplierInvoiceNo || '').trim().toLowerCase();
+      if (
+        purchaseLinks.some(
+          (l) =>
+            l.purchaseNumber.toLowerCase() === poNumLower ||
+            (supInvLower && l.purchaseNumber.toLowerCase() === supInvLower)
+        )
+      ) {
+        continue;
+      }
+      const hasItem = (po.items || []).some((it) => arrayMatchesImei(it.imeis));
+      if (hasItem) {
+        purchaseLinks.push({
+          id: po.id,
+          purchaseNumber: po.purchaseNumber || po.supplierInvoiceNo || 'Purchase Order',
+          supplierName: po.supplierName || 'Wholesale Supplier',
+          date: po.date || po.createdAt,
+        });
+      }
+    }
+
+    const repairLinks: Array<{ id: string; ticketNumber: string; customerName: string; status?: string }> = [];
+    const repairs = (this.state as any).repair_tickets || (this.state as any).repairs || [];
+    for (const rep of repairs) {
+      const repImei = (rep.deviceImei || '').trim().toLowerCase();
+      const repSerial = (rep.imeiOrSerial || '').trim().toLowerCase();
+      const repSn = (rep.serialNumber || '').trim().toLowerCase();
+      const isMatch =
+        (cleanImei1 && (repImei === cleanImei1 || repSerial === cleanImei1)) ||
+        (cleanImei2 && (repImei === cleanImei2 || repSerial === cleanImei2)) ||
+        (cleanSerial && (repSerial === cleanSerial || repSn === cleanSerial));
+      if (isMatch) {
+        repairLinks.push({
+          id: rep.id,
+          ticketNumber: rep.ticketNumber,
+          customerName: rep.customerName || 'Customer',
+          status: rep.status,
+        });
+      }
+    }
+
+    const invoiceLinks: Array<{ id: string; invoiceNumber: string }> = [];
+    const invoices = this.state.invoices || [];
+    for (const inv of invoices) {
+      const invNumLower = (inv.invoiceNumber || '').trim().toLowerCase();
+      if (
+        salesLinks.some((sl) => sl.invoiceNumber.toLowerCase() === invNumLower) ||
+        purchaseLinks.some((pl) => pl.purchaseNumber.toLowerCase() === invNumLower)
+      ) {
+        continue;
+      }
+      const invDeviceImeiMatch = matchesImei(inv.deviceImei);
+      const hasItem =
+        invDeviceImeiMatch ||
+        ((inv as any).items || []).some(
+          (it: any) => matchesImei(it.imei) || arrayMatchesImei(it.imeis) || arrayMatchesImei(it.imeiNumbers)
+        );
+      if (hasItem) {
+        invoiceLinks.push({
+          id: inv.id,
+          invoiceNumber: inv.invoiceNumber,
+        });
+      }
+    }
+
+    const reasons: string[] = [];
+    if (salesLinks.length > 0) {
+      reasons.push(
+        `Linked to ${salesLinks.length} sale/invoice record(s): ${salesLinks.map((s) => s.invoiceNumber).join(', ')}`
+      );
+    }
+    if (purchaseLinks.length > 0) {
+      reasons.push(
+        `Linked to ${purchaseLinks.length} purchase record(s): ${purchaseLinks.map((p) => p.purchaseNumber).join(', ')}`
+      );
+    }
+    if (repairLinks.length > 0) {
+      reasons.push(
+        `Linked to ${repairLinks.length} repair ticket(s): ${repairLinks.map((r) => r.ticketNumber).join(', ')}`
+      );
+    }
+    if (invoiceLinks.length > 0) {
+      reasons.push(
+        `Linked to ${invoiceLinks.length} general invoice(s): ${invoiceLinks.map((i) => i.invoiceNumber).join(', ')}`
+      );
+    }
+    if (target.status === 'sold' && !reasons.some((r) => r.includes('sale'))) {
+      reasons.push(`Device is marked as sold to customer ${target.soldCustomerName || 'Customer'}`);
+    }
+    if (target.status === 'in_repair' && !reasons.some((r) => r.includes('repair'))) {
+      reasons.push(`Device is currently checked in for repair`);
+    }
+
+    return {
+      isLinked: reasons.length > 0,
+      reasons,
+      links: {
+        sales: salesLinks,
+        purchases: purchaseLinks,
+        repairs: repairLinks,
+        invoices: invoiceLinks,
+      },
+    };
+  }
+
+  public deleteIMEIPhone(id: string): { success: boolean; error?: string } {
     const target = this.state.product_imei.find((p) => p.id === id);
-    if (!target || !this.isItemAccessible(target.shopId)) return;
+    if (!target) return { success: false, error: 'Device record not found' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Unauthorized: Cross-shop device deletion is not allowed' };
+    }
+
+    const linkCheck = this.checkIMEIDeviceLinks(target);
+    if (linkCheck.isLinked) {
+      console.warn(`Blocked unsafe deletion of device ${target.imei1}: ${linkCheck.reasons.join('; ')}`);
+      return {
+        success: false,
+        error: `Cannot delete device: ${linkCheck.reasons.join('. ')}`,
+      };
+    }
+
     const imeiShopId = target.shopId || this.getActiveShopId() || 'branch_1';
 
     this.recordDeletion({
@@ -4048,6 +4362,7 @@ class StorageRepository {
     this.state.product_imei = this.state.product_imei.filter((p) => p.id !== id);
     this.state.imeiPhones = this.state.product_imei;
     this.persist();
+    return { success: true };
   }
 
   // ==========================================
@@ -4066,6 +4381,21 @@ class StorageRepository {
   public addPurchase(
     purchase: Omit<PurchaseOrder, 'id' | 'purchaseNumber' | 'createdAt'> & { createdAt?: string }
   ): PurchaseOrder {
+    // Idempotency: Prevent duplicate stock movement if purchase with exact supplier invoice is retried
+    if (purchase.supplierInvoiceNo && purchase.supplierId) {
+      const cleanInv = purchase.supplierInvoiceNo.trim().toLowerCase();
+      const existingPO = (this.state.purchases || []).find(
+        (p) =>
+          p.supplierId === purchase.supplierId &&
+          p.supplierInvoiceNo &&
+          p.supplierInvoiceNo.trim().toLowerCase() === cleanInv &&
+          Math.abs(p.grandTotal - purchase.grandTotal) < 0.001
+      );
+      if (existingPO) {
+        return existingPO;
+      }
+    }
+
     const year = new Date().getFullYear();
     const existingNums = (this.state.purchases || []).map((p) => {
       const m = (p.purchaseNumber || '').match(/PO-\d{4}-(\d+)/);
@@ -4086,13 +4416,15 @@ class StorageRepository {
       ? (purchase.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
 
+    const nowIso = new Date().toISOString();
     const newPO: PurchaseOrder = {
       ...purchase,
       id: generateStableUniqueId('po', purchaseNumber),
       shopId: assignedShopId,
       purchaseNumber,
       date: nowStr,
-      createdAt: nowStr,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
     // Update supplier balance and total purchases
@@ -4194,7 +4526,10 @@ class StorageRepository {
         category: prod.category,
         costPrice: item.costPrice,
         unitPrice: item.costPrice,
-        sellingPrice: prod.sellingPrice,
+        sellingPrice:
+          (typeof (item as any).sellingPrice === 'number' && (item as any).sellingPrice > 0)
+            ? Number((item as any).sellingPrice)
+            : prod.sellingPrice,
         quantity: item.quantity,
         receivedQuantity: item.quantity,
         total: item.total,
@@ -4278,6 +4613,10 @@ class StorageRepository {
         referenceNumber: newPO.purchaseNumber,
         imeis: item.imeis || [],
         unitCost: item.costPrice,
+        unitPrice:
+          (typeof (item as any).sellingPrice === 'number' && (item as any).sellingPrice > 0)
+            ? Number((item as any).sellingPrice)
+            : prod.sellingPrice,
         totalValue: item.costPrice * addedQty,
         performedById: this.getActiveUser().id,
         performedByName: this.getActiveUser().name,
@@ -4358,17 +4697,90 @@ class StorageRepository {
     return po;
   }
 
-  public deletePurchaseOrder(purchaseId: string): boolean {
+  public deletePurchaseOrder(purchaseId: string): {
+    success: boolean;
+    message: string;
+    error?: string;
+  } {
+    // 1. Role verification
+    const activeUser = this.getActiveUser();
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
+    if (!isAdmin) {
+      return {
+        success: false,
+        message: 'Access Denied: Only Administrator or Manager can delete purchase orders.',
+        error: 'Unauthorized',
+      };
+    }
+
     const poIndex = this.state.purchases.findIndex((p) => p.id === purchaseId);
-    if (poIndex === -1) return false;
+    if (poIndex === -1) {
+      return {
+        success: false,
+        message: 'Purchase order not found or has already been permanently deleted.',
+        error: 'Not found',
+      };
+    }
 
     const po = this.state.purchases[poIndex];
-    if (!this.isItemAccessible(po.shopId)) return false;
+    if (!this.isItemAccessible(po.shopId)) {
+      return {
+        success: false,
+        message: 'Access Denied: You cannot delete purchase orders from another shop.',
+        error: 'Forbidden',
+      };
+    }
+
+    // Conflict Check 1: Check if any IMEI in this purchase order was already sold in a sales invoice
+    const soldImeis: string[] = [];
+    (po.items || []).forEach((item) => {
+      if (item.imeis && item.imeis.length > 0) {
+        item.imeis.forEach((im) => {
+          const ph = this.findIMEI(im);
+          if (ph && ph.status === 'sold') {
+            soldImeis.push(im);
+          }
+        });
+      }
+    });
+    if (soldImeis.length > 0) {
+      return {
+        success: false,
+        message: `Cannot delete purchase order ${po.purchaseNumber}: ${soldImeis.length} device(s) with IMEI (${soldImeis.slice(0, 3).join(', ')}${soldImeis.length > 3 ? '...' : ''}) have already been sold in customer sales invoices. Deleting this purchase would corrupt stock and sales history.`,
+        error: 'Conflict: Items already sold',
+      };
+    }
+
+    // Conflict Check 2: Check if product inventory stock has sufficient quantity to revert safely
+    const insufficientStockItems: string[] = [];
+    (po.items || []).forEach((item) => {
+      const prod = this.state.products.find(
+        (p) =>
+          p.id === (item as any).productId ||
+          p.name.toLowerCase() === (item.name || '').toLowerCase()
+      );
+      if (prod && prod.stock < item.quantity) {
+        insufficientStockItems.push(`"${prod.name}" (Current stock: ${prod.stock}, Purchased: ${item.quantity})`);
+      }
+    });
+    if (insufficientStockItems.length > 0) {
+      return {
+        success: false,
+        message: `Cannot delete purchase order ${po.purchaseNumber}: Stock has already been sold or consumed for ${insufficientStockItems.join(', ')}. Remaining stock is insufficient to revert this purchase without corrupting stock history.`,
+        error: 'Conflict: Insufficient stock',
+      };
+    }
+
     const poShopId = po.shopId || this.getActiveShopId() || 'branch_1';
     const removedPurchaseItems = (this.state.purchase_items || []).filter((pi) => pi.purchaseId === po.id);
     const removedImeis: ProductIMEI[] = [];
 
-    // 1. Revert inventory stock for each item in the purchase
+    // 2. Revert inventory stock for each item in the purchase
     po.items.forEach((item) => {
       const prod = this.state.products.find(
         (p) =>
@@ -4400,7 +4812,7 @@ class StorageRepository {
         });
       }
 
-      // Revert created IMEIs if they are still in_stock
+      // Revert created IMEIs if they are in_stock
       if (item.imeis && item.imeis.length > 0) {
         const imeisToRemove = new Set(item.imeis.map((s) => s.trim().toLowerCase()));
         this.state.product_imei = this.state.product_imei.filter((ph) => {
@@ -4414,7 +4826,7 @@ class StorageRepository {
       }
     });
 
-    // 2. Adjust supplier ledger: deduct grandTotal and dueAmount
+    // 3. Adjust supplier ledger: deduct grandTotal and dueAmount
     const sup = this.state.suppliers.find((s) => s.id === po.supplierId);
     if (sup) {
       const newTotalPurchases = Math.max(0, (sup.totalPurchases || 0) - po.grandTotal);
@@ -4426,7 +4838,12 @@ class StorageRepository {
       });
     }
 
-    // Record tombstones for purchase order, purchase items, and removed IMEIs
+    // 4. Handle linked payment vouchers
+    const linkedPayments = (this.state.payments || []).filter(
+      (p) => p.referenceInvoice === po.purchaseNumber || p.referenceInvoice === po.id
+    );
+
+    // Record tombstones for purchase order, purchase items, removed IMEIs, and payments
     const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
       {
         id: po.id,
@@ -4458,14 +4875,28 @@ class StorageRepository {
         secondaryKey: ph.imei1,
       });
     }
+    for (const p of linkedPayments) {
+      markers.push({
+        id: p.id,
+        collection: 'payments',
+        shopId: p.shopId || poShopId,
+        secondaryKey: p.voucherNo ? `${p.shopId || poShopId}_${p.voucherNo}` : undefined,
+      });
+    }
     this.recordDeletions(markers);
 
-    // 3. Remove purchase items and the purchase order
+    // 5. Remove linked payments, purchase items and the purchase order
+    this.state.payments = (this.state.payments || []).filter(
+      (p) => p.referenceInvoice !== po.purchaseNumber && p.referenceInvoice !== po.id
+    );
     this.state.purchase_items = this.state.purchase_items.filter((pi) => pi.purchaseId !== po.id);
     this.state.purchases.splice(poIndex, 1);
 
     this.persist();
-    return true;
+    return {
+      success: true,
+      message: `Purchase order ${po.purchaseNumber} permanently deleted. Inventory stock reverted and supplier ledger updated.`,
+    };
   }
 
   // ==========================================
@@ -4616,7 +5047,13 @@ class StorageRepository {
     saleData: Omit<Sale, 'id' | 'invoiceNumber' | 'date'> & { date?: string; invoiceNumber?: string }
   ): Sale {
     let invoiceNumber = saleData.invoiceNumber;
-    if (!invoiceNumber) {
+    if (invoiceNumber) {
+      const existing = (this.state.sales || []).find((s) => s.invoiceNumber === invoiceNumber);
+      if (existing) {
+        // Idempotency: Return existing completed sale without duplicate stock deduction
+        return existing;
+      }
+    } else {
       invoiceNumber = this.generateNextInvoiceNumberSync(saleData.shopId);
     }
 
@@ -4757,21 +5194,54 @@ class StorageRepository {
       processedSaleItems.push(saleItemRecord);
     });
 
-    const shopRecognizedSalesRevenue = Number(
+    // Card POS Fee Calculation (Shop-Scoped & applied ONLY when paymentMethod is 'card'):
+    const shopConfig = this.getShopSettings(resolvedSaleShopId);
+    const isCardPayment = saleData.paymentMethod === 'card';
+    const isCardFeeEnabled = isCardPayment && Boolean(shopConfig.cardFeeEnabled);
+    const cardFeePercentage = isCardFeeEnabled
+      ? (typeof saleData.cardFeePercentage === 'number' && !isNaN(saleData.cardFeePercentage)
+          ? saleData.cardFeePercentage
+          : (shopConfig.cardFeePercentage ?? 2.5))
+      : undefined;
+    const cardFeeAmount = isCardFeeEnabled && cardFeePercentage !== undefined
+      ? Number(((saleData.grandTotal * cardFeePercentage) / 100).toFixed(3))
+      : undefined;
+    const grossSaleAmount = saleData.grandTotal;
+    const netSalesAmount = cardFeeAmount !== undefined
+      ? Number(Math.max(0, saleData.grandTotal - cardFeeAmount).toFixed(3))
+      : saleData.grandTotal;
+
+    const baseRecognizedSalesRevenue = Number(
       Math.max(0, saleData.grandTotal - consignmentSupplierCostOnSale).toFixed(3)
     );
+    // Deduct Card POS fee exactly once from recognized net sales revenue
+    const shopRecognizedSalesRevenue = Number(
+      Math.max(0, baseRecognizedSalesRevenue - (cardFeeAmount || 0)).toFixed(3)
+    );
+    // Deduct Card POS fee from profit exactly once (item totalSaleCost remains unchanged)
     const grossProfit = Number((shopRecognizedSalesRevenue - totalSaleCost).toFixed(3));
     const netProfit = grossProfit; // Net profit computed automatically
     const profitMargin =
       shopRecognizedSalesRevenue > 0 ? (grossProfit / shopRecognizedSalesRevenue) * 100 : 0;
 
+    const rawSettlementDate = isCardPayment
+      ? (saleData.settlementDate || (saleData.date ? saleData.date.split(' ')[0] : nowStr.split(' ')[0]))
+      : undefined;
+    const expectedSettlementAmount = isCardPayment
+      ? netSalesAmount
+      : undefined;
+
+    const finalNotes = saleData.notes ? saleData.notes.trim() : undefined;
+
+    const nowIso = new Date().toISOString();
     const newSale: Sale = {
       ...saleData,
       id: saleId,
       shopId: resolvedSaleShopId,
       invoiceNumber,
       date: nowStr,
-      createdAt: nowStr,
+      createdAt: nowIso,
+      updatedAt: nowIso,
       salesmanId: saleData.salesmanId || undefined,
       salesmanName: saleData.salesmanName || undefined,
       isFieldSale: !!saleData.isFieldSale,
@@ -4779,6 +5249,13 @@ class StorageRepository {
       grossProfit,
       netProfit,
       profitMargin,
+      cardFeePercentage,
+      cardFeeAmount,
+      grossSaleAmount,
+      netSalesAmount,
+      settlementDate: rawSettlementDate,
+      expectedSettlementAmount,
+      notes: finalNotes,
     };
 
     // 3. INVENTORY DEDUCTION & STOCK MOVEMENT TRACEABILITY
@@ -4874,6 +5351,12 @@ class StorageRepository {
       grandTotal: newSale.grandTotal,
       paidAmount: newSale.paidAmount,
       dueAmount: newSale.dueAmount,
+      cardFeePercentage: newSale.cardFeePercentage,
+      cardFeeAmount: newSale.cardFeeAmount,
+      grossSaleAmount: newSale.grossSaleAmount,
+      netSalesAmount: newSale.netSalesAmount,
+      settlementDate: newSale.settlementDate,
+      expectedSettlementAmount: newSale.expectedSettlementAmount,
       paymentStatus: newSale.dueAmount > 0 ? (newSale.paidAmount > 0 ? 'partial' : 'unpaid') : 'paid',
       paymentMethod: newSale.paymentMethod as any,
       cashierName: newSale.cashierName,
@@ -4886,7 +5369,8 @@ class StorageRepository {
       currency: 'BHD',
       shopId: resolvedSaleShopId,
       notes: newSale.notes || `POS Checkout invoice for ${newSale.customerName}`,
-      createdAt: nowStr,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     this.state.invoices = [newInvoice, ...this.state.invoices];
 
@@ -5029,6 +5513,14 @@ class StorageRepository {
         });
       }
 
+      // Restock accessory if matched
+      const acc = this.state.accessories.find(
+        (a) => a.name.toLowerCase() === item.productName.toLowerCase()
+      );
+      if (acc) {
+        this.updateAccessory(acc.id, { stockQty: acc.stockQty + item.quantity });
+      }
+
       // If IMEIs were sold, mark them back to 'in_stock'
       if (item.imeiNumbers && item.imeiNumbers.length > 0) {
         item.imeiNumbers.forEach((imei) => {
@@ -5038,7 +5530,9 @@ class StorageRepository {
               status: 'in_stock',
               soldInvoiceNo: undefined,
               soldCustomerName: undefined,
+              soldCustomerId: undefined,
               soldDate: undefined,
+              soldPrice: undefined,
             });
           }
         });
@@ -5076,16 +5570,17 @@ class StorageRepository {
     }
 
     // Update corresponding invoice status
+    const nowIso = new Date().toISOString();
     this.state.invoices = this.state.invoices.map((inv) =>
       inv.invoiceNumber === sale.invoiceNumber
-        ? { ...inv, paymentStatus: 'refunded' as const, notes: `${inv.notes || ''} [REFUNDED]` }
+        ? { ...inv, paymentStatus: 'refunded' as const, notes: `${inv.notes || ''} [REFUNDED]`, updatedAt: nowIso }
         : inv
     );
 
     this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
 
     this.state.sales = this.state.sales.map((s) =>
-      s.id === saleId ? { ...s, status: 'refunded' as const } : s
+      s.id === saleId ? { ...s, status: 'refunded' as const, updatedAt: nowIso } : s
     );
     this.reconcileCustomerDues();
     this.persist();
@@ -5121,7 +5616,12 @@ class StorageRepository {
   } {
     // 1. Role verification (Requirement 1: Admin-only access)
     const activeUser = this.getActiveUser();
-    const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
     if (!isAdmin) {
       return {
         success: false,
@@ -5131,8 +5631,25 @@ class StorageRepository {
     }
 
     // 2. Locate sale record (Requirement 8 & 9: Prevent double reversal)
-    const sale = this.state.sales.find((s) => s.id === saleId);
+    let sale = this.state.sales.find((s) => s.id === saleId);
     if (!sale) {
+      if (
+        saleId.startsWith('repair_sale_') ||
+        saleId.startsWith('inv_rep_') ||
+        (this.state.repairs || []).some((r) => r.id === saleId || r.ticketNumber === saleId || `inv_rep_${r.id}` === saleId || r.invoiceId === saleId)
+      ) {
+        const repId = saleId.replace(/^repair_sale_/, '').replace(/^inv_rep_/, '');
+        const rep = (this.state.repairs || []).find((r) => r.id === repId || r.ticketNumber === repId || r.id === saleId || `inv_rep_${r.id}` === saleId || r.invoiceId === saleId);
+        if (rep) {
+          const ok = this.deleteRepairTicket(rep.id);
+          if (ok) {
+            return {
+              success: true,
+              message: `Repair invoice for ticket ${rep.ticketNumber} permanently deleted and removed from records.`,
+            };
+          }
+        }
+      }
       return {
         success: false,
         message: 'Sales invoice not found or has already been permanently deleted.',
@@ -5148,14 +5665,33 @@ class StorageRepository {
       };
     }
 
+    // Conflict Check: Check if any consignment items sold on this invoice have already been settled with the supplier
+    const matchingConsignmentSales = (this.state.consignment_sales || []).filter(
+      (link) => link.saleId === sale.id || (sale.invoiceNumber && link.invoiceNumber === sale.invoiceNumber)
+    );
+    const settledLinks = matchingConsignmentSales.filter(
+      (link) => link.isSettled || (link.settledAmount && link.settledAmount > 0)
+    );
+    if (settledLinks.length > 0) {
+      return {
+        success: false,
+        message: `Cannot delete invoice ${sale.invoiceNumber}: Consignment item "${settledLinks[0].productName}" has already been settled and paid to supplier "${settledLinks[0].supplierName}". Revert the supplier consignment settlement before deleting this invoice.`,
+        error: 'Conflict: Consignment already settled',
+      };
+    }
+
     const restock = options?.restockItems !== false;
     const isAlreadyRefunded = sale.status === 'refunded';
     let restoredItemsCount = 0;
 
+    // Always release consignment sales links for this invoice so they don't remain stuck
+    if (matchingConsignmentSales.length > 0) {
+      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
+    }
+
     // 3. Stock restoration & movement reversal (Requirement 3 & 7)
     // Prevent double reversal (Requirement 9): Only restock if invoice was NOT already refunded
     if (!isAlreadyRefunded && restock && Array.isArray(sale.items) && sale.items.length > 0) {
-      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
       sale.items.forEach((item) => {
         if (item.stockType === 'consignment' || Boolean(item.consignmentStockId)) {
           restoredItemsCount += item.quantity;
@@ -5360,6 +5896,7 @@ class StorageRepository {
       discount?: number;
       paidAmount?: number;
       notes?: string;
+      settlementDate?: string;
     }
   ): {
     success: boolean;
@@ -5367,7 +5904,12 @@ class StorageRepository {
     updatedSale?: Sale;
   } {
     const activeUser = this.getActiveUser();
-    const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
     if (!isAdmin) {
       return {
         success: false,
@@ -5559,7 +6101,22 @@ class StorageRepository {
         .reduce((sum, it) => sum + (Number(it.unitCost) || 0) * (Number(it.quantity) || 1), 0)
         .toFixed(3)
     );
-    const updatedShopRevenue = Number(Math.max(0, newGrandTotal - updatedConsignmentCost).toFixed(3));
+    const isCard = sale.paymentMethod === 'card';
+    const shopConfig = this.getShopSettings(sale.shopId);
+    const isCardFeeEnabled = isCard && (sale.cardFeeAmount !== undefined || Boolean(shopConfig.cardFeeEnabled));
+    const cardFeePercentage = isCardFeeEnabled
+      ? (sale.cardFeePercentage ?? shopConfig.cardFeePercentage ?? 2.5)
+      : undefined;
+    const cardFeeAmount = isCardFeeEnabled && cardFeePercentage !== undefined
+      ? Number(((newGrandTotal * cardFeePercentage) / 100).toFixed(3))
+      : undefined;
+    const grossSaleAmount = newGrandTotal;
+    const netSalesAmount = cardFeeAmount !== undefined
+      ? Number(Math.max(0, newGrandTotal - cardFeeAmount).toFixed(3))
+      : newGrandTotal;
+
+    const baseUpdatedShopRevenue = Number(Math.max(0, newGrandTotal - updatedConsignmentCost).toFixed(3));
+    const updatedShopRevenue = Number(Math.max(0, baseUpdatedShopRevenue - (cardFeeAmount || 0)).toFixed(3));
     const newGrossProfit = Number((updatedShopRevenue - newTotalCost).toFixed(3));
     const newProfitMargin =
       updatedShopRevenue > 0 ? Number(((newGrossProfit / updatedShopRevenue) * 100).toFixed(2)) : 0;
@@ -5587,6 +6144,11 @@ class StorageRepository {
       newDueAmount = Number(Math.max(0, newGrandTotal - newPaidAmount).toFixed(3));
     }
 
+    const rawSettlementDate = isCard
+      ? (options?.settlementDate || sale.settlementDate || (sale.date ? sale.date.split(' ')[0] : undefined))
+      : undefined;
+    const expectedSettlementAmount = isCard ? netSalesAmount : undefined;
+
     const updatedSaleRecord: Sale = {
       ...sale,
       items: normalizedItems,
@@ -5600,6 +6162,12 @@ class StorageRepository {
       grossProfit: newGrossProfit,
       netProfit: newGrossProfit,
       profitMargin: newProfitMargin,
+      cardFeePercentage,
+      cardFeeAmount,
+      grossSaleAmount,
+      netSalesAmount,
+      settlementDate: rawSettlementDate,
+      expectedSettlementAmount,
       notes: options?.notes !== undefined ? options.notes : sale.notes,
       status: newDueAmount > 0 ? 'partial_due' : 'completed',
       ...( { originalPaidAmount: baselinePaid } as any ),
@@ -5632,6 +6200,12 @@ class StorageRepository {
             grandTotal: newGrandTotal,
             paidAmount: newPaidAmount,
             dueAmount: newDueAmount,
+            cardFeePercentage,
+            cardFeeAmount,
+            grossSaleAmount,
+            netSalesAmount,
+            settlementDate: rawSettlementDate,
+            expectedSettlementAmount,
             paymentStatus: newDueAmount === 0 ? 'paid' : newPaidAmount > 0 ? 'partial' : 'unpaid',
             status: newDueAmount === 0 ? 'paid' : 'partial',
           }
@@ -5880,7 +6454,8 @@ class StorageRepository {
       totalPaid: 0,
       dueBalance: 0,
       balanceDue: 0,
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
       lastVisit: new Date().toISOString().split('T')[0],
     };
     this.state.customers = [newCust, ...this.state.customers];
@@ -5900,6 +6475,7 @@ class StorageRepository {
       ...existing,
       ...updates,
       id: existing.id,
+      updatedAt: new Date().toISOString(),
     };
 
     this.state.customers = this.state.customers.map((c) => (c.id === id ? updatedCust : c));
@@ -5996,7 +6572,12 @@ class StorageRepository {
     message: string;
   } {
     const activeUser = this.getActiveUser();
-    const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
     if (!isAdmin) {
       return {
         success: false,
@@ -6129,7 +6710,8 @@ class StorageRepository {
       dueBalance: 0,
       balanceDue: 0,
       status: 'active',
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     };
     this.state.suppliers = [newSup, ...this.state.suppliers];
     this.persist();
@@ -6155,6 +6737,7 @@ class StorageRepository {
       id: existing.id,
       companyName: nextCompanyName,
       name: nextCompanyName,
+      updatedAt: new Date().toISOString(),
     };
 
     this.state.suppliers = this.state.suppliers.map((s) => (s.id === id ? updatedSup : s));
@@ -6234,7 +6817,12 @@ class StorageRepository {
     message: string;
   } {
     const activeUser = this.getActiveUser();
-    const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
     if (!isAdmin) {
       return {
         success: false,
@@ -7493,7 +8081,8 @@ class StorageRepository {
       ...exp,
       id: generateStableUniqueId('exp', seed),
       shopId: assignedShopId,
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
     };
     this.state.expenses = [newExp, ...this.state.expenses];
     this.persist();
@@ -7505,7 +8094,7 @@ class StorageRepository {
     if (!target || !this.isItemAccessible(target.shopId)) return false;
     if (!this.isSuperAdmin()) delete updates.shopId;
     this.state.expenses = this.state.expenses.map((e) =>
-      e.id === id ? { ...e, ...updates } : e
+      e.id === id ? { ...e, ...updates, updatedAt: new Date().toISOString() } : e
     );
     this.persist();
     return true;
@@ -8815,6 +9404,14 @@ class StorageRepository {
         crNumber: bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber || this.state.settings.crNumber),
         vatNumber: bSettings.vatNumber !== undefined ? bSettings.vatNumber : (currentShop.vatNumber || this.state.settings.vatNumber),
         ...bSettings,
+        cardFeeEnabled:
+          typeof bSettings.cardFeeEnabled === 'boolean'
+            ? bSettings.cardFeeEnabled
+            : (typeof this.state.settings?.cardFeeEnabled === 'boolean' ? this.state.settings.cardFeeEnabled : false),
+        cardFeePercentage:
+          typeof bSettings.cardFeePercentage === 'number' && !isNaN(bSettings.cardFeePercentage)
+            ? bSettings.cardFeePercentage
+            : (typeof this.state.settings?.cardFeePercentage === 'number' ? this.state.settings.cardFeePercentage : 2.5),
         logoUrl,
         logo: logoUrl,
         qrCodeUrl,
@@ -8920,6 +9517,11 @@ class StorageRepository {
       whatsappCopyImageToClipboard,
       whatsappCustomMessage,
       invoiceTheme,
+      cardFeeEnabled: typeof bSettings.cardFeeEnabled === 'boolean' ? bSettings.cardFeeEnabled : false,
+      cardFeePercentage:
+        typeof bSettings.cardFeePercentage === 'number' && !isNaN(bSettings.cardFeePercentage)
+          ? bSettings.cardFeePercentage
+          : 2.5,
     };
   }
 
@@ -9055,6 +9657,17 @@ class StorageRepository {
         ? settings.pricesIncludeTax
         : (existingSettings.pricesIncludeTax ?? true);
 
+    // Card POS Surcharge Fee
+    const cleanCardFeeEnabled =
+      typeof settings.cardFeeEnabled === 'boolean'
+        ? settings.cardFeeEnabled
+        : (existingSettings.cardFeeEnabled ?? false);
+
+    const cleanCardFeePercentage =
+      typeof settings.cardFeePercentage === 'number' && !isNaN(settings.cardFeePercentage) && settings.cardFeePercentage >= 0
+        ? settings.cardFeePercentage
+        : (typeof existingSettings.cardFeePercentage === 'number' ? existingSettings.cardFeePercentage : 2.5);
+
     // 6. Update ShopBranch identity
     targetShop.name = cleanShopName;
     targetShop.location = cleanAddress;
@@ -9091,6 +9704,8 @@ class StorageRepository {
       invoiceFooter: cleanReceiptFooter,
       invoiceTermsAndConditions: cleanTerms,
       benefitPayIban: cleanBenefitPayIban,
+      cardFeeEnabled: cleanCardFeeEnabled,
+      cardFeePercentage: cleanCardFeePercentage,
       updatedAt: new Date().toISOString(),
     };
 
@@ -9125,6 +9740,12 @@ class StorageRepository {
         if (settings.qrCodeUrl !== undefined || settings.qrCode !== undefined) {
           localStorage.setItem('quickline_qr_code_url_v1', cleanQrCodeUrl);
         }
+        if (settings.cardFeeEnabled !== undefined) {
+          localStorage.setItem('quickline_card_fee_enabled_v1', String(cleanCardFeeEnabled));
+        }
+        if (settings.cardFeePercentage !== undefined) {
+          localStorage.setItem('quickline_card_fee_percentage_v1', String(cleanCardFeePercentage));
+        }
       }
     } catch (err) {
       console.error('Error saving shop-scoped settings', err);
@@ -9147,13 +9768,15 @@ class StorageRepository {
     const assignedShopId = this.isSuperAdmin()
       ? (acc.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
+    const nowIso = new Date().toISOString();
     const newAcc: AccessoryItem = {
       ...acc,
       barcode: cleanBarcode,
       warranty: cleanWarranty,
       shopId: assignedShopId,
       id: generateStableUniqueId('acc', cleanBarcode),
-      createdAt: new Date().toISOString().split('T')[0],
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     this.state.accessories = [newAcc, ...this.state.accessories];
 
@@ -9218,6 +9841,7 @@ class StorageRepository {
         ...a,
         ...updates,
         ...(updates.warranty !== undefined ? { warranty: updates.warranty.trim() || undefined } : {}),
+        updatedAt: new Date().toISOString(),
       };
       targetAcc = next;
       return next;
@@ -9777,9 +10401,9 @@ class StorageRepository {
       return true;
     });
 
-    // Strict date match using actual saved transaction/invoice date and time (s.date || s.createdAt)
+    // Financial reporting attribution: Card sales attribute to settlementDate; non-card sales attribute to actual transaction date (s.date)
     const salesToday = activeSales
-      .filter((s) => matchesDateFilter(s.date || s.createdAt))
+      .filter((s) => matchesDateFilter(getSaleAttributionDate(s)))
       .sort((a, b) => parseSortTimestamp(b.date || b.createdAt) - parseSortTimestamp(a.date || a.createdAt));
 
     // Main Shop Total Sales includes full normal sales + ONLY consignment profit (never full consignment sale amount)
@@ -10719,12 +11343,14 @@ class StorageRepository {
           });
         }
         if ((s.splitDetails.card || 0) > 0) {
+          const cardEffectiveDateStr = s.settlementDate || dt.date;
+          const dtCard = parseDateTime(cardEffectiveDateStr);
           txs.push({
             id: `sale_card_${s.id}`,
-            date: dt.date,
-            time: dt.time,
-            dateTime: dt.dateTime,
-            timestamp: dt.timestamp,
+            date: dtCard.date,
+            time: dtCard.time,
+            dateTime: dtCard.dateTime,
+            timestamp: dtCard.timestamp,
             type: 'bank_sale',
             typeLabel: isField ? 'Field Sale (Card POS)' : 'Counter Sale (Card POS)',
             direction: 'in',
@@ -10734,7 +11360,7 @@ class StorageRepository {
             reference: s.invoiceNumber,
             sourceModule: 'sales',
             partyName: s.customerName,
-            notes: `Split payment Card for invoice ${s.invoiceNumber}`,
+            notes: `Split payment Card for invoice ${s.invoiceNumber} (Settlement Date: ${cardEffectiveDateStr})`,
           });
         }
       } else if (checkoutPaid > 0) {
@@ -10759,24 +11385,27 @@ class StorageRepository {
             });
           }
         } else if (s.paymentMethod === 'benefit_pay' || s.paymentMethod === 'card') {
+          const isCard = s.paymentMethod === 'card';
+          const cardEffectiveDateStr = isCard && s.settlementDate ? s.settlementDate : dt.date;
+          const dtBank = isCard && s.settlementDate ? parseDateTime(cardEffectiveDateStr) : dt;
           txs.push({
             id: `sale_bank_${s.id}`,
-            date: dt.date,
-            time: dt.time,
-            dateTime: dt.dateTime,
-            timestamp: dt.timestamp,
+            date: dtBank.date,
+            time: dtBank.time,
+            dateTime: dtBank.dateTime,
+            timestamp: dtBank.timestamp,
             type: 'bank_sale',
             typeLabel: isField
-              ? `Field Sale (${s.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Card'})`
-              : `Bank Sale (${s.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Card'})`,
+              ? `Field Sale (${isCard ? 'Card POS' : 'BenefitPay'})`
+              : `Bank Sale (${isCard ? 'Card POS' : 'BenefitPay'})`,
             direction: 'in',
-            amount: checkoutPaid,
+            amount: isCard ? (s.expectedSettlementAmount ?? checkoutPaid) : checkoutPaid,
             paymentMethod: s.paymentMethod,
             source: 'bank',
             reference: s.invoiceNumber,
             sourceModule: 'sales',
             partyName: s.customerName,
-            notes: `${s.paymentMethod === 'benefit_pay' ? 'BenefitPay confirmation' : 'Bank settlement'} for invoice ${s.invoiceNumber}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
+            notes: `${isCard ? `Card settlement payout (Settlement Date: ${cardEffectiveDateStr})` : 'BenefitPay confirmation'} for invoice ${s.invoiceNumber}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
           });
         }
       }

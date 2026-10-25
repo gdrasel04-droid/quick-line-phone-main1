@@ -18,6 +18,7 @@ import {
   Truck,
   Wrench,
   Smartphone,
+  CreditCard,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatDateTime12h } from '../../utils/dateUtils';
@@ -26,6 +27,7 @@ import {
   getSaleRevenue,
   getSaleCost,
   getSaleProfit,
+  getSaleAttributionDate,
   getRepairFinancials,
   isRepairRevenueRecognized,
   getRepairCompletionDate,
@@ -56,6 +58,7 @@ export const ReportsView: React.FC = () => {
 
   const [activeReport, setActiveReport] = useState<ActiveReportTab>('analytics');
   const [dateFilter, setDateFilter] = useState<ReportDateFilter>('this_month');
+  const [dateBasis, setDateBasis] = useState<'accounting_date' | 'sale_date'>('accounting_date');
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
   const [searchFilter, setSearchFilter] = useState<string>('');
@@ -123,7 +126,7 @@ export const ReportsView: React.FC = () => {
   // Unified helper to test whether a given date falls within the active period
   const isDateInPeriod = (dateVal: string | undefined): boolean => {
     if (!dateVal) return false;
-    const d = dateVal.split('T')[0].split(' ')[0];
+    const d = dateVal.trim().split('T')[0].split(' ')[0].slice(0, 10);
     if (!d) return false;
 
     if (dateFilter === 'today') {
@@ -146,10 +149,53 @@ export const ReportsView: React.FC = () => {
     return true; // 'all'
   };
 
-  // 1. Filter POS sales and completed repairs based on active period
+  // 1. Filter POS sales and completed repairs based on active period & date basis
   const filteredPosSales = useMemo(() => {
-    return state.sales.filter((s) => isDateInPeriod(s.date || s.createdAt));
-  }, [state.sales, dateFilter, customStartDate, customEndDate, todayStr, startOfWeekStr, endOfWeekStr, thisMonthStr, thisYearStr]);
+    return state.sales.filter((s) => {
+      const saleDateToTest =
+        dateBasis === 'accounting_date'
+          ? getSaleAttributionDate(s)
+          : (s.date || s.createdAt || '').trim().split('T')[0].split(' ')[0].slice(0, 10);
+      return isDateInPeriod(saleDateToTest);
+    });
+  }, [
+    state.sales,
+    dateBasis,
+    dateFilter,
+    customStartDate,
+    customEndDate,
+    todayStr,
+    startOfWeekStr,
+    endOfWeekStr,
+    thisMonthStr,
+    thisYearStr,
+  ]);
+
+  // Card Settlement & Bank Deposit Metrics for the active period
+  const cardSettlementMetrics = useMemo(() => {
+    const cardSales = filteredPosSales.filter((s) => s.paymentMethod === 'card');
+    const totalGross = Number(
+      cardSales.reduce((acc, s) => acc + (s.grossSaleAmount ?? s.grandTotal), 0).toFixed(3)
+    );
+    const totalFees = Number(
+      cardSales.reduce((acc, s) => acc + (s.cardFeeAmount ?? 0), 0).toFixed(3)
+    );
+    const expectedSettlement = Number(
+      cardSales
+        .reduce((acc, s) => {
+          if (s.expectedSettlementAmount !== undefined) return acc + s.expectedSettlementAmount;
+          return acc + Math.max(0, (s.grossSaleAmount ?? s.grandTotal) - (s.cardFeeAmount ?? 0));
+        }, 0)
+        .toFixed(3)
+    );
+
+    return {
+      count: cardSales.length,
+      totalGross,
+      totalFees,
+      expectedSettlement,
+    };
+  }, [filteredPosSales]);
 
   const completedRepairsInPeriod = useMemo(() => {
     const seen = new Set<string>();
@@ -378,14 +424,14 @@ export const ReportsView: React.FC = () => {
     let filename = '';
 
     if (activeReport === 'sales' || activeReport === 'analytics') {
-      headers = 'Invoice Number,Date,Customer,Payment Method,Grand Total,Paid,Due\n';
+      headers = 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Cost,Profit,Paid,Due\n';
       rows = filteredSales
         .map(
           (s) =>
-            `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.paidAmount}","${s.dueAmount}"`
+            `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${getSaleCost(s)}","${getSaleProfit(s)}","${s.paidAmount}","${s.dueAmount}"`
         )
         .join('\n');
-      filename = `quick_line_sales_analytics_${fileSuffix}.csv`;
+      filename = `quick_line_sales_analytics_${dateBasis}_${fileSuffix}.csv`;
     } else if (activeReport === 'purchases') {
       headers = 'PO Number,Supplier Invoice,Date,Supplier,Grand Total (BHD),Paid (BHD),Due (BHD),Payment Status,Payment Method\n';
       rows = filteredPurchases
@@ -787,15 +833,44 @@ export const ReportsView: React.FC = () => {
         </div>
       )}
 
-      {/* Active Filter Period Indicator */}
-      <div className="flex items-center justify-between bg-white px-4 py-2.5 rounded-xl border border-slate-200 text-xs shadow-xs">
-        <div className="flex items-center gap-2">
+      {/* Active Filter Period Indicator & Date Attribution Switcher */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-white px-4 py-2.5 rounded-xl border border-slate-200 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-bold text-slate-500 uppercase tracking-wider text-[10px]">
             {activeReport === 'inventory' ? 'Valuation Snapshot:' : 'Active Period:'}
           </span>
           <span className="font-bold text-blue-700 font-mono bg-blue-50 px-2 py-0.5 rounded-md border border-blue-100">
             {activeReport === 'inventory' ? 'Current Catalog Position' : periodLabel}
           </span>
+
+          {/* Date Basis Attribution Switcher */}
+          <div className="inline-flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[11px] ml-1">
+            <span className="px-1.5 text-slate-500 font-bold uppercase text-[9px] tracking-wider">Basis:</span>
+            <button
+              type="button"
+              onClick={() => setDateBasis('accounting_date')}
+              className={`px-2 py-0.5 rounded font-bold transition-all cursor-pointer ${
+                dateBasis === 'accounting_date'
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Card sales recognized on bank settlement date (reconciliation & accounting basis)"
+            >
+              Accounting / Settlement Date
+            </button>
+            <button
+              type="button"
+              onClick={() => setDateBasis('sale_date')}
+              className={`px-2 py-0.5 rounded font-bold transition-all cursor-pointer ${
+                dateBasis === 'sale_date'
+                  ? 'bg-slate-700 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="All sales recognized on actual physical transaction date (operational & audit trail)"
+            >
+              Actual Sale Date
+            </button>
+          </div>
         </div>
         <div className="flex items-center gap-3 text-slate-500 text-[11px]">
           {activeReport === 'analytics' ? (
@@ -866,14 +941,21 @@ export const ReportsView: React.FC = () => {
         <div className="space-y-6 animate-in fade-in duration-150">
           {/* P&L Executive Summary Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {/* Gross Sales Revenue */}
+            {/* Recognized Net Sales Revenue */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-              <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Gross Sales Revenue</div>
+              <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                Recognized Net Sales
+              </div>
               <div className="text-2xl font-black text-slate-900 font-mono mt-1">
                 {formatBHD(totalRevenue)}
               </div>
               <div className="text-[11px] text-slate-500 mt-1">
-                {filteredSales.length} order{filteredSales.length === 1 ? '' : 's'} in selected period
+                <div>{filteredSales.length} order{filteredSales.length === 1 ? '' : 's'} in selected period</div>
+                {cardSettlementMetrics.totalFees > 0 && (
+                  <div className="text-[10px] text-indigo-700 font-mono font-medium mt-0.5">
+                    Gross: {formatBHD(totalRevenue + cardSettlementMetrics.totalFees)} | Fee: -{formatBHD(cardSettlementMetrics.totalFees)}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -971,6 +1053,77 @@ export const ReportsView: React.FC = () => {
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Card / POS Settlement & Bank Deposit Tracker */}
+          <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-4.5 rounded-2xl shadow-xs border border-indigo-900/60 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-600/30 border border-indigo-400/30 flex items-center justify-center shrink-0">
+                  <CreditCard className="w-5 h-5 text-indigo-300" />
+                </div>
+                <div>
+                  <h4 className="font-bold text-sm text-white flex items-center gap-2">
+                    <span>Card / POS Settlement &amp; Bank Deposits</span>
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-400/20">
+                      {cardSettlementMetrics.count} Card Sale{cardSettlementMetrics.count === 1 ? '' : 's'}
+                    </span>
+                  </h4>
+                  <p className="text-[11px] text-indigo-200/80 mt-0.5">
+                    {dateBasis === 'accounting_date'
+                      ? 'Financial Attribution: Bank Settlement Date (reconciled against bank deposit date)'
+                      : 'Financial Attribution: Actual Transaction Sale Date (audit trail)'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-indigo-200">Basis:</span>
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md font-mono ${
+                  dateBasis === 'accounting_date'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-700 text-slate-200'
+                }`}>
+                  {dateBasis === 'accounting_date' ? 'Settlement Date' : 'Sale Date'}
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="bg-white/5 rounded-xl p-3 border border-white/10">
+                <div className="text-[10px] uppercase font-bold text-indigo-300 tracking-wider">
+                  Gross Card Volume
+                </div>
+                <div className="text-xl font-black font-mono text-white mt-0.5">
+                  {formatBHD(cardSettlementMetrics.totalGross)}
+                </div>
+                <div className="text-[10px] text-indigo-200/70 mt-0.5">Customer payments via debit/credit</div>
+              </div>
+
+              <div className="bg-white/5 rounded-xl p-3 border border-white/10">
+                <div className="text-[10px] uppercase font-bold text-rose-300 tracking-wider">
+                  Card POS Fees Deducted
+                </div>
+                <div className="text-xl font-black font-mono text-rose-300 mt-0.5">
+                  -{formatBHD(cardSettlementMetrics.totalFees)}
+                </div>
+                <div className="text-[10px] text-indigo-200/70 mt-0.5">Terminal surcharge deducted once</div>
+              </div>
+
+              <div className="bg-white/5 rounded-xl p-3 border border-white/10">
+                <div className="text-[10px] uppercase font-bold text-emerald-300 tracking-wider">
+                  Expected Bank Settlement
+                </div>
+                <div className="text-xl font-black font-mono text-emerald-300 mt-0.5">
+                  {formatBHD(cardSettlementMetrics.expectedSettlement)}
+                </div>
+                <div className="text-[10px] text-indigo-200/70 mt-0.5">Expected net bank account credit</div>
+              </div>
+            </div>
+
+            <p className="text-[10px] text-indigo-300/80 pt-0.5 leading-tight">
+              Accounting Rule: Card fees are deducted exactly once from recognized net revenue and profit. Original sale dates and stock deductions are permanently preserved on the actual transaction date.
+            </p>
           </div>
 
           {/* Banner to switch to full charts */}
@@ -1117,17 +1270,33 @@ export const ReportsView: React.FC = () => {
                           )}
                         </td>
                         <td className="p-2.5 font-mono text-[11px] text-slate-500">
-                          {formatDateTime12h(s.date || s.createdAt || '')}
+                          <div>{formatDateTime12h(s.date || s.createdAt || '')}</div>
+                          {s.paymentMethod === 'card' && (
+                            <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                              <Calendar className="w-2.5 h-2.5 text-indigo-600" />
+                              <span>Settled: {s.settlementDate || (s.date ? s.date.split(' ')[0] : 'Same Day')}</span>
+                            </div>
+                          )}
                         </td>
                         <td className="p-2.5 font-semibold text-slate-800">{s.customerName}</td>
                         <td className="p-2.5 text-right font-mono font-bold text-slate-900">
-                          {formatBHD(s.grandTotal)}
+                          <div>{formatBHD(s.grandTotal)}</div>
+                          {s.paymentMethod === 'card' && Boolean(s.cardFeeAmount && s.cardFeeAmount > 0) && (
+                            <div className="text-[10px] font-mono text-rose-600 font-normal">
+                              Fee: -{formatBHD(s.cardFeeAmount)}
+                            </div>
+                          )}
                         </td>
                         <td className="p-2.5 text-right font-mono text-slate-600">
                           {formatBHD(cost)}
                         </td>
                         <td className="p-2.5 text-right font-mono font-bold text-emerald-700">
-                          {formatBHD(profit)}
+                          <div>{formatBHD(profit)}</div>
+                          {s.paymentMethod === 'card' && Boolean(s.cardFeeAmount && s.cardFeeAmount > 0) && (
+                            <div className="text-[9px] font-sans text-slate-400 font-normal">
+                              (Net of fee)
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );

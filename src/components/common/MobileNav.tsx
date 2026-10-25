@@ -22,6 +22,7 @@ import {
   Landmark,
   Barcode,
   Handshake,
+  History,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -54,6 +55,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
     { id: 'purchases', label: '6. Purchase Orders', icon: Truck, group: 'Stock & Devices' },
     { id: 'consignment', label: 'Consignment Stock', icon: Handshake, group: 'Stock & Devices' },
     { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode, group: 'Stock & Devices' },
+    { id: 'item_history_adjustment', label: 'Item History & Adjustments', icon: History, group: 'Stock & Devices' },
     { id: 'customers', label: '7. Customers', icon: Users, group: 'CRM & Services' },
     { id: 'suppliers', label: '8. Suppliers', icon: Building2, group: 'CRM & Services' },
     { id: 'repairs', label: '9. Repair Management', icon: Wrench, group: 'CRM & Services' },

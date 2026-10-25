@@ -29,12 +29,14 @@ import {
   MessageCircle,
   Edit3,
   Plus,
+  MoreVertical,
+  RefreshCw,
 } from 'lucide-react';
 import { Sale, SaleItem, PaymentMethod, Customer, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
-import { formatBHD, getSaleRevenue, getSaleCost, getSaleProfit, getUnifiedSalesAndRepairInvoices } from '../../services/storage';
+import { formatBHD, getSaleRevenue, getSaleCost, getSaleProfit, getSaleAttributionDate, getUnifiedSalesAndRepairInvoices } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
-import { resolveInvoiceStaffName } from '../../utils/invoicePdfGenerator';
+import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
 
@@ -69,11 +71,45 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   const [deleteError, setDeleteError] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
+  // Three-dot action menu active ID
+  const [activeActionMenuSaleId, setActiveActionMenuSaleId] = useState<string | null>(null);
+
+  // Refund Modal State
+  const [refundModalOpen, setRefundModalOpen] = useState<boolean>(false);
+  const [invoiceToRefund, setInvoiceToRefund] = useState<Sale | null>(null);
+  const [refundMethod, setRefundMethod] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
+  const [refundNotes, setRefundNotes] = useState<string>('');
+  const [isProcessingRefund, setIsProcessingRefund] = useState<boolean>(false);
+  const [refundError, setRefundError] = useState<string>('');
+
+  // Return Items Modal State
+  const [returnModalOpen, setReturnModalOpen] = useState<boolean>(false);
+  const [invoiceToReturn, setInvoiceToReturn] = useState<Sale | null>(null);
+  const [returnQuantities, setReturnQuantities] = useState<Record<number, number>>({});
+  const [isProcessingReturn, setIsProcessingReturn] = useState<boolean>(false);
+  const [returnError, setReturnError] = useState<string>('');
+  const [isGeneratingDirectPdf, setIsGeneratingDirectPdf] = useState<boolean>(false);
+
+  // Close three-dot menu when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest('.invoice-action-menu-container')) {
+        setActiveActionMenuSaleId(null);
+      }
+    };
+    window.addEventListener('click', handleClickOutside);
+    return () => window.removeEventListener('click', handleClickOutside);
+  }, []);
+
   // User Notifications
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
 
-  const isAdmin = !activeUser || activeUser.role === 'admin' || activeUser.role === 'manager';
+  const isAdmin =
+    !activeUser ||
+    activeUser.role === 'admin' ||
+    activeUser.role === 'manager' ||
+    activeUser.role === 'super_admin';
 
   const allSalesAndRepairInvoices = useMemo(() => {
     return getUnifiedSalesAndRepairInvoices(state.sales, state.repairs || [], state.invoices || []);
@@ -334,6 +370,201 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     setDueCollectInvoiceNumber(sale.invoiceNumber);
   };
 
+  // --- Three-Dot Menu Action Handlers ---
+
+  const handleOpenEditInvoice = (sale: Sale) => {
+    if (!isAdmin) {
+      setPermissionNotice('Access Denied: Only Administrator or Manager can edit sales invoices.');
+      setTimeout(() => setPermissionNotice(''), 4500);
+      return;
+    }
+    if (sale.status === 'refunded') {
+      setPermissionNotice('Cannot edit an invoice that has already been refunded.');
+      setTimeout(() => setPermissionNotice(''), 4000);
+      return;
+    }
+    setSelectedInvoice(sale);
+    setSelectedItemIndex(0);
+    setIsInvoiceEditMode(true);
+  };
+
+  const handleOpenDownloadPdf = (sale: Sale) => {
+    onPrintInvoice(sale);
+  };
+
+  const handleDirectDownloadPdf = async (sale: Sale, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    try {
+      setIsGeneratingDirectPdf(true);
+      const blob = await generateInvoicePdfBlob({
+        sale,
+        settings: state.settings,
+        format: 'a4',
+        storeName: state.settings.shopName || state.settings.storeName || 'Quick Line Phone',
+      });
+      const filename = `${sale.invoiceNumber || 'Invoice'}_A4.pdf`;
+      triggerBlobDownload(blob, filename);
+      setActionSuccessNotice(`Downloaded ${filename}`);
+      setTimeout(() => setActionSuccessNotice(''), 3500);
+    } catch (err) {
+      console.error('Direct PDF download failed, opening print viewer', err);
+      onPrintInvoice(sale);
+    } finally {
+      setIsGeneratingDirectPdf(false);
+    }
+  };
+
+  const handleOpenRefundModal = (sale: Sale) => {
+    if (!isAdmin) {
+      setPermissionNotice('Access Denied: Only Administrator or Manager can process invoice refunds.');
+      setTimeout(() => setPermissionNotice(''), 4500);
+      return;
+    }
+    if (sale.status === 'refunded') {
+      setPermissionNotice('This invoice is already refunded.');
+      setTimeout(() => setPermissionNotice(''), 4000);
+      return;
+    }
+    setInvoiceToRefund(sale);
+    setRefundMethod(sale.paymentMethod === 'card' ? 'card' : sale.paymentMethod === 'benefit_pay' ? 'benefit_pay' : 'cash');
+    setRefundNotes(`Customer refund for invoice ${sale.invoiceNumber}`);
+    setRefundError('');
+    setRefundModalOpen(true);
+  };
+
+  const handleConfirmRefund = () => {
+    if (!invoiceToRefund) return;
+    if (!isAdmin) {
+      setRefundError('Access Denied: Administrator or Manager role required.');
+      return;
+    }
+    if (invoiceToRefund.status === 'refunded') {
+      setRefundError('Invoice is already refunded. Duplicate refunds are prevented.');
+      return;
+    }
+
+    setIsProcessingRefund(true);
+    setRefundError('');
+    try {
+      storage.refundSale(invoiceToRefund.id);
+      const totalUnits = (invoiceToRefund.items || []).reduce((acc, it) => acc + (it.quantity || 1), 0);
+      const msg = `Invoice ${invoiceToRefund.invoiceNumber} refunded successfully. +${totalUnits} pcs returned to inventory and dues/accounting reconciled.`;
+      setActionSuccessNotice(msg);
+      setRefundModalOpen(false);
+      setInvoiceToRefund(null);
+      setTimeout(() => setActionSuccessNotice(''), 5500);
+    } catch (err: any) {
+      setRefundError(err?.message || 'Failed to process refund.');
+    } finally {
+      setIsProcessingRefund(false);
+    }
+  };
+
+  const handleOpenReturnModal = (sale: Sale) => {
+    if (!isAdmin) {
+      setPermissionNotice('Access Denied: Only Administrator or Manager can process item returns.');
+      setTimeout(() => setPermissionNotice(''), 4500);
+      return;
+    }
+    if (sale.status === 'refunded') {
+      setPermissionNotice('This invoice is already refunded/returned.');
+      setTimeout(() => setPermissionNotice(''), 4000);
+      return;
+    }
+    setInvoiceToReturn(sale);
+    const initialQtys: Record<number, number> = {};
+    (sale.items || []).forEach((_, idx) => {
+      initialQtys[idx] = 0;
+    });
+    setReturnQuantities(initialQtys);
+    setReturnError('');
+    setReturnModalOpen(true);
+  };
+
+  const handleReturnAllItems = () => {
+    if (!invoiceToReturn) return;
+    const allQtys: Record<number, number> = {};
+    (invoiceToReturn.items || []).forEach((item, idx) => {
+      allQtys[idx] = item.quantity || 1;
+    });
+    setReturnQuantities(allQtys);
+  };
+
+  const handleConfirmReturn = () => {
+    if (!invoiceToReturn) return;
+    if (!isAdmin) {
+      setReturnError('Access Denied: Administrator or Manager role required.');
+      return;
+    }
+    if (invoiceToReturn.status === 'refunded') {
+      setReturnError('Invoice is already refunded.');
+      return;
+    }
+
+    const totalReturnQty = Object.values(returnQuantities).reduce((sum, q) => sum + (q || 0), 0);
+    if (totalReturnQty <= 0) {
+      setReturnError('Please select at least 1 item quantity to return.');
+      return;
+    }
+
+    setIsProcessingReturn(true);
+    setReturnError('');
+
+    try {
+      const allOriginalQty = (invoiceToReturn.items || []).reduce((sum, it) => sum + (it.quantity || 1), 0);
+
+      // If returning 100% of all items on invoice: execute full refundSale
+      if (totalReturnQty >= allOriginalQty) {
+        storage.refundSale(invoiceToReturn.id);
+        const msg = `Full order return completed for ${invoiceToReturn.invoiceNumber}. +${totalReturnQty} pcs restored to inventory.`;
+        setActionSuccessNotice(msg);
+        setReturnModalOpen(false);
+        setInvoiceToReturn(null);
+        setTimeout(() => setActionSuccessNotice(''), 5500);
+        return;
+      }
+
+      // Partial Return: Calculate remaining items
+      const updatedItems: SaleItem[] = [];
+      let totalReturnedValue = 0;
+
+      (invoiceToReturn.items || []).forEach((item, idx) => {
+        const returnQty = Math.min(item.quantity || 1, Math.max(0, returnQuantities[idx] || 0));
+        const remainingQty = (item.quantity || 1) - returnQty;
+        totalReturnedValue += returnQty * (item.unitPrice || 0);
+
+        if (remainingQty > 0) {
+          const unitPrice = Number(item.unitPrice) || 0;
+          const disc = Number(item.discount) || 0;
+          updatedItems.push({
+            ...item,
+            quantity: remainingQty,
+            total: Number(Math.max(0, remainingQty * unitPrice - disc).toFixed(3)),
+            imeiNumbers: (item.imeiNumbers || []).slice(0, remainingQty),
+          });
+        }
+      });
+
+      const res = storage.updateSaleItems(invoiceToReturn.id, updatedItems, {
+        notes: `${invoiceToReturn.notes ? invoiceToReturn.notes + '; ' : ''}[Return: -${totalReturnQty} pcs on ${new Date().toISOString().slice(0, 10)}]`,
+      });
+
+      if (res.success) {
+        const msg = `Partial return processed for ${invoiceToReturn.invoiceNumber}. Returned ${totalReturnQty} pcs to inventory (${formatBHD(totalReturnedValue)}).`;
+        setActionSuccessNotice(msg);
+        setReturnModalOpen(false);
+        setInvoiceToReturn(null);
+        setTimeout(() => setActionSuccessNotice(''), 5500);
+      } else {
+        setReturnError(res.message || 'Failed to update invoice items for return.');
+      }
+    } catch (err: any) {
+      setReturnError(err?.message || 'Error processing return.');
+    } finally {
+      setIsProcessingReturn(false);
+    }
+  };
+
   // Date range definitions
   const {
     todayStr,
@@ -395,10 +626,10 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     };
   }, [dateFilter, customStartDate, customEndDate]);
 
-  // Check if a sale date falls within the selected date filter
+  // Check if an invoice falls within the selected date filter
+  // Card POS sales are included under their selected Settlement Date, not today's date or actual sale date
   const isSaleInPeriod = (sale: Sale): boolean => {
-    const rawDate = sale.date || sale.createdAt || '';
-    const d = rawDate.split('T')[0].split(' ')[0];
+    const d = getSaleAttributionDate(sale);
     if (!d) return false;
 
     if (dateFilter === 'today') {
@@ -838,7 +1069,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
                     {/* Date & Time */}
                     <td className="p-3 text-slate-500 font-mono text-[11px] whitespace-nowrap">
-                      {formatDateTime12h(sale.date || sale.createdAt || '')}
+                      <div>{formatDateTime12h(sale.date || sale.createdAt || '')}</div>
+                      {sale.paymentMethod === 'card' && sale.settlementDate && (
+                        <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 mt-0.5" title={`Reported under Settlement Date: ${sale.settlementDate}`}>
+                          <span>Settled: {sale.settlementDate}</span>
+                        </div>
+                      )}
                     </td>
 
                     {/* Customer */}
@@ -916,6 +1152,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     {/* Actions */}
                     <td className="p-3 text-right">
                       <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        {/* Outstanding Due Quick Button */}
                         {sale.dueAmount > 0 && sale.status !== 'refunded' && (
                           <button
                             type="button"
@@ -927,6 +1164,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                             <span>Collect Due</span>
                           </button>
                         )}
+
+                        {/* WhatsApp Quick Button */}
                         <button
                           type="button"
                           onClick={() => onPrintInvoice(sale, { autoSendWhatsApp: true })}
@@ -939,65 +1178,172 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                         >
                           <MessageCircle className="w-3.5 h-3.5 fill-current" />
                         </button>
-                        {sale.status !== 'refunded' && sale.invoiceType !== 'repair' && (
+
+                        {/* Three-Dot Menu */}
+                        <div className="relative invoice-action-menu-container inline-block text-left">
                           <button
                             type="button"
-                            onClick={() => {
-                              if (!isAdmin) {
-                                setPermissionNotice(
-                                  'Access Denied: Only authorized Admin users can edit sales invoices.'
-                                );
-                                setTimeout(() => setPermissionNotice(''), 4000);
-                                return;
-                              }
-                              setSelectedInvoice(sale);
-                              setSelectedItemIndex(0);
-                              setIsInvoiceEditMode(true);
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveActionMenuSaleId(activeActionMenuSaleId === sale.id ? null : sale.id);
                             }}
-                            className={`p-1.5 rounded-lg cursor-pointer transition ${
-                              isAdmin
-                                ? 'text-amber-600 hover:text-amber-800 hover:bg-amber-50'
-                                : 'text-slate-300 cursor-not-allowed'
+                            className={`p-1.5 rounded-lg cursor-pointer transition-colors border ${
+                              activeActionMenuSaleId === sale.id
+                                ? 'bg-blue-50 text-blue-700 border-blue-300 shadow-xs ring-2 ring-blue-100'
+                                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100 border-slate-200 bg-white'
                             }`}
-                            title={isAdmin ? 'Edit Invoice / Edit Sale (F2 Qty, F4 Remove, Add Item)' : 'Admin privilege required to edit invoice'}
+                            title="Invoice Actions (Edit, Return, Refund, PDF, Delete)"
                           >
-                            <Edit3 className="w-3.5 h-3.5" />
+                            <MoreVertical className="w-4 h-4" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedInvoice(sale);
-                            setSelectedItemIndex(0);
-                            setIsInvoiceEditMode(isAdmin && sale.invoiceType !== 'repair');
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg cursor-pointer"
-                          title="View / Edit Invoice Breakdown"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onPrintInvoice(sale)}
-                          className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg cursor-pointer"
-                          title="Open Invoice / Print / PDF"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                        </button>
-                        {sale.invoiceType !== 'repair' && (
-                          <button
-                            type="button"
-                            onClick={(e) => handleOpenDelete(sale, e)}
-                            className={`p-1.5 rounded-lg cursor-pointer transition ${
-                              isAdmin
-                                ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
-                                : 'text-slate-300 hover:text-amber-600 hover:bg-amber-50 cursor-not-allowed'
-                            }`}
-                            title={isAdmin ? 'Delete / Void Invoice' : 'Admin privilege required'}
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+
+                          {/* Dropdown Menu */}
+                          {activeActionMenuSaleId === sale.id && (
+                            <div
+                              className="absolute right-0 top-full mt-1 z-50 bg-white rounded-xl shadow-2xl border border-slate-200 py-1.5 w-60 text-xs text-left animate-in fade-in zoom-in-95 divide-y divide-slate-100"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {/* Header Info */}
+                              <div className="px-3 py-1.5 bg-slate-50 text-[10px] text-slate-500 font-mono flex items-center justify-between">
+                                <span className="font-bold text-slate-800">{sale.invoiceNumber}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded font-bold uppercase text-[9px] ${
+                                    sale.status === 'refunded'
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : sale.status === 'partial_due'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                                >
+                                  {sale.status === 'partial_due' ? 'Partial Due' : sale.status}
+                                </span>
+                              </div>
+
+                              {/* Group 1: Edit & View/Download PDF */}
+                              <div className="py-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleOpenEditInvoice(sale);
+                                  }}
+                                  disabled={sale.status === 'refunded' || sale.invoiceType === 'repair'}
+                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
+                                    sale.status === 'refunded' || sale.invoiceType === 'repair'
+                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
+                                      : 'text-slate-700 hover:bg-amber-50 hover:text-amber-900 cursor-pointer'
+                                  }`}
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div>
+                                    <div className="font-bold text-slate-800">Edit Invoice</div>
+                                    <div className="text-[10px] text-slate-400">Modify items, qty, totals</div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleOpenDownloadPdf(sale);
+                                  }}
+                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-slate-700 hover:bg-blue-50 hover:text-blue-900 transition-colors cursor-pointer"
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+                                    <FileText className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div className="flex-1">
+                                    <div className="font-bold text-slate-800">Open / Download PDF</div>
+                                    <div className="text-[10px] text-slate-400">View, print or save A4 / Thermal</div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleDirectDownloadPdf(sale, e);
+                                  }}
+                                  className="w-full text-left px-3 py-1.5 font-medium flex items-center gap-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer pl-12 text-[11px]"
+                                >
+                                  <Download className="w-3 h-3 text-slate-400" />
+                                  <span>Direct Download A4 PDF</span>
+                                </button>
+                              </div>
+
+                              {/* Group 2: Return & Refund */}
+                              <div className="py-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleOpenReturnModal(sale);
+                                  }}
+                                  disabled={sale.status === 'refunded'}
+                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
+                                    sale.status === 'refunded'
+                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
+                                      : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
+                                  }`}
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div>
+                                    <div className="font-bold text-slate-800">Return Items</div>
+                                    <div className="text-[10px] text-slate-400">Return items to stock</div>
+                                  </div>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleOpenRefundModal(sale);
+                                  }}
+                                  disabled={sale.status === 'refunded'}
+                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
+                                    sale.status === 'refunded'
+                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
+                                      : 'text-rose-700 hover:bg-rose-50 cursor-pointer'
+                                  }`}
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                                    <DollarSign className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div>
+                                    <div className="font-bold text-slate-800">Refund Invoice</div>
+                                    <div className="text-[10px] text-slate-400">
+                                      {sale.status === 'refunded' ? 'Already refunded' : 'Full refund & restock items'}
+                                    </div>
+                                  </div>
+                                </button>
+                              </div>
+
+                              {/* Group 3: Delete / Void */}
+                              <div className="py-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleOpenDelete(sale, e);
+                                  }}
+                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div>
+                                    <div className="font-bold text-rose-700">Delete Invoice</div>
+                                    <div className="text-[10px] text-rose-400">Admin void &amp; reversal</div>
+                                  </div>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </td>
                   </tr>
@@ -1545,6 +1891,280 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
               >
                 <Trash2 className="w-4 h-4" />
                 <span>{isDeleting ? 'Reversing...' : 'Confirm & Reverse Invoice'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 1. Full Invoice Refund Confirmation Modal */}
+      {refundModalOpen && invoiceToRefund && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 relative my-4">
+            <button
+              onClick={() => {
+                setRefundModalOpen(false);
+                setInvoiceToRefund(null);
+              }}
+              className="absolute right-4 top-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            {/* Header */}
+            <div className="flex items-start gap-3.5 mb-4">
+              <div className="p-3 bg-rose-100 text-rose-700 rounded-xl border border-rose-200 shrink-0">
+                <DollarSign className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Process Invoice Refund</h3>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  {invoiceToRefund.invoiceNumber} • {formatDateTime12h(invoiceToRefund.date || invoiceToRefund.createdAt)}
+                </p>
+              </div>
+            </div>
+
+            {refundError && (
+              <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{refundError}</span>
+              </div>
+            )}
+
+            {invoiceToRefund.status === 'refunded' ? (
+              <div className="mb-4 p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 font-medium">
+                <strong>Notice:</strong> This invoice is already marked as refunded. Duplicate refunds are prevented to maintain financial integrity.
+              </div>
+            ) : (
+              <>
+                {/* Financial Summary */}
+                <div className="grid grid-cols-2 gap-3 mb-4">
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                    <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Sale Amount</span>
+                    <span className="text-lg font-mono font-bold text-slate-900">{formatBHD(invoiceToRefund.grandTotal)}</span>
+                  </div>
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl">
+                    <span className="text-[10px] uppercase font-bold text-rose-700 block">Cash/Bank to Return</span>
+                    <span className="text-lg font-mono font-bold text-rose-700">{formatBHD(invoiceToRefund.paidAmount)}</span>
+                    {invoiceToRefund.dueAmount > 0 && (
+                      <span className="text-[10px] text-amber-700 block mt-0.5 font-semibold">
+                        Due cancelled: {formatBHD(invoiceToRefund.dueAmount)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Stock Restoring Details */}
+                <div className="mb-4 p-3 bg-blue-50/60 border border-blue-200 rounded-xl text-xs">
+                  <div className="font-bold text-blue-900 mb-1 flex items-center gap-1.5">
+                    <Package className="w-3.5 h-3.5 text-blue-700" />
+                    <span>Inventory Restock Preview (+{(invoiceToRefund.items || []).reduce((s, it) => s + (it.quantity || 1), 0)} pcs)</span>
+                  </div>
+                  <div className="max-h-28 overflow-y-auto divide-y divide-blue-100 mt-1">
+                    {(invoiceToRefund.items || []).map((it, idx) => (
+                      <div key={idx} className="py-1 flex items-center justify-between text-[11px] text-slate-700">
+                        <span className="font-medium truncate max-w-[240px]">{it.productName}</span>
+                        <span className="font-mono font-bold text-blue-800">+{it.quantity} pcs to stock</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Customer Details */}
+                <div className="mb-4 text-xs text-slate-600 space-y-1">
+                  <div><strong>Customer:</strong> {invoiceToRefund.customerName} {invoiceToRefund.customerPhone ? `(${invoiceToRefund.customerPhone})` : ''}</div>
+                  <div><strong>Original Payment:</strong> <span className="uppercase font-mono">{invoiceToRefund.paymentMethod?.replace('_', ' ')}</span></div>
+                </div>
+
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl mb-4 text-xs text-amber-900">
+                  <p className="font-medium">
+                    Confirming this refund will return all items to stock, adjust customer dues, generate a refund payment record, and mark this invoice as refunded.
+                  </p>
+                </div>
+              </>
+            )}
+
+            {/* Modal Actions */}
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => {
+                  setRefundModalOpen(false);
+                  setInvoiceToRefund(null);
+                }}
+                disabled={isProcessingRefund}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              {invoiceToRefund.status !== 'refunded' && (
+                <button
+                  type="button"
+                  onClick={handleConfirmRefund}
+                  disabled={isProcessingRefund || !isAdmin}
+                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                >
+                  <DollarSign className="w-4 h-4" />
+                  <span>{isProcessingRefund ? 'Processing...' : 'Confirm & Process Refund'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 2. Return Items Modal */}
+      {returnModalOpen && invoiceToReturn && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-6 shadow-2xl border border-slate-200 relative my-4">
+            <button
+              onClick={() => {
+                setReturnModalOpen(false);
+                setInvoiceToReturn(null);
+              }}
+              className="absolute right-4 top-4 text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            {/* Header */}
+            <div className="flex items-start gap-3.5 mb-4">
+              <div className="p-3 bg-indigo-100 text-indigo-700 rounded-xl border border-indigo-200 shrink-0">
+                <RotateCcw className="w-6 h-6" />
+              </div>
+              <div className="flex-1">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-bold text-slate-900">Return Items to Inventory</h3>
+                  <button
+                    type="button"
+                    onClick={handleReturnAllItems}
+                    className="text-xs font-bold text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 rounded-lg border border-indigo-200 transition-colors cursor-pointer"
+                  >
+                    Return All Items
+                  </button>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  {invoiceToReturn.invoiceNumber} • {invoiceToReturn.customerName}
+                </p>
+              </div>
+            </div>
+
+            {returnError && (
+              <div className="mb-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{returnError}</span>
+              </div>
+            )}
+
+            {/* Items Table */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden mb-4">
+              <div className="bg-slate-50 px-3 py-2 text-[11px] font-bold text-slate-500 uppercase tracking-wider grid grid-cols-12 gap-2 border-b border-slate-200">
+                <span className="col-span-6">Product / Item</span>
+                <span className="col-span-2 text-right">Price</span>
+                <span className="col-span-4 text-center">Return Qty</span>
+              </div>
+              <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                {(invoiceToReturn.items || []).map((item, idx) => {
+                  const currentReturnQty = returnQuantities[idx] || 0;
+                  const maxQty = item.quantity || 1;
+                  return (
+                    <div key={idx} className="p-3 grid grid-cols-12 gap-2 items-center text-xs">
+                      <div className="col-span-6 pr-2">
+                        <div className="font-bold text-slate-800 truncate">{item.productName}</div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          Invoiced: {item.quantity} pcs
+                          {item.imeiNumbers && item.imeiNumbers.length > 0 && ` • IMEI: ${item.imeiNumbers[0]}`}
+                        </div>
+                      </div>
+                      <div className="col-span-2 text-right font-mono text-slate-700 font-medium">
+                        {formatBHD(item.unitPrice || 0)}
+                      </div>
+                      <div className="col-span-4 flex items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReturnQuantities((prev) => ({
+                              ...prev,
+                              [idx]: Math.max(0, (prev[idx] || 0) - 1),
+                            }));
+                          }}
+                          className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min={0}
+                          max={maxQty}
+                          value={currentReturnQty}
+                          onChange={(e) => {
+                            const val = Math.min(maxQty, Math.max(0, parseInt(e.target.value, 10) || 0));
+                            setReturnQuantities((prev) => ({ ...prev, [idx]: val }));
+                          }}
+                          className="w-12 text-center font-mono font-bold border border-slate-300 rounded-lg py-1 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReturnQuantities((prev) => ({
+                              ...prev,
+                              [idx]: Math.min(maxQty, (prev[idx] || 0) + 1),
+                            }));
+                          }}
+                          className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold flex items-center justify-center cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Return Calculation Summary */}
+            {(() => {
+              const totalReturnQty = Object.values(returnQuantities).reduce((sum, q) => sum + (q || 0), 0);
+              const totalReturnedValue = (invoiceToReturn.items || []).reduce((sum, it, idx) => {
+                const q = returnQuantities[idx] || 0;
+                return sum + q * (it.unitPrice || 0);
+              }, 0);
+
+              return (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl mb-4 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="text-slate-500 block">Total Items to Return</span>
+                    <span className="font-bold text-slate-900 text-sm font-mono">{totalReturnQty} pcs</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-slate-500 block">Return Value</span>
+                    <span className="font-bold text-indigo-700 text-sm font-mono">{formatBHD(totalReturnedValue)}</span>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Modal Actions */}
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => {
+                  setReturnModalOpen(false);
+                  setInvoiceToReturn(null);
+                }}
+                disabled={isProcessingReturn}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmReturn}
+                disabled={isProcessingReturn || !isAdmin}
+                className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>{isProcessingReturn ? 'Processing...' : 'Confirm Return'}</span>
               </button>
             </div>
           </div>

@@ -36,7 +36,7 @@ import {
   getSaleCost,
   getSaleProfit,
 } from '../../services/storage';
-import { formatTime12h, getCurrentTime12h, splitDateTime12h } from '../../utils/dateUtils';
+import { formatTime12h, getCurrentTime12h, splitDateTime12h, sanitizeCustomerNotes } from '../../utils/dateUtils';
 import {
   generateInvoicePdfBlob,
   downloadPdfBlob,
@@ -801,7 +801,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         (sale.dueAmount > 0
           ? `*Due Balance: ${formatBHD(sale.dueAmount)}*\n`
           : `Due Balance: 0.000 BHD (Settled in Full)\n`) +
-        (sale.notes ? `Notes: ${sale.notes}\n` : '') +
+        (sanitizeCustomerNotes(sale.notes) ? `Notes: ${sanitizeCustomerNotes(sale.notes)}\n` : '') +
         `----------------------------------------\n` +
         `*Thank you for shopping with us! / شكراً لتسوقكم معنا*\n` +
         `${shopFooterText}` +
@@ -2522,10 +2522,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                 })()}
 
                 {/* Order Notes if present */}
-                {isSale && sale && sale.notes && (
+                {isSale && sale && sanitizeCustomerNotes(sale.notes) && (
                   <div className="mt-0.5 p-1 bg-white rounded border border-black text-[9px] text-black font-bold leading-[1.1] print-avoid-break">
                     <span className="font-black text-black">Notes: </span>
-                    <span className="break-words [overflow-wrap:anywhere]">{sale.notes}</span>
+                    <span className="break-words [overflow-wrap:anywhere]">{sanitizeCustomerNotes(sale.notes)}</span>
                   </div>
                 )}
 
@@ -3017,10 +3017,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   </div>
 
                   {/* Order Notes if present */}
-                  {sale.notes && (
+                  {Boolean(sanitizeCustomerNotes(sale.notes)) && (
                     <div className="mt-2.5 p-2.5 bg-blue-50/70 border border-blue-200 rounded-xl text-xs text-blue-950 print-avoid-break">
                       <div className="font-bold text-blue-900 mb-0.5">Invoice Notes &amp; Special Remarks:</div>
-                      <div className="break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-[11px]">{sale.notes}</div>
+                      <div className="break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-[11px]">{sanitizeCustomerNotes(sale.notes)}</div>
                     </div>
                   )}
 

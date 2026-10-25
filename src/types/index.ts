@@ -18,7 +18,8 @@ export type ModuleId =
   | 'backup'
   | 'salesmen'
   | 'cash_bank'
-  | 'barcode_generator';
+  | 'barcode_generator'
+  | 'item_history_adjustment';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
@@ -169,6 +170,7 @@ export interface AccessoryItem {
   warranty?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 // 5. purchases table
@@ -191,6 +193,7 @@ export interface PurchaseOrder {
   notes?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type Purchase = PurchaseOrder;
@@ -248,6 +251,12 @@ export interface Sale {
   grossProfit?: number; // auto-calculated gross profit (revenue - tax - cost)
   netProfit?: number; // auto-calculated net profit
   profitMargin?: number; // auto-calculated profit percentage
+  cardFeePercentage?: number; // Saved Card POS Fee commission rate (e.g. 2, 2.5)
+  cardFeeAmount?: number; // Calculated Card POS fee amount (BHD)
+  grossSaleAmount?: number; // Customer total charged (BHD)
+  netSalesAmount?: number; // Recognized net sales after card fee deduction (BHD)
+  settlementDate?: string; // YYYY-MM-DD Bank / Accounting Settlement Date (for Card POS sales)
+  expectedSettlementAmount?: number; // Expected bank card payout deposit (BHD)
   paymentMethod: PaymentMethod;
   splitDetails?: {
     cash?: number;
@@ -277,6 +286,7 @@ export interface Sale {
   technicianName?: string;
   warrantyGranted?: string;
   shopId?: string;
+  updatedAt?: string;
 }
 
 // 8. sale_items table
@@ -350,6 +360,7 @@ export interface Customer {
   lastVisit?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 // 10. suppliers table
@@ -375,6 +386,7 @@ export interface Supplier {
   paymentTerms?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 // 11. repairs table
@@ -504,6 +516,7 @@ export interface Expense {
   notes?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type ExpenseItem = Expense;
@@ -528,6 +541,7 @@ export interface PaymentTransaction {
   processedBy: string;
   shopId?: string;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export type Payment = PaymentTransaction;
@@ -565,6 +579,12 @@ export interface InvoiceRecord {
   grandTotal: number;
   paidAmount: number;
   dueAmount: number;
+  cardFeePercentage?: number;
+  cardFeeAmount?: number;
+  grossSaleAmount?: number;
+  netSalesAmount?: number;
+  settlementDate?: string;
+  expectedSettlementAmount?: number;
   paymentStatus?: 'paid' | 'partial' | 'unpaid' | 'refunded';
   paymentMethod: string;
   cashierName?: string;
@@ -580,6 +600,7 @@ export interface InvoiceRecord {
   qrPayload?: string;
   shopId?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type Invoice = InvoiceRecord;
@@ -779,6 +800,8 @@ export interface StoreSettings {
   bankOpeningBalanceSetBy?: string;
   cashOpeningBalanceDate?: string;
   bankOpeningBalanceDate?: string;
+  cardFeeEnabled?: boolean; // Enable / disable Card POS surcharge fee
+  cardFeePercentage?: number; // Custom percentage supporting decimals e.g. 2, 2.5, etc.
   updatedAt?: string;
 }
 
