@@ -32,16 +32,16 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   const [customBrand, setCustomBrand] = useState<string>('');
   const [model, setModel] = useState(product?.model || '');
   const [purchasePrice, setPurchasePrice] = useState(
-    product ? (product.purchasePrice ?? product.costPrice).toString() : ''
+    product ? ((product.purchasePrice ?? product.costPrice) ?? 0).toString() : ''
   );
   const [sellingPrice, setSellingPrice] = useState(
-    product ? product.sellingPrice.toString() : ''
+    product ? (product.sellingPrice ?? 0).toString() : ''
   );
   const [quantity, setQuantity] = useState(
-    product ? (product.quantity ?? product.stock).toString() : '5'
+    product ? ((product.quantity ?? product.stock) ?? 0).toString() : '5'
   );
   const [minimumStock, setMinimumStock] = useState(
-    product ? (product.minimumStock ?? product.reorderLevel).toString() : '2'
+    product ? ((product.minimumStock ?? product.reorderLevel) ?? 0).toString() : '2'
   );
   const [supplier, setSupplier] = useState(
     product?.supplier || product?.supplierName || ''
@@ -67,10 +67,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({
         setCustomBrand(product.brand);
       }
       setModel(product.model || '');
-      setPurchasePrice((product.purchasePrice ?? product.costPrice).toString());
-      setSellingPrice(product.sellingPrice.toString());
-      setQuantity((product.quantity ?? product.stock).toString());
-      setMinimumStock((product.minimumStock ?? product.reorderLevel).toString());
+      setPurchasePrice(((product.purchasePrice ?? product.costPrice) ?? 0).toString());
+      setSellingPrice((product.sellingPrice ?? 0).toString());
+      setQuantity(((product.quantity ?? product.stock) ?? 0).toString());
+      setMinimumStock(((product.minimumStock ?? product.reorderLevel) ?? 0).toString());
       setSupplier(product.supplier || product.supplierName || '');
       setWarranty(product.warranty ?? '');
       setLocation(product.location || 'Showcase 1');

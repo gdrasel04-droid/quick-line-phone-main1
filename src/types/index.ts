@@ -9,6 +9,8 @@ export type ModuleId =
   | 'customers'
   | 'suppliers'
   | 'repairs'
+  | 'warranty_lookup'
+  | 'price_stock_checker'
   | 'expenses'
   | 'payments'
   | 'invoices'
@@ -19,7 +21,9 @@ export type ModuleId =
   | 'salesmen'
   | 'cash_bank'
   | 'barcode_generator'
-  | 'item_history_adjustment';
+  | 'item_history_adjustment'
+  | 'vat_report'
+  | 'audit_log';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
@@ -269,6 +273,8 @@ export interface Sale {
   salesmanName?: string;
   isFieldSale?: boolean;
   date: string;
+  originalDate?: string;
+  originalTransactionDate?: string;
   status: 'completed' | 'refunded' | 'partial_due';
   notes?: string;
   createdAt?: string;
@@ -752,6 +758,8 @@ export interface StoreSettings {
   vatEnabled?: boolean; // Working Bahrain VAT toggle
   enableVat?: boolean; // alias for vatEnabled
   vatRate?: number; // alias
+  vatQrEnabled?: boolean; // Dedicated shop-specific VAT QR enable/disable setting for printed Thermal/A4 invoices & PDF/PNG exports
+  enableVatQr?: boolean; // alias for vatQrEnabled
   logoUrl?: string; // Shop logo (Data URL base64 or web URL)
   logo?: string; // alias for logoUrl
   qrCodeUrl?: string; // Optional QR Code image (Data URL base64 or web URL)
@@ -790,7 +798,12 @@ export interface StoreSettings {
   whatsappAccessToken?: string; // Official Meta WhatsApp Cloud API Permanent Access Token
   whatsappAutoDownloadPdf?: boolean; // Automatically prepare/download Invoice PDF on 1-click WhatsApp send
   whatsappCopyImageToClipboard?: boolean; // Automatically copy clear Invoice PNG image to clipboard for instant Ctrl+V paste
-  whatsappCustomMessage?: string; // Shop owner's saved custom message appended below automatic WhatsApp invoice details
+  whatsappInvoiceTextMessageEnabled?: boolean; // Persistent shop-specific "WhatsApp Invoice Text Message" Enable/Disable setting (default: true)
+  whatsappInvoiceTextEnabled?: boolean; // alias for whatsappInvoiceTextMessageEnabled
+  whatsappIncludeTransactionDetails?: boolean; // Include transaction details message in WhatsApp text (default: true)
+  whatsappCustomMessage?: string; // Shop owner's saved custom message (allows any text & links including Facebook, TikTok)
+  whatsappInstagram?: string; // Dedicated separate optional Instagram link
+  whatsappLocation?: string; // Dedicated separate optional Location link
   autoPrintReceipt: boolean;
   lowStockAlertThreshold: number;
   enableSound: boolean;
@@ -1043,5 +1056,70 @@ export interface ConsignmentStockLog {
   createdAt: string;
 }
 
+// ==========================================
+// SYSTEM AUDIT & VAT REPORTING TYPES
+// ==========================================
 
+export type AuditActionCategory =
+  | 'sales'
+  | 'purchases'
+  | 'invoice_edits'
+  | 'returns_refunds'
+  | 'payments'
+  | 'stock_adjustments'
+  | 'vat_adjustments';
 
+export type AuditActionType =
+  | 'sale_created'
+  | 'sale_updated'
+  | 'invoice_edited'
+  | 'invoice_cancelled'
+  | 'invoice_deleted'
+  | 'return_processed'
+  | 'refund_processed'
+  | 'purchase_created'
+  | 'purchase_updated'
+  | 'payment_received'
+  | 'payment_made'
+  | 'stock_adjusted'
+  | 'vat_adjustment'
+  | 'vat_return_filed';
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string; // ISO string
+  dateTime: string; // e.g. "2026-10-29 10:30 AM"
+  userId?: string;
+  userName: string;
+  userRole?: string;
+  shopId: string;
+  shopName: string;
+  action: AuditActionType;
+  actionLabel: string;
+  actionCategory: AuditActionCategory;
+  reference: string; // e.g. QLP-INV-2026-0045, PO-2026-0012, SP-9912
+  referenceId?: string;
+  amount?: number;
+  vatAmount?: number;
+  vatAdjustmentType?: 'output_vat' | 'input_vat' | 'credit_note' | 'debit_note' | 'bad_debt' | 'none';
+  vatImpact?: number; // +/- impact on net VAT payable to NBR
+  details: string;
+  metadata?: Record<string, any>;
+  createdAt?: string;
+}
+
+export interface VatManualAdjustment {
+  id: string;
+  date: string;
+  type: 'output_vat_adjustment' | 'input_vat_adjustment' | 'bad_debt_relief' | 'other_adjustment';
+  typeLabel: string;
+  direction: 'increase_payable' | 'decrease_payable';
+  amount: number;
+  referenceNo: string;
+  reason: string;
+  recordedBy: string;
+  shopId: string;
+  createdAt: string;
+}
+
+export type PurchaseVatRecoveryOverride = 'fully_recoverable' | 'non_recoverable' | 'custom';

@@ -33,6 +33,9 @@ import { CashBankView } from './modules/CashBank/CashBankView';
 import { BarcodeGeneratorView } from './modules/BarcodeGenerator/BarcodeGeneratorView';
 import { ConsignmentView } from './modules/Consignment/ConsignmentView';
 import { ItemHistoryAdjustmentView } from './modules/Inventory/components/ItemHistoryAdjustmentView';
+import { WarrantyLookupView } from './modules/WarrantyLookup/WarrantyLookupView';
+import { PriceStockCheckerView } from './modules/PriceStockChecker/PriceStockCheckerView';
+import { VATReportView } from './modules/VATReport/VATReportView';
 
 import { CheckCircle2, X } from 'lucide-react';
 
@@ -342,6 +345,20 @@ export default function App() {
             onNavigate={(mod, tab) => navigateToModule(mod as any, tab)}
           />
         );
+      case 'warranty_lookup':
+        return (
+          <WarrantyLookupView
+            onPrintInvoice={(sale) => setPrintModalData({ sale })}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod, tabOrId)}
+          />
+        );
+      case 'price_stock_checker':
+        return (
+          <PriceStockCheckerView
+            onOpenNewSale={handleOpenNewSale}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod, tabOrId)}
+          />
+        );
       case 'expenses':
         return <ExpensesView />;
       case 'payments':
@@ -359,6 +376,22 @@ export default function App() {
         );
       case 'reports':
         return <ReportsView />;
+      case 'vat_report':
+        return (
+          <VATReportView
+            initialTab="vat_report"
+            onNavigateToSettings={() => navigateToModule('settings')}
+            onPrintInvoice={(sale) => setPrintModalData({ sale })}
+          />
+        );
+      case 'audit_log':
+        return (
+          <VATReportView
+            initialTab="audit_log"
+            onNavigateToSettings={() => navigateToModule('settings')}
+            onPrintInvoice={(sale) => setPrintModalData({ sale })}
+          />
+        );
       case 'settings':
         return <SettingsView />;
       case 'users':

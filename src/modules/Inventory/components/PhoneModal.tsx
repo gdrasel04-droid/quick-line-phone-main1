@@ -35,7 +35,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
     phone ? (phone.purchasePrice ?? phone.purchaseCost ?? 0).toString() : ''
   );
   const [sellingPrice, setSellingPrice] = useState(
-    phone ? phone.sellingPrice.toString() : ''
+    phone ? (phone.sellingPrice ?? 0).toString() : ''
   );
   const [status, setStatus] = useState<PhoneStatus>(phone?.status || 'in_stock');
   const [warranty, setWarranty] = useState(phone?.warranty || '1 Year Official Warranty');
@@ -64,7 +64,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
       setColor(phone.color);
       setCondition(phone.condition);
       setPurchasePrice((phone.purchasePrice ?? phone.purchaseCost ?? 0).toString());
-      setSellingPrice(phone.sellingPrice.toString());
+      setSellingPrice((phone.sellingPrice ?? 0).toString());
       setStatus(phone.status);
       setWarranty(phone.warranty ?? phone.warrantyPeriod ?? '');
       setSupplier(phone.supplier || phone.supplierName || '');

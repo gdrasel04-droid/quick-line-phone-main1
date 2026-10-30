@@ -344,10 +344,11 @@ export const SuppliersView: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setSelectedSupplier(supplier);
-                              setPayAmount(supplier.balanceDue.toString());
+                              const due = Number(supplier.balanceDue ?? supplier.dueBalance ?? 0);
+                              setPayAmount(due > 0 ? due.toString() : '');
                               setPayModalOpen(true);
                             }}
-                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold shadow-xs transition-all"
+                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold shadow-xs transition-all cursor-pointer"
                           >
                             Pay Due
                           </button>

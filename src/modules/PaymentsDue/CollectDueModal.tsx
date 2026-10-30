@@ -158,13 +158,14 @@ export const CollectDueModal: React.FC<CollectDueModalProps> = ({
   useEffect(() => {
     if (customer) {
       if (targetedInvoice) {
-        setAmount(targetedInvoice.dueAmount.toString());
+        const invDue = Number(targetedInvoice.dueAmount ?? 0);
+        setAmount(invDue > 0 ? invDue.toString() : '');
       } else {
         const bal =
           customerInvoices.length > 0
-            ? customerInvoices.reduce((sum, inv) => sum + inv.dueAmount, 0)
-            : customer.balanceDue || customer.dueBalance || 0;
-        setAmount(bal.toString());
+            ? customerInvoices.reduce((sum, inv) => sum + (Number(inv.dueAmount) || 0), 0)
+            : Number(customer.balanceDue || customer.dueBalance || 0);
+        setAmount(bal > 0 ? bal.toString() : '');
       }
     }
     setError(null);

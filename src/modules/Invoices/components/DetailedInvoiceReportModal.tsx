@@ -105,9 +105,14 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
     saveDetailedPdfFields(allCleared);
   };
 
+  const isVatEnabled =
+    state.settings.vatEnabled !== false && state.settings.enableVat !== false;
+
   const selectedCount = useMemo(() => {
-    return DETAILED_PDF_FIELD_DEFINITIONS.filter((def) => selectedFields[def.key]).length;
-  }, [selectedFields]);
+    return DETAILED_PDF_FIELD_DEFINITIONS.filter(
+      (def) => (isVatEnabled || def.key !== 'vat') && selectedFields[def.key]
+    ).length;
+  }, [selectedFields, isVatEnabled]);
 
   // Filtered sales inside modal if search query applied
   const filteredSales = useMemo(() => {
@@ -196,8 +201,6 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   const storeName = state.settings.shopName || state.settings.storeName || (isMainShop ? 'Quick Line Phone' : '');
   const shopLogo = state.settings.logoUrl || state.settings.logo || '';
   const crNumber = state.settings.crNumber || (isMainShop ? '89421-3' : '');
-  const isVatEnabled =
-    state.settings.vatEnabled !== false && state.settings.enableVat !== false;
   const vatNumber = isVatEnabled
     ? state.settings.vatNumber || (isMainShop ? '200089421000002' : '')
     : '';
@@ -374,7 +377,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
     (d) => d.group === 'item_details'
   );
   const financialFields = DETAILED_PDF_FIELD_DEFINITIONS.filter(
-    (d) => d.group === 'financials'
+    (d) => d.group === 'financials' && (isVatEnabled || d.key !== 'vat')
   );
 
   return createPortal(

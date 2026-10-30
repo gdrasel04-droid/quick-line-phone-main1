@@ -34,6 +34,10 @@ import { formatBHD, getRolePermissionsForUser } from '../../../services/storage'
 import { useStorage } from '../../../hooks/useStorage';
 import { PrintInvoiceModal } from '../../../components/common/PrintInvoiceModal';
 import {
+  generateInvoicePdfBlob,
+  downloadPdfBlob,
+} from '../../../utils/invoicePdfGenerator';
+import {
   buildItemTransactionHistory,
   ItemTransactionHistoryEntry,
 } from '../utils/itemHistoryHelper';
@@ -226,6 +230,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
   // 5. Payment History Modal (Triggered from Transactions 3-dots "Payment History")
   const [selectedPaymentHistoryEntry, setSelectedPaymentHistoryEntry] = useState<ItemTransactionHistoryEntry | null>(null);
+  const [printModalFormat, setPrintModalFormat] = useState<'thermal' | 'a4'>('a4');
+  const [saleToConvertToReturn, setSaleToConvertToReturn] = useState<Sale | null>(null);
+  const [returnNotes, setReturnNotes] = useState('');
 
   // 6. Delete Product Confirmation
   const [productToDelete, setProductToDelete] = useState<Product | null>(null);
@@ -561,7 +568,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     setSelectedAdjustmentForView({ entry, movement: mov });
   };
 
-  // Transaction row 3-dots actions (Matches Image 2)
+  // Transaction row 3-dots actions (Delete, Open PDF, Cancel Invoice, Convert to Return, Payment History)
   const handleCancelInvoice = (entry: ItemTransactionHistoryEntry) => {
     const sale = effectiveSales.find(
       (s) =>
@@ -570,34 +577,107 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
         s.id === entry.referenceNumber
     );
     if (!sale) {
-      showToast(`Sale record for ${entry.referenceNumber} not found.`);
+      showToast(`Sale invoice ${entry.referenceNumber} not found.`);
       return;
     }
-    if (confirm(`Cancel and refund Invoice #${sale.invoiceNumber}? This will return items back to stock.`)) {
+    if (sale.status === 'refunded') {
+      showToast(`Invoice #${sale.invoiceNumber} is already cancelled / refunded.`);
+      return;
+    }
+    if (confirm(`Are you sure you want to cancel Invoice #${sale.invoiceNumber}? This will cancel the invoice, restore sold items back to inventory, and release IMEIs.`)) {
       storage.refundSale(sale.id);
-      showToast(`Invoice #${sale.invoiceNumber} cancelled and refunded.`);
+      showToast(`Invoice #${sale.invoiceNumber} has been successfully cancelled and items returned to stock.`);
     }
   };
 
   const handleDeleteTransaction = (entry: ItemTransactionHistoryEntry) => {
-    if (!permissions.isAdmin && activeUser.role !== 'admin') {
-      showToast('Access Denied: Only Administrator can delete transaction records.');
+    const isAdminOrManager =
+      permissions.isAdmin ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin';
+
+    if (!isAdminOrManager) {
+      showToast('Access Denied: Only Administrator or Manager can delete transaction records.');
       return;
     }
-    if (confirm(`Are you sure you want to delete transaction record ${entry.referenceNumber}?`)) {
-      if (entry.sourceType === 'sale' && entry.sourceRecordId) {
-        storage.deleteSale(entry.sourceRecordId, { restockItems: true });
-        showToast(`Transaction ${entry.referenceNumber} deleted.`);
-      } else {
-        showToast(`Purchase and audit ledger entries are permanently preserved for accounting integrity.`);
-      }
+
+    if (!confirm(`Are you sure you want to permanently delete transaction record ${entry.referenceNumber}? This action cannot be undone.`)) {
+      return;
     }
+
+    // 1. Try deleting Sale transaction
+    const sale = effectiveSales.find(
+      (s) =>
+        (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+        s.invoiceNumber === entry.referenceNumber ||
+        s.id === entry.referenceNumber
+    );
+    if (sale) {
+      const res = storage.deleteSale(sale.id, { restockItems: true });
+      showToast(res.message || `Invoice #${sale.invoiceNumber} permanently deleted and inventory restocked.`);
+      return;
+    }
+
+    // 2. Try deleting Purchase transaction
+    const po = effectivePurchases.find(
+      (p) =>
+        (entry.sourceRecordId && p.id === entry.sourceRecordId) ||
+        p.purchaseNumber === entry.referenceNumber ||
+        p.supplierInvoiceNo === entry.referenceNumber ||
+        p.id === entry.referenceNumber
+    );
+    if (po) {
+      const res = storage.deletePurchaseOrder(po.id);
+      showToast(res.message || `Purchase order #${po.purchaseNumber || po.supplierInvoiceNo} permanently deleted.`);
+      return;
+    }
+
+    // 3. Delete Stock movement / audit entry
+    const targetId = entry.sourceRecordId || entry.id;
+    storage.deleteStockMovement(targetId);
+    if (entry.referenceNumber) {
+      storage.deleteStockMovement(entry.referenceNumber);
+    }
+    showToast(`Transaction record ${entry.referenceNumber} permanently deleted.`);
   };
 
   const handleDuplicateSale = (entry: ItemTransactionHistoryEntry) => {
     showToast(`Items from ${entry.referenceNumber} loaded for new transaction.`);
     if (onOpenNewSale) {
       onOpenNewSale();
+    }
+  };
+
+  const handleOpenPdfA4 = async (entry: ItemTransactionHistoryEntry) => {
+    const sale = effectiveSales.find(
+      (s) =>
+        (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+        s.invoiceNumber === entry.referenceNumber ||
+        s.id === entry.referenceNumber
+    );
+
+    if (sale) {
+      try {
+        setPrintModalFormat('a4');
+        setSelectedSaleForViewReceipt(sale);
+
+        // Generate and download A4 PDF directly
+        const blob = await generateInvoicePdfBlob({
+          sale,
+          settings: state.settings,
+          format: 'a4',
+        });
+        const filename = `${sale.invoiceNumber || 'Invoice'}_A4.pdf`;
+        downloadPdfBlob(blob, filename);
+        showToast(`Opened A4 PDF for Invoice #${sale.invoiceNumber}.`);
+      } catch (err) {
+        console.error('Failed to generate A4 PDF:', err);
+        setPrintModalFormat('a4');
+        setSelectedSaleForViewReceipt(sale);
+      }
+    } else {
+      handleOpenTransactionViewEdit(entry);
     }
   };
 
@@ -609,6 +689,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
         s.id === entry.referenceNumber
     );
     if (sale) {
+      setPrintModalFormat('thermal');
       setSelectedSaleForViewReceipt(sale);
     } else {
       handleOpenTransactionViewEdit(entry);
@@ -616,8 +697,22 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   };
 
   const handleConvertToReturn = (entry: ItemTransactionHistoryEntry) => {
-    showToast(`Return flow initiated for Invoice ${entry.referenceNumber}.`);
-    handleOpenTransactionViewEdit(entry);
+    const sale = effectiveSales.find(
+      (s) =>
+        (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+        s.invoiceNumber === entry.referenceNumber ||
+        s.id === entry.referenceNumber
+    );
+    if (!sale) {
+      showToast(`Sale invoice ${entry.referenceNumber} not found.`);
+      return;
+    }
+    if (sale.status === 'refunded') {
+      showToast(`Invoice #${sale.invoiceNumber} is already in Return / Refunded status.`);
+      return;
+    }
+    setSaleToConvertToReturn(sale);
+    setReturnNotes('');
   };
 
   // Export to Excel / CSV
@@ -712,8 +807,29 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
   // Helper for status column
   const getStatusLabel = (entry: ItemTransactionHistoryEntry): string => {
-    if (entry.transactionType === 'pos_sale') return 'Paid';
-    if (entry.transactionType === 'purchase') return 'Paid';
+    if (entry.transactionType === 'pos_sale' || entry.transactionType === 'return_in') {
+      const sale = effectiveSales.find(
+        (s) =>
+          (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+          s.invoiceNumber === entry.referenceNumber ||
+          s.id === entry.referenceNumber
+      );
+      if (sale?.status === 'refunded') return 'Cancelled / Refunded';
+      if (sale?.status === 'partial_due') return 'Partial Due';
+      return 'Paid';
+    }
+    if (entry.transactionType === 'purchase') {
+      const po = effectivePurchases.find(
+        (p) =>
+          (entry.sourceRecordId && p.id === entry.sourceRecordId) ||
+          p.purchaseNumber === entry.referenceNumber ||
+          p.supplierInvoiceNo === entry.referenceNumber ||
+          p.id === entry.referenceNumber
+      );
+      if (po?.paymentStatus === 'due') return 'Due';
+      if (po?.paymentStatus === 'partial') return 'Partial';
+      return 'Paid';
+    }
     if (
       entry.transactionType === 'stock_adjustment_in' ||
       entry.transactionType === 'stock_adjustment_out'
@@ -1356,7 +1472,16 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                                       <span>View/Edit</span>
                                     </button>
 
-                                    {entry.transactionType === 'pos_sale' && (
+                                    {(entry.transactionType === 'pos_sale' ||
+                                      entry.sourceType === 'sale' ||
+                                      Boolean(
+                                        effectiveSales.find(
+                                          (s) =>
+                                            (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+                                            s.invoiceNumber === entry.referenceNumber ||
+                                            s.id === entry.referenceNumber
+                                        )
+                                      )) && (
                                       <button
                                         type="button"
                                         onClick={(e) => {
@@ -1401,9 +1526,10 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setActiveTxMenuId(null);
-                                        handlePrintTransactionReceipt(entry);
+                                        handleOpenPdfA4(entry);
                                       }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
+                                      className="w-full text-left px-3 py-1.5 hover:bg-blue-50 text-blue-700 font-medium flex items-center gap-1.5 cursor-pointer"
+                                      title="Open directly in A4 size PDF format"
                                     >
                                       <span>Open PDF</span>
                                     </button>
@@ -2168,65 +2294,331 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       {/* =========================================================================
           MODAL 6: PAYMENT HISTORY MODAL (Triggered by Transactions 3-dots)
           ========================================================================= */}
-      {selectedPaymentHistoryEntry && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
-              <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
-                  <CreditCard className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="font-bold text-base text-slate-900">Payment History</h3>
-                  <p className="text-xs text-slate-500 font-mono">
-                    Ref: {selectedPaymentHistoryEntry.referenceNumber}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedPaymentHistoryEntry(null)}
-                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {selectedPaymentHistoryEntry && (() => {
+        const linkedSale = effectiveSales.find(
+          (s) =>
+            (selectedPaymentHistoryEntry.sourceRecordId && s.id === selectedPaymentHistoryEntry.sourceRecordId) ||
+            s.invoiceNumber === selectedPaymentHistoryEntry.referenceNumber ||
+            s.id === selectedPaymentHistoryEntry.referenceNumber
+        );
 
-            <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200 space-y-2 text-xs mb-4">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Party / Customer:</span>
-                <span className="font-bold text-slate-800">{selectedPaymentHistoryEntry.party || 'Cash Customer'}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Payment Date:</span>
-                <span className="font-mono text-slate-800">{selectedPaymentHistoryEntry.dateTime}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Amount Paid:</span>
-                <span className="font-mono font-bold text-emerald-700">
-                  {formatBHD((selectedPaymentHistoryEntry.salePrice ?? selectedPaymentHistoryEntry.costPrice ?? 0) * selectedPaymentHistoryEntry.quantity)}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Payment Status:</span>
-                <span className="font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                  Completed / Paid
-                </span>
-              </div>
-            </div>
+        const linkedPurchase = !linkedSale
+          ? effectivePurchases.find(
+              (p) =>
+                (selectedPaymentHistoryEntry.sourceRecordId && p.id === selectedPaymentHistoryEntry.sourceRecordId) ||
+                p.purchaseNumber === selectedPaymentHistoryEntry.referenceNumber ||
+                p.supplierInvoiceNo === selectedPaymentHistoryEntry.referenceNumber ||
+                p.id === selectedPaymentHistoryEntry.referenceNumber
+            )
+          : null;
 
-            <div className="flex justify-end pt-2">
-              <button
-                type="button"
-                onClick={() => setSelectedPaymentHistoryEntry(null)}
-                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
-              >
-                Close
-              </button>
+        const invoiceTotal = linkedSale
+          ? linkedSale.grandTotal
+          : linkedPurchase
+          ? linkedPurchase.grandTotal
+          : (selectedPaymentHistoryEntry.salePrice ?? selectedPaymentHistoryEntry.costPrice ?? 0) * (selectedPaymentHistoryEntry.quantity || 1);
+
+        const invoicePaid = linkedSale
+          ? linkedSale.paidAmount
+          : linkedPurchase
+          ? (linkedPurchase.paidAmount ?? (linkedPurchase.paymentStatus === 'paid' ? linkedPurchase.grandTotal : 0))
+          : invoiceTotal;
+
+        const invoiceBalance = linkedSale
+          ? linkedSale.dueAmount
+          : linkedPurchase
+          ? (linkedPurchase.dueAmount ?? 0)
+          : 0;
+
+        const paymentMethodRaw = linkedSale
+          ? linkedSale.paymentMethod
+          : linkedPurchase
+          ? linkedPurchase.paymentMethod
+          : 'cash';
+
+        const paymentMethodDisplay = (paymentMethodRaw || 'cash').replace('_', ' ').toUpperCase();
+
+        const paymentStatusBadge = linkedSale
+          ? linkedSale.status === 'refunded'
+            ? { text: 'Refunded / Cancelled', bg: 'bg-rose-50 text-rose-700 border-rose-200' }
+            : invoiceBalance <= 0.0001
+            ? { text: 'Paid in Full', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+            : { text: 'Partial Due', bg: 'bg-amber-50 text-amber-700 border-amber-200' }
+          : linkedPurchase
+          ? linkedPurchase.paymentStatus === 'paid'
+            ? { text: 'Paid in Full', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+            : { text: 'Due / Partial', bg: 'bg-amber-50 text-amber-700 border-amber-200' }
+          : { text: 'Paid', bg: 'bg-emerald-50 text-emerald-700 border-emerald-200' };
+
+        const ref = selectedPaymentHistoryEntry.referenceNumber;
+        const invNo = linkedSale?.invoiceNumber;
+        const poNo = linkedPurchase?.purchaseNumber || linkedPurchase?.supplierInvoiceNo;
+
+        const linkedVouchers = (state.payment_transactions || []).filter((tx) => {
+          if (ref && tx.referenceInvoice === ref) return true;
+          if (invNo && tx.referenceInvoice === invNo) return true;
+          if (poNo && tx.referenceInvoice === poNo) return true;
+          return false;
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
+            <div className="bg-white rounded-2xl p-6 max-w-xl w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 my-8">
+              {/* Header */}
+              <div className="flex items-center justify-between pb-3.5 border-b border-slate-100 mb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+                    <CreditCard className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-base text-slate-900">Payment History</h3>
+                    <p className="text-xs text-slate-500 font-mono">
+                      Ref / Invoice: {selectedPaymentHistoryEntry.referenceNumber || 'N/A'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPaymentHistoryEntry(null)}
+                  className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* 3 Prominent Summary Cards (Invoice Amount, Paid Amount, Due Balance) */}
+              <div className="grid grid-cols-3 gap-2.5 mb-4 text-center">
+                <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200">
+                  <span className="text-[10px] font-bold text-blue-700 uppercase tracking-wider block">
+                    Invoice Amount
+                  </span>
+                  <span className="text-base font-mono font-bold text-blue-950 block mt-0.5">
+                    {formatBHD(invoiceTotal)}
+                  </span>
+                  <span className="text-[9px] text-slate-500 block">Total Billed</span>
+                </div>
+
+                <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                  <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block">
+                    Total Paid
+                  </span>
+                  <span className="text-base font-mono font-bold text-emerald-800 block mt-0.5">
+                    {formatBHD(invoicePaid)}
+                  </span>
+                  <span className="text-[9px] text-emerald-600 font-medium block">Received</span>
+                </div>
+
+                <div
+                  className={`p-3 rounded-xl border ${
+                    invoiceBalance > 0.0001
+                      ? 'bg-rose-50/70 border-rose-200 text-rose-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`text-[10px] font-bold uppercase tracking-wider block ${
+                      invoiceBalance > 0.0001 ? 'text-rose-700' : 'text-slate-500'
+                    }`}
+                  >
+                    Balance Due
+                  </span>
+                  <span
+                    className={`text-base font-mono font-bold block mt-0.5 ${
+                      invoiceBalance > 0.0001 ? 'text-rose-700' : 'text-slate-800'
+                    }`}
+                  >
+                    {formatBHD(invoiceBalance)}
+                  </span>
+                  <span className="text-[9px] text-slate-500 block">
+                    {invoiceBalance > 0.0001 ? 'Pending Collection' : 'Settled in Full'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Transaction Metadata Strip */}
+              <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-1.5 text-xs mb-4">
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Party / Customer:</span>
+                  <span className="font-bold text-slate-800">
+                    {selectedPaymentHistoryEntry.party || linkedSale?.customerName || linkedPurchase?.supplierName || 'Cash Customer'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Transaction Date:</span>
+                  <span className="font-mono text-slate-800">
+                    {selectedPaymentHistoryEntry.dateTime || linkedSale?.date || linkedPurchase?.date || '—'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-500">Primary Payment Method:</span>
+                  <span className="font-semibold text-slate-800 font-mono">
+                    {paymentMethodDisplay}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center">
+                  <span className="text-slate-500">Payment Status:</span>
+                  <span className={`font-semibold text-[11px] px-2 py-0.5 rounded-full border ${paymentStatusBadge.bg}`}>
+                    {paymentStatusBadge.text}
+                  </span>
+                </div>
+              </div>
+
+              {/* Split Payment Breakdown if applicable */}
+              {linkedSale?.paymentMethod === 'split' && linkedSale.splitPayments && (
+                <div className="p-3 bg-purple-50/60 rounded-xl border border-purple-200 text-xs mb-4 space-y-1">
+                  <span className="text-[10.5px] font-bold text-purple-900 block">Split Payment Breakdown:</span>
+                  <div className="grid grid-cols-3 gap-2 pt-1 font-mono text-[11px]">
+                    <div>
+                      <span className="text-slate-500 text-[10px] block">Cash:</span>
+                      <span className="font-bold text-slate-800">
+                        {formatBHD(linkedSale.splitPayments.cashAmount || 0)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 text-[10px] block">Card / POS:</span>
+                      <span className="font-bold text-slate-800">
+                        {formatBHD(linkedSale.splitPayments.cardAmount || 0)}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 text-[10px] block">BenefitPay:</span>
+                      <span className="font-bold text-slate-800">
+                        {formatBHD(linkedSale.splitPayments.benefitPayAmount || 0)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Payment Vouchers & Settlement Ledger */}
+              <div className="mb-4">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <Receipt className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Payment Ledger &amp; Vouchers</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400 font-mono">
+                    {linkedVouchers.length > 0 ? `${linkedVouchers.length} voucher(s)` : 'Direct settlement'}
+                  </span>
+                </div>
+
+                {linkedVouchers.length > 0 ? (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden max-h-40 overflow-y-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                        <tr>
+                          <th className="py-1.5 px-2.5 font-mono">Voucher</th>
+                          <th className="py-1.5 px-2.5">Date</th>
+                          <th className="py-1.5 px-2.5">Method</th>
+                          <th className="py-1.5 px-2.5 text-right">Amount</th>
+                          <th className="py-1.5 px-2.5">Processed By</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {linkedVouchers.map((v) => (
+                          <tr key={v.id} className="hover:bg-slate-50">
+                            <td className="py-1.5 px-2.5 font-mono font-medium text-blue-700">
+                              {v.voucherNo}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-mono text-slate-600 whitespace-nowrap">
+                              {v.date}
+                            </td>
+                            <td className="py-1.5 px-2.5 uppercase font-medium text-slate-700">
+                              {v.paymentMethod?.replace('_', ' ')}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold text-emerald-700">
+                              {formatBHD(v.amount)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-slate-600">
+                              {v.processedBy || 'System'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="p-3 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-600 flex items-center justify-between">
+                    <div>
+                      <span className="font-bold text-slate-800 block">Primary Invoice Settlement</span>
+                      <span className="text-[11px] text-slate-500">
+                        Settled on {selectedPaymentHistoryEntry.dateTime} via {paymentMethodDisplay}
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-700 text-sm">
+                      {formatBHD(invoicePaid)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Items Summary in this Invoice */}
+              {linkedSale?.items && linkedSale.items.length > 0 && (
+                <div className="mb-4">
+                  <span className="text-[11px] font-bold text-slate-700 block mb-1.5">
+                    Invoice Items ({linkedSale.items.length})
+                  </span>
+                  <div className="border border-slate-200 rounded-xl overflow-hidden max-h-32 overflow-y-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-slate-50 text-slate-500 font-medium border-b border-slate-200">
+                        <tr>
+                          <th className="py-1 px-2.5">Item</th>
+                          <th className="py-1 px-2 text-center">Qty</th>
+                          <th className="py-1 px-2 text-right">Price</th>
+                          <th className="py-1 px-2.5 text-right">Total</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {linkedSale.items.map((it, idx) => (
+                          <tr key={idx} className="hover:bg-slate-50/50">
+                            <td className="py-1.5 px-2.5 font-medium text-slate-800 truncate max-w-[200px]">
+                              {it.productName}
+                            </td>
+                            <td className="py-1.5 px-2 text-center font-mono">{it.quantity}</td>
+                            <td className="py-1.5 px-2 text-right font-mono text-slate-600">
+                              {formatBHD(it.unitPrice)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900">
+                              {formatBHD(it.total)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* Footer Actions */}
+              <div className="flex items-center justify-between pt-3 border-t border-slate-100">
+                {linkedSale ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPaymentHistoryEntry(null);
+                      handleOpenPdfA4(selectedPaymentHistoryEntry);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Open A4 PDF</span>
+                  </button>
+                ) : (
+                  <div></div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedPaymentHistoryEntry(null)}
+                  className="px-5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* =========================================================================
           MODAL 7: QUICK ADD ITEM MODAL (Triggered by + Add Item or +)
@@ -2363,12 +2755,16 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       )}
 
       {/* =========================================================================
-          MODAL 8: THERMAL RECEIPT MODAL (Triggered when user clicks Print / Preview)
+          MODAL 8: THERMAL RECEIPT / A4 PDF MODAL (Triggered when user clicks Open PDF / Print / Preview)
           ========================================================================= */}
       {selectedSaleForViewReceipt && (
         <PrintInvoiceModal
           sale={selectedSaleForViewReceipt}
-          onClose={() => setSelectedSaleForViewReceipt(null)}
+          initialFormat={printModalFormat}
+          onClose={() => {
+            setSelectedSaleForViewReceipt(null);
+            setPrintModalFormat('a4');
+          }}
         />
       )}
 
@@ -2556,6 +2952,143 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                 className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
               >
                 Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================================
+          MODAL 10: CONVERT INVOICE TO RETURN MODAL (Triggered by 3-dots "Convert To Return")
+          ========================================================================= */}
+      {saleToConvertToReturn && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 my-8">
+            <div className="flex items-center justify-between pb-3.5 border-b border-slate-100 mb-4">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center">
+                  <RotateCcw className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">Convert Invoice to Return</h3>
+                  <p className="text-xs text-slate-500 font-mono">
+                    Invoice #{saleToConvertToReturn.invoiceNumber}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaleToConvertToReturn(null)}
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Invoice Overview */}
+            <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 mb-4 space-y-2 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Customer:</span>
+                <span className="font-bold text-slate-800">{saleToConvertToReturn.customerName || 'Walk-in Customer'}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Invoice Date:</span>
+                <span className="font-mono text-slate-800">{saleToConvertToReturn.date}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Invoice Total:</span>
+                <span className="font-mono font-bold text-slate-900">{formatBHD(saleToConvertToReturn.grandTotal)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Refundable Amount:</span>
+                <span className="font-mono font-bold text-emerald-700">{formatBHD(saleToConvertToReturn.paidAmount)}</span>
+              </div>
+            </div>
+
+            {/* Items to return table */}
+            <div className="mb-4">
+              <span className="text-xs font-bold text-slate-800 block mb-1.5">
+                Items Restocked to Inventory ({saleToConvertToReturn.items.length})
+              </span>
+              <div className="border border-slate-200 rounded-xl overflow-hidden max-h-44 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                    <tr>
+                      <th className="py-2 px-3">Product Name</th>
+                      <th className="py-2 px-2 text-center">Qty</th>
+                      <th className="py-2 px-3 text-right">Unit Price</th>
+                      <th className="py-2 px-3 text-right">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {saleToConvertToReturn.items.map((it, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-medium text-slate-800">
+                          <div>{it.productName}</div>
+                          {it.imeiNumbers && it.imeiNumbers.length > 0 && (
+                            <div className="text-[10px] text-slate-400 font-mono">
+                              IMEI: {it.imeiNumbers.join(', ')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-center font-mono font-bold text-slate-900">
+                          {it.quantity}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono text-slate-600">
+                          {formatBHD(it.unitPrice)}
+                        </td>
+                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">
+                          {formatBHD(it.total)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Return Reason input */}
+            <div className="mb-4">
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Return Reason / Remarks (Optional):
+              </label>
+              <input
+                type="text"
+                value={returnNotes}
+                onChange={(e) => setReturnNotes(e.target.value)}
+                placeholder="e.g. Customer changed mind, defective item exchange, etc."
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs text-slate-800 focus:outline-hidden"
+              />
+            </div>
+
+            {/* Governance note */}
+            <div className="p-3 bg-amber-50 rounded-xl border border-amber-200 text-[11px] text-amber-800 mb-5 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                Converting this invoice to Return mode will restock all items back into active inventory, release serialized IMEIs to &quot;in_stock&quot;, update customer account balance, and mark this invoice as Refunded.
+              </span>
+            </div>
+
+            {/* Actions */}
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSaleToConvertToReturn(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  storage.refundSale(saleToConvertToReturn.id);
+                  showToast(`Invoice #${saleToConvertToReturn.invoiceNumber} successfully converted to return. Items returned to inventory.`);
+                  setSaleToConvertToReturn(null);
+                }}
+                className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Confirm Return &amp; Restock</span>
               </button>
             </div>
           </div>

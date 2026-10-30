@@ -12,6 +12,7 @@ import {
 } from '../types';
 import { formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
 import { formatTime12h, splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
+import { generateVatInvoiceQrDataUrl, isVatQrEnabledForShop } from './vatInvoiceQr';
 
 export type InvoiceThemeOption = 'green' | 'blue' | 'white' | 'slate' | 'classic';
 export type ThermalLogoSizeOption = 'small' | 'medium' | 'large' | 'custom';
@@ -367,12 +368,14 @@ export function getInvoiceThemePalette(
     rawTheme = themeInput.invoiceTheme;
   }
   if (!rawTheme) {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        rawTheme = localStorage.getItem('quickline_invoice_theme_v1') || undefined;
+    if (!themeInput) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          rawTheme = localStorage.getItem('quickline_invoice_theme_v1') || undefined;
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
   const normalized = (rawTheme || 'green').toLowerCase().trim() as InvoiceThemeOption;
@@ -412,34 +415,41 @@ export function getThermalLogoDimensions(
     }
   }
   if (!rawSize) {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        rawSize = localStorage.getItem('quickline_thermal_logo_size_v1') || undefined;
+    if (!sizeInput) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          rawSize = localStorage.getItem('quickline_thermal_logo_size_v1') || undefined;
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
+    rawSize = rawSize || 'medium';
   }
   const normalized = (rawSize || 'medium').toLowerCase().trim() as ThermalLogoSizeOption;
   if (normalized === 'custom') {
     if (typeof customW !== 'number' || Number.isNaN(customW)) {
-      try {
-        if (typeof localStorage !== 'undefined') {
-          const savedW = Number(localStorage.getItem('quickline_thermal_logo_custom_w_v1'));
-          if (!Number.isNaN(savedW) && savedW >= 12) customW = savedW;
+      if (!sizeInput) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const savedW = Number(localStorage.getItem('quickline_thermal_logo_custom_w_v1'));
+            if (!Number.isNaN(savedW) && savedW >= 12) customW = savedW;
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
     if (typeof customH !== 'number' || Number.isNaN(customH)) {
-      try {
-        if (typeof localStorage !== 'undefined') {
-          const savedH = Number(localStorage.getItem('quickline_thermal_logo_custom_h_v1'));
-          if (!Number.isNaN(savedH) && savedH >= 6) customH = savedH;
+      if (!sizeInput) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const savedH = Number(localStorage.getItem('quickline_thermal_logo_custom_h_v1'));
+            if (!Number.isNaN(savedH) && savedH >= 6) customH = savedH;
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
     const wMm = Math.min(72, Math.max(12, Math.round(customW || 44)));
@@ -523,24 +533,29 @@ export function getQrCodeDimensions(
     }
   }
   if (!rawSize) {
-    try {
-      if (typeof localStorage !== 'undefined') {
-        rawSize = localStorage.getItem('quickline_qr_code_size_v1') || undefined;
+    if (!sizeInput) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          rawSize = localStorage.getItem('quickline_qr_code_size_v1') || undefined;
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
+    rawSize = rawSize || 'medium';
   }
   const normalized = (rawSize || 'medium').toLowerCase().trim() as QrCodeSizeOption;
   if (normalized === 'custom') {
     if (typeof customQrMm !== 'number' || Number.isNaN(customQrMm)) {
-      try {
-        if (typeof localStorage !== 'undefined') {
-          const savedQr = Number(localStorage.getItem('quickline_thermal_qr_custom_size_v1'));
-          if (!Number.isNaN(savedQr) && savedQr >= 10) customQrMm = savedQr;
+      if (!sizeInput) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            const savedQr = Number(localStorage.getItem('quickline_thermal_qr_custom_size_v1'));
+            if (!Number.isNaN(savedQr) && savedQr >= 10) customQrMm = savedQr;
+          }
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
     }
     const qrMm = Math.min(48, Math.max(10, Math.round(customQrMm || 24)));
@@ -865,6 +880,25 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
   const logoData = await loadLogoAsPng(settings?.logoUrl || settings?.logo);
   const qrData = await loadLogoAsPng(settings?.qrCodeUrl || settings?.qrCode);
+
+  let vatQrPngData: { dataUrl: string; width: number; height: number } | null = null;
+  if (isVatQrEnabledForShop(settings) && isSale && sale && shopVat) {
+    try {
+      const vatQrDataUrl = await generateVatInvoiceQrDataUrl({
+        sellerName: shopName,
+        vatNumber: shopVat,
+        invoiceNumber: docNumber,
+        invoiceDateTime: invoiceDateTime.full,
+        totalWithVat: sale.grandTotal,
+        vatAmount: sale.taxAmount || 0,
+      });
+      if (vatQrDataUrl) {
+        vatQrPngData = await loadLogoAsPng(vatQrDataUrl);
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   const theme = getInvoiceThemePalette(settings);
   const thermalLogoDims = getThermalLogoDimensions(settings, thermalRollWidth === '58mm');
@@ -1435,6 +1469,29 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.text(customTermsLines, rollW / 2, y + 2.2, { align: 'center' });
         }
         y += customTermsLines.length * 2.5 + 2;
+      }
+
+      if (vatQrPngData) {
+        y += 1;
+        if (!dryRun) {
+          doc.setDrawColor(203, 213, 225);
+          doc.line(marginX, y, rollW - marginX, y);
+        }
+        y += 2;
+        const vSize = thermalRollWidth === '58mm' ? 19 : 23;
+        const vX = (rollW - vSize) / 2;
+        if (!dryRun) {
+          doc.addImage(vatQrPngData.dataUrl, 'PNG', vX, y, vSize, vSize);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(5.5);
+          doc.setTextColor(51, 65, 85);
+          doc.text('VAT VERIFICATION QR', rollW / 2, y + vSize + 2.5, { align: 'center' });
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(4.8);
+          doc.setTextColor(100, 116, 139);
+          doc.text(`TRN: ${shopVat}`, rollW / 2, y + vSize + 5.2, { align: 'center' });
+        }
+        y += vSize + 7.5;
       }
 
       doc.setFont('helvetica', 'bold');
@@ -2270,6 +2327,56 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     if (y + summaryH > bottomLimit) {
       doc.addPage();
       y = 12;
+    }
+
+    // Left: VAT Verification QR Card (Requirement 4: Show verified VAT QR at one bottom corner)
+    if (vatQrPngData) {
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(leftCardX, y, cardW, summaryH, 2, 2, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(30, 41, 59);
+      doc.text('VAT VERIFICATION QR', leftCardX + 4, y + 5.5);
+
+      const a4QrSize = 28;
+      const a4QrX = leftCardX + 4;
+      const a4QrY = y + 8.5;
+      doc.addImage(vatQrPngData.dataUrl, 'PNG', a4QrX, a4QrY, a4QrSize, a4QrSize);
+
+      const infoX = a4QrX + a4QrSize + 3.5;
+      let vy = a4QrY + 3.5;
+
+      const drawVatInfoRow = (lbl: string, val: string) => {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.5);
+        doc.setTextColor(100, 116, 139);
+        doc.text(lbl, infoX, vy);
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.8);
+        doc.setTextColor(15, 23, 42);
+        doc.text(val, infoX, vy + 3.2);
+        vy += 7.2;
+      };
+
+      drawVatInfoRow('VAT Registration No (TRN):', shopVat);
+      drawVatInfoRow('Invoice Reference:', docNumber);
+      drawVatInfoRow('Total VAT Amount:', `${formatBHD(sale.taxAmount || 0)} (${taxRate}%)`);
+      drawVatInfoRow('Grand Total (Incl. VAT):', formatBHD(sale.grandTotal));
+
+      // Bottom disclaimer in VAT card
+      doc.setDrawColor(226, 232, 240);
+      doc.line(leftCardX + 4, y + summaryH - 6.5, leftCardX + cardW - 4, y + summaryH - 6.5);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(5.5);
+      doc.setTextColor(148, 163, 184);
+      doc.text(
+        'Bahrain VAT Decree-Law No. (48) of 2018 Verification Data',
+        leftCardX + 4,
+        y + summaryH - 2.5
+      );
     }
 
     // Right: Totals Card

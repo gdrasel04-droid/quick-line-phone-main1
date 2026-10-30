@@ -31,11 +31,12 @@ import {
   Plus,
   MoreVertical,
   RefreshCw,
+  Clock,
 } from 'lucide-react';
 import { Sale, SaleItem, PaymentMethod, Customer, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getSaleRevenue, getSaleCost, getSaleProfit, getSaleAttributionDate, getUnifiedSalesAndRepairInvoices } from '../../services/storage';
-import { formatDateTime12h } from '../../utils/dateUtils';
+import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
@@ -90,6 +91,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   const [returnError, setReturnError] = useState<string>('');
   const [isGeneratingDirectPdf, setIsGeneratingDirectPdf] = useState<boolean>(false);
 
+  // Customized Invoice Date & Time State (Requirement: past or future date customization for accounting & reports)
+  const [editInvoiceDate, setEditInvoiceDate] = useState<string>('');
+  const [editInvoiceTime, setEditInvoiceTime] = useState<string>('');
+  const [editSettlementDate, setEditSettlementDate] = useState<string>('');
+  const [isSavingInvoiceDate, setIsSavingInvoiceDate] = useState<boolean>(false);
+
   // Close three-dot menu when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -119,6 +126,22 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     if (!selectedInvoice) return null;
     return allSalesAndRepairInvoices.find((s) => s.id === selectedInvoice.id) || null;
   }, [selectedInvoice, allSalesAndRepairInvoices]);
+
+  // Synchronize customized date & time inputs whenever liveSelectedInvoice changes or edit mode toggles
+  useEffect(() => {
+    if (liveSelectedInvoice) {
+      const { date: dPart } = splitDateTime12h(liveSelectedInvoice.date || liveSelectedInvoice.createdAt || '');
+      setEditInvoiceDate(dPart || new Date().toISOString().slice(0, 10));
+      let cleanTime = '12:00';
+      const rawDateStr = liveSelectedInvoice.date || liveSelectedInvoice.createdAt || '';
+      const match24 = rawDateStr.match(/(?:T|\s)(\d{1,2}):(\d{2})/);
+      if (match24) {
+        cleanTime = `${match24[1].padStart(2, '0')}:${match24[2]}`;
+      }
+      setEditInvoiceTime(cleanTime);
+      setEditSettlementDate(liveSelectedInvoice.settlementDate || dPart || new Date().toISOString().slice(0, 10));
+    }
+  }, [liveSelectedInvoice?.id, isInvoiceEditMode]);
 
   const availableProductsForEdit = useMemo(() => {
     return state.products.filter((p) => p.status !== 'archived' && (p.stock || 0) > 0);
@@ -386,6 +409,55 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     setSelectedInvoice(sale);
     setSelectedItemIndex(0);
     setIsInvoiceEditMode(true);
+    const { date: dPart } = splitDateTime12h(sale.date || sale.createdAt || '');
+    setEditInvoiceDate(dPart || new Date().toISOString().slice(0, 10));
+    let cleanTime = '12:00';
+    const match24 = (sale.date || sale.createdAt || '').match(/(?:T|\s)(\d{1,2}:\d{2})/);
+    if (match24) {
+      cleanTime = `${match24[1].padStart(2, '0')}:${match24[2]}`;
+    }
+    setEditInvoiceTime(cleanTime);
+    setEditSettlementDate(sale.settlementDate || dPart || new Date().toISOString().slice(0, 10));
+  };
+
+  const handleSaveInvoiceDateTime = () => {
+    if (!isAdmin) {
+      setPermissionNotice('Access Denied: Only Administrator or Manager can customize invoice dates.');
+      setTimeout(() => setPermissionNotice(''), 4500);
+      return;
+    }
+    if (!liveSelectedInvoice || liveSelectedInvoice.status === 'refunded') return;
+
+    if (!editInvoiceDate) {
+      setModalNotice('Please select a valid date.');
+      return;
+    }
+
+    setIsSavingInvoiceDate(true);
+    try {
+      const res = storage.updateSaleItems(liveSelectedInvoice.id, liveSelectedInvoice.items, {
+        customDate: editInvoiceDate,
+        customTime: editInvoiceTime,
+        settlementDate: liveSelectedInvoice.paymentMethod === 'card' ? editSettlementDate : undefined,
+      });
+
+      if (res.success && res.updatedSale) {
+        setSelectedInvoice(res.updatedSale);
+        const notice = `Invoice date successfully updated to ${res.updatedSale.date}. Attributed to ${editInvoiceDate} for accounting & reports.`;
+        setModalNotice(notice);
+        setActionSuccessNotice(notice);
+        setTimeout(() => {
+          setModalNotice('');
+          setActionSuccessNotice('');
+        }, 5000);
+      } else {
+        setModalNotice(res.message || 'Failed to update invoice date.');
+      }
+    } catch (err: any) {
+      setModalNotice(err?.message || 'Error updating invoice date.');
+    } finally {
+      setIsSavingInvoiceDate(false);
+    }
   };
 
   const handleOpenDownloadPdf = (sale: Sale) => {
@@ -400,7 +472,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
         sale,
         settings: state.settings,
         format: 'a4',
-        storeName: state.settings.shopName || state.settings.storeName || 'Quick Line Phone',
       });
       const filename = `${sale.invoiceNumber || 'Invoice'}_A4.pdf`;
       triggerBlobDownload(blob, filename);
@@ -501,7 +572,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
       return;
     }
 
-    const totalReturnQty = Object.values(returnQuantities).reduce((sum, q) => sum + (q || 0), 0);
+    const totalReturnQty = Object.values(returnQuantities).reduce<number>((sum, q) => sum + (Number(q) || 0), 0);
     if (totalReturnQty <= 0) {
       setReturnError('Please select at least 1 item quantity to return.');
       return;
@@ -1429,6 +1500,148 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
               </div>
             )}
 
+            {/* Customizable Invoice Date & Accounting Attribution (Past / Future) */}
+            {isAdmin && liveSelectedInvoice.status !== 'refunded' && (
+              <div className="mb-3.5 p-3.5 bg-gradient-to-r from-blue-50/90 via-indigo-50/70 to-slate-50 border border-blue-200 rounded-2xl shadow-2xs space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <Calendar className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-extrabold text-blue-950 text-xs tracking-tight">
+                          Invoice Date & Accounting Attribution
+                        </span>
+                        <span className="px-2 py-0.2 rounded-full bg-blue-100 text-blue-800 text-[10px] font-bold">
+                          Past / Future Allowed
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-slate-500 font-medium">
+                        Assign this sale to any past or future day's reports, P&L, and Cash/Bank accounting.
+                      </p>
+                    </div>
+                  </div>
+
+                  {(liveSelectedInvoice.originalDate || liveSelectedInvoice.createdAt) && (
+                    <span
+                      className="text-[10px] font-mono font-medium px-2.5 py-1 rounded-lg bg-white border border-blue-200 text-slate-600 self-start sm:self-auto shrink-0 shadow-2xs"
+                      title="Permanent original transaction creation timestamp"
+                    >
+                      Original Sale Date: <strong className="text-slate-800">{formatDateTime12h(liveSelectedInvoice.originalDate || liveSelectedInvoice.createdAt)}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end pt-1">
+                  {/* Date Input */}
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10.5px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                      Sale Date (Past / Future)
+                    </label>
+                    <input
+                      type="date"
+                      value={editInvoiceDate}
+                      onChange={(e) => setEditInvoiceDate(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Time Input */}
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10.5px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                      Time (24h)
+                    </label>
+                    <div className="relative">
+                      <Clock className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="time"
+                        value={editInvoiceTime}
+                        onChange={(e) => setEditInvoiceTime(e.target.value)}
+                        className="w-full pl-8 pr-2 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono font-bold text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Card Settlement Date (if card) */}
+                  {liveSelectedInvoice.paymentMethod === 'card' && (
+                    <div className="sm:col-span-3">
+                      <label className="block text-[10.5px] font-bold text-purple-700 uppercase tracking-wider mb-1">
+                        Settlement Date
+                      </label>
+                      <input
+                        type="date"
+                        value={editSettlementDate}
+                        onChange={(e) => setEditSettlementDate(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-white border border-purple-300 rounded-lg text-xs font-mono font-bold text-purple-900 focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      />
+                    </div>
+                  )}
+
+                  {/* Save Button */}
+                  <div className={liveSelectedInvoice.paymentMethod === 'card' ? 'sm:col-span-2' : 'sm:col-span-5'}>
+                    <button
+                      type="button"
+                      disabled={isSavingInvoiceDate || !editInvoiceDate}
+                      onClick={handleSaveInvoiceDateTime}
+                      className="w-full py-1.5 px-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                    >
+                      {isSavingInvoiceDate ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      <span>Update Date</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick Presets & Attribution info */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-blue-200/60 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500 font-bold">Quick Dates:</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const todayStr = new Date().toISOString().slice(0, 10);
+                        setEditInvoiceDate(todayStr);
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-white border border-blue-200 text-blue-700 hover:bg-blue-50 font-semibold cursor-pointer"
+                    >
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const yest = new Date();
+                        yest.setDate(yest.getDate() - 1);
+                        setEditInvoiceDate(yest.toISOString().slice(0, 10));
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-white border border-blue-200 text-blue-700 hover:bg-blue-50 font-semibold cursor-pointer"
+                    >
+                      Yesterday
+                    </button>
+                    {(liveSelectedInvoice.originalDate || liveSelectedInvoice.createdAt) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const { date: origDate } = splitDateTime12h(liveSelectedInvoice.originalDate || liveSelectedInvoice.createdAt || '');
+                          if (origDate) setEditInvoiceDate(origDate);
+                        }}
+                        className="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold cursor-pointer"
+                      >
+                        Reset Original
+                      </button>
+                    )}
+                  </div>
+
+                  <span className="text-[10.5px] text-slate-500 font-mono">
+                    Currently Attributed: <strong className="text-slate-800">{liveSelectedInvoice.date}</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-3 text-xs">
               <div className="border border-slate-200 rounded-xl overflow-hidden shadow-xs">
                 <table className="w-full table-fixed border-collapse text-left">
@@ -2124,7 +2337,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
             {/* Return Calculation Summary */}
             {(() => {
-              const totalReturnQty = Object.values(returnQuantities).reduce((sum, q) => sum + (q || 0), 0);
+              const totalReturnQty = Object.values(returnQuantities).reduce<number>((sum, q) => sum + (Number(q) || 0), 0);
               const totalReturnedValue = (invoiceToReturn.items || []).reduce((sum, it, idx) => {
                 const q = returnQuantities[idx] || 0;
                 return sum + q * (it.unitPrice || 0);

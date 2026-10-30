@@ -221,7 +221,7 @@ export const ExpensesView: React.FC = () => {
     setEditCategory(expense.category);
     setEditTitle(expense.title);
     setEditPaidTo(expense.paidTo || '');
-    setEditAmount(expense.amount.toString());
+    setEditAmount((expense.amount ?? 0).toString());
     setEditDate(expense.date);
     setEditPaymentMethod(expense.paymentMethod);
     setEditReceiptNumber(expense.receiptNumber || '');

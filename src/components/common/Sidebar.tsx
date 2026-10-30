@@ -24,6 +24,9 @@ import {
   Barcode,
   Handshake,
   History,
+  Tag,
+  Calculator,
+  ClipboardCheck,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -54,6 +57,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
   const activeRepairsCount = metrics.activeRepairsCount;
   const pendingDueRecords = storage.getOutstandingCustomerDueRecords();
   const overdueCustomerCount = pendingDueRecords.length;
+
+  const currentShopId = state.activeShopId || 'branch_1';
+  const currentShopSettings = storage.getShopSettings(currentShopId);
+  const isVatEnabled = currentShopSettings.vatEnabled !== false && currentShopSettings.enableVat !== false;
 
   const navGroups: NavGroup[] = [
     {
@@ -88,6 +95,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
           badgeColor: 'bg-amber-100 text-amber-800 border-amber-300',
         },
         { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode },
+        { id: 'price_stock_checker', label: 'Price & IMEI Checker', icon: Tag },
         {
           id: 'item_history_adjustment',
           label: 'Item History & Adjustments',
@@ -105,6 +113,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
           badge: activeRepairsCount > 0 ? activeRepairsCount : undefined,
           badgeColor: 'bg-blue-100 text-blue-800 border-blue-300',
         },
+        { id: 'warranty_lookup', label: 'Warranty Lookup', icon: ShieldCheck },
         { id: 'customers', label: 'Customers', icon: Users },
         { id: 'suppliers', label: 'Suppliers', icon: Building2 },
       ],
@@ -123,11 +132,23 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         },
         { id: 'invoices', label: 'Invoices', icon: FileText },
         { id: 'reports', label: 'Reports & P&L', icon: BarChart3 },
+        ...(isVatEnabled
+          ? [
+              {
+                id: 'vat_report' as ModuleId,
+                label: 'VAT Report & Return',
+                icon: Calculator,
+                badge: '10% VAT',
+                badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+              },
+            ]
+          : []),
       ],
     },
     {
       groupName: 'Administration',
       items: [
+        { id: 'audit_log', label: 'Audit Log & Compliance', icon: ClipboardCheck },
         { id: 'settings', label: 'Settings', icon: Settings },
         { id: 'users', label: 'User Management', icon: ShieldCheck },
         { id: 'backup', label: 'Backup & Restore', icon: Database },

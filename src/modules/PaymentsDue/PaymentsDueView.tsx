@@ -325,19 +325,20 @@ export const PaymentsDueView: React.FC = () => {
                       </td>
                       <td className="p-3 font-mono text-slate-500">{s.vatNumber || '-'}</td>
                       <td className="p-3 text-right font-mono text-slate-700">
-                        {formatBHD(s.totalPurchased)}
+                        {formatBHD(s.totalPurchases ?? s.totalPurchased ?? 0)}
                       </td>
                       <td className="p-3 text-right font-mono font-bold text-rose-700">
-                        {formatBHD(s.balanceDue)}
+                        {formatBHD(s.balanceDue ?? s.dueBalance ?? 0)}
                       </td>
                       <td className="p-3 text-right">
                         <button
                           type="button"
                           onClick={() => {
+                            const due = Number(s.balanceDue ?? s.dueBalance ?? 0);
                             setSelectedSup(s);
-                            setSupAmount(s.balanceDue.toString());
+                            setSupAmount(due > 0 ? due.toString() : '');
                           }}
-                          className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-[11px] shadow-xs"
+                          className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-[11px] shadow-xs cursor-pointer"
                         >
                           Pay Supplier
                         </button>
@@ -377,7 +378,7 @@ export const PaymentsDueView: React.FC = () => {
             <p className="text-xs text-slate-500 mb-3">
               Wholesaler: <strong>{selectedSup.companyName}</strong>
               <br />
-              Total Payable: <strong className="text-rose-700">{formatBHD(selectedSup.balanceDue)}</strong>
+              Total Payable: <strong className="text-rose-700">{formatBHD(selectedSup.balanceDue ?? selectedSup.dueBalance ?? 0)}</strong>
             </p>
 
             <form onSubmit={handleSettleSupplier} className="space-y-3 text-xs">
@@ -388,7 +389,7 @@ export const PaymentsDueView: React.FC = () => {
                 <input
                   type="number"
                   step="0.001"
-                  max={selectedSup.balanceDue}
+                  max={Number(selectedSup.balanceDue ?? selectedSup.dueBalance ?? 0)}
                   required
                   value={supAmount}
                   onChange={(e) => setSupAmount(e.target.value)}

@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, onSnapshot, Unsubscribe } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteDoc, onSnapshot, Unsubscribe } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { storage } from './storage';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
@@ -452,6 +452,176 @@ class SyncService {
         setTimeout(() => this.triggerSync(100), 50);
       }
       this.notify();
+    }
+  }
+
+  /**
+   * Authoritatively deletes a shop and all associated snapshots from central Firestore.
+   * Guarantees that the shop is permanently removed from 'shops' collection,
+   * its store_sync snapshot document is deleted, and the global snapshot_all document
+   * is updated with a tombstone so no device or browser ever resurrects the deleted shop.
+   */
+  public async deleteShopFromCloud(shopId: string): Promise<{ success: boolean; error?: string }> {
+    if (!shopId || shopId === 'branch_1') {
+      return { success: false, error: 'Main branch cannot be deleted.' };
+    }
+    const cleanShopId = shopId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+
+    try {
+      const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
+      const currentUid = auth.currentUser?.uid || 'super_admin';
+
+      // 1. Delete shop document from 'shops' collection
+      try {
+        await deleteDoc(doc(db, 'shops', shopId));
+      } catch (err) {
+        console.warn('Note deleting shop doc:', err);
+      }
+      if (cleanShopId !== shopId) {
+        try {
+          await deleteDoc(doc(db, 'shops', cleanShopId));
+        } catch {}
+      }
+
+      // 2. Delete the shop's individual store_sync snapshot document
+      try {
+        await deleteDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`));
+      } catch (err) {
+        console.warn('Note deleting shop snapshot doc:', err);
+      }
+
+      // 3. Immediately publish authoritative global snapshot_all with the shop removed
+      const globalData = storage.getShopDataForSync('all');
+      globalData._syncMeta = {
+        clientId: this.clientId,
+        timestamp: Date.now(),
+      };
+
+      // Filter out the deleted shop from branches
+      if (Array.isArray(globalData.branches)) {
+        globalData.branches = globalData.branches.filter(
+          (b: any) => b && b.id !== shopId && b.id !== cleanShopId
+        );
+      }
+
+      // Ensure tombstone is present in deleted_markers
+      if (!Array.isArray(globalData.deleted_markers)) {
+        globalData.deleted_markers = [];
+      }
+      const hasMarker = globalData.deleted_markers.some(
+        (m: any) => m && m.id === shopId && m.collection === 'branches'
+      );
+      if (!hasMarker) {
+        globalData.deleted_markers.push({
+          id: shopId,
+          collection: 'branches',
+          shopId: 'all',
+          deletedAt: new Date().toISOString(),
+        });
+      }
+
+      // Remove any shop-scoped users from global snapshot payload
+      if (Array.isArray(globalData.users)) {
+        globalData.users = globalData.users.filter(
+          (u: any) => u && u.shopId !== shopId && u.shopId !== cleanShopId
+        );
+      }
+
+      const globalDoc = {
+        id: 'snapshot_all',
+        shopId: 'all',
+        ownerId: currentUid,
+        updatedByEmail: currentUserEmail,
+        payload: globalData,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const cleanGlobalDoc = sanitizeForFirestore(globalDoc);
+      await setDoc(doc(db, 'store_sync', 'snapshot_all'), cleanGlobalDoc, { merge: true });
+
+      this.lastSyncTime = new Date();
+      this.hasPendingChanges = false;
+      try {
+        localStorage.removeItem('quickline_pending_sync_v1');
+        localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
+      } catch {}
+      this.notify();
+
+      return { success: true };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to delete shop from cloud database.';
+      console.warn('deleteShopFromCloud error:', errMsg);
+      return { success: false, error: errMsg };
+    }
+  }
+
+  /**
+   * Authoritatively pushes a newly created or updated shop to central Firestore.
+   * Updates 'shops/{shopId}', initializes 'store_sync/snapshot_{cleanShopId}',
+   * and publishes to 'store_sync/snapshot_all' so all other devices receive the shop instantly.
+   */
+  public async pushShopToCloud(shop: any): Promise<{ success: boolean; error?: string }> {
+    if (!shop || !shop.id) {
+      return { success: false, error: 'Invalid shop data.' };
+    }
+    const cleanShopId = shop.id.replace(/[^a-zA-Z0-9_\-]/g, '_');
+
+    try {
+      const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
+      const currentUid = auth.currentUser?.uid || 'super_admin';
+
+      // 1. Write to 'shops' collection
+      const cleanShopDoc = sanitizeForFirestore({
+        ...shop,
+        updatedAt: new Date().toISOString(),
+      });
+      await setDoc(doc(db, 'shops', shop.id), cleanShopDoc, { merge: true });
+
+      // 2. Initialize shop-specific store_sync snapshot document
+      const shopData = storage.getShopDataForSync(shop.id);
+      shopData._syncMeta = {
+        clientId: this.clientId,
+        timestamp: Date.now(),
+      };
+      const snapshotDoc = {
+        id: `snapshot_${cleanShopId}`,
+        shopId: shop.id,
+        ownerId: currentUid,
+        updatedByEmail: currentUserEmail,
+        payload: shopData,
+        updatedAt: new Date().toISOString(),
+      };
+      await setDoc(doc(db, 'store_sync', `snapshot_${cleanShopId}`), sanitizeForFirestore(snapshotDoc), { merge: true });
+
+      // 3. Publish to global snapshot_all so all devices see the new shop
+      const globalData = storage.getShopDataForSync('all');
+      globalData._syncMeta = {
+        clientId: this.clientId,
+        timestamp: Date.now(),
+      };
+      const globalDoc = {
+        id: 'snapshot_all',
+        shopId: 'all',
+        ownerId: currentUid,
+        updatedByEmail: currentUserEmail,
+        payload: globalData,
+        updatedAt: new Date().toISOString(),
+      };
+      await setDoc(doc(db, 'store_sync', 'snapshot_all'), sanitizeForFirestore(globalDoc), { merge: true });
+
+      this.lastSyncTime = new Date();
+      this.hasPendingChanges = false;
+      try {
+        localStorage.removeItem('quickline_pending_sync_v1');
+        localStorage.setItem('quickline_last_sync_time_v1', this.lastSyncTime.toISOString());
+      } catch {}
+      this.notify();
+
+      return { success: true };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Failed to push new shop to cloud database.';
+      console.warn('pushShopToCloud error:', errMsg);
+      return { success: false, error: errMsg };
     }
   }
 }

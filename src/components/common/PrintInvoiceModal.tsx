@@ -64,12 +64,14 @@ import {
   formatStructuredWhatsAppCustomBlock,
   WhatsAppDispatchRecord,
 } from '../../utils/whatsappInvoiceService';
+import { generateVatInvoiceQrDataUrl, isVatQrEnabledForShop } from '../../utils/vatInvoiceQr';
 
 interface PrintInvoiceModalProps {
   sale?: Sale | null;
   repairTicket?: RepairTicket | null;
   autoPrintThermal?: boolean;
   autoSendWhatsApp?: boolean;
+  initialFormat?: 'thermal' | 'a4';
   onClose: () => void;
 }
 
@@ -78,6 +80,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   repairTicket,
   autoPrintThermal = false,
   autoSendWhatsApp = false,
+  initialFormat,
   onClose,
 }) => {
   const { state, storage } = useStorage();
@@ -122,6 +125,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       .slice(0, 8);
   }, [addItemSearch, availableProductsForEdit, state.products]);
   const [format, setFormat] = useState<'thermal' | 'a4'>(() => {
+    if (initialFormat) return initialFormat;
     if (autoPrintThermal) return 'thermal';
     return invoiceSettings.thermalWidth === 'a4' ? 'a4' : 'thermal';
   });
@@ -402,6 +406,41 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   };
 
   const invoiceDateTime = formatDateTime(isSale ? sale?.date : repairTicket?.receivedDate, isSale ? sale?.createdAt : undefined);
+
+  // Shop-specific VAT Verification QR (Requirement 4: Show verified VAT QR when enabled)
+  const [vatQrDataUrl, setVatQrDataUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let isMounted = true;
+    if (isVatQrEnabledForShop(invoiceSettings) && isSale && sale && shopVatNumber) {
+      generateVatInvoiceQrDataUrl({
+        sellerName: shopName,
+        vatNumber: shopVatNumber,
+        invoiceNumber: docNumber || '',
+        invoiceDateTime: invoiceDateTime.full,
+        totalWithVat: sale.grandTotal,
+        vatAmount: sale.taxAmount || 0,
+      }).then((url) => {
+        if (isMounted) setVatQrDataUrl(url);
+      }).catch(() => {
+        if (isMounted) setVatQrDataUrl(null);
+      });
+    } else {
+      setVatQrDataUrl(null);
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [
+    invoiceSettings,
+    isSale,
+    sale?.grandTotal,
+    sale?.taxAmount,
+    sale?.invoiceNumber,
+    shopVatNumber,
+    shopName,
+    docNumber,
+    invoiceDateTime.full,
+  ]);
 
   // Formatted Payment Method information
   const getPaymentDetails = (
@@ -754,7 +793,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     const crVat =
       isVatEnabled && shopVatNumber ? `CR: ${shopCr} | VAT TRN: ${shopVatNumber}` : `CR: ${shopCr}`;
     const customMsg = formatStructuredWhatsAppCustomBlock(
-      invoiceSettings.whatsappCustomMessage
+      invoiceSettings.whatsappCustomMessage,
+      invoiceSettings.whatsappInstagram,
+      invoiceSettings.whatsappLocation
     );
 
     if (isSale && sale) {
@@ -2552,6 +2593,23 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   </div>
                 )}
 
+                {/* VAT Verification QR (Requirement 4: Show verified VAT QR at bottom when enabled) */}
+                {vatQrDataUrl && (
+                  <div className="mt-1 pt-1 border-t border-black border-dashed text-center flex flex-col items-center print-avoid-break">
+                    <img
+                      src={vatQrDataUrl}
+                      alt="VAT Verification QR"
+                      className="w-20 h-20 mx-auto bg-white p-0.5 rounded border border-black object-contain"
+                    />
+                    <div className="text-[8px] font-black uppercase tracking-wider text-black mt-0.5">
+                      VAT VERIFICATION QR
+                    </div>
+                    <div className="text-[7.5px] font-mono font-bold text-black">
+                      TRN: {shopVatNumber}
+                    </div>
+                  </div>
+                )}
+
                 {/* Thank You Message (Compact) */}
                 <div className="mt-0.5 pt-0.5 border-t border-black border-dashed text-center leading-[1.1] print-avoid-break">
                   <div className="text-[10px] font-black text-black">
@@ -3026,7 +3084,40 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
                   {/* Totals Breakdown Row */}
                   <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-3.5 items-start print-avoid-break">
-                    <div className="hidden sm:block print:block" />
+                    {/* Left: VAT Verification QR Card (Requirement 4) */}
+                    {vatQrDataUrl ? (
+                      <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 text-xs flex flex-col justify-between min-w-0 print-avoid-break">
+                        <div className="flex items-start gap-3">
+                          <img
+                            src={vatQrDataUrl}
+                            alt="VAT Verification QR"
+                            className="w-24 h-24 sm:w-28 sm:h-28 rounded-lg border border-slate-300 bg-white p-1 shrink-0 object-contain"
+                          />
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                              VAT Verification QR
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-mono">
+                              <span className="font-bold text-slate-700">TRN:</span> {shopVatNumber}
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-mono">
+                              <span className="font-bold text-slate-700">Inv:</span> {docNumber}
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-mono">
+                              <span className="font-bold text-slate-700">VAT:</span> {formatBHD(sale.taxAmount || 0)}
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-mono">
+                              <span className="font-bold text-slate-700">Total:</span> {formatBHD(sale.grandTotal)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="mt-2.5 pt-1.5 border-t border-slate-200 text-[9px] text-slate-500 leading-tight">
+                          Bahrain VAT Decree-Law No. (48) of 2018 Verification Data.
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="hidden sm:block print:block" />
+                    )}
 
                     {/* Right: Formal Totals Card */}
                     <div

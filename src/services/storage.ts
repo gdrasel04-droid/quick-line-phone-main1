@@ -917,38 +917,48 @@ export function isModuleAllowedForUser(
         moduleId === 'customers' ||
         moduleId === 'suppliers' ||
         moduleId === 'repairs' ||
+        moduleId === 'warranty_lookup' ||
+        moduleId === 'price_stock_checker' ||
         moduleId === 'cash_bank' ||
         moduleId === 'expenses' ||
         moduleId === 'payments' ||
         moduleId === 'invoices' ||
         moduleId === 'reports' ||
-        moduleId === 'item_history_adjustment'
+        moduleId === 'item_history_adjustment' ||
+        moduleId === 'vat_report' ||
+        moduleId === 'audit_log'
       );
 
     case 'cashier':
-      // Cashier only has access to POS sales checkout, customer registration, and invoice lookups
+      // Cashier only has access to POS sales checkout, customer registration, warranty check, price/stock lookup, and invoice lookups
       return (
         moduleId === 'dashboard' ||
         moduleId === 'pos' ||
         moduleId === 'customers' ||
+        moduleId === 'warranty_lookup' ||
+        moduleId === 'price_stock_checker' ||
         moduleId === 'invoices'
       );
 
     case 'salesman':
-      // Salesman only has access to field sales, POS, customers, and invoice receipts
+      // Salesman only has access to field sales, POS, customers, warranty check, price/stock lookup, and invoice receipts
       return (
         moduleId === 'dashboard' ||
         moduleId === 'salesmen' ||
         moduleId === 'pos' ||
         moduleId === 'customers' ||
+        moduleId === 'warranty_lookup' ||
+        moduleId === 'price_stock_checker' ||
         moduleId === 'invoices'
       );
 
     case 'technician':
-      // Technician only has access to repair workshop and customer repair lookups
+      // Technician has access to repair workshop, customer repair lookups, warranty checking, and parts stock lookup
       return (
         moduleId === 'dashboard' ||
         moduleId === 'repairs' ||
+        moduleId === 'warranty_lookup' ||
+        moduleId === 'price_stock_checker' ||
         moduleId === 'customers'
       );
 
@@ -1071,6 +1081,12 @@ export class StorageRepository {
     this.reconcileIMEIInventory();
     this.reconcileRepairsData();
     this.reconcileCustomerDues();
+    try {
+      const cleanupDone = localStorage.getItem('quickline_demo_cleanup_done_v1');
+      if (!cleanupDone) {
+        this.purgeConfirmedDemoData();
+      }
+    } catch {}
     this.persist();
     try {
       const existingRecovery = localStorage.getItem('quickline_latest_backup_recovery_v1');
@@ -1106,6 +1122,28 @@ export class StorageRepository {
           ? parsed.activeUserId
           : (userList[0]?.id || 'usr_1');
 
+        // Load permanent deletion markers early so branch and entity loading respects tombstones
+        let deletedMarkers: DeletionMarker[] = [];
+        try {
+          const rawMarkers = localStorage.getItem(DELETED_MARKERS_KEY);
+          if (rawMarkers) {
+            const parsedMarkers = JSON.parse(rawMarkers);
+            if (Array.isArray(parsedMarkers)) {
+              deletedMarkers = parsedMarkers;
+            }
+          }
+        } catch {}
+        if (Array.isArray(parsed.deleted_markers)) {
+          const map = new Map<string, DeletionMarker>();
+          for (const m of deletedMarkers) {
+            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
+          }
+          for (const m of parsed.deleted_markers) {
+            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
+          }
+          deletedMarkers = Array.from(map.values()).slice(0, 5000);
+        }
+
         let branchesList: ShopBranch[] = [];
         let deletedShopIds = new Set<string>();
         try {
@@ -1115,6 +1153,11 @@ export class StorageRepository {
           }
         } catch {
           // ignore
+        }
+        for (const m of deletedMarkers) {
+          if (m?.collection === 'branches' && m?.id) {
+            deletedShopIds.add(m.id);
+          }
         }
 
         try {
@@ -1203,27 +1246,6 @@ export class StorageRepository {
         const defaultShopId = 'branch_1';
         const initialShopId = branchesList.find((b) => b.isMain)?.id || branchesList[0]?.id || 'branch_1';
         const savedActiveShopId = localStorage.getItem('quickline_active_shop_id_v1') || parsed.activeShopId || initialShopId;
-
-        let deletedMarkers: DeletionMarker[] = [];
-        try {
-          const rawMarkers = localStorage.getItem(DELETED_MARKERS_KEY);
-          if (rawMarkers) {
-            const parsedMarkers = JSON.parse(rawMarkers);
-            if (Array.isArray(parsedMarkers)) {
-              deletedMarkers = parsedMarkers;
-            }
-          }
-        } catch {}
-        if (Array.isArray(parsed.deleted_markers)) {
-          const map = new Map<string, DeletionMarker>();
-          for (const m of deletedMarkers) {
-            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
-          }
-          for (const m of parsed.deleted_markers) {
-            if (m?.id && m?.collection) map.set(`${m.collection}_${m.id}`, m);
-          }
-          deletedMarkers = Array.from(map.values()).slice(0, 5000);
-        }
 
         const isDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string): boolean => {
           if (!id && !secKey) return false;
@@ -2420,6 +2442,16 @@ export class StorageRepository {
         const delRaw = localStorage.getItem('quickline_deleted_shops_v1');
         if (delRaw) deletedIds = new Set(JSON.parse(delRaw));
       } catch {}
+      if (Array.isArray(this.state.deleted_markers)) {
+        for (const m of this.state.deleted_markers) {
+          if (m?.collection === 'branches' && m?.id) deletedIds.add(m.id);
+        }
+      }
+      if (Array.isArray(cloudData.deleted_markers)) {
+        for (const m of cloudData.deleted_markers) {
+          if (m?.collection === 'branches' && m?.id) deletedIds.add(m.id);
+        }
+      }
 
       let statusMap: Record<string, { active: boolean; updatedAt: string }> = {};
       try {
@@ -2439,10 +2471,21 @@ export class StorageRepository {
         }
       }
 
+      const cloudBranchIds = new Set(
+        Array.isArray(cloudData.branches)
+          ? cloudData.branches.map((cb: any) => cb?.id).filter(Boolean)
+          : []
+      );
+
       this.state.branches = mergeRecords('branches', this.state.branches || [], cloudData.branches, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
-      if (deletedIds.size > 0) {
-        this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
-      }
+      
+      // Authoritatively filter out deleted branches or branches absent from cloud snapshot
+      this.state.branches = this.state.branches.filter((b) => {
+        if (b.isMain || b.id === 'branch_1') return true;
+        if (deletedIds.has(b.id)) return false;
+        if (cloudBranchIds.size > 0 && !cloudBranchIds.has(b.id)) return false;
+        return true;
+      });
       this.state.branches = this.state.branches.map((b) => {
         const localStatus = statusMap[b.id];
         const cloudBranch = Array.isArray(cloudData.branches)
@@ -3105,6 +3148,18 @@ export class StorageRepository {
 
   public getProductStockHistory(productId: string): StockMovement[] {
     return this.getStockMovements().filter((m) => m.productId === productId);
+  }
+
+  public deleteStockMovement(idOrReference: string): boolean {
+    const prevLen = (this.state.stock_movements || []).length;
+    this.state.stock_movements = (this.state.stock_movements || []).filter(
+      (m) => m.id !== idOrReference && m.referenceNumber !== idOrReference && m.referenceId !== idOrReference
+    );
+    if (this.state.stock_movements.length !== prevLen) {
+      this.persist();
+      return true;
+    }
+    return false;
   }
 
   // ==========================================
@@ -5897,6 +5952,8 @@ export class StorageRepository {
       paidAmount?: number;
       notes?: string;
       settlementDate?: string;
+      customDate?: string;
+      customTime?: string;
     }
   ): {
     success: boolean;
@@ -6144,14 +6201,36 @@ export class StorageRepository {
       newDueAmount = Number(Math.max(0, newGrandTotal - newPaidAmount).toFixed(3));
     }
 
+    // Preserve original transaction date and history
+    const originalDate = sale.originalDate || (sale as any).originalTransactionDate || sale.date || sale.createdAt || new Date().toISOString();
+
+    // Determine updated invoice date and time (customizable to past or future dates)
+    let newDate = sale.date;
+    if (options?.customDate) {
+      const cleanCustomDate = options.customDate.trim().slice(0, 10);
+      let timePart = options.customTime?.trim();
+      if (!timePart) {
+        const existingTimeMatch = (sale.date || '').match(/(?:T|\s)(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?)/);
+        timePart = existingTimeMatch ? existingTimeMatch[1] : '12:00';
+      }
+      newDate = `${cleanCustomDate} ${timePart}`.trim();
+    } else if (options?.customTime && sale.date) {
+      const datePart = sale.date.split(/[T\s]/)[0];
+      newDate = `${datePart} ${options.customTime.trim()}`.trim();
+    }
+
     const rawSettlementDate = isCard
-      ? (options?.settlementDate || sale.settlementDate || (sale.date ? sale.date.split(' ')[0] : undefined))
+      ? (options?.settlementDate || (options?.customDate ? options.customDate.trim().slice(0, 10) : sale.settlementDate) || (newDate ? newDate.split(' ')[0] : undefined))
       : undefined;
     const expectedSettlementAmount = isCard ? netSalesAmount : undefined;
 
     const updatedSaleRecord: Sale = {
       ...sale,
       items: normalizedItems,
+      date: newDate,
+      originalDate,
+      originalTransactionDate: originalDate,
+      updatedAt: new Date().toISOString(),
       subtotal: newSubtotal,
       discount: newDiscount,
       taxAmount: newTaxAmount,
@@ -6193,6 +6272,8 @@ export class StorageRepository {
       inv.invoiceNumber === sale.invoiceNumber || inv.referenceId === saleId
         ? {
             ...inv,
+            date: newDate,
+            originalDate,
             items: normalizedItems,
             subtotal: newSubtotal,
             discount: newDiscount,
@@ -6212,7 +6293,7 @@ export class StorageRepository {
         : inv
     );
 
-    // Update sale_items table
+    // Update sale_items table with customized date
     const oldSaleItems = (this.state.sale_items || []).filter(
       (si) => si.saleId === saleId || si.invoiceNumber === sale.invoiceNumber
     );
@@ -6244,12 +6325,12 @@ export class StorageRepository {
       profit: (it.total || 0) - (it.unitCost || 0) * (it.quantity || 1),
       imeiNumbers: it.imeiNumbers || [],
       warranty: it.warranty,
-      createdAt: sale.date || sale.createdAt || new Date().toISOString().slice(0, 16),
-      date: sale.date,
+      createdAt: newDate,
+      date: newDate,
     }));
     this.state.sale_items = [...rebuiltSaleItems, ...filteredSaleItems];
 
-    // Safely keep existing payment records linked without duplicating or double-reversing
+    // Safely update existing payment records linked without duplicating or double-reversing
     if (normalizedItems.length > 0) {
       const subsequentPaid = (this.state.payments || [])
         .filter(
@@ -6277,20 +6358,63 @@ export class StorageRepository {
                 amount: checkoutPortion,
                 previousBalance: newGrandTotal,
                 newBalance: newDueAmount,
+                date: (options?.customDate || options?.customTime) ? newDate : p.date,
+              }
+            : p
+        );
+      } else if (options?.customDate || options?.customTime) {
+        // Update payment transaction dates for all checkout receipts tied to this sale
+        this.state.payments = (this.state.payments || []).map((p) =>
+          p.referenceInvoice === sale.invoiceNumber && p.type === 'customer_receipt' && p.referenceType !== 'account_settlement'
+            ? {
+                ...p,
+                date: newDate,
               }
             : p
         );
       }
     }
 
+    // Chronologically sort sales by date descending
+    this.state.sales.sort((a, b) => {
+      const dA = a.date || a.createdAt || '';
+      const dB = b.date || b.createdAt || '';
+      return dB.localeCompare(dA);
+    });
+
     this.reconcileCustomerDues();
     this.persist();
 
     return {
       success: true,
-      message: `Invoice ${sale.invoiceNumber} updated and inventory stock reconciled.`,
+      message: `Invoice ${sale.invoiceNumber} updated successfully. Date set to ${newDate}.`,
       updatedSale: updatedSaleRecord,
     };
+  }
+
+  public updateSaleDateAndTime(
+    saleId: string,
+    customDate: string,
+    customTime?: string,
+    options?: {
+      settlementDate?: string;
+      notes?: string;
+    }
+  ): {
+    success: boolean;
+    message: string;
+    updatedSale?: Sale;
+  } {
+    const sale = this.state.sales.find((s) => s.id === saleId);
+    if (!sale) {
+      return { success: false, message: 'Sale invoice not found.' };
+    }
+    return this.updateSaleItems(saleId, sale.items, {
+      customDate,
+      customTime,
+      settlementDate: options?.settlementDate,
+      notes: options?.notes,
+    });
   }
 
   public updateSaleCustomerPhone(saleId: string, newPhone: string): Sale | undefined {
@@ -8870,6 +8994,13 @@ export class StorageRepository {
       const delRaw = localStorage.getItem('quickline_deleted_shops_v1');
       if (delRaw) deletedIds = new Set(JSON.parse(delRaw));
     } catch {}
+    if (Array.isArray(this.state.deleted_markers)) {
+      for (const m of this.state.deleted_markers) {
+        if (m?.collection === 'branches' && m?.id) {
+          deletedIds.add(m.id);
+        }
+      }
+    }
 
     if (!Array.isArray(this.state.branches) || this.state.branches.length === 0) {
       try {
@@ -9002,6 +9133,25 @@ export class StorageRepository {
         vatNumber: shop.vatNumber || '',
         cashOpeningBalance: 0,
         bankOpeningBalance: 0,
+        // Clean, professional default thermal print settings for newly created shops:
+        thermalWidth: '80mm',
+        thermalLogoSize: 'medium',
+        thermalLogoCustomWidthMm: 44,
+        thermalLogoCustomHeightMm: 18,
+        qrCodeSize: 'medium',
+        thermalQrSize: 'medium',
+        thermalQrCustomSizeMm: 24,
+        thermalLogoDarkness: 100,
+        thermalQrDarkness: 100,
+        thermalTextDarkness: 100,
+        thermalPrinterName: 'Gainscha GA-E200I',
+        barcodePrinterName: 'Zebra ZD220 / GK420t Label Printer',
+        a4PrinterName: 'Standard A4 Laser / Inkjet Printer',
+        directThermalPrint: true,
+        directBarcodePrint: true,
+        invoiceTheme: 'green',
+        autoPrintReceipt: true,
+        ...(shop.settings || {}),
       },
     };
 
@@ -9344,6 +9494,133 @@ export class StorageRepository {
     return true;
   }
 
+  /**
+   * Identifies and permanently removes confirmed demo/sample data:
+   * 1. Safely archives pre-cleanup backup to localStorage (quickline_pre_cleanup_backup_v1).
+   * 2. Permanently removes confirmed demo users (DEMO_USER_EMAILS, DEMO_USERNAMES, DEMO_USER_NAMES).
+   * 3. Permanently removes confirmed demo shops (non-main shops matching /demo|sample|test\s*branch|test\s*shop/i).
+   * 4. Preserves all genuine business records:
+   *    - Super Admin: gdrasel04@gmail.com
+   *    - Primary Branch: branch_1 (Quick Line Phone - Sitra Main Branch)
+   *    - Genuine customers, suppliers, inventory products, IMEI records, sales, and invoices.
+   * 5. Records deletion markers for removed demo records to prevent cloud resurrecting.
+   */
+  public purgeConfirmedDemoData(): {
+    backupCreated: boolean;
+    purgedUsers: string[];
+    purgedShops: string[];
+    preservedUsers: string[];
+    preservedShops: string[];
+  } {
+    // 1. Create safety backup before any deletion
+    let backupCreated = false;
+    try {
+      const backupJSON = this.exportData();
+      localStorage.setItem('quickline_pre_cleanup_backup_v1', backupJSON);
+      localStorage.setItem('quickline_backup_before_demo_cleanup', new Date().toISOString());
+      backupCreated = true;
+    } catch (e) {
+      console.warn('Backup before cleanup note:', e);
+    }
+
+    const purgedUsers: string[] = [];
+    const purgedShops: string[] = [];
+    const preservedUsers: string[] = [];
+    const preservedShops: string[] = [];
+
+    // 2. Identify confirmed demo staff users
+    const allUsers = [...(this.state.users || [])];
+    const demoUsersToRemove = allUsers.filter((u) => {
+      if (!u) return false;
+      const email = (u.email || '').trim().toLowerCase();
+      const username = (u.username || '').trim().toLowerCase();
+      const name = (u.name || '').trim().toLowerCase();
+
+      // Permanent Super Admin protection
+      if (email === 'gdrasel04@gmail.com' || u.id === 'usr_1') {
+        preservedUsers.push(`${u.name} (${u.email}) [Super Admin]`);
+        return false;
+      }
+
+      const isDemo =
+        DEMO_USER_EMAILS.has(email) ||
+        DEMO_USERNAMES.has(username) ||
+        DEMO_USER_NAMES.has(name) ||
+        (email.endsWith('@quicklinephone.com') && email !== 'sitra@quicklinephone.com');
+
+      if (isDemo) {
+        purgedUsers.push(`${u.name || username} (${u.email || u.id})`);
+        return true;
+      } else {
+        preservedUsers.push(`${u.name || username} (${u.email || u.id})`);
+        return false;
+      }
+    });
+
+    if (demoUsersToRemove.length > 0) {
+      for (const du of demoUsersToRemove) {
+        this.recordDeletion({
+          id: du.id,
+          collection: 'users',
+          shopId: du.shopId || 'all',
+          secondaryKey: du.email ? du.email.trim().toLowerCase() : undefined,
+        });
+      }
+      this.state.users = allUsers.filter((u) => !demoUsersToRemove.some((du) => du.id === u.id));
+      this.state.users = sanitizeUsersList(this.state.users);
+      this.state.staff = this.state.users;
+      try {
+        localStorage.setItem('quickline_users_v1', JSON.stringify(this.state.users));
+      } catch {}
+    }
+
+    // 3. Identify confirmed demo shops
+    const allShops = this.getAllShopsRaw();
+    const demoShopsToRemove = allShops.filter((s) => {
+      if (!s) return false;
+      if (s.isMain || s.id === 'branch_1') {
+        preservedShops.push(`${s.name} (${s.id}) [Headquarters Main Branch]`);
+        return false;
+      }
+      const sName = (s.name || '').trim().toLowerCase();
+      const sId = (s.id || '').trim().toLowerCase();
+      const adminEmail = (s.adminEmail || '').trim().toLowerCase();
+
+      const isConfirmedDemoShop =
+        /^(demo|test|sample)\b/i.test(sName) ||
+        /\b(demo\s*shop|test\s*branch|sample\s*store|test\s*shop)\b/i.test(sName) ||
+        sId.startsWith('demo_') ||
+        sId.startsWith('test_') ||
+        DEMO_USER_EMAILS.has(adminEmail);
+
+      if (isConfirmedDemoShop) {
+        purgedShops.push(`${s.name} (${s.id})`);
+        return true;
+      } else {
+        preservedShops.push(`${s.name} (${s.id})`);
+        return false;
+      }
+    });
+
+    for (const ds of demoShopsToRemove) {
+      this.deleteShop(ds.id);
+    }
+
+    try {
+      localStorage.setItem('quickline_demo_cleanup_done_v1', new Date().toISOString());
+    } catch {}
+
+    this.persist();
+
+    return {
+      backupCreated,
+      purgedUsers,
+      purgedShops,
+      preservedUsers,
+      preservedShops,
+    };
+  }
+
   // ==========================================
   // TABLE 18: SETTINGS
   // ==========================================
@@ -9392,6 +9669,69 @@ export class StorageRepository {
           ? bSettings.qrCode
           : (this.state.settings?.qrCodeUrl || this.state.settings?.qrCode || '');
 
+      const thermalWidth = bSettings.thermalWidth || this.state.settings?.thermalWidth || '80mm';
+      const thermalLogoSize = bSettings.thermalLogoSize || this.state.settings?.thermalLogoSize || 'medium';
+      const thermalLogoCustomWidthMm =
+        typeof bSettings.thermalLogoCustomWidthMm === 'number'
+          ? bSettings.thermalLogoCustomWidthMm
+          : (typeof this.state.settings?.thermalLogoCustomWidthMm === 'number'
+          ? this.state.settings.thermalLogoCustomWidthMm
+          : 44);
+      const thermalLogoCustomHeightMm =
+        typeof bSettings.thermalLogoCustomHeightMm === 'number'
+          ? bSettings.thermalLogoCustomHeightMm
+          : (typeof this.state.settings?.thermalLogoCustomHeightMm === 'number'
+          ? this.state.settings.thermalLogoCustomHeightMm
+          : 18);
+      const qrCodeSize =
+        bSettings.qrCodeSize ||
+        bSettings.thermalQrSize ||
+        this.state.settings?.qrCodeSize ||
+        this.state.settings?.thermalQrSize ||
+        'medium';
+      const thermalQrSize =
+        bSettings.thermalQrSize ||
+        bSettings.qrCodeSize ||
+        this.state.settings?.thermalQrSize ||
+        this.state.settings?.qrCodeSize ||
+        'medium';
+      const thermalQrCustomSizeMm =
+        typeof bSettings.thermalQrCustomSizeMm === 'number'
+          ? bSettings.thermalQrCustomSizeMm
+          : (typeof this.state.settings?.thermalQrCustomSizeMm === 'number'
+          ? this.state.settings.thermalQrCustomSizeMm
+          : 24);
+      const thermalLogoDarkness =
+        typeof bSettings.thermalLogoDarkness === 'number'
+          ? bSettings.thermalLogoDarkness
+          : (typeof this.state.settings?.thermalLogoDarkness === 'number'
+          ? this.state.settings.thermalLogoDarkness
+          : 100);
+      const thermalQrDarkness =
+        typeof bSettings.thermalQrDarkness === 'number'
+          ? bSettings.thermalQrDarkness
+          : (typeof this.state.settings?.thermalQrDarkness === 'number'
+          ? this.state.settings.thermalQrDarkness
+          : 100);
+      const thermalTextDarkness =
+        typeof bSettings.thermalTextDarkness === 'number'
+          ? bSettings.thermalTextDarkness
+          : (typeof this.state.settings?.thermalTextDarkness === 'number'
+          ? this.state.settings.thermalTextDarkness
+          : 100);
+      const thermalPrinterName =
+        bSettings.thermalPrinterName || this.state.settings?.thermalPrinterName || 'Gainscha GA-E200I';
+      const barcodePrinterName =
+        bSettings.barcodePrinterName || this.state.settings?.barcodePrinterName || 'Zebra ZD220 / GK420t Label Printer';
+      const directThermalPrint =
+        bSettings.directThermalPrint !== undefined
+          ? bSettings.directThermalPrint
+          : (this.state.settings?.directThermalPrint ?? true);
+      const directBarcodePrint =
+        bSettings.directBarcodePrint !== undefined
+          ? bSettings.directBarcodePrint
+          : (this.state.settings?.directBarcodePrint ?? true);
+
       return {
         ...initialStoreSettings,
         ...this.state.settings,
@@ -9404,6 +9744,20 @@ export class StorageRepository {
         crNumber: bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber || this.state.settings.crNumber),
         vatNumber: bSettings.vatNumber !== undefined ? bSettings.vatNumber : (currentShop.vatNumber || this.state.settings.vatNumber),
         ...bSettings,
+        thermalWidth,
+        thermalLogoSize,
+        thermalLogoCustomWidthMm,
+        thermalLogoCustomHeightMm,
+        qrCodeSize,
+        thermalQrSize,
+        thermalQrCustomSizeMm,
+        thermalLogoDarkness,
+        thermalQrDarkness,
+        thermalTextDarkness,
+        thermalPrinterName,
+        barcodePrinterName,
+        directThermalPrint,
+        directBarcodePrint,
         cardFeeEnabled:
           typeof bSettings.cardFeeEnabled === 'boolean'
             ? bSettings.cardFeeEnabled

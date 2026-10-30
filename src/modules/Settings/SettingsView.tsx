@@ -40,6 +40,8 @@ import {
   executeOneClickWhatsAppSend,
   parseWhatsAppCustomMessageParts,
   formatStructuredWhatsAppCustomBlock,
+  composeWhatsAppInvoiceMessage,
+  formatWhatsAppInvoiceTextMessage,
   WhatsAppDispatchRecord,
 } from '../../utils/whatsappInvoiceService';
 import {
@@ -94,6 +96,9 @@ export const SettingsView: React.FC = () => {
   const [taxRate, setTaxRate] = useState((initialConfig.taxRate ?? 10).toString());
   const [pricesIncludeTax, setPricesIncludeTax] = useState(
     initialConfig.pricesIncludeTax ?? true
+  );
+  const [vatQrEnabled, setVatQrEnabled] = useState<boolean>(
+    Boolean(initialConfig.vatQrEnabled ?? initialConfig.enableVatQr)
   );
 
   // Card POS Surcharge Fee State (Per-Shop)
@@ -197,9 +202,38 @@ export const SettingsView: React.FC = () => {
   const [whatsappCopyImageToClipboard, setWhatsappCopyImageToClipboard] = useState<boolean>(
     initialConfig.whatsappCopyImageToClipboard !== false
   );
-  const [whatsappCustomMessage, setWhatsappCustomMessage] = useState<string>(
-    initialConfig.whatsappCustomMessage ?? ''
+  const [whatsappInvoiceTextMessageEnabled, setWhatsappInvoiceTextMessageEnabled] = useState<boolean>(
+    initialConfig.whatsappInvoiceTextMessageEnabled !== undefined
+      ? initialConfig.whatsappInvoiceTextMessageEnabled
+      : (initialConfig.whatsappInvoiceTextEnabled !== false)
   );
+  const [whatsappInvoiceTextEnabled, setWhatsappInvoiceTextEnabled] = useState<boolean>(
+    initialConfig.whatsappInvoiceTextMessageEnabled !== undefined
+      ? initialConfig.whatsappInvoiceTextMessageEnabled
+      : (initialConfig.whatsappInvoiceTextEnabled !== false)
+  );
+  const [previewTransactionType, setPreviewTransactionType] = useState<'sale' | 'purchase'>('sale');
+  const [whatsappCustomMessage, setWhatsappCustomMessage] = useState<string>(() => {
+    if (initialConfig.whatsappInstagram !== undefined || initialConfig.whatsappLocation !== undefined) {
+      return initialConfig.whatsappCustomMessage ?? '';
+    }
+    const parsed = parseWhatsAppCustomMessageParts(initialConfig.whatsappCustomMessage);
+    return parsed.customText;
+  });
+  const [whatsappInstagram, setWhatsappInstagram] = useState<string>(() => {
+    if (initialConfig.whatsappInstagram !== undefined) {
+      return initialConfig.whatsappInstagram;
+    }
+    const parsed = parseWhatsAppCustomMessageParts(initialConfig.whatsappCustomMessage);
+    return parsed.instaInputValue;
+  });
+  const [whatsappLocation, setWhatsappLocation] = useState<string>(() => {
+    if (initialConfig.whatsappLocation !== undefined) {
+      return initialConfig.whatsappLocation;
+    }
+    const parsed = parseWhatsAppCustomMessageParts(initialConfig.whatsappCustomMessage);
+    return parsed.locInputValue;
+  });
   const [customMsgSavedNotice, setCustomMsgSavedNotice] = useState<boolean>(false);
   const [whatsappTestResult, setWhatsappTestResult] = useState<WhatsAppDispatchRecord | null>(null);
   const [whatsappTestImageUrl, setWhatsappTestImageUrl] = useState<string | null>(null);
@@ -220,7 +254,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -236,6 +270,7 @@ export const SettingsView: React.FC = () => {
     setVatNumber(config.vatNumber !== undefined ? config.vatNumber : (branch?.vatNumber || ''));
     setTaxRate((config.taxRate ?? 10).toString());
     setPricesIncludeTax(config.pricesIncludeTax ?? true);
+    setVatQrEnabled(Boolean(config.vatQrEnabled ?? config.enableVatQr));
     setCardFeeEnabled(Boolean(config.cardFeeEnabled));
     setCardFeePercentage((config.cardFeePercentage ?? 2.5).toString());
     setLogoUrl(config.logoUrl || config.logo || '');
@@ -265,7 +300,22 @@ export const SettingsView: React.FC = () => {
     setWhatsappAccessToken(config.whatsappAccessToken || '');
     setWhatsappAutoDownloadPdf(config.whatsappAutoDownloadPdf !== false);
     setWhatsappCopyImageToClipboard(config.whatsappCopyImageToClipboard !== false);
-    setWhatsappCustomMessage(config.whatsappCustomMessage ?? '');
+    const isTextMsgOn =
+      config.whatsappInvoiceTextMessageEnabled !== undefined
+        ? config.whatsappInvoiceTextMessageEnabled
+        : (config.whatsappInvoiceTextEnabled !== false);
+    setWhatsappInvoiceTextMessageEnabled(isTextMsgOn);
+    setWhatsappInvoiceTextEnabled(isTextMsgOn);
+    if (config.whatsappInstagram !== undefined || config.whatsappLocation !== undefined) {
+      setWhatsappCustomMessage(config.whatsappCustomMessage ?? '');
+      setWhatsappInstagram(config.whatsappInstagram ?? '');
+      setWhatsappLocation(config.whatsappLocation ?? '');
+    } else {
+      const parsed = parseWhatsAppCustomMessageParts(config.whatsappCustomMessage);
+      setWhatsappCustomMessage(parsed.customText);
+      setWhatsappInstagram(parsed.instaInputValue);
+      setWhatsappLocation(parsed.locInputValue);
+    }
   }, [selectedShopId, settingsVersion]);
 
   // Handle Logo File Upload with safe canvas resizing for optimal storage footprint
@@ -530,6 +580,8 @@ export const SettingsView: React.FC = () => {
       vatEnabled,
       enableVat: vatEnabled,
       vatNumber: vatNumber.trim(),
+      vatQrEnabled,
+      enableVatQr: vatQrEnabled,
       taxRate: parseFloat(taxRate) || 10,
       pricesIncludeTax,
       cardFeeEnabled,
@@ -577,7 +629,11 @@ export const SettingsView: React.FC = () => {
       whatsappAccessToken: whatsappAccessToken.trim(),
       whatsappAutoDownloadPdf,
       whatsappCopyImageToClipboard,
+      whatsappInvoiceTextMessageEnabled,
+      whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
       whatsappCustomMessage: whatsappCustomMessage.trim(),
+      whatsappInstagram: whatsappInstagram.trim(),
+      whatsappLocation: whatsappLocation.trim(),
     }, selectedShopId);
 
     setShopName(cleanShopName);
@@ -620,10 +676,13 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSaveCustomWhatsAppMessage = () => {
-    const structured = formatStructuredWhatsAppCustomBlock(whatsappCustomMessage);
-    setWhatsappCustomMessage(structured);
+    if (!isAdmin) return;
     storage.updateSettings({
-      whatsappCustomMessage: structured,
+      whatsappInvoiceTextMessageEnabled,
+      whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
+      whatsappCustomMessage: whatsappCustomMessage.trim(),
+      whatsappInstagram: whatsappInstagram.trim(),
+      whatsappLocation: whatsappLocation.trim(),
     }, selectedShopId);
     setCustomMsgSavedNotice(true);
     setTimeout(() => setCustomMsgSavedNotice(false), 3500);
@@ -671,9 +730,13 @@ export const SettingsView: React.FC = () => {
         whatsappAccessToken: whatsappAccessToken.trim(),
         whatsappAutoDownloadPdf,
         whatsappCopyImageToClipboard,
+        whatsappInvoiceTextMessageEnabled,
+        whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
         whatsappCustomMessage: whatsappCustomMessage.trim(),
+        whatsappInstagram: whatsappInstagram.trim(),
+        whatsappLocation: whatsappLocation.trim(),
       };
-      storage.updateSettings(mergedSettings);
+      storage.updateSettings(mergedSettings, selectedShopId);
       const res = await executeOneClickWhatsAppSend({
         sale: sampleSale,
         settings: mergedSettings,
@@ -1149,6 +1212,73 @@ export const SettingsView: React.FC = () => {
                   Retail shelf prices already include VAT
                 </span>
               </label>
+            </div>
+          </div>
+
+          {/* Dedicated Shop-Specific VAT QR Code Option */}
+          <div className="pt-3 border-t border-slate-200">
+            <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <QrCode className="w-4 h-4 text-emerald-600" />
+                    <span className="font-bold text-xs text-slate-900">
+                      VAT QR Code on Invoices &amp; Exports
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                        vatEnabled && vatQrEnabled
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-200 text-slate-600 border-slate-300'
+                      }`}
+                    >
+                      {vatEnabled && vatQrEnabled ? 'VAT QR Active' : 'VAT QR Disabled'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    When enabled, renders a verified VAT QR code at one bottom corner of printed Thermal/A4 invoices and exported PDF/PNG files. Contains Seller Name, VAT TRN, Invoice No, Date/Time, Total, and VAT Amount.
+                  </p>
+                </div>
+
+                <label className={`relative inline-flex items-center shrink-0 ${vatEnabled ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}>
+                  <input
+                    id="toggle-vat-qr-enabled"
+                    type="checkbox"
+                    checked={vatEnabled && vatQrEnabled}
+                    disabled={!vatEnabled}
+                    onChange={(e) => {
+                      const nextVal = e.target.checked;
+                      setVatQrEnabled(nextVal);
+                      storage.updateSettings(
+                        {
+                          vatQrEnabled: nextVal,
+                          enableVatQr: nextVal,
+                        },
+                        selectedShopId
+                      );
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                  <span className="ml-2 text-xs font-bold text-slate-800">
+                    {vatEnabled && vatQrEnabled ? 'Enabled' : 'Disabled'}
+                  </span>
+                </label>
+              </div>
+
+              {/* Compliance & Separation Notice */}
+              <div className="p-3 bg-white rounded-lg border border-slate-200 text-[11px] text-slate-600 space-y-1 leading-relaxed">
+                <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span>Important Compliance &amp; Separation Details</span>
+                </div>
+                <p>
+                  • <strong>BenefitPay Payment QR Kept Separate:</strong> Your BenefitPay Payment QR (&ldquo;Scan To Pay&rdquo;) remains at the top header of receipts and is never replaced or altered by this VAT QR. Both operate independently.
+                </p>
+                <p>
+                  • <strong>Regulatory Status:</strong> Follows official Bahrain Decree-Law No. (48) of 2018 on VAT and Executive Regulations for tax invoice verification. Official NBR Continuous Transaction Control (CTC) cryptographic digital signing endpoints will be integrated once the NBR central platform standard is formally finalized and published for retail SMEs.
+                </p>
+              </div>
             </div>
           </div>
         </div>
@@ -1705,7 +1835,7 @@ export const SettingsView: React.FC = () => {
                     onClick={() => {
                       if (!isAdmin) return;
                       setInvoiceTheme(opt.id);
-                      storage.updateSettings({ invoiceTheme: opt.id });
+                      storage.updateSettings({ invoiceTheme: opt.id }, selectedShopId);
                       setThemeSavedFeedback(`Invoice Theme saved: ${opt.label}`);
                       setTimeout(() => setThemeSavedFeedback(null), 3500);
                     }}
@@ -1809,7 +1939,7 @@ export const SettingsView: React.FC = () => {
                         thermalLogoSize: sz.id,
                         thermalLogoCustomWidthMm,
                         thermalLogoCustomHeightMm,
-                      });
+                      }, selectedShopId);
                       setThemeSavedFeedback(`Thermal Logo Size saved: ${sz.title}`);
                       setTimeout(() => setThemeSavedFeedback(null), 3500);
                     }}
@@ -1854,7 +1984,7 @@ export const SettingsView: React.FC = () => {
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm: w,
                           thermalLogoCustomHeightMm,
-                        });
+                        }, selectedShopId);
                       }}
                       className="flex-1 accent-blue-600 cursor-pointer"
                     />
@@ -1871,7 +2001,7 @@ export const SettingsView: React.FC = () => {
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm: w,
                           thermalLogoCustomHeightMm,
-                        });
+                        }, selectedShopId);
                       }}
                       className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                     />
@@ -1896,7 +2026,7 @@ export const SettingsView: React.FC = () => {
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm,
                           thermalLogoCustomHeightMm: h,
-                        });
+                        }, selectedShopId);
                       }}
                       className="flex-1 accent-blue-600 cursor-pointer"
                     />
@@ -1913,7 +2043,7 @@ export const SettingsView: React.FC = () => {
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm,
                           thermalLogoCustomHeightMm: h,
-                        });
+                        }, selectedShopId);
                       }}
                       className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                     />
@@ -1981,7 +2111,7 @@ export const SettingsView: React.FC = () => {
                         qrCodeSize: sz.id,
                         thermalQrSize: sz.id,
                         thermalQrCustomSizeMm,
-                      });
+                      }, selectedShopId);
                       setThemeSavedFeedback(`QR Code Size saved: ${sz.title}`);
                       setTimeout(() => setThemeSavedFeedback(null), 3500);
                     }}
@@ -2027,7 +2157,7 @@ export const SettingsView: React.FC = () => {
                         qrCodeSize: 'custom',
                         thermalQrSize: 'custom',
                         thermalQrCustomSizeMm: s,
-                      });
+                      }, selectedShopId);
                     }}
                     className="flex-1 accent-emerald-600 cursor-pointer"
                   />
@@ -2044,7 +2174,7 @@ export const SettingsView: React.FC = () => {
                         qrCodeSize: 'custom',
                         thermalQrSize: 'custom',
                         thermalQrCustomSizeMm: s,
-                      });
+                      }, selectedShopId);
                     }}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
@@ -2081,7 +2211,7 @@ export const SettingsView: React.FC = () => {
                     thermalLogoDarkness: 100,
                     thermalQrDarkness: 100,
                     thermalTextDarkness: 100,
-                  });
+                  }, selectedShopId);
                   setThemeSavedFeedback('Thermal Print Darkness reset to 100%');
                   setTimeout(() => setThemeSavedFeedback(null), 3000);
                 }}
@@ -2116,7 +2246,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalLogoDarkness(val);
-                      storage.updateSettings({ thermalLogoDarkness: val });
+                      storage.updateSettings({ thermalLogoDarkness: val }, selectedShopId);
                     }}
                     className="flex-1 accent-blue-600 cursor-pointer"
                   />
@@ -2129,7 +2259,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalLogoDarkness(val);
-                      storage.updateSettings({ thermalLogoDarkness: val });
+                      storage.updateSettings({ thermalLogoDarkness: val }, selectedShopId);
                     }}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
@@ -2165,7 +2295,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalQrDarkness(val);
-                      storage.updateSettings({ thermalQrDarkness: val });
+                      storage.updateSettings({ thermalQrDarkness: val }, selectedShopId);
                     }}
                     className="flex-1 accent-emerald-600 cursor-pointer"
                   />
@@ -2178,7 +2308,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalQrDarkness(val);
-                      storage.updateSettings({ thermalQrDarkness: val });
+                      storage.updateSettings({ thermalQrDarkness: val }, selectedShopId);
                     }}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
@@ -2214,7 +2344,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalTextDarkness(val);
-                      storage.updateSettings({ thermalTextDarkness: val });
+                      storage.updateSettings({ thermalTextDarkness: val }, selectedShopId);
                     }}
                     className="flex-1 accent-slate-900 cursor-pointer"
                   />
@@ -2227,7 +2357,7 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalTextDarkness(val);
-                      storage.updateSettings({ thermalTextDarkness: val });
+                      storage.updateSettings({ thermalTextDarkness: val }, selectedShopId);
                     }}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
@@ -2267,7 +2397,13 @@ export const SettingsView: React.FC = () => {
               </label>
               <select
                 value={thermalWidth}
-                onChange={(e) => setThermalWidth(e.target.value as '80mm' | '58mm' | 'a4')}
+                onChange={(e) => {
+                  const val = e.target.value as '80mm' | '58mm' | 'a4';
+                  setThermalWidth(val);
+                  if (isAdmin) {
+                    storage.updateSettings({ thermalWidth: val }, selectedShopId);
+                  }
+                }}
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 bg-white font-semibold focus:outline-hidden focus:border-blue-500"
               >
                 <option value="80mm">Standard 80mm POS Thermal Paper (Most Common)</option>
@@ -2458,19 +2594,19 @@ export const SettingsView: React.FC = () => {
             </div>
           )}
 
-          {/* WhatsApp Invoice Custom Message Field (Requirements A.1 - A.10) */}
-          <div className="p-4 rounded-2xl bg-emerald-50/50 border border-emerald-200/90 space-y-3 text-xs">
+          {/* WhatsApp Invoice Message Settings (Requirements: Exact 4-step order, arbitrary text & links including Facebook/TikTok, separate Instagram & Location) */}
+          <div className="p-4 rounded-2xl bg-emerald-50/50 border border-emerald-200/90 space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <label
                   htmlFor="input-whatsapp-custom-message"
-                  className="font-bold text-slate-900 flex items-center gap-1.5"
+                  className="font-bold text-slate-900 flex items-center gap-1.5 text-sm"
                 >
-                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>WhatsApp Invoice Custom Message</span>
+                  <MessageCircle className="w-4 h-4 text-emerald-600" />
+                  <span>WhatsApp Invoice Text Message</span>
                 </label>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Automatically appears <strong>below</strong> the complete automatic invoice details every time an invoice is sent on WhatsApp. Simply type or paste your links beside the hardcoded icons below.
+                  Persistent, shop-specific setting to enable or disable accompanying text when sending invoice PNG photos.
                 </p>
               </div>
 
@@ -2478,176 +2614,374 @@ export const SettingsView: React.FC = () => {
                 {customMsgSavedNotice && (
                   <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full border border-emerald-200 flex items-center gap-1">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Custom Message Saved</span>
+                    <span>WhatsApp Settings Saved</span>
                   </span>
                 )}
                 <button
                   type="button"
                   id="btn-save-whatsapp-custom-message"
+                  disabled={!isAdmin}
                   onClick={handleSaveCustomWhatsAppMessage}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                  className={`px-3 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors ${
+                    !isAdmin
+                      ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
+                  }`}
+                  title={!isAdmin ? 'Authorized Admins only' : 'Save WhatsApp Message Settings for this shop'}
                 >
                   <Save className="w-3.5 h-3.5" />
-                  <span>Save Custom Message</span>
+                  <span>Save WhatsApp Settings</span>
                 </button>
               </div>
             </div>
 
-            {(() => {
-              const parsedParts = parseWhatsAppCustomMessageParts(whatsappCustomMessage);
-              const extraValue = parsedParts.customText;
-              const instaValue = parsedParts.instaInputValue;
-              const locValue = parsedParts.locInputValue;
-
-              const updateComposedMessage = (
-                nextExtra: string,
-                nextInsta: string,
-                nextLoc: string,
-                persistNow = false
-              ) => {
-                const composedParts: string[] = [];
-                if (nextExtra.length > 0) {
-                  composedParts.push(nextExtra);
-                }
-                const cleanInsta = nextInsta.replace(/^[📸📷]+\s*/g, '').trim();
-                if (cleanInsta.length > 0) {
-                  composedParts.push(
-                    /^instagram\b/i.test(cleanInsta) ? cleanInsta : `Instagram: ${cleanInsta}`
-                  );
-                }
-                const cleanLoc = nextLoc.replace(/^[📍🗺️]+\s*/g, '').trim();
-                if (cleanLoc.length > 0) {
-                  composedParts.push(`📍 ${cleanLoc}`);
-                }
-                const nextMsg = composedParts.join('\n');
-                setWhatsappCustomMessage(nextMsg);
-                if (persistNow) {
-                  storage.updateSettings({
-                    whatsappCustomMessage: nextMsg.trim(),
-                  });
-                }
-              };
-
-              return (
-                <div className="space-y-2.5">
-                  {/* 1. Custom Message Textarea (Appears First, Directly Above Instagram & Location Rows) */}
-                  <textarea
-                    id="input-whatsapp-custom-message"
-                    rows={3}
-                    value={extraValue}
-                    onChange={(e) =>
-                      updateComposedMessage(e.target.value, instaValue, locValue, false)
-                    }
-                    onBlur={(e) =>
-                      updateComposedMessage(e.target.value.trim(), instaValue.trim(), locValue.trim(), true)
-                    }
-                    placeholder="Type your custom message here..."
-                    className="w-full px-3.5 py-2.5 bg-white border border-emerald-300 rounded-xl text-slate-800 leading-relaxed focus:outline-hidden focus:border-emerald-600 font-sans text-xs"
-                  />
-
-                  {/* 2. Hardcoded Official Colored Instagram Icon + Link Input */}
-                  <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
-                    <div
-                      className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
-                      title="Instagram Link"
+            {/* Persistent Shop-Specific Enable/Disable Setting Card */}
+            <div
+              className={`p-3.5 rounded-xl border transition-all ${
+                whatsappInvoiceTextMessageEnabled
+                  ? 'bg-white border-emerald-300 ring-2 ring-emerald-500/20 shadow-xs'
+                  : 'bg-slate-50 border-slate-200'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-slate-900 text-sm">
+                      WhatsApp Invoice Text Message
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider ${
+                        whatsappInvoiceTextMessageEnabled
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                          : 'bg-slate-200 text-slate-600 border border-slate-300'
+                      }`}
                     >
-                      <svg
-                        className="w-4 h-4 shrink-0"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        xmlns="http://www.w3.org/2000/svg"
-                      >
-                        <defs>
-                          <linearGradient
-                            id="ig-official-grad"
-                            x1="2"
-                            y1="22"
-                            x2="22"
-                            y2="2"
-                            gradientUnits="userSpaceOnUse"
-                          >
-                            <stop offset="0%" stopColor="#feda75" />
-                            <stop offset="25%" stopColor="#fa7e1e" />
-                            <stop offset="50%" stopColor="#d62976" />
-                            <stop offset="75%" stopColor="#962fbf" />
-                            <stop offset="100%" stopColor="#4f5bd5" />
-                          </linearGradient>
-                        </defs>
-                        <rect
-                          x="2"
-                          y="2"
-                          width="20"
-                          height="20"
-                          rx="5.5"
-                          fill="url(#ig-official-grad)"
-                        />
-                        <rect
-                          x="5"
-                          y="5"
-                          width="14"
-                          height="14"
-                          rx="4"
-                          stroke="#ffffff"
-                          strokeWidth="1.75"
-                        />
-                        <circle cx="12" cy="12" r="3.2" stroke="#ffffff" strokeWidth="1.75" />
-                        <circle cx="16.2" cy="7.8" r="1" fill="#ffffff" />
-                      </svg>
-                      <span className="font-bold text-slate-700 text-[11px]">Instagram</span>
-                    </div>
-                    <input
-                      id="input-whatsapp-instagram-link"
-                      type="text"
-                      value={instaValue}
-                      onChange={(e) =>
-                        updateComposedMessage(extraValue, e.target.value, locValue, false)
-                      }
-                      onBlur={(e) =>
-                        updateComposedMessage(extraValue.trim(), e.target.value.trim(), locValue.trim(), true)
-                      }
-                      placeholder="Paste or type Instagram link here (e.g. https://instagram.com/quicklinephone)"
-                      className="w-full px-3 py-2.5 bg-white text-slate-800 focus:outline-hidden font-sans text-xs"
-                    />
+                      {whatsappInvoiceTextMessageEnabled ? 'Enabled' : 'Disabled'}
+                    </span>
                   </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    {whatsappInvoiceTextMessageEnabled ? (
+                      <span>
+                        <strong className="text-emerald-700">Enabled:</strong> Sends the invoice PNG photo attachment <strong className="text-slate-900">plus</strong> the structured text message (Transaction details, Thanks &amp; Firm Name, Custom Message, Instagram, Location).
+                      </span>
+                    ) : (
+                      <span>
+                        <strong className="text-slate-700">Disabled:</strong> Sends <strong className="text-slate-900">only</strong> the invoice PNG photo attachment. Does <strong className="text-rose-600">not</strong> send transaction details, custom message, Instagram, or Location text.
+                      </span>
+                    )}
+                  </p>
+                </div>
 
-                  {/* 3. Hardcoded Official Colored Location Icon + Link Input */}
-                  <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
-                    <div
-                      className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
-                      title="Google Maps Location Link"
-                    >
-                      <svg
-                        className="w-4 h-4 shrink-0"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        xmlns="http://www.w3.org/2000/svg"
-                      >
-                        <path
-                          d="M12 22C16.2 17.4 19.5 13.7 19.5 9.5C19.5 5.35786 16.1421 2 12 2C7.85786 2 4.5 5.35786 4.5 9.5C4.5 13.7 7.8 17.4 12 22Z"
-                          fill="#EA4335"
-                        />
-                        <circle cx="12" cy="9.5" r="3.2" fill="#B31412" />
-                        <circle cx="12" cy="9.5" r="2.2" fill="#ffffff" />
-                      </svg>
-                      <span className="font-bold text-slate-700 text-[11px]">Location</span>
-                    </div>
-                    <input
-                      id="input-whatsapp-location-link"
-                      type="text"
-                      value={locValue}
-                      onChange={(e) =>
-                        updateComposedMessage(extraValue, instaValue, e.target.value, false)
-                      }
-                      onBlur={(e) =>
-                        updateComposedMessage(extraValue.trim(), instaValue.trim(), e.target.value.trim(), true)
-                      }
-                      placeholder="Paste or type Location link here (e.g. https://maps.google.com/?q=Quick+Line+Phone)"
-                      className="w-full px-3 py-2.5 bg-white text-slate-800 focus:outline-hidden font-sans text-xs"
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    id="toggle-whatsapp-invoice-text-message"
+                    disabled={!isAdmin}
+                    onClick={() => {
+                      if (!isAdmin) return;
+                      const nextState = !whatsappInvoiceTextMessageEnabled;
+                      setWhatsappInvoiceTextMessageEnabled(nextState);
+                      setWhatsappInvoiceTextEnabled(nextState);
+                      storage.updateSettings(
+                        {
+                          whatsappInvoiceTextMessageEnabled: nextState,
+                          whatsappInvoiceTextEnabled: nextState,
+                        },
+                        selectedShopId
+                      );
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-hidden ${
+                      !isAdmin
+                        ? 'cursor-not-allowed opacity-50 bg-slate-300'
+                        : whatsappInvoiceTextMessageEnabled
+                        ? 'bg-emerald-600'
+                        : 'bg-slate-300'
+                    }`}
+                    role="switch"
+                    aria-checked={whatsappInvoiceTextMessageEnabled}
+                    title={
+                      !isAdmin
+                        ? 'Authorized Admins only'
+                        : `Click to ${whatsappInvoiceTextMessageEnabled ? 'Disable' : 'Enable'} WhatsApp Invoice Text Message`
+                    }
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                        whatsappInvoiceTextMessageEnabled ? 'translate-x-5' : 'translate-x-0'
+                      }`}
                     />
+                  </button>
+                  <span className="text-xs font-bold text-slate-700 select-none">
+                    {whatsappInvoiceTextMessageEnabled ? 'Active' : 'Muted'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              {/* Custom Message Field (Any text and links, including Facebook & TikTok) */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="input-whatsapp-custom-message"
+                    className="font-bold text-slate-800 text-[11px] flex items-center gap-1.5"
+                  >
+                    <span>Custom Message</span>
+                    <span className="text-[10px] font-normal text-slate-500">
+                      (Optional — allows any text &amp; links, including Facebook and TikTok)
+                    </span>
+                  </label>
+                  {!isAdmin && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                      Admin Only
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  id="input-whatsapp-custom-message"
+                  rows={3}
+                  disabled={!isAdmin}
+                  value={whatsappCustomMessage}
+                  onChange={(e) => {
+                    if (!isAdmin) return;
+                    setWhatsappCustomMessage(e.target.value);
+                  }}
+                  onBlur={() => {
+                    if (!isAdmin) return;
+                    storage.updateSettings(
+                      {
+                        whatsappCustomMessage: whatsappCustomMessage.trim(),
+                        whatsappInstagram: whatsappInstagram.trim(),
+                        whatsappLocation: whatsappLocation.trim(),
+                      },
+                      selectedShopId
+                    );
+                  }}
+                  placeholder="Type any custom text, special offers, greetings, terms, and links (e.g. Facebook https://facebook.com/..., TikTok https://tiktok.com/@...)..."
+                  className={`w-full px-3.5 py-2.5 border rounded-xl text-slate-800 leading-relaxed font-sans text-xs focus:outline-hidden ${
+                    !isAdmin
+                      ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                      : 'bg-white border-emerald-300 focus:border-emerald-600'
+                  }`}
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Appears directly after Regards &amp; Firm Name. Skipped automatically if left empty.
+                </p>
+              </div>
+
+              {/* Instagram Link Field (Optional separate field) */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                  Instagram Link <span className="text-[10px] font-normal text-slate-500">(Optional separate field — skipped if empty)</span>
+                </label>
+                <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
+                  <div
+                    className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
+                    title="Instagram Link"
+                  >
+                    <svg
+                      className="w-4 h-4 shrink-0"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      xmlns="http://www.w3.org/2000/svg"
+                    >
+                      <defs>
+                        <linearGradient
+                          id="ig-official-grad-settings"
+                          x1="2"
+                          y1="22"
+                          x2="22"
+                          y2="2"
+                          gradientUnits="userSpaceOnUse"
+                        >
+                          <stop offset="0%" stopColor="#feda75" />
+                          <stop offset="25%" stopColor="#fa7e1e" />
+                          <stop offset="50%" stopColor="#d62976" />
+                          <stop offset="75%" stopColor="#962fbf" />
+                          <stop offset="100%" stopColor="#4f5bd5" />
+                        </linearGradient>
+                      </defs>
+                      <rect
+                        x="2"
+                        y="2"
+                        width="20"
+                        height="20"
+                        rx="5.5"
+                        fill="url(#ig-official-grad-settings)"
+                      />
+                      <rect
+                        x="5"
+                        y="5"
+                        width="14"
+                        height="14"
+                        rx="4"
+                        stroke="#ffffff"
+                        strokeWidth="1.75"
+                      />
+                      <circle cx="12" cy="12" r="3.2" stroke="#ffffff" strokeWidth="1.75" />
+                      <circle cx="16.2" cy="7.8" r="1" fill="#ffffff" />
+                    </svg>
+                    <span className="font-bold text-slate-700 text-[11px]">Instagram</span>
+                  </div>
+                  <input
+                    id="input-whatsapp-instagram-link"
+                    type="text"
+                    disabled={!isAdmin}
+                    value={whatsappInstagram}
+                    onChange={(e) => {
+                      if (!isAdmin) return;
+                      setWhatsappInstagram(e.target.value);
+                    }}
+                    onBlur={() => {
+                      if (!isAdmin) return;
+                      storage.updateSettings(
+                        {
+                          whatsappCustomMessage: whatsappCustomMessage.trim(),
+                          whatsappInstagram: whatsappInstagram.trim(),
+                          whatsappLocation: whatsappLocation.trim(),
+                        },
+                        selectedShopId
+                      );
+                    }}
+                    placeholder="https://instagram.com/quicklinephone or @quicklinephone"
+                    className={`w-full px-3 py-2.5 text-slate-800 focus:outline-hidden font-sans text-xs ${
+                      !isAdmin ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {/* Location Link Field (Optional separate field) */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-800 mb-1">
+                  Location Link <span className="text-[10px] font-normal text-slate-500">(Optional separate field — skipped if empty)</span>
+                </label>
+                <div className="flex items-center bg-white border border-emerald-300 rounded-xl overflow-hidden focus-within:border-emerald-600 focus-within:ring-2 focus-within:ring-emerald-500/20">
+                  <div
+                    className="flex items-center gap-1.5 px-3 py-2.5 bg-slate-50 border-r border-emerald-200 shrink-0 select-none"
+                    title="Google Maps Location Link"
+                  >
+                    <svg
+                      className="w-4 h-4 shrink-0"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      xmlns="http://www.w3.org/2000/svg"
+                    >
+                      <path
+                        d="M12 22C16.2 17.4 19.5 13.7 19.5 9.5C19.5 5.35786 16.1421 2 12 2C7.85786 2 4.5 5.35786 4.5 9.5C4.5 13.7 7.8 17.4 12 22Z"
+                        fill="#EA4335"
+                      />
+                      <circle cx="12" cy="9.5" r="3.2" fill="#B31412" />
+                      <circle cx="12" cy="9.5" r="2.2" fill="#ffffff" />
+                    </svg>
+                    <span className="font-bold text-slate-700 text-[11px]">Location</span>
+                  </div>
+                  <input
+                    id="input-whatsapp-location-link"
+                    type="text"
+                    disabled={!isAdmin}
+                    value={whatsappLocation}
+                    onChange={(e) => {
+                      if (!isAdmin) return;
+                      setWhatsappLocation(e.target.value);
+                    }}
+                    onBlur={() => {
+                      if (!isAdmin) return;
+                      storage.updateSettings(
+                        {
+                          whatsappCustomMessage: whatsappCustomMessage.trim(),
+                          whatsappInstagram: whatsappInstagram.trim(),
+                          whatsappLocation: whatsappLocation.trim(),
+                        },
+                        selectedShopId
+                      );
+                    }}
+                    placeholder="https://maps.google.com/?q=Quick+Line+Phone"
+                    className={`w-full px-3 py-2.5 text-slate-800 focus:outline-hidden font-sans text-xs ${
+                      !isAdmin ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {/* Exact Live Message Preview Box with Sale vs Purchase Switcher */}
+              <div className="mt-3 p-3.5 bg-white border border-emerald-200 rounded-xl space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-emerald-800 text-[11px] uppercase tracking-wider flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>WhatsApp Invoice Message Live Preview</span>
+                  </span>
+
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] text-slate-400 mr-1">Preview Type:</span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTransactionType('sale')}
+                      className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer transition-colors ${
+                        previewTransactionType === 'sale'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      Sale Invoice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTransactionType('purchase')}
+                      className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer transition-colors ${
+                        previewTransactionType === 'purchase'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      Purchase Invoice
+                    </button>
                   </div>
                 </div>
-              );
-            })()}
+
+                <div
+                  id="whatsapp-message-live-preview-box"
+                  className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] font-mono text-slate-800 whitespace-pre-wrap leading-relaxed max-h-56 overflow-y-auto"
+                >
+                  {(() => {
+                    if (!whatsappInvoiceTextMessageEnabled) {
+                      return (
+                        <div className="py-3 text-center text-slate-500 italic space-y-1 font-sans">
+                          <div className="font-bold text-slate-700 not-italic">
+                            📸 WhatsApp Invoice Text Message is Disabled
+                          </div>
+                          <div className="text-[11px]">
+                            Only the invoice PNG photo attachment will be sent. No transaction text, custom message, Instagram, or Location text will be included.
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const isSale = previewTransactionType === 'sale';
+                    const sampleText = formatWhatsAppInvoiceTextMessage({
+                      transactionType: isSale ? 'Sale Invoice' : 'Purchase Invoice',
+                      invoiceAmount: isSale ? 430.0 : 1250.0,
+                      transactionBalance: isSale ? 0.0 : 250.0,
+                      firmName: shopName || 'Quick Line Phone',
+                      customMessage: whatsappCustomMessage,
+                      instagramUrl: whatsappInstagram,
+                      locationUrl: whatsappLocation,
+                      isEnabled: true,
+                    });
+
+                    return sampleText;
+                  })()}
+                </div>
+
+                <p className="text-[10px] text-slate-400">
+                  {whatsappInvoiceTextMessageEnabled
+                    ? 'Placeholders [Transaction_Type], [Invoice_Amount], [Transaction_Balance], and [Firm_Name] are dynamically replaced. Empty optional fields and labels are skipped.'
+                    : 'When toggled to Disabled, opening WhatsApp sends only the phone number without any message parameter (&text=).'
+                  }
+                </p>
+              </div>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
