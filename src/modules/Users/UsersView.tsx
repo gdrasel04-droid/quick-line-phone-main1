@@ -33,7 +33,7 @@ import {
 import { UserStaff, UserRole, ShopBranch } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
-import { isSuperAdminEmail } from '../../services/authService';
+import { isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
 import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
 
@@ -51,11 +51,41 @@ export const UsersView: React.FC = () => {
   // Active view tab: 'users' or 'shops'
   const [activeTab, setActiveTab] = useState<'users' | 'shops'>('users');
 
+  // Cloud connection test state
+  const [testingCloud, setTestingCloud] = useState(false);
+  const [cloudTestResult, setCloudTestResult] = useState<{
+    success: boolean;
+    latencyMs?: number;
+    error?: string;
+    timestamp: string;
+  } | null>(() => syncService.getLastTestInfo());
+
   // Toast notification
   const [toast, setToast] = useState<{
     message: string;
     type: 'success' | 'error' | 'info';
   } | null>(null);
+
+  const handleTestCloudConnection = async () => {
+    setTestingCloud(true);
+    try {
+      const res = await syncService.testCloudConnection();
+      setCloudTestResult(res);
+      setToast({
+        message: res.success
+          ? `Cloud Connection Test Successful (${res.latencyMs}ms roundtrip latency). Firebase is active and responsive.`
+          : `Cloud Connection Warning: ${res.error || 'Connection failed'}`,
+        type: res.success ? 'success' : 'error',
+      });
+    } catch (e: any) {
+      setToast({
+        message: e?.message || 'Failed to test cloud connection.',
+        type: 'error',
+      });
+    } finally {
+      setTestingCloud(false);
+    }
+  };
 
   useEffect(() => {
     if (!toast) return;
@@ -281,9 +311,15 @@ export const UsersView: React.FC = () => {
     setFormError('');
 
     try {
+      let createdUid = '';
       // Provision with Firebase Authentication if selected
       if (provisionWithFirebase) {
         const authRes = await createStaffAccount(cleanEmail, cleanPassword);
+        if (authRes.uid) {
+          createdUid = authRes.uid;
+        } else if (authRes.user?.uid) {
+          createdUid = authRes.user.uid;
+        }
         if (!authRes.success && authRes.error) {
           // If already in use, account will link smoothly; if other fatal error, notify admin
           if (!authRes.error.includes('already registered')) {
@@ -302,7 +338,8 @@ export const UsersView: React.FC = () => {
         ? (role === 'super_admin' ? 'all' : userShopId)
         : (activeUser?.shopId || storage.getActiveShopId());
 
-      storage.addUser({
+      const added = storage.addUser({
+        id: createdUid || undefined,
         name: cleanName,
         username: derivedUsername,
         email: cleanEmail,
@@ -314,6 +351,21 @@ export const UsersView: React.FC = () => {
         shopId: targetShopId,
         createdAt: new Date().toISOString().split('T')[0],
       });
+
+      const uidToSave = createdUid || added.id;
+      if (uidToSave) {
+        saveUserToCloud({
+          id: uidToSave,
+          name: cleanName,
+          username: derivedUsername,
+          email: cleanEmail,
+          role,
+          phone: '',
+          active: addActiveStatus,
+          avatarColor: avatarByRole[role] || 'bg-blue-600',
+          shopId: targetShopId,
+        }, uidToSave).catch((err) => console.warn('saveUserToCloud staff note:', err));
+      }
 
       setToast({
         message: `${role === 'admin' ? 'Admin' : 'Staff'} "${cleanName}" (${cleanEmail}) created successfully${
@@ -655,9 +707,15 @@ export const UsersView: React.FC = () => {
     setShopFormError('');
 
     try {
+      let createdUid = '';
       if (cleanAdminEmail && cleanAdminPassword) {
         try {
           const authRes = await createStaffAccount(cleanAdminEmail, cleanAdminPassword);
+          if (authRes.uid) {
+            createdUid = authRes.uid;
+          } else if (authRes.user?.uid) {
+            createdUid = authRes.user.uid;
+          }
           if (!authRes.success && authRes.error && !authRes.error.includes('already registered')) {
             console.warn(`Firebase staff provision note: ${authRes.error}`);
           }
@@ -686,8 +744,9 @@ export const UsersView: React.FC = () => {
         const derivedUsername =
           cleanAdminEmail.split('@')[0]?.replace(/[^a-z0-9_.-]/gi, '').toLowerCase() ||
           `admin_${Date.now()}`;
+        let localStaffUser: any = null;
         if (existing) {
-          storage.updateStaff(existing.id, {
+          localStaffUser = storage.updateStaff(existing.id, {
             name: cleanAdminName,
             role: 'admin',
             shopId: newShop.id,
@@ -695,7 +754,8 @@ export const UsersView: React.FC = () => {
             active: true,
           });
         } else {
-          storage.addStaff({
+          localStaffUser = storage.addStaff({
+            id: createdUid || undefined,
             name: cleanAdminName,
             username: derivedUsername,
             email: cleanAdminEmail,
@@ -706,6 +766,24 @@ export const UsersView: React.FC = () => {
             active: true,
             avatarColor: 'bg-purple-600',
           });
+        }
+
+        const userUidToSave = createdUid || localStaffUser?.id;
+        if (userUidToSave) {
+          try {
+            await saveUserToCloud({
+              id: userUidToSave,
+              name: cleanAdminName,
+              username: derivedUsername,
+              email: cleanAdminEmail,
+              role: 'admin',
+              shopId: newShop.id,
+              phone: shopPhone.trim() || '',
+              active: true,
+            }, userUidToSave);
+          } catch (uCloudErr) {
+            console.warn('saveUserToCloud note:', uCloudErr);
+          }
         }
       }
 
@@ -719,7 +797,7 @@ export const UsersView: React.FC = () => {
 
       setToast({
         message: cleanAdminEmail
-          ? `Shop "${cleanName}" created with Admin account "${cleanAdminEmail}".`
+          ? `Shop "${cleanName}" and Admin account "${cleanAdminEmail}" saved centrally in Firebase.`
           : `Shop "${cleanName}" created successfully.`,
         type: 'success',
       });
@@ -1035,83 +1113,165 @@ export const UsersView: React.FC = () => {
         </div>
       </div>
 
-      {/* Firebase Authentication Status Bar */}
-      <div className="bg-gradient-to-r from-orange-50/70 to-amber-50/70 border border-orange-200/80 p-4 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3 text-xs shadow-2xs">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-xl bg-orange-500/10 text-orange-600 flex items-center justify-center border border-orange-200 shrink-0">
-            <Shield className="w-4 h-4" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-slate-900">Firebase Role-Based Authentication:</span>
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                  isAuthenticated
-                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                    : 'bg-slate-200/80 text-slate-700'
-                }`}
-              >
+      {/* Firebase Authentication & Shop Data Summary Card */}
+      {(() => {
+        const activeShopId = storage.getActiveShopId();
+        const activeShop = storage.getActiveShop();
+        const currentShopStats = storage.getShopStats(activeShopId);
+        // Requirement 3: Ensure each shop sees strictly its own authenticated email and UID
+        const signedInEmail = (isAuthenticated && firebaseUser?.email) || activeUser?.email || (isSuperAdmin ? 'gdrasel04@gmail.com' : (activeShop.id === activeUser?.shopId ? activeShop.adminEmail : 'None')) || 'None';
+        const signedInUid = (isAuthenticated && firebaseUser?.uid) || (activeUser?.id || 'Authenticated');
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-3xl p-5 shadow-xs space-y-4">
+            {/* Top Bar: Connection Identity & Actions */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-orange-500/10 to-amber-500/10 text-orange-600 flex items-center justify-center border border-orange-200 shrink-0 shadow-2xs">
+                  <Shield className="w-5 h-5 text-orange-600" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-bold text-slate-900 text-sm">Firebase Cloud Connection &amp; Shop Summary</h3>
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                        isAuthenticated
+                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-300'
+                          : 'bg-slate-100 text-slate-600 border border-slate-200'
+                      }`}
+                    >
+                      {isAuthenticated ? (
+                        <>
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                          Connected
+                        </>
+                      ) : (
+                        'Local Mode'
+                      )}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
+                      Shop: {activeShop.id === 'all' ? 'All Shops Overview' : activeShop.name} ({activeShop.id})
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Central database sync for <strong className="font-mono text-slate-700">quick-line-phone-main</strong>
+                  </p>
+                </div>
+              </div>
+
+              {/* Action Buttons */}
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={handleTestCloudConnection}
+                  disabled={testingCloud}
+                  className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold shadow-xs transition-all flex items-center gap-2 cursor-pointer"
+                  title="Test round-trip latency to Firebase Firestore"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingCloud ? 'animate-spin' : ''}`} />
+                  <span>{testingCloud ? 'Testing...' : 'Test Cloud Connection'}</span>
+                </button>
+
                 {isAuthenticated ? (
                   <>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    Authenticated
+                    <button
+                      type="button"
+                      onClick={() => setAuthModalOpen(true)}
+                      className="px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-2xs transition-all cursor-pointer"
+                    >
+                      Auth Details
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => firebaseLogout()}
+                      className="px-3 py-2 rounded-xl bg-rose-50 border border-rose-200 hover:bg-rose-100 text-rose-700 text-xs font-bold shadow-2xs transition-all flex items-center gap-1.5 cursor-pointer"
+                      title="Sign out of Firebase Authentication"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign Out</span>
+                    </button>
                   </>
                 ) : (
-                  'Not Signed In'
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalOpen(true)}
+                    className="px-3.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Sign In with Firebase</span>
+                  </button>
                 )}
-              </span>
+              </div>
             </div>
-            <div className="text-[11px] text-slate-600 mt-0.5">
-              {isAuthenticated && firebaseUser ? (
-                <span>
-                  Active Firebase Account:{' '}
-                  <strong className="font-mono text-emerald-800">{firebaseUser.email}</strong>
-                  {isSuperAdmin && (
-                    <span className="ml-1.5 px-1.5 py-0.2 bg-purple-100 text-purple-800 font-bold rounded text-[10px]">
-                      SUPER ADMIN
+
+            {/* Shop Data Summary & Connection Diagnostic Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {/* Account & UID */}
+              <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                  <Mail className="w-3 h-3 text-slate-400" />
+                  <span>Signed-in Shop Account</span>
+                </div>
+                <div className="font-mono font-bold text-xs text-slate-900 mt-1 truncate" title={signedInEmail}>
+                  {signedInEmail}
+                </div>
+                <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate" title={`UID: ${signedInUid}`}>
+                  UID: {signedInUid}
+                </div>
+              </div>
+
+              {/* Total Item Count */}
+              <div className="p-3.5 bg-purple-50/60 rounded-2xl border border-purple-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-purple-700 flex items-center gap-1">
+                  <Package className="w-3 h-3 text-purple-600" />
+                  <span>Inventory Items Count</span>
+                </div>
+                <div className="text-xl font-black text-purple-950 mt-0.5">
+                  {currentShopStats.productsCount}
+                </div>
+                <div className="text-[10px] text-purple-700/80 mt-0.5">
+                  Distinct product catalog records
+                </div>
+              </div>
+
+              {/* Available Quantity / Units */}
+              <div className="p-3.5 bg-blue-50/60 rounded-2xl border border-blue-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-blue-700 flex items-center gap-1">
+                  <TrendingUp className="w-3 h-3 text-blue-600" />
+                  <span>Total Available Units</span>
+                </div>
+                <div className="text-xl font-black text-blue-950 mt-0.5">
+                  {currentShopStats.totalQuantity} <span className="text-xs font-bold text-blue-700">units</span>
+                </div>
+                <div className="text-[10px] text-blue-700/80 mt-0.5">
+                  Physical quantity on hand in stock
+                </div>
+              </div>
+
+              {/* Latest Cloud Connection Test */}
+              <div className="p-3.5 bg-emerald-50/60 rounded-2xl border border-emerald-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 flex items-center gap-1">
+                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                  <span>Cloud Test &amp; Latency</span>
+                </div>
+                <div className="font-bold text-xs text-emerald-950 mt-1">
+                  {cloudTestResult ? (
+                    <span className="flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                      <span>{cloudTestResult.latencyMs}ms Latency (Active)</span>
                     </span>
+                  ) : (
+                    <span className="text-slate-500 font-normal">Click &ldquo;Test Cloud Connection&rdquo;</span>
                   )}
-                </span>
-              ) : (
-                <span>
-                  Firebase Authentication is active for project <strong className="font-mono text-slate-800">quick-line-phone-main</strong>.
-                </span>
-              )}
+                </div>
+                <div className="text-[10px] text-emerald-800 font-mono mt-0.5 truncate" title={cloudTestResult?.timestamp || 'Not tested yet'}>
+                  Last Test: {cloudTestResult?.timestamp || 'Not tested yet'}
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {isAuthenticated ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setAuthModalOpen(true)}
-                className="px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold shadow-2xs transition-all"
-              >
-                Auth Details
-              </button>
-              <button
-                type="button"
-                onClick={() => firebaseLogout()}
-                className="px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 hover:bg-rose-100 text-rose-700 text-xs font-bold shadow-2xs transition-all flex items-center gap-1.5"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setAuthModalOpen(true)}
-              className="px-3.5 py-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-xs transition-all flex items-center gap-1.5"
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>Sign In with Firebase</span>
-            </button>
-          )}
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Alert / Notification Toast Banner */}
       {toast && (

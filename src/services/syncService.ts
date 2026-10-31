@@ -624,6 +624,80 @@ class SyncService {
       return { success: false, error: errMsg };
     }
   }
+
+  /**
+   * Performs an active, measurable round-trip latency and connectivity check to Firebase Firestore.
+   */
+  public async testCloudConnection(): Promise<{
+    success: boolean;
+    latencyMs?: number;
+    error?: string;
+    timestamp: string;
+  }> {
+    const startTime = Date.now();
+    const nowIso = new Date().toLocaleString();
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        success: false,
+        error: 'Device is offline. Please check your internet connection.',
+        timestamp: nowIso,
+      };
+    }
+
+    try {
+      const activeShopId = storage.getActiveShopId() || 'branch_1';
+      const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+      
+      // Ping Firestore by reading the active shop doc or current snapshot
+      const targetDocRef = auth.currentUser?.uid
+        ? doc(db, 'users', auth.currentUser.uid)
+        : doc(db, 'store_sync', `snapshot_${cleanShopId}`);
+
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Cloud response timed out (>4000ms)')), 4000)
+      );
+
+      await Promise.race([getDoc(targetDocRef), timeoutPromise]);
+      const latencyMs = Math.max(1, Date.now() - startTime);
+
+      const info = {
+        success: true,
+        latencyMs,
+        timestamp: nowIso,
+      };
+
+      try {
+        localStorage.setItem('quickline_last_cloud_test_v1', JSON.stringify(info));
+      } catch {}
+
+      return info;
+    } catch (err: any) {
+      const latencyMs = Date.now() - startTime;
+      const errMsg = err?.message || 'Failed to connect to Firebase Firestore.';
+      const info = {
+        success: false,
+        latencyMs,
+        error: errMsg,
+        timestamp: nowIso,
+      };
+      try {
+        localStorage.setItem('quickline_last_cloud_test_v1', JSON.stringify(info));
+      } catch {}
+      return info;
+    }
+  }
+
+  /**
+   * Retrieves the latest recorded cloud connection test result.
+   */
+  public getLastTestInfo(): { success: boolean; latencyMs?: number; error?: string; timestamp: string } | null {
+    try {
+      const raw = localStorage.getItem('quickline_last_cloud_test_v1');
+      if (raw) return JSON.parse(raw);
+    } catch {}
+    return null;
+  }
 }
 
 export const syncService = new SyncService();

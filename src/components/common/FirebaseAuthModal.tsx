@@ -12,9 +12,14 @@ import {
   KeyRound,
   UserCheck,
   Sparkles,
+  RefreshCw,
+  Package,
+  TrendingUp,
+  Store,
 } from 'lucide-react';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { useStorage } from '../../hooks/useStorage';
+import { syncService } from '../../services/syncService';
 
 interface FirebaseAuthModalProps {
   isOpen: boolean;
@@ -27,7 +32,7 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
 }) => {
   const { user, isAuthenticated, loading, login, register, logout, resetPassword } =
     useFirebaseAuth();
-  const { activeUser } = useStorage();
+  const { storage, activeUser } = useStorage();
 
   const [mode, setMode] = useState<'signin' | 'register' | 'forgot'>('signin');
   const [email, setEmail] = useState('');
@@ -36,6 +41,13 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    success: boolean;
+    latencyMs?: number;
+    error?: string;
+    timestamp: string;
+  } | null>(() => syncService.getLastTestInfo());
 
   // Initialize modal state on open
   useEffect(() => {
@@ -138,60 +150,133 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
         {/* Content */}
         <div className="p-6 space-y-4">
           {/* Status Banner when already logged in */}
-          {isAuthenticated && user ? (
-            <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 space-y-2">
-                <div className="flex items-center gap-2 font-bold text-emerald-900">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  <span>Authenticated Session Active</span>
-                </div>
-                <div className="text-[11px] space-y-1">
-                  <div>
-                    <span className="font-semibold text-slate-600">Account: </span>
-                    <span className="font-mono font-bold text-emerald-800">
-                      {user.email}
+          {isAuthenticated && user ? (() => {
+            const activeShop = storage.getActiveShop();
+            const shopStats = storage.getShopStats(storage.getActiveShopId());
+
+            const runConnectionTest = async () => {
+              setTestingConnection(true);
+              try {
+                const res = await syncService.testCloudConnection();
+                setTestResult(res);
+              } catch (e: any) {
+                console.warn('Test connection error:', e);
+              } finally {
+                setTestingConnection(false);
+              }
+            };
+
+            return (
+              <div className="space-y-4">
+                <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-bold text-emerald-900">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      <span>Firebase Authenticated Session</span>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                      Live
                     </span>
                   </div>
-                  <div>
-                    <span className="font-semibold text-slate-600">UID: </span>
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {user.uid}
+
+                  <div className="text-[11px] space-y-1 bg-white/70 p-3 rounded-xl border border-emerald-100">
+                    <div>
+                      <span className="font-semibold text-slate-600">Account: </span>
+                      <span className="font-mono font-bold text-emerald-800">
+                        {user.email}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-600">UID: </span>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {user.uid}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-slate-600">Active Shop: </span>
+                      <span className="font-bold text-slate-800">
+                        {activeShop.id === 'all' ? 'All Shops Overview' : activeShop.name} ({activeShop.id})
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Shop Data Summary */}
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Store className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Shop Inventory Data Summary</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-center">
+                    <div className="p-2.5 bg-purple-50/70 border border-purple-200 rounded-xl">
+                      <div className="text-[10px] uppercase font-bold text-purple-700">Inventory Items</div>
+                      <div className="text-lg font-black text-purple-950 mt-0.5">{shopStats.productsCount}</div>
+                    </div>
+                    <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-xl">
+                      <div className="text-[10px] uppercase font-bold text-blue-700">Total Units in Stock</div>
+                      <div className="text-lg font-black text-blue-950 mt-0.5">{shopStats.totalQuantity}</div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Connection Test */}
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Connection Health
                     </span>
+                    <button
+                      type="button"
+                      onClick={runConnectionTest}
+                      disabled={testingConnection}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${testingConnection ? 'animate-spin' : ''}`} />
+                      <span>{testingConnection ? 'Testing...' : 'Test Connection'}</span>
+                    </button>
                   </div>
-                  <div>
-                    <span className="font-semibold text-slate-600">Auth Provider: </span>
-                    <span className="text-slate-700">Firebase Email/Password</span>
+                  <div className="text-[11px] text-slate-600">
+                    {testResult ? (
+                      <div className="flex items-center justify-between font-mono text-[10px]">
+                        <span className="text-emerald-700 font-bold">
+                          ✓ {testResult.latencyMs}ms latency
+                        </span>
+                        <span className="text-slate-400">{testResult.timestamp}</span>
+                      </div>
+                    ) : (
+                      <span className="text-slate-400 text-[10px]">No test recorded yet</span>
+                    )}
                   </div>
                 </div>
-              </div>
 
-              {successMsg && (
-                <div className="p-3 bg-emerald-100 border border-emerald-300 rounded-xl text-xs font-semibold text-emerald-900 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>{successMsg}</span>
+                {successMsg && (
+                  <div className="p-3 bg-emerald-100 border border-emerald-300 rounded-xl text-xs font-semibold text-emerald-900 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>{successMsg}</span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    disabled={submitting}
+                    className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>{submitting ? 'Signing out...' : 'Sign Out'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Close
+                  </button>
                 </div>
-              )}
-
-              <div className="flex items-center gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  disabled={submitting}
-                  className="flex-1 py-2.5 px-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>{submitting ? 'Signing out...' : 'Sign Out of Firebase'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
-                >
-                  Close
-                </button>
               </div>
-            </div>
-          ) : (
+            );
+          })() : (
             <>
               {/* Tabs: Sign In / Register / Forgot */}
               <div className="flex border-b border-slate-200">

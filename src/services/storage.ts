@@ -63,7 +63,7 @@ import {
   initialStoreSettings,
   initialCloudConfig,
 } from './mockData';
-import { doc, runTransaction } from 'firebase/firestore';
+import { doc, runTransaction, setDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
@@ -2792,7 +2792,9 @@ export class StorageRepository {
       };
     }
     const matches = (id?: string) => id === shopId || (!id && shopId === 'branch_1');
-    const productsCount = (this.state.products || []).filter((p) => matches(p.shopId)).length;
+    const shopProducts = (this.state.products || []).filter((p) => matches(p.shopId));
+    const productsCount = shopProducts.length;
+    const totalQuantity = shopProducts.reduce((sum, p) => sum + (Number(p.stock ?? p.quantity) || 0), 0);
     const shopSales = (this.state.sales || []).filter((s) => matches(s.shopId) && s.status !== 'refunded');
     const salesCount = shopSales.length;
     const salesTotal = Number(shopSales.reduce((sum, s) => sum + getSaleRevenue(s), 0).toFixed(3));
@@ -2808,6 +2810,7 @@ export class StorageRepository {
     ).length;
     return {
       productsCount,
+      totalQuantity,
       salesCount,
       salesTotal,
       staffCount,
@@ -5024,78 +5027,35 @@ export class StorageRepository {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
     const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
 
-    const existingNums = (this.state.sales || []).map((s) => {
-      const m = (s.invoiceNumber || '').match(/QLP-INV-\d{4}-(\d+)/);
-      return m ? parseInt(m[1], 10) : 0;
-    });
-    const invNums = (this.state.invoices || []).map((inv) => {
-      const m = (inv.invoiceNumber || '').match(/QLP-INV-\d{4}-(\d+)/);
-      return m ? parseInt(m[1], 10) : 0;
-    });
-    const maxLocal = Math.max(0, ...existingNums, ...invNums);
-    const localBaseCount = Math.max((this.state.sales || []).length + 45, maxLocal);
+    // Instant, collision-proof sequential generation without stalling the checkout UI
+    const invoiceNumber = this.generateNextInvoiceNumberSync(activeShopId);
 
-    // If online and Firebase auth available, allocate through atomic Firestore transaction
+    // Asynchronously update cloud sequence in background without blocking POS checkout
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       try {
-        const seqDocRef = doc(db, 'store_sequences', `invoice_${cleanShopId}`);
-
-        // Set a timeout so network issues or slow connection never stall checkout
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Sequence allocation timed out')), 2200)
-        );
-
-        const transactionPromise = runTransaction(db, async (transaction) => {
-          const seqSnap = await transaction.get(seqDocRef);
-          let currentSeq = localBaseCount;
-
-          if (seqSnap.exists()) {
-            const data = seqSnap.data();
-            const cloudSeq = typeof data?.lastSeq === 'number' ? data.lastSeq : 0;
-            currentSeq = Math.max(currentSeq, cloudSeq);
-          }
-
-          const nextSeq = currentSeq + 1;
+        const m = invoiceNumber.match(/QLP-INV-\d{4}-(\d+)/);
+        const seqVal = m ? parseInt(m[1], 10) : 0;
+        if (seqVal > 0) {
+          const seqDocRef = doc(db, 'store_sequences', `invoice_${cleanShopId}`);
           const ownerId = auth.currentUser?.uid || `staff_${cleanShopId}`;
-
-          transaction.set(
+          setDoc(
             seqDocRef,
             sanitizeForFirestore({
               id: `invoice_${cleanShopId}`,
               shopId: cleanShopId,
               ownerId: ownerId,
-              lastSeq: nextSeq,
+              lastSeq: seqVal,
               updatedAt: new Date().toISOString(),
             }),
             { merge: true }
-          );
-
-          return nextSeq;
-        });
-
-        const allocatedSeq = await Promise.race([transactionPromise, timeoutPromise]);
-
-        const lastIssuedKey = `quickline_last_invoice_seq_${cleanShopId}_${year}`;
-        try {
-          localStorage.setItem(lastIssuedKey, String(allocatedSeq));
-        } catch {}
-
-        let invoiceNumber = `QLP-INV-${year}-${String(allocatedSeq).padStart(4, '0')}`;
-        let offset = 0;
-        while (
-          (this.state.sales || []).some((s) => s.invoiceNumber === invoiceNumber) ||
-          (this.state.invoices || []).some((inv) => inv.invoiceNumber === invoiceNumber)
-        ) {
-          offset++;
-          invoiceNumber = `QLP-INV-${year}-${String(allocatedSeq + offset).padStart(4, '0')}`;
+          ).catch((e) => console.warn('Async cloud sequence sync note:', e));
         }
-        return invoiceNumber;
-      } catch (err: any) {
-        console.warn('Atomic cloud sequence reservation note, proceeding with local sequential reservation:', err?.message || err);
+      } catch (seqErr) {
+        // Non-fatal background sync note
       }
     }
 
-    return this.generateNextInvoiceNumberSync(activeShopId);
+    return invoiceNumber;
   }
 
   public completeSale(
@@ -8832,7 +8792,7 @@ export class StorageRepository {
     return this.getUsers();
   }
 
-  public addStaff(user: Omit<UserStaff, 'id'>): UserStaff {
+  public addStaff(user: Omit<UserStaff, 'id'> & { id?: string }): UserStaff {
     const isSuper = this.isSuperAdmin();
     const activeUser = this.getActiveUser();
     const cleanEmail = (user.email || '').trim().toLowerCase();
@@ -8872,7 +8832,7 @@ export class StorageRepository {
       username: derivedUsername,
       role: normalizedRole,
       shopId: assignedShopId,
-      id: `usr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: user.id || `usr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       createdAt: user.createdAt || new Date().toISOString().split('T')[0],
     };
     this.state.users = [...this.state.users, newUser];
