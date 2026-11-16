@@ -23,12 +23,40 @@ export type ModuleId =
   | 'barcode_generator'
   | 'item_history_adjustment'
   | 'vat_report'
-  | 'audit_log';
+  | 'audit_log'
+  | 'owner_handover';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
 export type ProductType = 'phone' | 'accessory' | 'spare_part' | 'service';
 export type ProductCategory = 'phones' | 'accessories' | 'spare_parts' | 'services';
+
+export interface StockBatchAllocation {
+  batchId: string;
+  sourceType?: 'purchase' | 'adjustment_in' | 'opening' | 'return_in';
+  referenceNumber?: string;
+  receivedAt?: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+}
+
+export interface StockBatch {
+  id: string;
+  productId: string;
+  shopId?: string;
+  sourceType: 'purchase' | 'adjustment_in' | 'opening' | 'return_in';
+  sourceId?: string;
+  referenceNumber?: string;
+  unitCost: number;
+  sellingPrice?: number;
+  initialQuantity: number;
+  remainingQuantity: number;
+  receivedAt: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
 
 // 1. products table
 export interface Product {
@@ -52,6 +80,7 @@ export interface Product {
   wholesalePrice?: number; // Wholesale price (BHD)
   quantity?: number; // Quantity in stock
   stock: number; // alias for quantity
+  stockBatches?: StockBatch[]; // FIFO cost batches (separate batch per purchase/adjustment rate)
   minimumStock?: number; // Minimum stock / reorder level
   minStockAlert?: number;
   reorderLevel: number; // alias for minimumStock
@@ -234,7 +263,8 @@ export type PaymentMethod =
   | 'card'
   | 'customer_credit' // On Account / Due
   | 'partial' // Partial Payment (Received + Remaining Due)
-  | 'split';
+  | 'split'
+  | 'customer_advance'; // Applied from Customer Advance Balance
 
 export interface Sale {
   id: string;
@@ -251,6 +281,7 @@ export interface Sale {
   grandTotal: number;
   paidAmount: number;
   dueAmount: number;
+  advanceAmountUsed?: number; // Advance deposit amount applied towards this invoice
   totalCost?: number; // auto-calculated sum of items cost
   grossProfit?: number; // auto-calculated gross profit (revenue - tax - cost)
   netProfit?: number; // auto-calculated net profit
@@ -292,7 +323,52 @@ export interface Sale {
   technicianName?: string;
   warrantyGranted?: string;
   shopId?: string;
+  publicQrId?: string; // Stable unguessable public receipt ID for QR verification link
+  publicQrToken?: string; // Secret verification token scoped to this specific invoice
   updatedAt?: string;
+}
+
+export interface PublicInvoiceLineItem {
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  discount: number;
+  total: number;
+  warranty?: string;
+  imeiSummary?: string;
+}
+
+export interface PublicInvoiceReceipt {
+  id: string;
+  shopId: string;
+  saleId: string;
+  accessToken: string;
+  sellerName: string;
+  sellerTagline?: string;
+  sellerLogoUrl?: string;
+  vatNumber: string;
+  crNumber?: string;
+  sellerAddress?: string;
+  sellerPhone?: string;
+  sellerEmail?: string;
+  invoiceNumber: string;
+  invoiceDateTime: string;
+  items: PublicInvoiceLineItem[];
+  subtotal: number;
+  discount: number;
+  vatRate: number;
+  vatAmount: number;
+  grandTotal: number;
+  paidAmount: number;
+  dueAmount: number;
+  paymentMethod?: string;
+  currency: string;
+  status: 'completed' | 'partial_due' | 'refunded';
+  notes?: string;
+  footerText?: string;
+  termsText?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // 8. sale_items table
@@ -324,6 +400,11 @@ export interface SaleItem {
   consignmentStockId?: string;
   consignmentSupplierId?: string;
   consignmentSupplierName?: string;
+  returnStatus?: 'returned' | 'refunded' | null;
+  isRefunded?: boolean;
+  isReturned?: boolean;
+  batchAllocations?: StockBatchAllocation[];
+  notes?: string;
 }
 
 export interface SaleItemRecord extends SaleItem {
@@ -359,11 +440,141 @@ export interface Customer {
   notes?: string; // Customer remarks, preferences, notes
   totalPurchases: number;
   totalPaid?: number; // Total amount actually paid by customer across sales/due payments
-  dueBalance: number; // Customer owes shop
+  dueBalance: number; // Customer owes shop (Customer Due)
   balanceDue?: number; // alias
+  advanceBalance?: number; // Available Customer Advance deposit with shop (strictly separate from Due)
   status?: 'active' | 'archived' | 'inactive';
   archivedAt?: string;
   lastVisit?: string;
+  shopId?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type CustomerAdvanceTxType = 'deposit' | 'deduction' | 'refund' | 'correction';
+
+export interface CustomerAdvanceTransaction {
+  id: string;
+  customerId: string;
+  customerName: string;
+  customerPhone?: string;
+  type: CustomerAdvanceTxType; // 'deposit' = advance received; 'deduction' = used on invoice; 'refund' = returned to customer; 'correction' = manual balance adjustment
+  amount: number;
+  previousBalance: number;
+  balanceAfter: number;
+  paymentMethod?: PaymentMethod | string;
+  invoiceId?: string;
+  invoiceNumber?: string;
+  reference?: string;
+  notes?: string;
+  cashierName?: string;
+  cashierId?: string;
+  shopId?: string;
+  date: string;
+  createdAt: string;
+}
+
+// Credit Note Models
+export interface CreditNoteItem {
+  productId?: string;
+  productName: string;
+  quantity: number;
+  unitPrice: number;
+  total: number;
+  imei?: string;
+  returnToStock?: boolean;
+}
+
+export interface CreditNote {
+  id: string;
+  creditNoteNumber: string; // e.g. "CN-20261109-0001"
+  date: string; // Credit date (YYYY-MM-DD or ISO)
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  invoiceId?: string;
+  invoiceNumber?: string;
+  amount: number; // Custom credit amount (e.g. 2.000, 5.500, 10.000 BHD)
+  reason: string; // e.g. "Price Adjustment", "Customer Goodwill", "Defective Item", "Sales Return", "Overcharge", "Other"
+  notes?: string;
+  hasProductReturn: boolean; // false for manual credit note; true ONLY if explicitly recorded as product return
+  items?: CreditNoteItem[];
+  createdByName?: string;
+  createdById?: string;
+  shopId?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+// Business Transactions: Payment In & Payment Out
+export type BusinessPaymentDirection = 'in' | 'out';
+export type BusinessPaymentDestinationSource = 'cash' | 'bank';
+
+export interface BusinessPaymentTransaction {
+  id: string;
+  paymentNumber: string; // e.g. "PAYIN-20261109-0001" or "PAYOUT-20261109-0001"
+  direction: BusinessPaymentDirection; // 'in' or 'out'
+  amount: number; // custom decimal amount e.g. 5.500 BHD
+  date: string; // YYYY-MM-DD
+  destinationSource: BusinessPaymentDestinationSource; // Destination for Payment In, Source for Payment Out
+  paymentMethod: string; // 'cash' | 'bank_transfer' | 'benefit_pay' | 'card' | 'cheque' | 'other'
+  partyType?: 'customer' | 'supplier' | 'other';
+  partyId?: string;
+  partyName?: string;
+  partyPhone?: string;
+  reference?: string; // Optional reference / cheque / bank slip / invoice reference
+  notes?: string;
+  createdById?: string;
+  createdByName?: string;
+  shopId?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+// Business Transactions: Sale Order & Proforma Invoice
+export type BusinessDocType = 'sale_order' | 'proforma_invoice';
+export type BusinessDocStatus = 'pending' | 'converted' | 'cancelled';
+
+export interface BusinessOrderItem {
+  productId?: string;
+  productName: string;
+  barcode?: string;
+  sku?: string;
+  quantity: number;
+  rate: number; // Unit selling price (BHD)
+  unitCost?: number; // Cost price for reference
+  discount?: number; // Line discount (BHD)
+  total: number; // (quantity * rate) - (discount || 0)
+  warranty?: string;
+  imeiNumbers?: string[];
+}
+
+export interface BusinessOrderDocument {
+  id: string;
+  docNumber: string; // e.g. "SO-20261110-0001" or "PI-20261110-0001"
+  docType: BusinessDocType; // 'sale_order' | 'proforma_invoice'
+  date: string; // Document creation date (YYYY-MM-DD)
+  status: BusinessDocStatus; // 'pending' | 'converted' | 'cancelled'
+  customerId?: string;
+  customerName: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  customerAddress?: string;
+  items: BusinessOrderItem[];
+  subtotal: number;
+  discount: number; // Order-level discount
+  tax?: number;
+  grandTotal: number;
+  notes?: string;
+  validUntil?: string; // Delivery/validity target date
+  convertedSaleId?: string;
+  convertedInvoiceNumber?: string;
+  convertedDate?: string; // Selected sale date for the converted invoice
+  convertedAt?: string;
+  cancelledAt?: string;
+  cancelledReason?: string;
+  createdById?: string;
+  createdByName?: string;
   shopId?: string;
   createdAt: string;
   updatedAt?: string;
@@ -539,7 +750,8 @@ export interface PaymentTransaction {
   amount: number;
   paymentMethod: 'cash' | 'benefit_pay' | 'card' | 'bank_transfer' | PaymentMethod;
   referenceInvoice?: string;
-  referenceType?: 'sale' | 'purchase' | 'repair' | 'account_settlement' | 'consignment_settlement';
+  invoiceAllocations?: Array<{ invoiceNumber: string; amount: number }>;
+  referenceType?: 'sale' | 'purchase' | 'repair' | 'account_settlement' | 'consignment_settlement' | 'advance_deposit' | 'advance_refund';
   date: string;
   notes?: string;
   previousBalance: number;
@@ -652,6 +864,10 @@ export interface UserStaff {
   active: boolean;
   avatarColor?: string;
   shopId?: string; // Assigned shop branch for tenant isolation
+  passcodeEnabled?: boolean; // Optional 4-digit app passcode protection
+  passcodeHash?: string; // Salted SHA-256 hash (never plain text)
+  passcodeSalt?: string; // Cryptographic salt
+  passcodeUpdatedAt?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -674,13 +890,28 @@ export interface CashHandover {
 
 export type SalesmanRemittance = CashHandover;
 
+export type StaffCommissionType = 'none' | 'percentage' | 'fixed_block';
+
+export interface StaffCommissionResult {
+  commissionType: StaffCommissionType;
+  actualGrossProfit: number;
+  earnedCommission: number;
+  monthlySalary: number;
+  description: string;
+  blocksCount?: number;
+}
+
 export interface Salesman {
   id: string;
   name: string;
   phone: string;
   email?: string;
   nationalId?: string; // CPR
-  commissionRate?: number; // %
+  monthlySalary?: number; // Optional Monthly Base Salary in BHD (not required)
+  commissionType?: StaffCommissionType; // 'none' | 'percentage' | 'fixed_block' (optional)
+  commissionRate?: number; // % of actual profit (used when commissionType === 'percentage')
+  profitBlockSize?: number; // e.g. every 5 BHD profit (used when commissionType === 'fixed_block')
+  commissionPerBlock?: number; // e.g. 0.500 BHD earned per block (used when commissionType === 'fixed_block')
   notes?: string;
   active: boolean;
   openingBalance?: number;
@@ -689,6 +920,22 @@ export interface Salesman {
   shopId?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface StaffCommissionPayment {
+  id: string;
+  shopId: string;
+  salesmanId: string;
+  salesmanName: string;
+  month: string; // YYYY-MM
+  amount: number;
+  paymentDate: string; // YYYY-MM-DD
+  notes?: string;
+  paidById?: string;
+  paidByName?: string;
+  createdAt: string;
+  updatedAt?: string;
+  isDeleted?: boolean;
 }
 
 // 17. stock_movements table (Every stock movement must be traceable)
@@ -735,6 +982,7 @@ export interface StockMovement {
   referenceNumber?: string;
   imeiNumbers?: string[]; // Serial/IMEI numbers moved if phone
   imeis?: string[];
+  batchAllocations?: StockBatchAllocation[];
   notes?: string;
   performedBy?: string;
   performedById?: string;
@@ -760,6 +1008,7 @@ export interface StoreSettings {
   vatRate?: number; // alias
   vatQrEnabled?: boolean; // Dedicated shop-specific VAT QR enable/disable setting for printed Thermal/A4 invoices & PDF/PNG exports
   enableVatQr?: boolean; // alias for vatQrEnabled
+  publicInvoiceBaseUrl?: string; // Optional public HTTPS hosting origin for customer VAT QR links (never an AI Studio proxy URL)
   logoUrl?: string; // Shop logo (Data URL base64 or web URL)
   logo?: string; // alias for logoUrl
   qrCodeUrl?: string; // Optional QR Code image (Data URL base64 or web URL)
@@ -801,9 +1050,18 @@ export interface StoreSettings {
   whatsappInvoiceTextMessageEnabled?: boolean; // Persistent shop-specific "WhatsApp Invoice Text Message" Enable/Disable setting (default: true)
   whatsappInvoiceTextEnabled?: boolean; // alias for whatsappInvoiceTextMessageEnabled
   whatsappIncludeTransactionDetails?: boolean; // Include transaction details message in WhatsApp text (default: true)
-  whatsappCustomMessage?: string; // Shop owner's saved custom message (allows any text & links including Facebook, TikTok)
+  whatsappCustomMessage1?: string; // Optional custom message 1 shown at the very top before invoice details
+  whatsappCustomMessage?: string; // Shop owner's saved custom message 2 (allows any text & links including Facebook, TikTok)
   whatsappInstagram?: string; // Dedicated separate optional Instagram link
   whatsappLocation?: string; // Dedicated separate optional Location link
+  // WhatsApp Connection & Linked Account (Requirements 1 - 7)
+  whatsappConnected?: boolean; // Connection status: true = Connected, false = Disconnected
+  whatsappConnectedPhone?: string; // Connected shop phone number e.g. "+973 3458 6629"
+  whatsappConnectedAt?: string; // ISO timestamp when connection was established
+  whatsappConnectionMethod?: 'qr_linked_device' | 'pairing_code' | 'meta_cloud_api'; // Method used
+  whatsappDeviceLabel?: string; // e.g. "QUICK BILL PC Workstation"
+  whatsappSessionId?: string; // Secure per-shop pairing session ID / hash
+  whatsappLastActiveAt?: string; // ISO timestamp of last activity
   autoPrintReceipt: boolean;
   lowStockAlertThreshold: number;
   enableSound: boolean;
@@ -815,6 +1073,10 @@ export interface StoreSettings {
   bankOpeningBalanceDate?: string;
   cardFeeEnabled?: boolean; // Enable / disable Card POS surcharge fee
   cardFeePercentage?: number; // Custom percentage supporting decimals e.g. 2, 2.5, etc.
+  appPasscodeEnabled?: boolean; // Optional shop-specific 4-digit app passcode
+  appPasscodeHash?: string; // Salted SHA-256 hash (never plain text)
+  appPasscodeSalt?: string; // Cryptographic salt
+  appPasscodeUpdatedAt?: string;
   updatedAt?: string;
 }
 
@@ -886,6 +1148,8 @@ export type CashBankTransactionType =
   | 'cash_sale'
   | 'bank_sale'
   | 'customer_due_collection'
+  | 'customer_advance_deposit'
+  | 'customer_advance_refund'
   | 'salesman_handover'
   | 'cash_purchase'
   | 'bank_purchase'
@@ -894,7 +1158,9 @@ export type CashBankTransactionType =
   | 'supplier_due_payment'
   | 'repair_payment'
   | 'opening_balance'
-  | 'other_payment';
+  | 'other_payment'
+  | 'business_payment_in'
+  | 'business_payment_out';
 
 export interface CashBankTransaction {
   id: string;
@@ -909,7 +1175,7 @@ export interface CashBankTransaction {
   paymentMethod: string;
   source: CashBankSource;
   reference: string;
-  sourceModule: 'sales' | 'purchases' | 'expenses' | 'payments' | 'repairs' | 'salesmen' | 'settings';
+  sourceModule: 'sales' | 'purchases' | 'expenses' | 'payments' | 'repairs' | 'salesmen' | 'settings' | 'advance' | 'business_transactions';
   partyName?: string;
   notes?: string;
 }
@@ -984,6 +1250,7 @@ export interface ConsignmentSaleLink {
   consignmentStockId: string;
   saleId: string;
   invoiceNumber: string;
+  saleLineIndex?: number;
   supplierId: string;
   supplierName: string;
   productId: string;
@@ -1123,3 +1390,56 @@ export interface VatManualAdjustment {
 }
 
 export type PurchaseVatRecoveryOverride = 'fully_recoverable' | 'non_recoverable' | 'custom';
+ 
+// --- OWNER HANDOVER MODULE COLLECTIONS ---
+export interface OwnerHandoverPurchase {
+  id: string;
+  shopId: string;
+  supplierOrShopName: string;
+  amount: number;
+  billDate: string; // YYYY-MM-DD
+  notes?: string;
+  createdById?: string;
+  createdByName?: string;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+export interface OwnerHandoverExpense {
+  id: string;
+  shopId: string;
+  expenseName: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+  notes?: string;
+  createdById?: string;
+  createdByName?: string;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+
+export interface OwnerHandoverRecord {
+  id: string;
+  shopId: string;
+  handoverNumber: string; // e.g. OH-2026-0001
+  fromDate: string; // YYYY-MM-DD
+  toDate: string; // YYYY-MM-DD
+  totalSales: number;
+  totalProfit: number;
+  totalManualPurchases: number;
+  totalOtherExpenses: number;
+  finalHandoverAmount: number;
+  salesCount: number;
+  manualPurchasesCount: number;
+  otherExpensesCount: number;
+  manualPurchases: OwnerHandoverPurchase[];
+  otherExpenses: OwnerHandoverExpense[];
+  completedAt: string; // ISO
+  completedById?: string;
+  completedByName?: string;
+  notes?: string;
+  status: 'completed' | 'cancelled';
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+}
+

@@ -17,7 +17,7 @@ import { UserRole } from '../types';
 export function useFirebaseAuth() {
   const [user, setUser] = useState<FirebaseUser | null>(() => getCurrentFirebaseUser());
   const [role, setRole] = useState<UserRole>(() => getFirebaseUserRole(getCurrentFirebaseUser()));
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(() => !getCurrentFirebaseUser());
 
   useEffect(() => {
     const unsubscribe = subscribeToFirebaseAuthState((u, r) => {

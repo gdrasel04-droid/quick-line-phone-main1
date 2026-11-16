@@ -71,6 +71,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   const [invoiceToDelete, setInvoiceToDelete] = useState<Sale | null>(null);
   const [deleteError, setDeleteError] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const deletingSaleRef = useRef<boolean>(false);
 
   // Three-dot action menu active ID
   const [activeActionMenuSaleId, setActiveActionMenuSaleId] = useState<string | null>(null);
@@ -347,24 +348,29 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
       setDeleteError('Access Denied: Only Admin or Manager can delete or void Sales Invoices.');
       return;
     }
-    if (!invoiceToDelete) return;
+    if (!invoiceToDelete || isDeleting || deletingSaleRef.current) return;
 
+    deletingSaleRef.current = true;
     setIsDeleting(true);
-    const res = storage.deleteSale(invoiceToDelete.id, {
-      restockItems: invoiceToDelete.status !== 'refunded',
-    });
-    setIsDeleting(false);
+    try {
+      const res = storage.deleteSale(invoiceToDelete.id, {
+        restockItems: invoiceToDelete.status !== 'refunded',
+      });
 
-    if (res.success) {
-      setActionSuccessNotice(res.message);
-      setDeleteModalOpen(false);
-      if (selectedInvoice?.id === invoiceToDelete.id) {
-        setSelectedInvoice(null);
+      if (res.success) {
+        setActionSuccessNotice(res.message);
+        setDeleteModalOpen(false);
+        if (selectedInvoice?.id === invoiceToDelete.id) {
+          setSelectedInvoice(null);
+        }
+        setInvoiceToDelete(null);
+        setTimeout(() => setActionSuccessNotice(''), 5500);
+      } else {
+        setDeleteError(res.message || 'Failed to delete and reverse invoice.');
       }
-      setInvoiceToDelete(null);
-      setTimeout(() => setActionSuccessNotice(''), 5500);
-    } else {
-      setDeleteError(res.message || 'Failed to delete and reverse invoice.');
+    } finally {
+      deletingSaleRef.current = false;
+      setIsDeleting(false);
     }
   };
 
@@ -777,10 +783,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   }, [periodSales, statusFilter, methodFilter, searchTerm]);
 
   const handleProcessRefund = (sale: Sale) => {
-    if (confirm(`Are you sure you want to refund Invoice ${sale.invoiceNumber}? This will mark it as refunded and return all items back into stock.`)) {
-      storage.refundSale(sale.id);
-      setSelectedInvoice(null);
-    }
+    setSelectedInvoice(null);
+    handleOpenRefundModal(sale);
   };
 
   const handleDeleteInvoice = (sale: Sale, e?: React.MouseEvent) => {
@@ -1221,7 +1225,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     </td>
 
                     {/* Actions */}
-                    <td className="p-3 text-right">
+                    <td className="p-3 text-right whitespace-nowrap">
                       <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
                         {/* Outstanding Due Quick Button */}
                         {sale.dueAmount > 0 && sale.status !== 'refunded' && (
@@ -1235,6 +1239,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                             <span>Collect Due</span>
                           </button>
                         )}
+
+                        {/* Separate, clearly visible 1-Click Print Button */}
+                        <button
+                          type="button"
+                          onClick={() => onPrintInvoice(sale)}
+                          className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                          title={`Print invoice ${sale.invoiceNumber} directly (Thermal / A4)`}
+                        >
+                          <Printer className="w-3.5 h-3.5 shrink-0" />
+                          <span>Print</span>
+                        </button>
 
                         {/* WhatsApp Quick Button */}
                         <button

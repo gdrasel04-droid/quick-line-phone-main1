@@ -621,6 +621,16 @@ function enforce80mmThermalPageRule(settings?: Partial<StoreSettings> | null): (
         filter: ${darkness.qrFilter} !important;
         image-rendering: pixelated !important;
       }
+      #printable-receipt img.thermal-vat-qr {
+        width: 36mm !important;
+        height: 36mm !important;
+        max-width: 36mm !important;
+        max-height: 36mm !important;
+        background: #ffffff !important;
+        border: none !important;
+        object-fit: contain !important;
+        image-rendering: pixelated !important;
+      }
     }
   `;
   return () => {

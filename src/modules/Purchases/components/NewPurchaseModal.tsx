@@ -251,25 +251,33 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
 
   // Add Item Row
   const addItemRow = (customItem?: Partial<PurchaseFormItem>) => {
-    setItems((prev) => [
-      ...prev,
-      {
-        name: customItem?.name || '',
-        productId: customItem?.productId,
-        category: customItem?.category || 'accessories',
-        costPrice: customItem?.costPrice || 0,
-        sellingPrice:
-          customItem?.sellingPrice !== undefined
-            ? customItem.sellingPrice
-            : customItem?.costPrice
-            ? Number((customItem.costPrice * 1.25).toFixed(3))
-            : 0,
-        quantity: customItem?.quantity || 1,
-        imeis: customItem?.imeis || '',
-        barcode: customItem?.barcode || '',
-        warranty: customItem?.warranty || '1 Year Warranty',
-      },
-    ]);
+    setItems((prev) => {
+      const existingRowBarcodes = prev.map((it) => it.barcode || '').filter(Boolean);
+      const resolvedBarcode = customItem?.productId
+        ? customItem.barcode || ''
+        : customItem?.barcode !== undefined
+        ? customItem.barcode
+        : storage.generateUniqueBarcode('200', existingRowBarcodes);
+      return [
+        ...prev,
+        {
+          name: customItem?.name || '',
+          productId: customItem?.productId,
+          category: customItem?.category || 'accessories',
+          costPrice: customItem?.costPrice || 0,
+          sellingPrice:
+            customItem?.sellingPrice !== undefined
+              ? customItem.sellingPrice
+              : customItem?.costPrice
+              ? Number((customItem.costPrice * 1.25).toFixed(3))
+              : 0,
+          quantity: customItem?.quantity || 1,
+          imeis: customItem?.imeis || '',
+          barcode: resolvedBarcode,
+          warranty: customItem?.warranty || '1 Year Warranty',
+        },
+      ];
+    });
   };
 
   // Quick Add existing catalog product to table
@@ -378,37 +386,38 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
     );
   };
 
-  // Requirement 2: Auto Generate Barcode
+  // Auto Generate Barcode (only for unsaved new items)
   const handleAutoGenerateBarcode = (idx: number) => {
-    const generated = storage.generateUniqueBarcode();
+    const targetItem = items[idx];
+    if (!targetItem || targetItem.productId) return;
+    const rowBarcodes = items.map((it) => it.barcode || '').filter(Boolean);
+    const generated = storage.generateUniqueBarcode('200', rowBarcodes);
     setItems((prev) =>
       prev.map((it, i) => (i === idx ? { ...it, barcode: generated } : it))
     );
   };
 
-  // Requirement 4: Prevent duplicate barcodes
+  // Prevent duplicate barcodes across current rows and same-shop catalog items
   const getBarcodeDuplicateStatus = (
     barcode: string,
     currentIdx: number,
     productId?: string
   ): string | null => {
     if (!barcode || !barcode.trim()) return null;
-    const clean = barcode.trim().toLowerCase();
+    const cleanRaw = barcode.trim();
+    const clean = cleanRaw.toLowerCase();
 
     // Check duplicate among other rows in the current purchase table
     const dupRowIndex = items.findIndex(
       (it, i) => i !== currentIdx && it.barcode && it.barcode.trim().toLowerCase() === clean
     );
     if (dupRowIndex >= 0) {
-      return `Duplicate with Row #${dupRowIndex + 1}`;
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
-    // Check duplicate with another product in catalog (excluding the product currently linked)
-    const existingProd = state.products.find(
-      (p) => p.id !== productId && p.barcode && p.barcode.trim().toLowerCase() === clean
-    );
-    if (existingProd) {
-      return `Already assigned to "${existingProd.name}"`;
+    // Check duplicate across same-shop catalog (products, accessories, IMEIs, repairs, consignment)
+    if (!storage.isBarcodeUnique(cleanRaw, productId)) {
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
     return null;
@@ -496,9 +505,7 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
       if (it.barcode && it.barcode.trim()) {
         const dupError = getBarcodeDuplicateStatus(it.barcode, i, it.productId);
         if (dupError) {
-          setValidationError(
-            `Item #${i + 1} (${it.name}): Barcode "${it.barcode}" is not unique (${dupError}).`
-          );
+          setValidationError(dupError);
           return;
         }
       }
@@ -524,11 +531,11 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
     setIsProcessing(true);
 
     try {
-      // Resolve barcodes: If empty, auto-assign unique barcode so every purchased item has a barcode
       const formattedItems = validItems.map((item) => {
         const matched = state.products.find((p) => p.id === item.productId);
-        const resolvedBarcode =
-          item.barcode?.trim() || matched?.barcode || storage.generateUniqueBarcode();
+        const resolvedBarcode = matched
+          ? item.barcode?.trim() || matched.barcode || ''
+          : item.barcode?.trim() || storage.generateUniqueBarcode();
         const resolvedSellingPrice =
           item.sellingPrice && item.sellingPrice > 0
             ? item.sellingPrice
@@ -1163,15 +1170,17 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
                                   }`}
                                   title="Custom Barcode or click Auto"
                                 />
-                                <button
-                                  type="button"
-                                  onClick={() => handleAutoGenerateBarcode(index)}
-                                  title="Auto-generate unique retail barcode"
-                                  className="px-1.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0 transition-colors"
-                                >
-                                  <Sparkles className="w-3 h-3 text-blue-600" />
-                                  <span>Auto</span>
-                                </button>
+                                {!item.productId && !matchedProd && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAutoGenerateBarcode(index)}
+                                    title="Auto-generate unique retail barcode"
+                                    className="px-1.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0 transition-colors"
+                                  >
+                                    <Sparkles className="w-3 h-3 text-blue-600" />
+                                    <span>Auto</span>
+                                  </button>
+                                )}
                               </div>
                               {/* Inline status feedback */}
                               {barcodeDup ? (

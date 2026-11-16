@@ -41,6 +41,7 @@ import { formatBHD, getRepairFinancials, isRepairRevenueRecognized } from '../..
 import { formatDateTime12h, getCurrentTime12h } from '../../utils/dateUtils';
 import { SparePartsCatalogModal } from './components/SparePartsCatalogModal';
 import { isSparePartProduct } from '../Inventory/components/SparePartsView';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 
 interface RepairsViewProps {
   onNavigate?: (module: string, tab?: string) => void;
@@ -60,6 +61,10 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [statusUpdateModalOpen, setStatusUpdateModalOpen] = useState(false);
   const [printClaimModal, setPrintClaimModal] = useState<RepairJob | null>(null);
   const [partsModalOpen, setPartsModalOpen] = useState(false);
+  const [partToRemove, setPartToRemove] = useState<{ id: string; name?: string } | null>(null);
+  const [isRemovingPart, setIsRemovingPart] = useState(false);
+  const [isDeletingTicket, setIsDeletingTicket] = useState(false);
+  const deletingTicketRef = React.useRef(false);
 
   // Standard repair brands
   const standardRepairBrands = ['Apple', 'Samsung', 'Xiaomi', 'Huawei', 'Honor', 'Google', 'OnePlus'];
@@ -254,18 +259,23 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
   const handleRemovePartFromRepair = (partId: string, partName?: string) => {
     if (!currentSelectedTicket) return;
+    setPartToRemove({ id: partId, name: partName });
+  };
 
-    // storage.removeRepairPart automatically:
-    // 1. Restores inventory quantity
-    // 2. Records stock movement (repair_in)
-    // 3. Removes part from repair ticket
-    // 4. Recalculates:
-    //    Final Cost = Total Spare Parts Cost + Labor Charge
-    //    Balance Due = Final Cost - Advance Payment
-    const ok = storage.removeRepairPart(currentSelectedTicket.id, partId);
-    if (ok) {
-      setPartRemoveSuccess(`Restored stock for "${partName || 'part'}" back to inventory. Costs recalculated.`);
-      setTimeout(() => setPartRemoveSuccess(null), 3000);
+  const handleConfirmRemovePart = () => {
+    if (!currentSelectedTicket || !partToRemove || isRemovingPart) return;
+    setIsRemovingPart(true);
+    try {
+      const ok = storage.removeRepairPart(currentSelectedTicket.id, partToRemove.id);
+      if (ok) {
+        setPartRemoveSuccess(
+          `Restored stock for "${partToRemove.name || 'part'}" back to inventory. Costs recalculated.`
+        );
+        setTimeout(() => setPartRemoveSuccess(null), 3000);
+      }
+      setPartToRemove(null);
+    } finally {
+      setIsRemovingPart(false);
     }
   };
 
@@ -527,14 +537,20 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   };
 
   const handleConfirmDeleteTicket = () => {
-    if (!ticketToDelete) return;
+    if (!ticketToDelete || isDeletingTicket || deletingTicketRef.current) return;
     if (activeUser?.role !== 'admin') {
-      alert('Only Admin users can permanently delete repair tickets.');
       return;
     }
-    storage.deleteRepairTicket(ticketToDelete.id);
-    setDeleteModalOpen(false);
-    setTicketToDelete(null);
+    deletingTicketRef.current = true;
+    setIsDeletingTicket(true);
+    try {
+      storage.deleteRepairTicket(ticketToDelete.id);
+      setDeleteModalOpen(false);
+      setTicketToDelete(null);
+    } finally {
+      deletingTicketRef.current = false;
+      setIsDeletingTicket(false);
+    }
   };
 
   const handleApplyStatusUpdate = (e: React.FormEvent) => {
@@ -2098,11 +2114,12 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                   </button>
                   <button
                     type="button"
+                    disabled={isDeletingTicket}
                     onClick={handleConfirmDeleteTicket}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-sm transition-all flex items-center gap-1.5"
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-sm transition-all flex items-center gap-1.5 disabled:opacity-50"
                   >
                     <Trash2 className="w-4 h-4" />
-                    <span>Permanently Delete Ticket</span>
+                    <span>{isDeletingTicket ? 'Deleting...' : 'Permanently Delete Ticket'}</span>
                   </button>
                 </div>
               </div>
@@ -3206,6 +3223,16 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
         onNavigateToInventorySpareParts={
           onNavigate ? () => onNavigate('inventory', 'spare_parts') : undefined
         }
+      />
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(partToRemove)}
+        title="Remove Spare Part?"
+        itemName={partToRemove?.name}
+        details="Removing this spare part will restore its quantity to inventory and recalculate ticket costs."
+        isDeleting={isRemovingPart}
+        onCancel={() => setPartToRemove(null)}
+        onConfirm={handleConfirmRemovePart}
       />
     </div>
   );

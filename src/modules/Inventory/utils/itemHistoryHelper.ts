@@ -1,4 +1,12 @@
-import { Product, PurchaseOrder, Sale, StockMovement } from '../../../types';
+import {
+  Product,
+  PurchaseOrder,
+  Sale,
+  StockBatch,
+  StockBatchAllocation,
+  StockMovement,
+} from '../../../types';
+import { formatBahrainDateTime, parseBahrainTimestampMs } from '../../../utils/dateUtils';
 
 export interface ItemTransactionHistoryEntry {
   id: string;
@@ -21,19 +29,54 @@ export interface ItemTransactionHistoryEntry {
   quantity: number;
   costPrice?: number;
   salePrice?: number;
+  totalCost?: number;
+  totalRevenue?: number;
+  profit?: number;
+  isRefunded?: boolean;
   stockChange: number; // positive (+) for additions, negative (-) for deductions
   stockBefore?: number;
   stockAfter?: number;
   productId: string;
   productName: string;
   sku?: string;
+  barcode?: string;
   operator?: string;
   notes?: string;
   imeis?: string[];
+  batchAllocations?: StockBatchAllocation[];
   shopId?: string;
   sourceRecordId?: string;
   sourceType?: 'purchase' | 'sale' | 'stock_movement' | 'repair';
 }
+
+export interface ItemHistorySummary {
+  totalSalesQty: number; // Net sold qty after returns/refunds
+  grossSalesQty: number; // Gross sold qty before returns/refunds
+  totalSalesCount: number;
+  totalSalesAmount: number; // Net sales revenue after refunds
+  grossSalesAmount: number; // Gross sales revenue before refunds
+  totalCogs: number;
+  totalProfit: number; // Actual realized FIFO profit after returns/refunds
+  profitPerPiece: number; // Actual realized profit per net sold piece
+  currentUnitCost: number | null; // Configured purchase/cost price or latest available cost batch
+  currentSellingPrice: number | null; // Configured selling price per piece
+  expectedProfitPerPiece: number | null; // Selling price - current unit cost (pre-sale expected profit)
+  expectedProfitMargin: number | null; // ((Selling price - current unit cost) / selling price) * 100
+  totalPurchasesQty: number;
+  totalPurchasesCount: number;
+  totalPurchasesAmount: number;
+  totalAdjustmentsCount: number;
+  totalAdjustmentsInQty: number;
+  totalAdjustmentsOutQty: number;
+  totalReturnsQty: number;
+  totalReturnsAmount: number;
+  currentStock: number;
+  remainingQty: number;
+  currentStockValue: number;
+}
+
+const isValidNum = (val: unknown): val is number =>
+  typeof val === 'number' && !isNaN(val) && isFinite(val);
 
 /**
  * Builds a unified, traceable transaction history for a given product or across all products,
@@ -42,7 +85,7 @@ export interface ItemTransactionHistoryEntry {
  * Guaranteed to:
  * 1. Only use existing records from current shop.
  * 2. Deduplicate between stock_movements and source sales/purchases.
- * 3. Preserve accurate parties (supplier, customer, staff), prices (cost & sale), and stock changes.
+ * 3. Preserve historical prices & batch allocations without ever guessing missing costs.
  */
 export function buildItemTransactionHistory({
   product,
@@ -74,7 +117,7 @@ export function buildItemTransactionHistory({
     pSku?: string,
     pName?: string
   ): boolean => {
-    if (!product) return true; // If no product specified, match all
+    if (!product) return true;
     if (pId && pId === product.id) return true;
     if (pSku && product.sku && pSku.toLowerCase() === product.sku.toLowerCase()) return true;
     if (pName && product.name && pName.toLowerCase().trim() === product.name.toLowerCase().trim()) return true;
@@ -82,7 +125,6 @@ export function buildItemTransactionHistory({
   };
 
   const entries: ItemTransactionHistoryEntry[] = [];
-  // Set to track linked references already captured to avoid double counting with raw stock movements
   const processedMovementKeys = new Set<string>();
 
   // 1. Process PURCHASES (Supplier POs)
@@ -95,9 +137,7 @@ export function buildItemTransactionHistory({
       }
 
       const refNum = po.purchaseNumber || po.supplierInvoiceNo || 'PO';
-      const key = `purchase_${refNum}_${item.productId || item.name}`;
 
-      // Check if there is an existing stock_movement for this PO item
       const matchingMovement = movements.find(
         (m) =>
           isAccessibleShop(m.shopId) &&
@@ -123,48 +163,48 @@ export function buildItemTransactionHistory({
           ));
 
       const qty = item.quantity || 1;
-      // Preserve the historical purchase cost: never overwrite with current/latest product cost
-      const cost =
-        typeof item.costPrice === 'number' && item.costPrice >= 0
-          ? item.costPrice
-          : typeof item.purchasePrice === 'number' && item.purchasePrice >= 0
-          ? item.purchasePrice
-          : typeof matchingMovement?.unitCost === 'number' && matchingMovement.unitCost >= 0
-          ? matchingMovement.unitCost
-          : (matchedProd?.purchasePrice ?? matchedProd?.costPrice);
+      // Preserve historical purchase cost strictly from the PO record or linked movement — never guess from current product cost
+      const cost = isValidNum(item.costPrice) && item.costPrice >= 0
+        ? item.costPrice
+        : isValidNum(item.purchasePrice) && item.purchasePrice >= 0
+        ? item.purchasePrice
+        : isValidNum(matchingMovement?.unitCost) && matchingMovement!.unitCost >= 0
+        ? matchingMovement!.unitCost
+        : undefined;
 
-      // Preserve the historical sale price for this purchase batch
-      const sell =
-        typeof item.sellingPrice === 'number' && item.sellingPrice > 0
-          ? item.sellingPrice
-          : typeof (item as any).salePrice === 'number' && (item as any).salePrice > 0
-          ? (item as any).salePrice
-          : typeof matchingMovement?.unitPrice === 'number' && matchingMovement.unitPrice > 0
-          ? matchingMovement.unitPrice
-          : (typeof item.unitPrice === 'number' && item.unitPrice > 0 && item.unitPrice !== cost)
-          ? item.unitPrice
-          : (matchedProd?.sellingPrice);
+      const sell = isValidNum(item.sellingPrice) && item.sellingPrice > 0
+        ? item.sellingPrice
+        : isValidNum((item as any).salePrice) && (item as any).salePrice > 0
+        ? (item as any).salePrice
+        : isValidNum(matchingMovement?.unitPrice) && matchingMovement!.unitPrice > 0
+        ? matchingMovement!.unitPrice
+        : isValidNum(item.unitPrice) && item.unitPrice > 0 && item.unitPrice !== cost
+        ? item.unitPrice
+        : undefined;
 
       entries.push({
         id: `po_item_${po.id}_${item.id || item.productId || Math.random()}`,
-        dateTime: po.date || po.createdAt || matchingMovement?.createdAt || '',
+        dateTime: formatBahrainDateTime(po.date || po.createdAt || matchingMovement?.createdAt || ''),
         transactionType: 'purchase',
         transactionTypeLabel: 'Purchase In (PO)',
         referenceNumber: refNum,
         party: po.supplierName || po.supplier || (matchedProd?.supplier || matchedProd?.supplierName) || 'Wholesale Supplier',
         partyType: 'supplier',
         quantity: qty,
-        costPrice: typeof cost === 'number' && cost > 0 ? cost : undefined,
-        salePrice: typeof sell === 'number' && sell > 0 ? sell : undefined,
-        stockChange: qty, // Positive inflow
+        costPrice: cost,
+        salePrice: sell,
+        totalCost: cost !== undefined ? Number((cost * qty).toFixed(3)) : undefined,
+        stockChange: qty,
         stockBefore: matchingMovement?.previousStock,
         stockAfter: matchingMovement?.newStock,
         productId: item.productId || product?.id || '',
         productName: item.productName || (item as any).name || product?.name || 'Item',
         sku: item.sku || product?.sku,
+        barcode: item.barcode || matchedProd?.barcode || product?.barcode,
         operator: matchingMovement?.performedByName || 'Purchasing Staff',
         notes: po.notes || (po.supplierInvoiceNo ? `Supplier Inv: ${po.supplierInvoiceNo}` : undefined),
         imeis: item.imeis || matchingMovement?.imeis,
+        batchAllocations: matchingMovement?.batchAllocations,
         shopId: po.shopId,
         sourceRecordId: po.id,
         sourceType: 'purchase',
@@ -184,7 +224,6 @@ export function buildItemTransactionHistory({
       const invoiceNum = sale.invoiceNumber || 'INV';
       const isRefunded = sale.status === 'refunded';
 
-      // Check matching stock movement for sale
       const matchingSaleMov = movements.find(
         (m) =>
           isAccessibleShop(m.shopId) &&
@@ -198,44 +237,101 @@ export function buildItemTransactionHistory({
       }
 
       const qty = item.quantity || 1;
-      const cost = item.unitCost ?? (item as any).costPrice ?? item.purchasePrice ?? (product?.purchasePrice ?? product?.costPrice);
-      const sell = item.unitPrice ?? item.sellingPrice ?? (product?.sellingPrice);
+      // Preserve historical sale cost strictly from the sale item or movement — never guess from current product cost
+      const rawUnitCost = isValidNum(item.unitCost) && item.unitCost >= 0
+        ? item.unitCost
+        : isValidNum((item as any).costPrice) && (item as any).costPrice >= 0
+        ? (item as any).costPrice
+        : isValidNum(item.purchasePrice) && item.purchasePrice >= 0
+        ? item.purchasePrice
+        : isValidNum(matchingSaleMov?.unitCost) && matchingSaleMov!.unitCost >= 0
+        ? matchingSaleMov!.unitCost
+        : undefined;
 
-      // Add Sale Out entry
+      const sell = isValidNum(item.unitPrice) && item.unitPrice >= 0
+        ? item.unitPrice
+        : isValidNum(item.sellingPrice) && item.sellingPrice >= 0
+        ? item.sellingPrice
+        : isValidNum(matchingSaleMov?.unitPrice) && matchingSaleMov!.unitPrice >= 0
+        ? matchingSaleMov!.unitPrice
+        : undefined;
+
+      const lineTotalCost =
+        isValidNum(item.totalCost) && item.totalCost >= 0
+          ? Number(item.totalCost.toFixed(3))
+          : rawUnitCost !== undefined
+          ? Number((rawUnitCost * qty).toFixed(3))
+          : isValidNum(matchingSaleMov?.totalValue) && matchingSaleMov!.totalValue >= 0
+          ? Number(matchingSaleMov!.totalValue.toFixed(3))
+          : undefined;
+
+      const effectiveUnitCost =
+        rawUnitCost !== undefined
+          ? rawUnitCost
+          : lineTotalCost !== undefined && qty > 0
+          ? Number((lineTotalCost / qty).toFixed(6))
+          : undefined;
+
+      const lineTotalRevenue =
+        isValidNum(item.total) && item.total >= 0
+          ? Number(item.total.toFixed(3))
+          : sell !== undefined
+          ? Number((sell * qty).toFixed(3))
+          : undefined;
+
+      let lineProfit: number | undefined;
+      if (isValidNum(item.profit)) {
+        lineProfit = Number(item.profit.toFixed(3));
+      } else if (lineTotalRevenue !== undefined && lineTotalCost !== undefined) {
+        lineProfit = Number((lineTotalRevenue - lineTotalCost).toFixed(3));
+      }
+
       entries.push({
         id: `sale_item_${sale.id}_${item.productId || Math.random()}`,
-        dateTime: sale.date || sale.createdAt || matchingSaleMov?.createdAt || '',
+        dateTime: formatBahrainDateTime(sale.date || sale.createdAt || matchingSaleMov?.createdAt || ''),
         transactionType: 'pos_sale',
         transactionTypeLabel: 'Sale Out (POS)',
         referenceNumber: invoiceNum,
         party: sale.customerName || 'Walk-in Customer',
         partyType: 'customer',
         quantity: qty,
-        costPrice: typeof cost === 'number' && cost > 0 ? cost : undefined,
-        salePrice: typeof sell === 'number' && sell > 0 ? sell : undefined,
-        stockChange: -qty, // Negative outflow
+        costPrice: effectiveUnitCost,
+        salePrice: sell,
+        totalCost: lineTotalCost,
+        totalRevenue: lineTotalRevenue,
+        profit: lineProfit,
+        isRefunded,
+        stockChange: -qty,
         stockBefore: matchingSaleMov?.previousStock,
         stockAfter: matchingSaleMov?.newStock,
         productId: item.productId || product?.id || '',
         productName: item.productName || product?.name || 'Item',
         sku: item.sku || product?.sku,
+        barcode: item.barcode || product?.barcode,
         operator: sale.cashierName || sale.salesmanName || matchingSaleMov?.performedByName || 'POS Cashier',
         notes: sale.notes || `Sold via POS (${sale.paymentMethod?.replace('_', ' ') || 'Cash'})`,
         imeis: item.imeiNumbers || (item.imei ? [item.imei] : undefined),
+        batchAllocations: item.batchAllocations || matchingSaleMov?.batchAllocations,
         shopId: sale.shopId,
         sourceRecordId: sale.id,
         sourceType: 'sale',
       });
 
-      // If refunded, add Customer Return entry
       if (isRefunded) {
-        const matchingReturnMov = movements.find(
+        const candidateReturnMovs = movements.filter(
           (m) =>
+            !processedMovementKeys.has(m.id) &&
             isAccessibleShop(m.shopId) &&
             (m.referenceNumber === invoiceNum || m.referenceId === sale.id) &&
             (m.movementType === 'return_in' || m.movementType === 'sale_refund') &&
             matchesProduct(m.productId, m.sku, m.productName)
         );
+        const matchingReturnMov =
+          candidateReturnMovs.find(
+            (m) =>
+              Math.abs(m.quantity) === qty ||
+              (m.notes || '').toLowerCase().includes('refunded sale')
+          ) || candidateReturnMovs[0];
 
         if (matchingReturnMov) {
           processedMovementKeys.add(matchingReturnMov.id);
@@ -243,24 +339,31 @@ export function buildItemTransactionHistory({
 
         entries.push({
           id: `refund_item_${sale.id}_${item.productId || Math.random()}`,
-          dateTime: sale.updatedAt || matchingReturnMov?.createdAt || sale.date || sale.createdAt || '',
+          dateTime: formatBahrainDateTime(
+            matchingReturnMov?.createdAt || sale.updatedAt || sale.date || sale.createdAt || ''
+          ),
           transactionType: 'return_in',
           transactionTypeLabel: 'Customer Return',
           referenceNumber: `${invoiceNum}-RET`,
           party: sale.customerName || 'Customer',
           partyType: 'customer',
           quantity: qty,
-          costPrice: typeof cost === 'number' && cost > 0 ? cost : undefined,
-          salePrice: typeof sell === 'number' && sell > 0 ? sell : undefined,
-          stockChange: qty, // Positive return
+          costPrice: effectiveUnitCost,
+          salePrice: sell,
+          totalCost: lineTotalCost,
+          totalRevenue: lineTotalRevenue,
+          isRefunded: true,
+          stockChange: qty,
           stockBefore: matchingReturnMov?.previousStock,
           stockAfter: matchingReturnMov?.newStock,
           productId: item.productId || product?.id || '',
           productName: item.productName || product?.name || 'Item',
           sku: item.sku || product?.sku,
+          barcode: item.barcode || product?.barcode,
           operator: matchingReturnMov?.performedByName || 'POS Supervisor',
           notes: `Invoice refunded / Restocked into inventory`,
           imeis: item.imeiNumbers || (item.imei ? [item.imei] : undefined),
+          batchAllocations: matchingReturnMov?.batchAllocations || item.batchAllocations,
           shopId: sale.shopId,
           sourceRecordId: sale.id,
           sourceType: 'sale',
@@ -269,7 +372,7 @@ export function buildItemTransactionHistory({
     }
   }
 
-  // 3. Process remaining STOCK MOVEMENTS (Audits, Adjustments, Transfers, Repairs, etc.)
+  // 3. Process remaining STOCK MOVEMENTS (Adjustments, Transfers, Repairs, Credit Note Returns, etc.)
   for (const m of movements) {
     if (!isAccessibleShop(m.shopId)) continue;
     if (processedMovementKeys.has(m.id)) continue;
@@ -283,13 +386,13 @@ export function buildItemTransactionHistory({
     switch (m.movementType) {
       case 'adjustment_in':
       case 'inventory_adjustment':
-        txType = 'stock_adjustment_in';
-        txLabel = 'Audit Adjustment In (+)';
+        txType = m.quantity >= 0 ? 'stock_adjustment_in' : 'stock_adjustment_out';
+        txLabel = m.quantity >= 0 ? 'Stock Adjustment (+)' : 'Stock Adjustment (-)';
         break;
       case 'adjustment_out':
       case 'damaged_out':
         txType = 'stock_adjustment_out';
-        txLabel = m.movementType === 'damaged_out' ? 'Damaged / Write-Off (-)' : 'Audit Adjustment Out (-)';
+        txLabel = m.movementType === 'damaged_out' ? 'Damaged / Write-Off (-)' : 'Stock Adjustment (-)';
         break;
       case 'transfer':
         txType = 'transfer';
@@ -343,45 +446,267 @@ export function buildItemTransactionHistory({
         ));
 
     const qty = Math.abs(m.quantity);
+    const normalizedRef = (m.referenceNumber || '').trim().toUpperCase().replace(/_/g, '-');
+
+    // Suppress legacy phantom INITIAL-STOCK / INITIAL_STOCK adjustment created when a new catalog item was auto-created during a Purchase
+    if (
+      m.movementType === 'adjustment_in' &&
+      normalizedRef === 'INITIAL-STOCK' &&
+      (m.notes || '').trim() === 'Initial catalog creation stock entry'
+    ) {
+      const hasOpeningBatch =
+        Array.isArray(matchedProd?.stockBatches) &&
+        matchedProd!.stockBatches!.some((b) => b.sourceType === 'opening');
+      const movMs = parseBahrainTimestampMs(m.createdAt);
+      const hasMatchingPurchase = entries.some(
+        (e) =>
+          e.transactionType === 'purchase' &&
+          ((e.productId && m.productId && e.productId === m.productId) ||
+            (e.productName &&
+              m.productName &&
+              e.productName.toLowerCase().trim() === m.productName.toLowerCase().trim())) &&
+          Math.abs(e.quantity) === qty &&
+          (movMs === 0 ||
+            parseBahrainTimestampMs(e.dateTime) === 0 ||
+            Math.abs(parseBahrainTimestampMs(e.dateTime) - movMs) <= 24 * 60 * 60 * 1000)
+      );
+      if (hasMatchingPurchase && !hasOpeningBatch) {
+        continue;
+      }
+    }
+
+    // Label genuine opening stock entries clearly when not suppressed above
+    if (
+      txType === 'stock_adjustment_in' &&
+      (normalizedRef === 'INITIAL-STOCK' || normalizedRef === 'OPENING-STOCK')
+    ) {
+      txLabel = 'Opening Stock';
+    }
+
+    // Preserve historical cost strictly from the movement record — never fabricate from current product cost
     const cost =
-      typeof m.unitCost === 'number' && m.unitCost >= 0
+      isValidNum(m.unitCost) && m.unitCost >= 0
         ? m.unitCost
-        : (matchedProd?.purchasePrice ?? matchedProd?.costPrice ?? 0);
-    const sell =
-      typeof m.unitPrice === 'number' && m.unitPrice >= 0
+        : undefined;
+    let sell =
+      isValidNum(m.unitPrice) && m.unitPrice >= 0
         ? m.unitPrice
-        : (matchedProd?.sellingPrice ?? 0);
+        : undefined;
+    if (sell === undefined && txType === 'return_in' && (m.referenceId || m.referenceNumber)) {
+      const origSale = sales.find(
+        (s) =>
+          isAccessibleShop(s.shopId) &&
+          ((m.referenceId && s.id === m.referenceId) ||
+            (m.referenceNumber &&
+              (s.invoiceNumber === m.referenceNumber ||
+                s.invoiceNumber === m.referenceNumber.replace(/-RET$/i, ''))))
+      );
+      const origItem = origSale?.items?.find((it) =>
+        matchesProduct(it.productId, it.sku, it.productName)
+      );
+      if (origItem && isValidNum(origItem.unitPrice) && origItem.unitPrice >= 0) {
+        sell = origItem.unitPrice;
+      }
+    }
+    const returnRevenue =
+      txType === 'return_in' && sell !== undefined
+        ? Number((sell * qty).toFixed(3))
+        : undefined;
 
     entries.push({
       id: m.id,
-      dateTime: m.createdAt,
+      dateTime: formatBahrainDateTime(m.createdAt),
       transactionType: txType,
       transactionTypeLabel: txLabel,
       referenceNumber: m.referenceNumber || (m.referenceId ? String(m.referenceId) : 'N/A'),
       party,
       partyType,
       quantity: qty,
-      costPrice: typeof cost === 'number' ? cost : undefined,
-      salePrice: typeof sell === 'number' ? sell : undefined,
+      costPrice: cost,
+      salePrice: sell,
+      totalCost:
+        isValidNum(m.totalValue) && m.totalValue >= 0
+          ? Number(m.totalValue.toFixed(3))
+          : cost !== undefined
+          ? Number((cost * qty).toFixed(3))
+          : undefined,
+      totalRevenue: returnRevenue,
       stockChange: m.quantity,
       stockBefore: m.previousStock,
       stockAfter: m.newStock,
       productId: m.productId || product?.id || '',
       productName: m.productName || product?.name || 'Item',
       sku: m.sku || product?.sku,
+      barcode: matchedProd?.barcode || product?.barcode,
       operator: m.performedByName || m.performedBy || 'System Staff',
       notes: m.notes,
       imeis: m.imeis || m.imeiNumbers,
+      batchAllocations: m.batchAllocations,
       shopId: m.shopId,
       sourceRecordId: m.id,
       sourceType: 'stock_movement',
     });
   }
 
-  // Sort descending by date/time (newest transactions first)
+  // Sort descending by date/time (newest transactions first) using Bahrain timezone comparison
   return entries.sort((a, b) => {
-    const timeA = new Date(a.dateTime).getTime() || 0;
-    const timeB = new Date(b.dateTime).getTime() || 0;
+    const timeA = parseBahrainTimestampMs(a.dateTime);
+    const timeB = parseBahrainTimestampMs(b.dateTime);
     return timeB - timeA;
   });
+}
+
+/**
+ * Computes item-level ledger summary metrics including realized COGS, profit,
+ * purchased/sold/adjusted totals, and exact active-batch inventory valuation.
+ */
+export function computeItemHistorySummary({
+  product,
+  entries,
+  activeBatches,
+}: {
+  product?: Product | null;
+  entries: ItemTransactionHistoryEntry[];
+  activeBatches?: StockBatch[];
+}): ItemHistorySummary {
+  let totalSalesQty = 0;
+  let totalSalesCount = 0;
+  let totalSalesAmount = 0;
+  let totalCogs = 0;
+  let totalProfit = 0;
+  let totalPurchasesQty = 0;
+  let totalPurchasesCount = 0;
+  let totalPurchasesAmount = 0;
+  let totalAdjustmentsCount = 0;
+  let totalAdjustmentsInQty = 0;
+  let totalAdjustmentsOutQty = 0;
+  let totalReturnsQty = 0;
+  let totalReturnsAmount = 0;
+
+  entries.forEach((e) => {
+    const qty = Math.abs(e.quantity || 0);
+
+    if (e.transactionType === 'pos_sale') {
+      if (!e.isRefunded) {
+        totalSalesQty += qty;
+        totalSalesCount += 1;
+        const rev = e.totalRevenue ?? (e.salePrice !== undefined ? qty * e.salePrice : 0);
+        totalSalesAmount += rev;
+        if (e.totalCost !== undefined) {
+          totalCogs += e.totalCost;
+        } else if (e.costPrice !== undefined) {
+          totalCogs += qty * e.costPrice;
+        }
+        if (e.profit !== undefined) {
+          totalProfit += e.profit;
+        }
+      }
+    } else if (e.transactionType === 'purchase') {
+      totalPurchasesQty += qty;
+      totalPurchasesCount += 1;
+      const pAmt = e.totalCost ?? (e.costPrice !== undefined ? qty * e.costPrice : 0);
+      totalPurchasesAmount += pAmt;
+    } else if (
+      e.transactionType === 'stock_adjustment_in' ||
+      e.transactionType === 'stock_adjustment_out'
+    ) {
+      totalAdjustmentsCount += 1;
+      if (e.stockChange > 0 || e.transactionType === 'stock_adjustment_in') {
+        totalAdjustmentsInQty += qty;
+      } else {
+        totalAdjustmentsOutQty += qty;
+      }
+    } else if (e.transactionType === 'return_in') {
+      totalReturnsQty += qty;
+      const retAmt = e.totalRevenue ?? (e.salePrice !== undefined ? qty * e.salePrice : 0);
+      totalReturnsAmount += retAmt;
+    }
+  });
+
+  const currentStock = product?.stock ?? 0;
+  const openBatches = (activeBatches || []).filter((b) => b.remainingQuantity > 0);
+  const currentStockValue =
+    openBatches.length > 0
+      ? Number(
+          openBatches
+            .reduce((sum, b) => sum + b.remainingQuantity * b.unitCost, 0)
+            .toFixed(3)
+        )
+      : Number((currentStock * (product?.purchasePrice ?? product?.costPrice ?? 0)).toFixed(3));
+
+  const profitPerPiece =
+    totalSalesQty > 0 ? Number((totalProfit / totalSalesQty).toFixed(3)) : 0;
+
+  const grossSalesQty = totalSalesQty + totalReturnsQty;
+  const grossSalesAmount = Number((totalSalesAmount + totalReturnsAmount).toFixed(3));
+
+  // Resolve current unit purchase cost for Expected Profit (pre-sale / pre-FIFO)
+  // Priority: product.purchasePrice (> 0) -> product.costPrice (> 0) -> latest batch cost (> 0) -> latest incoming entry cost (> 0)
+  let currentUnitCost: number | null = null;
+  if (isValidNum(product?.purchasePrice) && product!.purchasePrice > 0) {
+    currentUnitCost = Number(product!.purchasePrice.toFixed(3));
+  } else if (isValidNum(product?.costPrice) && product!.costPrice > 0) {
+    currentUnitCost = Number(product!.costPrice.toFixed(3));
+  } else if (activeBatches && activeBatches.length > 0) {
+    const sortedBatches = [...activeBatches]
+      .filter((b) => isValidNum(b.unitCost) && b.unitCost > 0)
+      .sort((a, b) => parseBahrainTimestampMs(b.receivedAt) - parseBahrainTimestampMs(a.receivedAt));
+    if (sortedBatches.length > 0) {
+      currentUnitCost = Number(sortedBatches[0].unitCost.toFixed(3));
+    }
+  }
+  if (currentUnitCost === null) {
+    const incomingWithCost = entries.find(
+      (e) =>
+        (e.transactionType === 'purchase' ||
+          e.transactionType === 'stock_adjustment_in' ||
+          e.transactionType === 'return_in') &&
+        isValidNum(e.costPrice) &&
+        e.costPrice > 0
+    );
+    if (incomingWithCost && isValidNum(incomingWithCost.costPrice)) {
+      currentUnitCost = Number(incomingWithCost.costPrice.toFixed(3));
+    }
+  }
+
+  const currentSellingPrice: number | null =
+    isValidNum(product?.sellingPrice) && product!.sellingPrice > 0
+      ? Number(product!.sellingPrice.toFixed(3))
+      : null;
+
+  const expectedProfitPerPiece: number | null =
+    currentUnitCost !== null && currentSellingPrice !== null
+      ? Number((currentSellingPrice - currentUnitCost).toFixed(3))
+      : null;
+
+  const expectedProfitMargin: number | null =
+    expectedProfitPerPiece !== null && currentSellingPrice !== null && currentSellingPrice > 0
+      ? Number(((expectedProfitPerPiece / currentSellingPrice) * 100).toFixed(2))
+      : null;
+
+  return {
+    totalSalesQty,
+    grossSalesQty,
+    totalSalesCount,
+    totalSalesAmount: Number(totalSalesAmount.toFixed(3)),
+    grossSalesAmount,
+    totalCogs: Number(totalCogs.toFixed(3)),
+    totalProfit: Number(totalProfit.toFixed(3)),
+    profitPerPiece,
+    currentUnitCost,
+    currentSellingPrice,
+    expectedProfitPerPiece,
+    expectedProfitMargin,
+    totalPurchasesQty,
+    totalPurchasesCount,
+    totalPurchasesAmount: Number(totalPurchasesAmount.toFixed(3)),
+    totalAdjustmentsCount,
+    totalAdjustmentsInQty,
+    totalAdjustmentsOutQty,
+    totalReturnsQty,
+    totalReturnsAmount: Number(totalReturnsAmount.toFixed(3)),
+    currentStock,
+    remainingQty: currentStock,
+    currentStockValue,
+  };
 }

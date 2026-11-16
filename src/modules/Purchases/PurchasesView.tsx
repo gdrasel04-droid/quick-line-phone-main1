@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Truck,
   Plus,
@@ -88,6 +88,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [poToDelete, setPoToDelete] = useState<PurchaseOrder | null>(null);
   const [deleteError, setDeleteError] = useState<string>('');
+  const deletingPORef = useRef(false);
 
   // Filtered Purchases list
   const filteredPurchases = state.purchases.filter((po) => {
@@ -166,20 +167,25 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   };
 
   const handleConfirmDeletePurchase = () => {
-    if (!poToDelete) return;
+    if (!poToDelete || deletingPORef.current) return;
     if (activeUser?.role !== 'admin' && activeUser?.role !== 'manager') {
       setDeleteError('Only Admin or Manager users can permanently delete purchase records and roll back stock.');
       return;
     }
 
-    const res = storage.deletePurchaseOrder(poToDelete.id);
-    if (!res.success) {
-      setDeleteError(res.message);
-      return;
-    }
+    deletingPORef.current = true;
+    try {
+      const res = storage.deletePurchaseOrder(poToDelete.id);
+      if (!res.success) {
+        setDeleteError(res.message);
+        return;
+      }
 
-    setDeleteModalOpen(false);
-    setPoToDelete(null);
+      setDeleteModalOpen(false);
+      setPoToDelete(null);
+    } finally {
+      deletingPORef.current = false;
+    }
   };
 
   const handleOpenPrintModal = (po: PurchaseOrder) => {

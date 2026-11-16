@@ -35,9 +35,18 @@ export function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp' |
   try {
     const raw = localStorage.getItem(AUDIT_LOGS_STORAGE_KEY);
     const list: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
-    // Keep last 1000 explicit logs
-    const updated = [newLog, ...list].slice(0, 1000);
-    localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
+    // Keep last 100 explicit logs to avoid exceeding browser localStorage 5MB quota
+    const updated = [newLog, ...list].slice(0, 100);
+    try {
+      localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
+    } catch {
+      // If quota exceeded, aggressively compact to latest 30 logs
+      try {
+        localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify([newLog, ...list].slice(0, 30)));
+      } catch {
+        // ignore
+      }
+    }
   } catch (err) {
     console.warn('Failed to save audit log to localStorage', err);
   }
@@ -463,7 +472,7 @@ export async function generateAuditLogsPdfBlob(params: {
     doc.setFontSize(6.5);
     doc.setTextColor(148, 163, 184);
     doc.text(
-      `Quick Line Phone ERP Compliance Trail  •  Generated on ${new Date().toLocaleString()}  •  Page ${p} of ${totalPages}`,
+      `QUICK BILL ERP Compliance Trail  •  Generated on ${new Date().toLocaleString()}  •  Page ${p} of ${totalPages}`,
       pageW / 2,
       pageH - 4,
       { align: 'center' }

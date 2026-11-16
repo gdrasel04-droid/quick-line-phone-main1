@@ -95,29 +95,15 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     }
   }, [product, defaultCategory, isOpen]);
 
-  // Duplicate barcode check against existing products & repairs
+  // Duplicate barcode check across all items in the same shop
   const duplicateBarcodeWarning = useMemo(() => {
-    const clean = barcode.trim().toLowerCase();
+    const clean = barcode.trim();
     if (!clean) return null;
-
-    const conflictingProduct = state.products.find(
-      (p) => p.id !== product?.id && p.barcode && p.barcode.trim().toLowerCase() === clean
-    );
-    if (conflictingProduct) {
-      return `Barcode "${barcode.trim()}" is already assigned to "${conflictingProduct.name}" (SKU: ${conflictingProduct.sku || conflictingProduct.code}).`;
+    if (!storage.isBarcodeUnique(clean, product?.id, product?.shopId)) {
+      return 'This barcode already exists. Please enter a different barcode.';
     }
-
-    const conflictingRepair = (state.repairs || []).find(
-      (r) =>
-        (r.barcode && r.barcode.trim().toLowerCase() === clean) ||
-        (r.ticketNumber && r.ticketNumber.trim().toLowerCase() === clean)
-    );
-    if (conflictingRepair) {
-      return `Barcode "${barcode.trim()}" is already assigned to Repair Ticket ${conflictingRepair.ticketNumber}.`;
-    }
-
     return null;
-  }, [barcode, product?.id, state.products, state.repairs]);
+  }, [barcode, product?.id, product?.shopId, state.products, state.accessories, state.product_imei, state.repairs, storage]);
 
   if (!isOpen) return null;
 
@@ -165,36 +151,41 @@ export const ProductModal: React.FC<ProductModalProps> = ({
         ? 'cat_phones'
         : product?.categoryId;
 
-    const resolvedBarcode =
-      barcode.trim() || (andGenerateBarcode ? storage.generateUniqueBarcode() : undefined);
+    const resolvedBarcode = product
+      ? barcode.trim() || undefined
+      : barcode.trim() || storage.generateUniqueBarcode();
 
-    onSave(
-      {
-        name: name.trim(),
-        sku: sku.trim() || `SKU-${Date.now().toString().slice(-6)}`,
-        code: sku.trim() || `SKU-${Date.now().toString().slice(-6)}`,
-        barcode: resolvedBarcode,
-        category,
-        brand: finalBrand,
-        model: model.trim() || undefined,
-        purchasePrice: costNum,
-        costPrice: costNum,
-        sellingPrice: priceNum,
-        quantity: stockNum,
-        stock: stockNum,
-        minimumStock: minStockNum,
-        reorderLevel: minStockNum,
-        supplier: supplier.trim() || undefined,
-        supplierName: supplier.trim() || undefined,
-        warranty: warranty.trim() || undefined,
-        location: location.trim() || undefined,
-        hasImei,
-        productType: resolvedProductType as any,
-        categoryId: resolvedCategoryId,
-      },
-      andGenerateBarcode
-    );
-    onClose();
+    try {
+      onSave(
+        {
+          name: name.trim(),
+          sku: sku.trim() || `SKU-${Date.now().toString().slice(-6)}`,
+          code: sku.trim() || `SKU-${Date.now().toString().slice(-6)}`,
+          barcode: resolvedBarcode,
+          category,
+          brand: finalBrand,
+          model: model.trim() || undefined,
+          purchasePrice: costNum,
+          costPrice: costNum,
+          sellingPrice: priceNum,
+          quantity: stockNum,
+          stock: stockNum,
+          minimumStock: minStockNum,
+          reorderLevel: minStockNum,
+          supplier: supplier.trim() || undefined,
+          supplierName: supplier.trim() || undefined,
+          warranty: warranty.trim() || undefined,
+          location: location.trim() || undefined,
+          hasImei,
+          productType: resolvedProductType as any,
+          categoryId: resolvedCategoryId,
+        },
+        !product && andGenerateBarcode
+      );
+      onClose();
+    } catch (err: any) {
+      setFormError(err?.message || 'This barcode already exists. Please enter a different barcode.');
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -269,18 +260,20 @@ export const ProductModal: React.FC<ProductModalProps> = ({
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center justify-between">
                 <span>Barcode / EAN-13</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBarcode(storage.generateUniqueBarcode());
-                    setFormError(null);
-                  }}
-                  className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer"
-                  title="Generate unique barcode"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Auto Generate</span>
-                </button>
+                {!product && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarcode(storage.generateUniqueBarcode('200', [barcode]));
+                      setFormError(null);
+                    }}
+                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer"
+                    title="Generate unique barcode"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Auto Generate</span>
+                  </button>
+                )}
               </label>
               <input
                 type="text"
@@ -519,14 +512,16 @@ export const ProductModal: React.FC<ProductModalProps> = ({
             >
               {product ? 'Update Product' : 'Save Product to Catalog'}
             </button>
-            <button
-              type="button"
-              onClick={() => submitProductData(true)}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <Barcode className="w-3.5 h-3.5" />
-              <span>Save &amp; Generate Barcode</span>
-            </button>
+            {!product && (
+              <button
+                type="button"
+                onClick={() => submitProductData(true)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Barcode className="w-3.5 h-3.5" />
+                <span>Save &amp; Generate Barcode</span>
+              </button>
+            )}
           </div>
         </form>
       </div>

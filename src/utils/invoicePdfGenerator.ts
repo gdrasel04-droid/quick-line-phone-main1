@@ -9,10 +9,15 @@ import {
   Salesman,
   ConsignmentStockItem,
   ConsignmentSettlement,
+  IMEIPhone,
+  PaymentTransaction,
 } from '../types';
 import { formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
 import { formatTime12h, splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
-import { generateVatInvoiceQrDataUrl, isVatQrEnabledForShop } from './vatInvoiceQr';
+import {
+  generateVatInvoiceQrResult,
+  isVatQrOptionEnabledForShop,
+} from './vatInvoiceQr';
 
 export type InvoiceThemeOption = 'green' | 'blue' | 'white' | 'slate' | 'classic';
 export type ThermalLogoSizeOption = 'small' | 'medium' | 'large' | 'custom';
@@ -882,18 +887,46 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
   const qrData = await loadLogoAsPng(settings?.qrCodeUrl || settings?.qrCode);
 
   let vatQrPngData: { dataUrl: string; width: number; height: number } | null = null;
-  if (isVatQrEnabledForShop(settings) && isSale && sale && shopVat) {
+  let vatQrMissingNotice: string | null = null;
+  if (isVatEnabled && isVatQrOptionEnabledForShop(settings) && isSale && sale) {
     try {
-      const vatQrDataUrl = await generateVatInvoiceQrDataUrl({
+      const normalizedSaleTaxRate =
+        typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
+          ? sale.taxRate > 0 && sale.taxRate < 1
+            ? Number((sale.taxRate * 100).toFixed(2))
+            : sale.taxRate
+          : taxRate;
+      const vatRes = await generateVatInvoiceQrResult({
+        saleId: sale.id,
+        shopId: (sale.shopId || settings?.id || 'branch_1').trim(),
+        publicQrId: sale.publicQrId,
+        publicQrToken: sale.publicQrToken,
+        baseUrl: settings?.publicInvoiceBaseUrl,
         sellerName: shopName,
         vatNumber: shopVat,
-        invoiceNumber: docNumber,
+        invoiceNumber: (sale.invoiceNumber || '').trim(),
         invoiceDateTime: invoiceDateTime.full,
-        totalWithVat: sale.grandTotal,
-        vatAmount: sale.taxAmount || 0,
+        items: (sale.items || []).map((item) => ({
+          name: item.productName,
+          quantity: Number(item.quantity) || 1,
+          unitPrice: Number(item.unitPrice) || 0,
+          discount: Number(item.discount || 0),
+          total: Number(item.total ?? (Number(item.unitPrice) || 0) * (Number(item.quantity) || 1)) || 0,
+        })),
+        subtotal: Number(sale.subtotal) || 0,
+        discount: Number(sale.discount || 0),
+        vatRate: normalizedSaleTaxRate,
+        vatAmount: Number(sale.taxAmount || 0),
+        totalWithVat: Number(sale.grandTotal) || 0,
+        paidAmount: Number(sale.paidAmount || 0),
+        dueAmount: Number(sale.dueAmount || 0),
       });
-      if (vatQrDataUrl) {
-        vatQrPngData = await loadLogoAsPng(vatQrDataUrl);
+      if (vatRes.dataUrl) {
+        vatQrPngData = vatRes.dataUrl.startsWith('data:image/png')
+          ? { dataUrl: vatRes.dataUrl, width: 462, height: 462 }
+          : await loadLogoAsPng(vatRes.dataUrl);
+      } else if (vatRes.warningMessage) {
+        vatQrMissingNotice = safePdfText(vatRes.warningMessage);
       }
     } catch {
       // ignore
@@ -1478,7 +1511,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.line(marginX, y, rollW - marginX, y);
         }
         y += 2;
-        const vSize = thermalRollWidth === '58mm' ? 19 : 23;
+        const vSize = thermalRollWidth === '58mm' ? 32 : 36;
         const vX = (rollW - vSize) / 2;
         if (!dryRun) {
           doc.addImage(vatQrPngData.dataUrl, 'PNG', vX, y, vSize, vSize);
@@ -1492,6 +1525,16 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.text(`TRN: ${shopVat}`, rollW / 2, y + vSize + 5.2, { align: 'center' });
         }
         y += vSize + 7.5;
+      } else if (vatQrMissingNotice) {
+        y += 1;
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(5.2);
+        const noticeLines: string[] = doc.splitTextToSize(vatQrMissingNotice, contentW);
+        if (!dryRun) {
+          doc.setTextColor(180, 83, 9);
+          doc.text(noticeLines, rollW / 2, y + 2, { align: 'center' });
+        }
+        y += noticeLines.length * 2.4 + 3;
       }
 
       doc.setFont('helvetica', 'bold');
@@ -2329,7 +2372,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       y = 12;
     }
 
-    // Left: VAT Verification QR Card (Requirement 4: Show verified VAT QR at one bottom corner)
+    // Left: VAT Verification QR Card
     if (vatQrPngData) {
       doc.setFillColor(248, 250, 252);
       doc.setDrawColor(226, 232, 240);
@@ -2341,7 +2384,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       doc.setTextColor(30, 41, 59);
       doc.text('VAT VERIFICATION QR', leftCardX + 4, y + 5.5);
 
-      const a4QrSize = 28;
+      const a4QrSize = 34;
       const a4QrX = leftCardX + 4;
       const a4QrY = y + 8.5;
       doc.addImage(vatQrPngData.dataUrl, 'PNG', a4QrX, a4QrY, a4QrSize, a4QrSize);
@@ -2351,20 +2394,21 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
       const drawVatInfoRow = (lbl: string, val: string) => {
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(6.5);
+        doc.setFontSize(6.2);
         doc.setTextColor(100, 116, 139);
         doc.text(lbl, infoX, vy);
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(6.8);
+        doc.setFontSize(6.5);
         doc.setTextColor(15, 23, 42);
-        doc.text(val, infoX, vy + 3.2);
-        vy += 7.2;
+        doc.text(val, infoX, vy + 3);
+        vy += 6.6;
       };
 
       drawVatInfoRow('VAT Registration No (TRN):', shopVat);
       drawVatInfoRow('Invoice Reference:', docNumber);
       drawVatInfoRow('Total VAT Amount:', `${formatBHD(sale.taxAmount || 0)} (${taxRate}%)`);
       drawVatInfoRow('Grand Total (Incl. VAT):', formatBHD(sale.grandTotal));
+      drawVatInfoRow('Paid / Balance Due:', `${formatBHD(sale.paidAmount || 0)} / ${formatBHD(sale.dueAmount || 0)}`);
 
       // Bottom disclaimer in VAT card
       doc.setDrawColor(226, 232, 240);
@@ -2377,6 +2421,19 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
         leftCardX + 4,
         y + summaryH - 2.5
       );
+    } else if (vatQrMissingNotice) {
+      doc.setFillColor(255, 251, 235);
+      doc.setDrawColor(253, 230, 138);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(leftCardX, y, cardW, 20, 2, 2, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7);
+      doc.setTextColor(146, 64, 14);
+      doc.text('VAT VERIFICATION QR', leftCardX + 4, y + 6);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.5);
+      const warnLines: string[] = doc.splitTextToSize(vatQrMissingNotice, cardW - 8);
+      doc.text(warnLines, leftCardX + 4, y + 11);
     }
 
     // Right: Totals Card
@@ -2690,6 +2747,7 @@ export type DetailedPdfFieldKey =
   | 'barcode'
   | 'imei'
   | 'description'
+  | 'returnRefundStatus'
   | 'quantity'
   | 'purchaseCostPrice'
   | 'saleUnitPrice'
@@ -2724,6 +2782,7 @@ export const DETAILED_PDF_FIELD_DEFINITIONS: DetailedPdfFieldDefinition[] = [
   { key: 'barcode', label: 'Barcode', group: 'item_details' },
   { key: 'imei', label: 'IMEI', group: 'item_details' },
   { key: 'description', label: 'Description', group: 'item_details' },
+  { key: 'returnRefundStatus', label: 'Return / Refund Status', group: 'item_details' },
   { key: 'quantity', label: 'Quantity', group: 'item_details' },
   { key: 'purchaseCostPrice', label: 'Purchase/Cost Price', group: 'item_details' },
   { key: 'saleUnitPrice', label: 'Sale Price/Unit Price', group: 'item_details' },
@@ -2754,6 +2813,7 @@ export function createAllSelectedDetailedPdfFields(): DetailedPdfFieldSelection 
     barcode: true,
     imei: true,
     description: true,
+    returnRefundStatus: true,
     quantity: true,
     purchaseCostPrice: true,
     saleUnitPrice: true,
@@ -2783,6 +2843,7 @@ export function createAllClearedDetailedPdfFields(): DetailedPdfFieldSelection {
     barcode: false,
     imei: false,
     description: false,
+    returnRefundStatus: false,
     quantity: false,
     purchaseCostPrice: false,
     saleUnitPrice: false,
@@ -2956,10 +3017,46 @@ export function resolveDetailedInvoiceCustomer(
   return { name, phone, address };
 }
 
+/**
+ * Formats a raw timestamp or date string into DD-MMM-YYYY (e.g. 05-Nov-2026).
+ */
+export function formatRefundDate(rawDate?: string | Date | null): string {
+  if (!rawDate) return '';
+  const trimmed = String(rawDate).trim();
+  if (!trimmed || trimmed === 'N/A' || trimmed === '-') return '';
+
+  const monthNames = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+  ];
+
+  // Try matching YYYY-MM-DD
+  const matchYMD = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (matchYMD) {
+    const year = matchYMD[1];
+    const monthNum = parseInt(matchYMD[2], 10) - 1;
+    const day = matchYMD[3].padStart(2, '0');
+    const monthStr = monthNames[monthNum] || matchYMD[2];
+    return `${day}-${monthStr}-${year}`;
+  }
+
+  const d = new Date(trimmed);
+  if (!isNaN(d.getTime())) {
+    const day = String(d.getDate()).padStart(2, '0');
+    const monthStr = monthNames[d.getMonth()];
+    const year = d.getFullYear();
+    return `${day}-${monthStr}-${year}`;
+  }
+
+  return '';
+}
+
 export function resolveDetailedInvoiceItemMetadata(
   item: SaleItem,
   sale: Sale,
-  products?: Product[]
+  products?: Product[],
+  imeiPhones?: IMEIPhone[],
+  payments?: PaymentTransaction[]
 ): {
   itemName: string;
   sku: string;
@@ -2974,6 +3071,8 @@ export function resolveDetailedInvoiceItemMetadata(
   lineTotal: number;
   itemCOGS: number;
   itemProfit: number;
+  returnRefundStatus: 'RETURNED' | 'REFUNDED' | '';
+  refundDate: string;
 } {
   const matchedProduct = products?.find(
     (p) =>
@@ -3017,6 +3116,70 @@ export function resolveDetailedInvoiceItemMetadata(
   }
   const description = descParts.length > 0 ? descParts.join(' • ') : '—';
 
+  // Determine authentic Return / Refund status (never guessed or fabricated)
+  let returnRefundStatus: 'RETURNED' | 'REFUNDED' | '' = '';
+  const itemObj = item as any;
+  const explicitItemStatus = String(itemObj.returnStatus || itemObj.status || '').toLowerCase().trim();
+  const explicitItemNotes = String(itemObj.notes || '').toLowerCase();
+
+  if (
+    itemObj.isRefunded === true ||
+    explicitItemStatus === 'refunded' ||
+    explicitItemNotes.includes('refund')
+  ) {
+    returnRefundStatus = 'REFUNDED';
+  } else if (
+    itemObj.isReturned === true ||
+    explicitItemStatus === 'returned' ||
+    explicitItemNotes.includes('return')
+  ) {
+    returnRefundStatus = 'RETURNED';
+  } else if (sale.status === 'refunded' || (sale.notes && /\[REFUNDED\]|refund/i.test(sale.notes))) {
+    returnRefundStatus = 'REFUNDED';
+  } else if ((sale.status as any) === 'returned') {
+    returnRefundStatus = 'RETURNED';
+  } else if (imeiPhones && imeiPhones.length > 0) {
+    const imeisToCheck = [...(item.imeiNumbers || []), item.imei].filter(Boolean) as string[];
+    for (const im of imeisToCheck) {
+      const cleanIm = im.trim();
+      if (!cleanIm) continue;
+      const matchedPhone = imeiPhones.find(
+        (p) =>
+          (p.imei1 && p.imei1.trim() === cleanIm) ||
+          (p.imei2 && p.imei2.trim() === cleanIm)
+      );
+      if (matchedPhone && matchedPhone.status === 'returned') {
+        returnRefundStatus = 'RETURNED';
+        break;
+      }
+    }
+  }
+
+  // Resolve actual refund processing date (not original invoice date) strictly for refunded items
+  let refundDate = '';
+  if (returnRefundStatus === 'REFUNDED') {
+    const matchedPayment = payments?.find(
+      (p) =>
+        p.type === 'refund' &&
+        (p.referenceInvoice === sale.invoiceNumber || p.referenceInvoice === sale.id)
+    );
+
+    const rawRefundDate =
+      (item as any).refundDate ||
+      (item as any).refundedAt ||
+      (sale as any).refundDate ||
+      (sale as any).refundedAt ||
+      matchedPayment?.date ||
+      matchedPayment?.createdAt ||
+      (sale.updatedAt && sale.updatedAt !== sale.date && sale.updatedAt !== sale.createdAt
+        ? sale.updatedAt
+        : '') ||
+      sale.updatedAt ||
+      '';
+
+    refundDate = formatRefundDate(rawRefundDate);
+  }
+
   return {
     itemName,
     sku,
@@ -3031,6 +3194,8 @@ export function resolveDetailedInvoiceItemMetadata(
     lineTotal,
     itemCOGS,
     itemProfit,
+    returnRefundStatus,
+    refundDate,
   };
 }
 
@@ -3061,6 +3226,8 @@ export async function generateDetailedReportPdfBlob(params: {
   customers?: Customer[];
   products?: Product[];
   salesmen?: Salesman[];
+  imeiPhones?: IMEIPhone[];
+  payments?: PaymentTransaction[];
 }): Promise<Blob> {
   const {
     sales,
@@ -3073,6 +3240,8 @@ export async function generateDetailedReportPdfBlob(params: {
     customers,
     products,
     salesmen,
+    imeiPhones,
+    payments,
   } = params;
 
   const fields: DetailedPdfFieldSelection = selectedFields || loadSavedDetailedPdfFields();
@@ -3243,6 +3412,21 @@ export async function generateDetailedReportPdfBlob(params: {
       weight: 1.75,
       align: 'left',
       getValue: (m) => safePdfText(m.description),
+    },
+    {
+      key: 'returnRefundStatus',
+      label: 'RETURN / REFUND',
+      weight: 1.5,
+      align: 'center',
+      getValue: (m) => {
+        if (m.returnRefundStatus === 'REFUNDED') {
+          return m.refundDate ? `REFUNDED (${m.refundDate})` : 'REFUNDED';
+        }
+        if (m.returnRefundStatus === 'RETURNED') {
+          return 'RETURNED';
+        }
+        return '—';
+      },
     },
     {
       key: 'quantity',
@@ -3437,7 +3621,7 @@ export async function generateDetailedReportPdfBlob(params: {
         y += 5.5;
       } else {
         saleItems.forEach((it, idx) => {
-          const meta = resolveDetailedInvoiceItemMetadata(it, sale, products);
+          const meta = resolveDetailedInvoiceItemMetadata(it, sale, products, imeiPhones, payments);
 
           doc.setFont('helvetica', 'normal');
           doc.setFontSize(cellFontSize);
@@ -3478,7 +3662,10 @@ export async function generateDetailedReportPdfBlob(params: {
 
           preparedCells.forEach(({ col, wrapped, meta: m }) => {
             const isBoldCol =
-              col.key === 'itemName' || col.key === 'lineTotal' || col.key === 'profit';
+              col.key === 'itemName' ||
+              col.key === 'lineTotal' ||
+              col.key === 'profit' ||
+              col.key === 'returnRefundStatus';
             doc.setFont('helvetica', isBoldCol ? 'bold' : 'normal');
             doc.setFontSize(cellFontSize);
 
@@ -3488,6 +3675,12 @@ export async function generateDetailedReportPdfBlob(params: {
                 m.itemProfit >= 0 ? 95 : 18,
                 m.itemProfit >= 0 ? 70 : 60
               );
+            } else if (col.key === 'returnRefundStatus') {
+              if (m.returnRefundStatus === 'RETURNED' || m.returnRefundStatus === 'REFUNDED') {
+                doc.setTextColor(220, 38, 38);
+              } else {
+                doc.setTextColor(148, 163, 184);
+              }
             } else {
               doc.setTextColor(15, 23, 42);
             }

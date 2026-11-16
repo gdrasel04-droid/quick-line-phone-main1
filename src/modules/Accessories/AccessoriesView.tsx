@@ -12,10 +12,13 @@ import {
   Layers,
   Edit2,
   Trash2,
+  Sparkles,
+  AlertCircle,
 } from 'lucide-react';
 import { AccessoryItem, AccessorySubCategory } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 
 interface AccessoriesViewProps {
   onNavigate?: (mod: any, tabOrId?: string) => void;
@@ -31,6 +34,9 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
   const [editingAccessory, setEditingAccessory] = useState<AccessoryItem | null>(null);
   const [restockItem, setRestockItem] = useState<AccessoryItem | null>(null);
   const [restockQty, setRestockQty] = useState<number>(10);
+  const [accessoryToDelete, setAccessoryToDelete] = useState<AccessoryItem | null>(null);
+  const [isDeletingAccessory, setIsDeletingAccessory] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Form
   const [barcode, setBarcode] = useState('');
@@ -45,6 +51,18 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
   const [reorderLevel, setReorderLevel] = useState('5');
   const [shelfLocation, setShelfLocation] = useState('Wall Hook A-01');
   const [warranty, setWarranty] = useState('');
+
+  const duplicateBarcodeWarning = useMemo(() => {
+    const clean = barcode.trim();
+    if (!clean) return null;
+    const excludeIds = editingAccessory
+      ? [editingAccessory.id, editingAccessory.productId || ''].filter(Boolean)
+      : undefined;
+    if (!storage.isBarcodeUnique(clean, excludeIds, editingAccessory?.shopId)) {
+      return 'This barcode already exists. Please enter a different barcode.';
+    }
+    return null;
+  }, [barcode, editingAccessory, state.products, state.accessories, state.product_imei, state.repairs, storage]);
 
   // Filter
   const filteredAccessories = useMemo(() => {
@@ -67,6 +85,7 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
 
   const openAdd = () => {
     setEditingAccessory(null);
+    setFormError(null);
     setBarcode(storage.generateUniqueBarcode());
     setName('');
     setBrand('Anker');
@@ -84,6 +103,7 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
 
   const openEdit = (item: AccessoryItem) => {
     setEditingAccessory(item);
+    setFormError(null);
     setBarcode(item.barcode || '');
     setName(item.name || '');
     setBrand(item.brand || 'Anker');
@@ -100,14 +120,40 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
   };
 
   const submitAccessoryData = (generateBarcodeAfterSave: boolean) => {
+    setFormError(null);
     if (formRef.current && !formRef.current.reportValidity()) {
       return;
     }
     if (!name.trim()) return;
 
-    if (editingAccessory) {
-      storage.updateAccessory(editingAccessory.id, {
-        barcode: barcode.trim() || editingAccessory.barcode,
+    if (duplicateBarcodeWarning) {
+      setFormError(duplicateBarcodeWarning);
+      return;
+    }
+
+    try {
+      if (editingAccessory) {
+        storage.updateAccessory(editingAccessory.id, {
+          barcode: barcode.trim() || editingAccessory.barcode,
+          name: name.trim(),
+          brand: brand.trim(),
+          subCategory,
+          compatibleModels: compatibleModels.trim(),
+          costPrice: parseFloat(costPrice) || 0,
+          retailPrice: parseFloat(retailPrice) || 0,
+          wholesalePrice: parseFloat(wholesalePrice) || undefined,
+          stockQty: parseInt(stockQty, 10) || 0,
+          reorderLevel: parseInt(reorderLevel, 10) || 3,
+          shelfLocation: shelfLocation.trim(),
+          warranty: warranty.trim() || undefined,
+        });
+        setAddModalOpen(false);
+        setEditingAccessory(null);
+        return;
+      }
+
+      const created = storage.addAccessory({
+        barcode: barcode.trim() || storage.generateUniqueBarcode(),
         name: name.trim(),
         brand: brand.trim(),
         subCategory,
@@ -120,32 +166,13 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
         shelfLocation: shelfLocation.trim(),
         warranty: warranty.trim() || undefined,
       });
+
       setAddModalOpen(false);
-      setEditingAccessory(null);
       if (generateBarcodeAfterSave && onNavigate) {
-        onNavigate('barcode_generator', editingAccessory.productId || barcode.trim() || editingAccessory.id);
+        onNavigate('barcode_generator', created.productId || created.barcode || created.id);
       }
-      return;
-    }
-
-    const created = storage.addAccessory({
-      barcode: barcode.trim() || storage.generateUniqueBarcode(),
-      name: name.trim(),
-      brand: brand.trim(),
-      subCategory,
-      compatibleModels: compatibleModels.trim(),
-      costPrice: parseFloat(costPrice) || 0,
-      retailPrice: parseFloat(retailPrice) || 0,
-      wholesalePrice: parseFloat(wholesalePrice) || undefined,
-      stockQty: parseInt(stockQty, 10) || 0,
-      reorderLevel: parseInt(reorderLevel, 10) || 3,
-      shelfLocation: shelfLocation.trim(),
-      warranty: warranty.trim() || undefined,
-    });
-
-    setAddModalOpen(false);
-    if (generateBarcodeAfterSave && onNavigate) {
-      onNavigate('barcode_generator', created.productId || created.barcode || created.id);
+    } catch (err: any) {
+      setFormError(err?.message || 'This barcode already exists. Please enter a different barcode.');
     }
   };
 
@@ -162,8 +189,17 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
   };
 
   const handleDeleteAccessory = (item: AccessoryItem) => {
-    if (confirm(`Are you sure you want to delete accessory "${item.name}"? This action cannot be undone.`)) {
-      storage.deleteAccessory(item.id);
+    setAccessoryToDelete(item);
+  };
+
+  const handleConfirmDeleteAccessory = () => {
+    if (!accessoryToDelete || isDeletingAccessory) return;
+    setIsDeletingAccessory(true);
+    try {
+      storage.deleteAccessory(accessoryToDelete.id);
+      setAccessoryToDelete(null);
+    } finally {
+      setIsDeletingAccessory(false);
     }
   };
 
@@ -426,18 +462,50 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
             </div>
 
             <form ref={formRef} onSubmit={handleSaveAccessory} className="space-y-3">
+              {formError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>{formError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Barcode *
+                  <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center justify-between">
+                    <span>Barcode *</span>
+                    {!editingAccessory && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBarcode(storage.generateUniqueBarcode('200', [barcode]));
+                          setFormError(null);
+                        }}
+                        className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer"
+                        title="Generate unique barcode"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Auto Generate</span>
+                      </button>
+                    )}
                   </label>
                   <input
                     type="text"
                     required
                     value={barcode}
-                    onChange={(e) => setBarcode(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-semibold"
+                    onChange={(e) => {
+                      setBarcode(e.target.value);
+                      setFormError(null);
+                    }}
+                    className={`w-full px-3 py-2 border rounded-xl text-xs font-mono font-semibold ${
+                      duplicateBarcodeWarning
+                        ? 'border-rose-400 bg-rose-50 text-rose-800'
+                        : 'border-slate-300'
+                    }`}
                   />
+                  {duplicateBarcodeWarning && (
+                    <p className="text-[10px] text-rose-600 font-semibold mt-1">
+                      {duplicateBarcodeWarning}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -607,19 +675,31 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
                 >
                   Save Accessory
                 </button>
-                <button
-                  type="button"
-                  onClick={() => submitAccessoryData(true)}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Barcode className="w-3.5 h-3.5" />
-                  <span>Save &amp; Generate Barcode</span>
-                </button>
+                {!editingAccessory && (
+                  <button
+                    type="button"
+                    onClick={() => submitAccessoryData(true)}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Barcode className="w-3.5 h-3.5" />
+                    <span>Save &amp; Generate Barcode</span>
+                  </button>
+                )}
               </div>
             </form>
           </div>
         </div>
       )}
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(accessoryToDelete)}
+        title="Delete Accessory"
+        itemName={accessoryToDelete?.name}
+        message="Are you sure you want to delete this record?"
+        isDeleting={isDeletingAccessory}
+        onCancel={() => setAccessoryToDelete(null)}
+        onConfirm={handleConfirmDeleteAccessory}
+      />
     </div>
   );
 };

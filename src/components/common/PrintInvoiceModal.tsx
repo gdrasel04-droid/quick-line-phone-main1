@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { Sale, SaleItem, RepairTicket, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 import {
   formatBHD,
   formatAmountInWords,
@@ -64,7 +65,11 @@ import {
   formatStructuredWhatsAppCustomBlock,
   WhatsAppDispatchRecord,
 } from '../../utils/whatsappInvoiceService';
-import { generateVatInvoiceQrDataUrl, isVatQrEnabledForShop } from '../../utils/vatInvoiceQr';
+import {
+  generateVatInvoiceQrResult,
+  isVatQrOptionEnabledForShop,
+} from '../../utils/vatInvoiceQr';
+import { publishPublicInvoiceForSale } from '../../services/publicInvoiceService';
 
 interface PrintInvoiceModalProps {
   sale?: Sale | null;
@@ -94,6 +99,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const [addItemSearch, setAddItemSearch] = useState('');
   const [selectedAddProductId, setSelectedAddProductId] = useState('');
   const [addItemQty, setAddItemQty] = useState(1);
+  const [itemIndexToRemove, setItemIndexToRemove] = useState<number | null>(null);
+  const [isRemovingItem, setIsRemovingItem] = useState(false);
+  const removingItemRef = useRef(false);
   const qtyInputRefs = useRef<Record<number, HTMLInputElement | null>>({});
   const isAdmin = storage.isAdmin();
 
@@ -282,6 +290,16 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
             filter: ${thermalDarkness.qrFilter} !important;
             image-rendering: pixelated !important;
           }
+          #printable-receipt img.thermal-vat-qr {
+            width: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
+            height: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
+            max-width: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
+            max-height: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
+            background: #ffffff !important;
+            border: none !important;
+            object-fit: contain !important;
+            image-rendering: pixelated !important;
+          }
         }
       `;
     }
@@ -407,35 +425,92 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
   const invoiceDateTime = formatDateTime(isSale ? sale?.date : repairTicket?.receivedDate, isSale ? sale?.createdAt : undefined);
 
-  // Shop-specific VAT Verification QR (Requirement 4: Show verified VAT QR when enabled)
+  // Shop-specific VAT Verification QR (Show verified VAT QR when VAT & VAT QR are enabled)
   const [vatQrDataUrl, setVatQrDataUrl] = useState<string | null>(null);
+  const [vatQrMissingNotice, setVatQrMissingNotice] = useState<string | null>(null);
   useEffect(() => {
     let isMounted = true;
-    if (isVatQrEnabledForShop(invoiceSettings) && isSale && sale && shopVatNumber) {
-      generateVatInvoiceQrDataUrl({
+    if (isVatEnabled && isVatQrOptionEnabledForShop(invoiceSettings) && isSale && sale) {
+      const normalizedSaleTaxRate =
+        typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
+          ? sale.taxRate > 0 && sale.taxRate < 1
+            ? Number((sale.taxRate * 100).toFixed(2))
+            : sale.taxRate
+          : configuredTaxRate;
+
+      const resolvedSaleShopId = (sale.shopId || currentBranch?.id || invoiceShopId || 'branch_1').trim();
+      generateVatInvoiceQrResult({
+        saleId: sale.id,
+        shopId: resolvedSaleShopId,
+        publicQrId: sale.publicQrId,
+        publicQrToken: sale.publicQrToken,
+        baseUrl: invoiceSettings?.publicInvoiceBaseUrl,
         sellerName: shopName,
         vatNumber: shopVatNumber,
         invoiceNumber: docNumber || '',
         invoiceDateTime: invoiceDateTime.full,
-        totalWithVat: sale.grandTotal,
-        vatAmount: sale.taxAmount || 0,
-      }).then((url) => {
-        if (isMounted) setVatQrDataUrl(url);
-      }).catch(() => {
-        if (isMounted) setVatQrDataUrl(null);
-      });
+        items: (sale.items || []).map((item) => ({
+          name: item.productName,
+          quantity: Number(item.quantity) || 1,
+          unitPrice: Number(item.unitPrice) || 0,
+          discount: Number(item.discount || 0),
+          total: Number(item.total ?? (Number(item.unitPrice) || 0) * (Number(item.quantity) || 1)) || 0,
+        })),
+        subtotal: Number(sale.subtotal) || 0,
+        discount: Number(sale.discount || 0),
+        vatRate: normalizedSaleTaxRate,
+        vatAmount: Number(sale.taxAmount || 0),
+        totalWithVat: Number(sale.grandTotal) || 0,
+        paidAmount: Number(sale.paidAmount || 0),
+        dueAmount: Number(sale.dueAmount || 0),
+      })
+        .then((res) => {
+          if (!isMounted) return;
+          if (res.dataUrl) {
+            setVatQrDataUrl(res.dataUrl);
+            setVatQrMissingNotice(null);
+            // Ensure this exact invoice & shop snapshot is published/up-to-date in Firestore for unauthenticated mobile scans
+            publishPublicInvoiceForSale({
+              sale,
+              settings: invoiceSettings,
+              branch: currentBranch,
+              invoiceDateTimeFull: invoiceDateTime.full,
+            }).catch(() => {});
+          } else {
+            setVatQrDataUrl(null);
+            setVatQrMissingNotice(
+              res.warningMessage || 'VAT QR unavailable: Configure Shop VAT settings.'
+            );
+          }
+        })
+        .catch(() => {
+          if (!isMounted) return;
+          setVatQrDataUrl(null);
+          setVatQrMissingNotice(null);
+        });
     } else {
       setVatQrDataUrl(null);
+      setVatQrMissingNotice(null);
     }
     return () => {
       isMounted = false;
     };
   }, [
+    isVatEnabled,
     invoiceSettings,
     isSale,
-    sale?.grandTotal,
+    sale,
+    sale?.subtotal,
+    sale?.discount,
+    sale?.taxRate,
     sale?.taxAmount,
+    sale?.grandTotal,
+    sale?.paidAmount,
+    sale?.dueAmount,
+    sale?.customerName,
     sale?.invoiceNumber,
+    sale?.items,
+    configuredTaxRate,
     shopVatNumber,
     shopName,
     docNumber,
@@ -460,6 +535,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         break;
       case 'card':
         base = { label: 'Card (Debit / Credit POS)', short: 'Card POS', arabic: 'بطاقة مصرفية' };
+        break;
+      case 'customer_advance':
+        base = { label: 'Customer Advance Deposit', short: 'Advance', arabic: 'رصيد مقدم' };
         break;
       case 'customer_credit':
         base = { label: 'Customer Credit / On Account', short: 'On Account (Credit)', arabic: 'آجل / على الحساب' };
@@ -606,15 +684,45 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     if (!isAdmin || !sale || sale.status === 'refunded') return;
     const removedItem = sale.items[idx];
     if (!removedItem) return;
-    const updatedItems = sale.items.filter((_, i) => i !== idx);
-    const res = storage.updateSaleItems(sale.id, updatedItems);
-    if (res.success) {
-      setIsEditMode(true);
-      setSelectedItemIndex((prev) => Math.max(0, Math.min(prev, Math.max(0, updatedItems.length - 1))));
-      setShareSuccessNotice(
-        `Removed "${removedItem.productName}" (Qty ${removedItem.quantity}) and returned +${removedItem.quantity} pcs to Inventory`
-      );
-      setTimeout(() => setShareSuccessNotice(null), 4000);
+    setItemIndexToRemove(idx);
+  };
+
+  const handleConfirmRemoveInvoiceItem = () => {
+    if (
+      itemIndexToRemove === null ||
+      !isAdmin ||
+      !sale ||
+      sale.status === 'refunded' ||
+      isRemovingItem ||
+      removingItemRef.current
+    ) {
+      return;
+    }
+    const idx = itemIndexToRemove;
+    const removedItem = sale.items[idx];
+    if (!removedItem) {
+      setItemIndexToRemove(null);
+      return;
+    }
+    removingItemRef.current = true;
+    setIsRemovingItem(true);
+    try {
+      const updatedItems = sale.items.filter((_, i) => i !== idx);
+      const res = storage.updateSaleItems(sale.id, updatedItems);
+      if (res.success) {
+        setIsEditMode(true);
+        setSelectedItemIndex((prev) =>
+          Math.max(0, Math.min(prev, Math.max(0, updatedItems.length - 1)))
+        );
+        setShareSuccessNotice(
+          `Removed "${removedItem.productName}" (Qty ${removedItem.quantity}) and returned +${removedItem.quantity} pcs to Inventory`
+        );
+        setTimeout(() => setShareSuccessNotice(null), 4000);
+        setItemIndexToRemove(null);
+      }
+    } finally {
+      removingItemRef.current = false;
+      setIsRemovingItem(false);
     }
   };
 
@@ -792,6 +900,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     const address = shopAddress;
     const crVat =
       isVatEnabled && shopVatNumber ? `CR: ${shopCr} | VAT TRN: ${shopVatNumber}` : `CR: ${shopCr}`;
+    const customMsg1 = (invoiceSettings.whatsappCustomMessage1 || '').trim();
     const customMsg = formatStructuredWhatsAppCustomBlock(
       invoiceSettings.whatsappCustomMessage,
       invoiceSettings.whatsappInstagram,
@@ -818,6 +927,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         : `VAT (0% Exempt): ${formatBHD(sale.taxAmount || 0)}`;
 
       return (
+        (customMsg1 ? `${customMsg1}\n\n` : '') +
         `🧾 *${shop}*\n` +
         `*${isVatActive ? 'Simplified Tax Invoice / فاتورة ضريبية مبسطة' : 'Sales Invoice / فاتورة مبيعات'}*\n` +
         `${address}\n` +
@@ -864,6 +974,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
           : '\nSpare Parts: None (0.000 BD)';
 
       return (
+        (customMsg1 ? `${customMsg1}\n\n` : '') +
         `🔧 *${shop}*\n` +
         `*Repair Job Ticket / سند استلام صيانة*\n` +
         `${address}\n` +
@@ -1275,6 +1386,16 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   : 'Send Invoice on WhatsApp'}
               </span>
             </button>
+
+            {Boolean(invoiceSettings.whatsappConnected) && (
+              <span
+                className="hidden xl:inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 text-[10.5px] font-mono font-bold"
+                title={`Shop WhatsApp is linked: ${invoiceSettings.whatsappConnectedPhone || invoiceSettings.whatsappBusinessPhone || ''}`}
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span>Linked: {invoiceSettings.whatsappConnectedPhone || invoiceSettings.whatsappBusinessPhone}</span>
+              </span>
+            )}
 
             {/* Test Send to Shop's Saved WhatsApp Test Number Button (Requirements 6 & 7) */}
             {savedShopTestPhone && (
@@ -2434,6 +2555,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         <span>Paid Amount:</span>
                         <span className="font-mono font-black text-black">{formatBHD(sale.paidAmount)}</span>
                       </div>
+                      {Boolean(sale.advanceAmountUsed && sale.advanceAmountUsed > 0) && (
+                        <div className="flex justify-between text-black font-black">
+                          <span>Paid via Advance:</span>
+                          <span className="font-mono font-black text-black">{formatBHD(sale.advanceAmountUsed!)}</span>
+                        </div>
+                      )}
                       {sale.dueAmount > 0 ? (
                         <div className="flex justify-between text-black font-black bg-white px-1 py-0 rounded border border-black text-[9.5px]">
                           <span>Due Amount / المتبقي:</span>
@@ -2593,20 +2720,31 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   </div>
                 )}
 
-                {/* VAT Verification QR (Requirement 4: Show verified VAT QR at bottom when enabled) */}
+                {/* VAT Verification QR (Show verified VAT QR at bottom when VAT & VAT QR are enabled) */}
                 {vatQrDataUrl && (
                   <div className="mt-1 pt-1 border-t border-black border-dashed text-center flex flex-col items-center print-avoid-break">
                     <img
                       src={vatQrDataUrl}
                       alt="VAT Verification QR"
-                      className="w-20 h-20 mx-auto bg-white p-0.5 rounded border border-black object-contain"
+                      style={{ imageRendering: 'pixelated' }}
+                      className={`${
+                        thermalRollWidth === '58mm' ? 'w-28 h-28' : 'w-36 h-36'
+                      } mx-auto bg-white object-contain thermal-vat-qr`}
                     />
                     <div className="text-[8px] font-black uppercase tracking-wider text-black mt-0.5">
                       VAT VERIFICATION QR
                     </div>
+                    <div className="text-[7px] font-semibold text-black">
+                      Scan for Digital Tax Invoice
+                    </div>
                     <div className="text-[7.5px] font-mono font-bold text-black">
                       TRN: {shopVatNumber}
                     </div>
+                  </div>
+                )}
+                {!vatQrDataUrl && vatQrMissingNotice && (
+                  <div className="mt-1 pt-1 border-t border-black border-dashed text-center text-[8px] font-bold text-black print-avoid-break">
+                    {vatQrMissingNotice}
                   </div>
                 )}
 
@@ -3084,35 +3222,48 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
                   {/* Totals Breakdown Row */}
                   <div className="mt-3.5 grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2 gap-3.5 items-start print-avoid-break">
-                    {/* Left: VAT Verification QR Card (Requirement 4) */}
+                    {/* Left: VAT Verification QR Card */}
                     {vatQrDataUrl ? (
                       <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 text-xs flex flex-col justify-between min-w-0 print-avoid-break">
                         <div className="flex items-start gap-3">
                           <img
                             src={vatQrDataUrl}
                             alt="VAT Verification QR"
-                            className="w-24 h-24 sm:w-28 sm:h-28 rounded-lg border border-slate-300 bg-white p-1 shrink-0 object-contain"
+                            style={{ imageRendering: 'pixelated' }}
+                            className="w-28 h-28 sm:w-32 sm:h-32 rounded-lg border border-slate-200 bg-white shrink-0 object-contain"
                           />
                           <div className="min-w-0 space-y-1">
                             <div className="text-[10px] font-black uppercase tracking-wider text-slate-800">
                               VAT Verification QR
                             </div>
-                            <div className="text-[10px] text-slate-600 font-mono">
+                            <div className="text-[10px] text-slate-600 font-mono break-all">
                               <span className="font-bold text-slate-700">TRN:</span> {shopVatNumber}
                             </div>
-                            <div className="text-[10px] text-slate-600 font-mono">
+                            <div className="text-[10px] text-slate-600 font-mono break-all">
                               <span className="font-bold text-slate-700">Inv:</span> {docNumber}
                             </div>
                             <div className="text-[10px] text-slate-600 font-mono">
-                              <span className="font-bold text-slate-700">VAT:</span> {formatBHD(sale.taxAmount || 0)}
+                              <span className="font-bold text-slate-700">VAT ({displayTaxRate}%):</span> {formatBHD(sale.taxAmount || 0)}
                             </div>
                             <div className="text-[10px] text-slate-600 font-mono">
                               <span className="font-bold text-slate-700">Total:</span> {formatBHD(sale.grandTotal)}
+                            </div>
+                            <div className="text-[10px] text-slate-600 font-mono">
+                              <span className="font-bold text-slate-700">Paid:</span> {formatBHD(sale.paidAmount || 0)} | <span className="font-bold text-slate-700">Due:</span> {formatBHD(sale.dueAmount || 0)}
                             </div>
                           </div>
                         </div>
                         <div className="mt-2.5 pt-1.5 border-t border-slate-200 text-[9px] text-slate-500 leading-tight">
                           Bahrain VAT Decree-Law No. (48) of 2018 Verification Data.
+                        </div>
+                      </div>
+                    ) : vatQrMissingNotice ? (
+                      <div className="p-3.5 rounded-xl border border-amber-200 bg-amber-50/70 text-xs text-amber-900 min-w-0 print-avoid-break">
+                        <div className="text-[10px] font-black uppercase tracking-wider">
+                          VAT Verification QR
+                        </div>
+                        <div className="mt-1 text-[11px] font-medium">
+                          {vatQrMissingNotice}
                         </div>
                       </div>
                     ) : (
@@ -3173,6 +3324,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         <span>Amount Paid:</span>
                         <span className="font-mono font-bold text-slate-900">{formatBHD(sale.paidAmount)}</span>
                       </div>
+                      {Boolean(sale.advanceAmountUsed && sale.advanceAmountUsed > 0) && (
+                        <div className="flex justify-between text-slate-700">
+                          <span>Paid via Customer Advance:</span>
+                          <span className="font-mono font-bold text-emerald-700">{formatBHD(sale.advanceAmountUsed!)}</span>
+                        </div>
+                      )}
                       {sale.dueAmount > 0 ? (
                         <div className="flex justify-between items-center text-amber-900 font-bold bg-amber-50 border border-amber-200 p-2 rounded-lg">
                           <div>
@@ -3720,6 +3877,20 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDeleteModal
+        isOpen={itemIndexToRemove !== null}
+        title="Remove Item from Invoice?"
+        itemName={
+          itemIndexToRemove !== null && sale?.items?.[itemIndexToRemove]
+            ? `${sale.items[itemIndexToRemove].productName} (Qty: ${sale.items[itemIndexToRemove].quantity})`
+            : undefined
+        }
+        details="This will remove the item from the saved invoice and return its quantity to inventory."
+        isDeleting={isRemovingItem}
+        onCancel={() => setItemIndexToRemove(null)}
+        onConfirm={handleConfirmRemoveInvoiceItem}
+      />
       </div>
     </div>,
     document.body

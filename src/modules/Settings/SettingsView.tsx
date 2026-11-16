@@ -19,15 +19,20 @@ import {
   RefreshCw,
   MessageCircle,
   ShieldCheck,
-  Send,
-  Edit3,
-  AlertTriangle,
   Palette,
   Maximize2,
   QrCode,
+  Lock,
+  KeyRound,
+  Shield,
+  Link2,
+  Copy,
+  HelpCircle,
+  Sparkles,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
-import { splitDateTime12h } from '../../utils/dateUtils';
+import { setUserPasscode, setShopPasscode } from '../../services/passcodeService';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 import {
   getInvoiceThemePalette,
   getThermalLogoDimensions,
@@ -37,13 +42,14 @@ import {
   QrCodeSizeOption,
 } from '../../utils/invoicePdfGenerator';
 import {
-  executeOneClickWhatsAppSend,
   parseWhatsAppCustomMessageParts,
-  formatStructuredWhatsAppCustomBlock,
-  composeWhatsAppInvoiceMessage,
   formatWhatsAppInvoiceTextMessage,
-  WhatsAppDispatchRecord,
 } from '../../utils/whatsappInvoiceService';
+import {
+  getDefaultPublicProductionOrigin,
+  isWorkspaceOrProxyUrl,
+  normalizePublicProductionBaseUrl,
+} from '../../utils/publicInvoiceLinks';
 import {
   COMMON_THERMAL_80MM_PRINTERS,
   COMMON_BARCODE_LABEL_PRINTERS,
@@ -78,7 +84,27 @@ export const SettingsView: React.FC = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const qrFileInputRef = useRef<HTMLInputElement>(null);
-  const testPhoneInputRef = useRef<HTMLInputElement>(null);
+
+  // Active Settings Tab State
+  type SettingsTabId =
+    | 'shop_details'
+    | 'print_settings'
+    | 'whatsapp_settings'
+    | 'vat_settings'
+    | 'card_fee_settings'
+    | 'other_settings';
+
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(() => {
+    try {
+      const hash = window.location.hash.replace('#', '').toLowerCase();
+      if (hash.includes('print')) return 'print_settings';
+      if (hash.includes('whatsapp')) return 'whatsapp_settings';
+      if (hash.includes('vat')) return 'vat_settings';
+      if (hash.includes('card')) return 'card_fee_settings';
+      if (hash.includes('passcode') || hash.includes('security') || hash.includes('other')) return 'other_settings';
+    } catch {}
+    return 'shop_details';
+  });
 
   // Shop Details State
   const [shopName, setShopName] = useState(
@@ -100,6 +126,9 @@ export const SettingsView: React.FC = () => {
   const [vatQrEnabled, setVatQrEnabled] = useState<boolean>(
     Boolean(initialConfig.vatQrEnabled ?? initialConfig.enableVatQr)
   );
+  const [publicInvoiceBaseUrl, setPublicInvoiceBaseUrl] = useState<string>(
+    initialConfig.publicInvoiceBaseUrl || ''
+  );
 
   // Card POS Surcharge Fee State (Per-Shop)
   const [cardFeeEnabled, setCardFeeEnabled] = useState<boolean>(initialConfig.cardFeeEnabled ?? false);
@@ -114,6 +143,7 @@ export const SettingsView: React.FC = () => {
     initialConfig.qrCodeUrl || initialConfig.qrCode || ''
   );
   const [qrCodeError, setQrCodeError] = useState<string | null>(null);
+  const [pendingMediaRemoval, setPendingMediaRemoval] = useState<'logo' | 'qr' | null>(null);
 
   // Receipt & Payment Details State
   const [invoiceFooter, setInvoiceFooter] = useState(
@@ -178,12 +208,6 @@ export const SettingsView: React.FC = () => {
   const [printerSavedMessage, setPrinterSavedMessage] = useState<string | null>(null);
 
   // WhatsApp Business & One-Click Invoice Workflow State
-  const [whatsappBusinessPhone, setWhatsappBusinessPhone] = useState<string>(
-    initialConfig.whatsappBusinessPhone ?? ''
-  );
-  const [isEditingTestPhone, setIsEditingTestPhone] = useState<boolean>(false);
-  const [showDeleteTestPhoneConfirm, setShowDeleteTestPhoneConfirm] = useState<boolean>(false);
-  const [testPhoneFeedback, setTestPhoneFeedback] = useState<string | null>(null);
   const [whatsappApiEnabled, setWhatsappApiEnabled] = useState<boolean>(
     Boolean(initialConfig.whatsappApiEnabled)
   );
@@ -213,6 +237,9 @@ export const SettingsView: React.FC = () => {
       : (initialConfig.whatsappInvoiceTextEnabled !== false)
   );
   const [previewTransactionType, setPreviewTransactionType] = useState<'sale' | 'purchase'>('sale');
+  const [whatsappCustomMessage1, setWhatsappCustomMessage1] = useState<string>(
+    () => initialConfig.whatsappCustomMessage1 ?? ''
+  );
   const [whatsappCustomMessage, setWhatsappCustomMessage] = useState<string>(() => {
     if (initialConfig.whatsappInstagram !== undefined || initialConfig.whatsappLocation !== undefined) {
       return initialConfig.whatsappCustomMessage ?? '';
@@ -235,12 +262,88 @@ export const SettingsView: React.FC = () => {
     return parsed.locInputValue;
   });
   const [customMsgSavedNotice, setCustomMsgSavedNotice] = useState<boolean>(false);
-  const [whatsappTestResult, setWhatsappTestResult] = useState<WhatsAppDispatchRecord | null>(null);
-  const [whatsappTestImageUrl, setWhatsappTestImageUrl] = useState<string | null>(null);
-  const [isTestingWhatsApp, setIsTestingWhatsApp] = useState<boolean>(false);
 
   // Feedback State
   const [savedSuccess, setSavedSuccess] = useState(false);
+
+  // App Passcode Security State
+  const activeUser = storage.getActiveUser();
+  const [passcodeScope, setPasscodeScope] = useState<'user' | 'shop'>('user');
+  const [userPinInput, setUserPinInput] = useState<string>('');
+  const [userPinConfirm, setUserPinConfirm] = useState<string>('');
+  const [userPasscodeFeedback, setUserPasscodeFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+
+  const [shopPinInput, setShopPinInput] = useState<string>('');
+  const [shopPinConfirm, setShopPinConfirm] = useState<string>('');
+  const [shopPasscodeFeedback, setShopPasscodeFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+
+  const handleSaveUserPasscode = async () => {
+    setUserPasscodeFeedback(null);
+    if (!/^\d{4}$/.test(userPinInput)) {
+      setUserPasscodeFeedback({ type: 'error', msg: 'Passcode must be exactly 4 numeric digits (0-9).' });
+      return;
+    }
+    if (userPinInput !== userPinConfirm) {
+      setUserPasscodeFeedback({ type: 'error', msg: 'Confirmation passcode does not match.' });
+      return;
+    }
+    const res = await setUserPasscode(activeUser.id, userPinInput);
+    if (res.success) {
+      setUserPinInput('');
+      setUserPinConfirm('');
+      setUserPasscodeFeedback({ type: 'success', msg: 'Your 4-digit personal passcode was successfully saved and enabled!' });
+      setTimeout(() => setUserPasscodeFeedback(null), 4000);
+    } else {
+      setUserPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to save passcode.' });
+    }
+  };
+
+  const handleDisableUserPasscode = async () => {
+    const res = await setUserPasscode(activeUser.id, null);
+    if (res.success) {
+      setUserPinInput('');
+      setUserPinConfirm('');
+      setUserPasscodeFeedback({ type: 'success', msg: 'Personal passcode protection has been disabled.' });
+      setTimeout(() => setUserPasscodeFeedback(null), 4000);
+    } else {
+      setUserPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to disable passcode.' });
+    }
+  };
+
+  const handleSaveShopPasscode = async () => {
+    if (!isAdmin) return;
+    setShopPasscodeFeedback(null);
+    if (!/^\d{4}$/.test(shopPinInput)) {
+      setShopPasscodeFeedback({ type: 'error', msg: 'Shop passcode must be exactly 4 numeric digits (0-9).' });
+      return;
+    }
+    if (shopPinInput !== shopPinConfirm) {
+      setShopPasscodeFeedback({ type: 'error', msg: 'Confirmation passcode does not match.' });
+      return;
+    }
+    const res = await setShopPasscode(selectedShopId, shopPinInput);
+    if (res.success) {
+      setShopPinInput('');
+      setShopPinConfirm('');
+      setShopPasscodeFeedback({ type: 'success', msg: `Shop passcode for ${currentShop.name} was successfully saved and enabled!` });
+      setTimeout(() => setShopPasscodeFeedback(null), 4000);
+    } else {
+      setShopPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to save shop passcode.' });
+    }
+  };
+
+  const handleDisableShopPasscode = async () => {
+    if (!isAdmin) return;
+    const res = await setShopPasscode(selectedShopId, null);
+    if (res.success) {
+      setShopPinInput('');
+      setShopPinConfirm('');
+      setShopPasscodeFeedback({ type: 'success', msg: `Shop passcode for ${currentShop.name} has been disabled.` });
+      setTimeout(() => setShopPasscodeFeedback(null), 4000);
+    } else {
+      setShopPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to disable shop passcode.' });
+    }
+  };
 
   // Detect OS / Electron / Nativefier printers if available
   const handleRefreshPrinters = async () => {
@@ -254,7 +357,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -271,6 +374,7 @@ export const SettingsView: React.FC = () => {
     setTaxRate((config.taxRate ?? 10).toString());
     setPricesIncludeTax(config.pricesIncludeTax ?? true);
     setVatQrEnabled(Boolean(config.vatQrEnabled ?? config.enableVatQr));
+    setPublicInvoiceBaseUrl(config.publicInvoiceBaseUrl || '');
     setCardFeeEnabled(Boolean(config.cardFeeEnabled));
     setCardFeePercentage((config.cardFeePercentage ?? 2.5).toString());
     setLogoUrl(config.logoUrl || config.logo || '');
@@ -293,7 +397,6 @@ export const SettingsView: React.FC = () => {
     setA4PrinterName(config.a4PrinterName || DEFAULT_A4_PRINTER);
     setDirectThermalPrint(config.directThermalPrint !== false);
     setDirectBarcodePrint(config.directBarcodePrint !== false);
-    setWhatsappBusinessPhone(config.whatsappBusinessPhone ?? '');
     setWhatsappApiEnabled(Boolean(config.whatsappApiEnabled));
     setWhatsappPhoneNumberId(config.whatsappPhoneNumberId || '');
     setWhatsappBusinessAccountId(config.whatsappBusinessAccountId || '');
@@ -306,6 +409,7 @@ export const SettingsView: React.FC = () => {
         : (config.whatsappInvoiceTextEnabled !== false);
     setWhatsappInvoiceTextMessageEnabled(isTextMsgOn);
     setWhatsappInvoiceTextEnabled(isTextMsgOn);
+    setWhatsappCustomMessage1(config.whatsappCustomMessage1 ?? '');
     if (config.whatsappInstagram !== undefined || config.whatsappLocation !== undefined) {
       setWhatsappCustomMessage(config.whatsappCustomMessage ?? '');
       setWhatsappInstagram(config.whatsappInstagram ?? '');
@@ -388,12 +492,17 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleRemoveLogo = () => {
+    setPendingMediaRemoval('logo');
+  };
+
+  const executeRemoveLogo = () => {
     setLogoUrl('');
     setLogoError(null);
     storage.updateSettings({ logoUrl: '', logo: '' }, selectedShopId);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+    setPendingMediaRemoval(null);
   };
 
   // Handle Optional QR Code Upload with safe canvas resizing for optimal storage footprint
@@ -466,12 +575,17 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleRemoveQrCode = () => {
+    setPendingMediaRemoval('qr');
+  };
+
+  const executeRemoveQrCode = () => {
     setQrCodeUrl('');
     setQrCodeError(null);
     storage.updateSettings({ qrCodeUrl: '', qrCode: '' }, selectedShopId);
     if (qrFileInputRef.current) {
       qrFileInputRef.current.value = '';
     }
+    setPendingMediaRemoval(null);
   };
 
   const persistPrintersImmediately = (
@@ -582,6 +696,7 @@ export const SettingsView: React.FC = () => {
       vatNumber: vatNumber.trim(),
       vatQrEnabled,
       enableVatQr: vatQrEnabled,
+      publicInvoiceBaseUrl: normalizePublicProductionBaseUrl(publicInvoiceBaseUrl) || '',
       taxRate: parseFloat(taxRate) || 10,
       pricesIncludeTax,
       cardFeeEnabled,
@@ -620,9 +735,6 @@ export const SettingsView: React.FC = () => {
       a4PrinterName: cleanA4Printer,
       directThermalPrint,
       directBarcodePrint,
-      whatsappBusinessPhone: isAdmin
-        ? whatsappBusinessPhone.trim()
-        : (currentConfig.whatsappBusinessPhone ?? ''),
       whatsappApiEnabled,
       whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
       whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
@@ -631,6 +743,7 @@ export const SettingsView: React.FC = () => {
       whatsappCopyImageToClipboard,
       whatsappInvoiceTextMessageEnabled,
       whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
+      whatsappCustomMessage1: whatsappCustomMessage1.trim(),
       whatsappCustomMessage: whatsappCustomMessage.trim(),
       whatsappInstagram: whatsappInstagram.trim(),
       whatsappLocation: whatsappLocation.trim(),
@@ -639,40 +752,8 @@ export const SettingsView: React.FC = () => {
     setShopName(cleanShopName);
     setLogoUrl(logoUrl.trim());
     setQrCodeUrl(qrCodeUrl.trim());
-    setIsEditingTestPhone(false);
-    setShowDeleteTestPhoneConfirm(false);
     setSavedSuccess(true);
     setTimeout(() => setSavedSuccess(false), 3500);
-  };
-
-  const handleSaveTestWhatsAppPhone = () => {
-    if (!isAdmin) return;
-    const cleaned = whatsappBusinessPhone.trim();
-    setWhatsappBusinessPhone(cleaned);
-    storage.updateSettings({
-      whatsappBusinessPhone: cleaned,
-    }, selectedShopId);
-    setIsEditingTestPhone(false);
-    setShowDeleteTestPhoneConfirm(false);
-    setTestPhoneFeedback(
-      cleaned
-        ? `WhatsApp Test Number saved (${cleaned})`
-        : 'WhatsApp Test Number cleared'
-    );
-    setTimeout(() => setTestPhoneFeedback(null), 4000);
-  };
-
-  const handleConfirmDeleteTestWhatsAppPhone = () => {
-    if (!isAdmin) return;
-    setWhatsappBusinessPhone('');
-    storage.updateSettings({
-      whatsappBusinessPhone: '',
-    }, selectedShopId);
-    setWhatsappTestResult(null);
-    setIsEditingTestPhone(false);
-    setShowDeleteTestPhoneConfirm(false);
-    setTestPhoneFeedback('WhatsApp Test Number deleted and completely removed.');
-    setTimeout(() => setTestPhoneFeedback(null), 4000);
   };
 
   const handleSaveCustomWhatsAppMessage = () => {
@@ -680,95 +761,13 @@ export const SettingsView: React.FC = () => {
     storage.updateSettings({
       whatsappInvoiceTextMessageEnabled,
       whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
+      whatsappCustomMessage1: whatsappCustomMessage1.trim(),
       whatsappCustomMessage: whatsappCustomMessage.trim(),
       whatsappInstagram: whatsappInstagram.trim(),
       whatsappLocation: whatsappLocation.trim(),
     }, selectedShopId);
     setCustomMsgSavedNotice(true);
     setTimeout(() => setCustomMsgSavedNotice(false), 3500);
-  };
-
-  // Test WhatsApp Invoice strictly to the currently saved Shop WhatsApp Test Number
-  const savedTestWhatsAppNumber = (state.settings.whatsappBusinessPhone ?? '').trim();
-  const handleRunShopWhatsAppTest = async () => {
-    if (isTestingWhatsApp) return;
-    const activeTestPhone = (
-      isAdmin ? whatsappBusinessPhone.trim() : savedTestWhatsAppNumber
-    ).trim();
-    if (!activeTestPhone) {
-      setTestPhoneFeedback('No WhatsApp Test Number is saved. Please save a test number first.');
-      setTimeout(() => setTestPhoneFeedback(null), 4000);
-      return;
-    }
-    setIsTestingWhatsApp(true);
-    try {
-      const sampleSale = state.sales[0];
-      if (!sampleSale) return;
-      const mergedSettings = {
-        ...state.settings,
-        shopName: shopName.trim() || state.settings.shopName || 'Quick Line Phone',
-        storeName: shopName.trim() || state.settings.storeName || 'Quick Line Phone',
-        vatEnabled,
-        enableVat: vatEnabled,
-        vatNumber: vatNumber.trim(),
-        logoUrl: logoUrl.trim(),
-        logo: logoUrl.trim(),
-        qrCodeUrl: qrCodeUrl.trim(),
-        qrCode: qrCodeUrl.trim(),
-        invoiceTheme: isAdmin ? invoiceTheme : (state.settings.invoiceTheme || 'green'),
-        thermalLogoSize: isAdmin ? thermalLogoSize : (state.settings.thermalLogoSize || 'medium'),
-        qrCodeSize: isAdmin
-          ? qrCodeSize
-          : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
-        thermalQrSize: isAdmin
-          ? qrCodeSize
-          : (state.settings.qrCodeSize || state.settings.thermalQrSize || 'medium'),
-        whatsappBusinessPhone: activeTestPhone,
-        whatsappApiEnabled,
-        whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
-        whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
-        whatsappAccessToken: whatsappAccessToken.trim(),
-        whatsappAutoDownloadPdf,
-        whatsappCopyImageToClipboard,
-        whatsappInvoiceTextMessageEnabled,
-        whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
-        whatsappCustomMessage: whatsappCustomMessage.trim(),
-        whatsappInstagram: whatsappInstagram.trim(),
-        whatsappLocation: whatsappLocation.trim(),
-      };
-      storage.updateSettings(mergedSettings, selectedShopId);
-      const res = await executeOneClickWhatsAppSend({
-        sale: sampleSale,
-        settings: mergedSettings,
-        customersList: state.customers,
-        format: 'a4',
-        invoiceDateTime: (() => {
-          const dt = splitDateTime12h(sampleSale.date, '10:00 AM');
-          return {
-            date: dt.date || '2026-09-26',
-            time: dt.time || '10:00 AM',
-            full: dt.full || '2026-09-26 10:00 AM',
-          };
-        })(),
-        paymentInfo: {
-          label: sampleSale.paymentMethod.replace('_', ' ').toUpperCase(),
-          short: sampleSale.paymentMethod.replace('_', ' ').toUpperCase(),
-          arabic: '',
-        },
-        isTestToShop: true,
-      });
-      if (res.record) {
-        setWhatsappTestResult(res.record);
-      }
-      if (res.imageBlob && typeof URL !== 'undefined' && URL.createObjectURL) {
-        setWhatsappTestImageUrl((prev) => {
-          if (prev) URL.revokeObjectURL(prev);
-          return URL.createObjectURL(res.imageBlob!);
-        });
-      }
-    } finally {
-      setIsTestingWhatsApp(false);
-    }
   };
 
   return (
@@ -836,19 +835,136 @@ export const SettingsView: React.FC = () => {
       )}
 
       <form onSubmit={handleSave} className="space-y-6">
-        {/* 1. Official Logo Branding Section */}
-        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-            <div className="flex items-center gap-2">
-              <ImageIcon className="w-4 h-4 text-blue-600" />
-              <h3 className="font-bold text-sm text-slate-900">Shop Logo &amp; Visual Identity</h3>
-            </div>
-            {logoUrl && (
-              <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                Logo Active
-              </span>
-            )}
+        {/* Navigation Tabs Bar */}
+        <div className="bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/80 shadow-2xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5">
+            {[
+              {
+                id: 'shop_details' as const,
+                label: 'Shop Details',
+                shortLabel: 'Name, Logo & CR',
+                badge: currentShop?.name ? 'Active' : undefined,
+                icon: Building,
+              },
+              {
+                id: 'print_settings' as const,
+                label: 'Print Settings',
+                shortLabel: 'Thermal & A4',
+                badge: thermalWidth.toUpperCase(),
+                icon: Printer,
+              },
+              {
+                id: 'whatsapp_settings' as const,
+                label: 'WhatsApp Settings',
+                shortLabel: 'Messages & PNG',
+                badge: whatsappInvoiceTextMessageEnabled ? 'Active' : 'PNG Only',
+                icon: MessageCircle,
+              },
+              {
+                id: 'vat_settings' as const,
+                label: 'VAT Settings',
+                shortLabel: 'Tax & Rates',
+                badge: vatEnabled ? `${taxRate}% VAT` : 'Disabled',
+                icon: Receipt,
+              },
+              {
+                id: 'card_fee_settings' as const,
+                label: 'Card POS Fee',
+                shortLabel: 'Fee & Settlement',
+                badge: cardFeeEnabled ? `${cardFeePercentage}%` : 'Off',
+                icon: CreditCard,
+              },
+              {
+                id: 'other_settings' as const,
+                label: 'Other Settings',
+                shortLabel: 'App Passcode',
+                badge: 'Security',
+                icon: Lock,
+              },
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex flex-col items-start p-2.5 sm:p-3 rounded-xl transition-all cursor-pointer text-left relative ${
+                    isActive
+                      ? 'bg-white text-slate-900 shadow-xs border border-blue-500/40 ring-2 ring-blue-500/20'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-white/60 border border-transparent'
+                  }`}
+                >
+                  <div className="flex items-center justify-between w-full mb-1">
+                    <div
+                      className={`p-1.5 rounded-lg ${
+                        isActive ? 'bg-blue-600 text-white shadow-2xs' : 'bg-slate-200/70 text-slate-700'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </div>
+                    {tab.badge && (
+                      <span
+                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md ${
+                          isActive ? 'bg-blue-50 text-blue-700' : 'bg-slate-200/70 text-slate-600'
+                        }`}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-bold text-xs truncate w-full">{tab.label}</span>
+                  <span
+                    className={`text-[10px] truncate w-full mt-0.5 ${
+                      isActive ? 'text-blue-600 font-semibold' : 'text-slate-400'
+                    }`}
+                  >
+                    {tab.shortLabel}
+                  </span>
+                </button>
+              );
+            })}
           </div>
+        </div>
+
+        {/* TAB 1: Shop Details */}
+        {activeTab === 'shop_details' && (
+          <div className="space-y-6 animate-in fade-in-50 duration-150">
+            {/* Tab Header Banner */}
+            <div className="flex items-center justify-between p-4 bg-gradient-to-r from-blue-50/80 to-slate-50 border border-blue-100 rounded-2xl">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <Building className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-sm text-slate-900">Shop Details &amp; Commercial Identity</h3>
+                  <p className="text-xs text-slate-500">
+                    Shop name, address, phone, CR/VAT details, logo, QR code, and invoice branding
+                  </p>
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save Changes</span>
+              </button>
+            </div>
+
+            {/* 1. Official Logo Branding Section */}
+            <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-2">
+                  <ImageIcon className="w-4 h-4 text-blue-600" />
+                  <h3 className="font-bold text-sm text-slate-900">Shop Logo &amp; Visual Identity</h3>
+                </div>
+                {logoUrl && (
+                  <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                    Logo Active
+                  </span>
+                )}
+              </div>
 
           <div className="flex flex-col sm:flex-row items-start sm:items-center gap-5">
             {/* Logo Preview Container */}
@@ -1098,6 +1214,33 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
+    )}
+
+    {/* TAB 4: VAT Settings */}
+    {activeTab === 'vat_settings' && (
+      <div className="space-y-6 animate-in fade-in-50 duration-150">
+        {/* Tab Header Banner */}
+        <div className="flex items-center justify-between p-4 bg-gradient-to-r from-emerald-50/80 to-slate-50 border border-emerald-100 rounded-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Receipt className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">Bahrain VAT &amp; Tax Configuration</h3>
+              <p className="text-xs text-slate-500">
+                VAT enable/disable, tax rate (10%), tax-inclusive/exclusive pricing, and TRN rules
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Changes</span>
+          </button>
+        </div>
 
         {/* 3. Bahrain VAT Configuration (Enable/Disable & TRN) */}
         <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
@@ -1138,10 +1281,13 @@ export const SettingsView: React.FC = () => {
                 onChange={(e) => {
                   const nextVal = e.target.checked;
                   setVatEnabled(nextVal);
-                  storage.updateSettings({
-                    vatEnabled: nextVal,
-                    enableVat: nextVal,
-                  });
+                  storage.updateSettings(
+                    {
+                      vatEnabled: nextVal,
+                      enableVat: nextVal,
+                    },
+                    selectedShopId
+                  );
                 }}
                 className="sr-only peer"
               />
@@ -1236,7 +1382,7 @@ export const SettingsView: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500">
-                    When enabled, renders a verified VAT QR code at one bottom corner of printed Thermal/A4 invoices and exported PDF/PNG files. Contains Seller Name, VAT TRN, Invoice No, Date/Time, Total, and VAT Amount.
+                    When enabled, renders a scannable VAT QR code at the bottom of printed Thermal/A4 invoices and exported PDF/PNG files. Scanning opens a cookie-free public read-only tax invoice displaying Shop Name &amp; Logo, VAT TRN, CR Number, Address &amp; Contact, Invoice No, Date/Time, Itemized Quantities &amp; Prices, Subtotal, VAT Rate &amp; Amount, Grand Total, Paid Amount, Balance Due, Payment Method, and Terms — with all customer personal details excluded.
                   </p>
                 </div>
 
@@ -1266,6 +1412,44 @@ export const SettingsView: React.FC = () => {
                 </label>
               </div>
 
+              {/* Public Production URL Input */}
+              <div className="p-3 bg-white rounded-lg border border-slate-200 space-y-2">
+                <label className="block text-[11px] font-bold text-slate-800">
+                  Public Invoice QR Base URL (Production HTTPS Domain)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    value={publicInvoiceBaseUrl}
+                    onChange={(e) => setPublicInvoiceBaseUrl(e.target.value)}
+                    placeholder={getDefaultPublicProductionOrigin()}
+                    disabled={!vatEnabled}
+                    className="flex-1 px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:ring-2 focus:ring-emerald-500 outline-hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPublicInvoiceBaseUrl(getDefaultPublicProductionOrigin())}
+                    disabled={!vatEnabled}
+                    className="px-3 py-2 text-[11px] font-semibold rounded-lg border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    Use Firebase Hosting Default
+                  </button>
+                </div>
+                {publicInvoiceBaseUrl.trim() && isWorkspaceOrProxyUrl(publicInvoiceBaseUrl) ? (
+                  <p className="text-[11px] font-semibold text-rose-600">
+                    Workspace/preview URLs (such as ais-dev or ais-pre) require login cookies and are automatically blocked. Customer QRs will use {getDefaultPublicProductionOrigin()} until a public HTTPS domain is entered.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    Active QR Host:{' '}
+                    <span className="font-mono font-semibold text-slate-800">
+                      {normalizePublicProductionBaseUrl(publicInvoiceBaseUrl) || getDefaultPublicProductionOrigin()}
+                    </span>
+                    . Customer QR codes never use temporary AI Studio preview URLs so Safari on iOS and Android Chrome open receipts without security-cookie prompts.
+                  </p>
+                )}
+              </div>
+
               {/* Compliance & Separation Notice */}
               <div className="p-3 bg-white rounded-lg border border-slate-200 text-[11px] text-slate-600 space-y-1 leading-relaxed">
                 <div className="font-semibold text-slate-800 flex items-center gap-1.5">
@@ -1281,6 +1465,33 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
           </div>
+        </div>
+      </div>
+    )}
+
+    {/* TAB 5: Card POS Fee & Settlement Settings */}
+    {activeTab === 'card_fee_settings' && (
+      <div className="space-y-6 animate-in fade-in-50 duration-150">
+        {/* Tab Header Banner */}
+        <div className="flex items-center justify-between p-4 bg-gradient-to-r from-indigo-50/80 to-slate-50 border border-indigo-100 rounded-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <CreditCard className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">Card POS Fee &amp; Settlement Settings</h3>
+              <p className="text-xs text-slate-500">
+                Fee percentage, enable/disable, and settlement date options
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Changes</span>
+          </button>
         </div>
 
         {/* Card POS Fee Settings (Per-Shop Isolation & Decimal Percentage) */}
@@ -1435,6 +1646,33 @@ export const SettingsView: React.FC = () => {
               </p>
             </div>
           </div>
+        </div>
+      </div>
+    )}
+
+    {/* TAB 2: Print Settings */}
+    {activeTab === 'print_settings' && (
+      <div className="space-y-6 animate-in fade-in-50 duration-150">
+        {/* Tab Header Banner */}
+        <div className="flex items-center justify-between p-4 bg-gradient-to-r from-blue-50/80 to-slate-50 border border-blue-100 rounded-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Printer className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">Print Settings</h3>
+              <p className="text-xs text-slate-500">
+                Thermal POS 80mm receipts, barcode labels, A4 format, invoice layout, and logo/QR sizes
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Changes</span>
+          </button>
         </div>
 
         {/* 4. Printer Settings (80mm Thermal Receipt Printer & Barcode Label Printer Stored Separately) */}
@@ -2442,8 +2680,35 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
+    )}
 
-        {/* 6. One-Click Vyapar-Style WhatsApp Invoice & Official Meta Cloud API Settings (Requirements 1 - 19) */}
+    {/* TAB 3: WhatsApp Settings */}
+    {activeTab === 'whatsapp_settings' && (
+      <div className="space-y-6 animate-in fade-in-50 duration-150">
+        {/* Tab Header Banner */}
+        <div className="flex items-center justify-between p-4 bg-gradient-to-r from-emerald-50/80 to-slate-50 border border-emerald-100 rounded-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <MessageCircle className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">WhatsApp Settings</h3>
+              <p className="text-xs text-slate-500">
+                Customize invoice messages, PNG image copy, and dispatch options
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Changes</span>
+          </button>
+        </div>
+
+        {/* One-Click WhatsApp Invoice Workflow & Official Meta Cloud API Settings */}
         <div
           id="whatsapp-settings-section"
           className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4"
@@ -2460,139 +2725,7 @@ export const SettingsView: React.FC = () => {
                 </p>
               </div>
             </div>
-
-            <button
-              type="button"
-              id="btn-settings-test-whatsapp-shop"
-              onClick={handleRunShopWhatsAppTest}
-              disabled={isTestingWhatsApp || !savedTestWhatsAppNumber}
-              className={`px-3.5 py-2 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors ${
-                savedTestWhatsAppNumber
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
-                  : 'bg-slate-200 text-slate-500 cursor-not-allowed'
-              }`}
-              title={
-                savedTestWhatsAppNumber
-                  ? `Send test invoice strictly to saved WhatsApp Test Number (${savedTestWhatsAppNumber})`
-                  : 'No WhatsApp Test Number saved'
-              }
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>
-                {isTestingWhatsApp
-                  ? 'Sending Test...'
-                  : savedTestWhatsAppNumber
-                  ? `Send Test Invoice to Shop (${savedTestWhatsAppNumber})`
-                  : 'Send Test Invoice (No Test Number Saved)'}
-              </span>
-            </button>
           </div>
-
-          {whatsappTestResult && (
-            <div
-              id="whatsapp-test-result-card"
-              className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-2.5 animate-in fade-in"
-            >
-              <div className="font-bold flex items-center gap-1.5 text-emerald-800">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>
-                  Test Invoice Sent to Shop WhatsApp: {whatsappTestResult.recipientDisplay} (ID:{' '}
-                  {whatsappTestResult.recipientDigits})
-                </span>
-              </div>
-              <p className="text-[11px] text-emerald-700 font-mono">
-                Prepared Attachment: {whatsappTestResult.pdfFilename} (
-                {Math.max(1, Math.round(whatsappTestResult.pdfSizeBytes / 1024))} KB) • Clear PNG Image:{' '}
-                {whatsappTestResult.imagePrepared ? 'Ready' : 'N/A'} • Customer invoices remain linked to each customer&apos;s own saved WhatsApp number.
-              </p>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                <div className="bg-white rounded-xl p-2.5 border border-emerald-200">
-                  <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 mb-1">
-                    Sent WhatsApp Message Preview
-                  </div>
-                  <div
-                    id="settings-test-whatsapp-message-preview"
-                    className="text-[10.5px] font-mono text-slate-800 whitespace-pre-wrap break-words max-h-48 overflow-y-auto leading-relaxed"
-                  >
-                    {whatsappTestResult.messagePreview.split('\n').map((line, idx) => {
-                      const isInstaLine = /^instagram\s*:/i.test(line.trim());
-                      return (
-                        <React.Fragment key={idx}>
-                          {idx > 0 && '\n'}
-                          {isInstaLine ? (
-                            <span className="inline-flex items-center gap-1 align-middle">
-                              <svg
-                                className="w-3.5 h-3.5 shrink-0 inline-block"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                xmlns="http://www.w3.org/2000/svg"
-                              >
-                                <defs>
-                                  <linearGradient
-                                    id={`ig-test-preview-${idx}`}
-                                    x1="2"
-                                    y1="22"
-                                    x2="22"
-                                    y2="2"
-                                    gradientUnits="userSpaceOnUse"
-                                  >
-                                    <stop offset="0%" stopColor="#feda75" />
-                                    <stop offset="25%" stopColor="#fa7e1e" />
-                                    <stop offset="50%" stopColor="#d62976" />
-                                    <stop offset="75%" stopColor="#962fbf" />
-                                    <stop offset="100%" stopColor="#4f5bd5" />
-                                  </linearGradient>
-                                </defs>
-                                <rect
-                                  x="2"
-                                  y="2"
-                                  width="20"
-                                  height="20"
-                                  rx="5.5"
-                                  fill={`url(#ig-test-preview-${idx})`}
-                                />
-                                <rect
-                                  x="5"
-                                  y="5"
-                                  width="14"
-                                  height="14"
-                                  rx="4"
-                                  stroke="#ffffff"
-                                  strokeWidth="1.75"
-                                />
-                                <circle cx="12" cy="12" r="3.2" stroke="#ffffff" strokeWidth="1.75" />
-                                <circle cx="16.2" cy="7.8" r="1" fill="#ffffff" />
-                              </svg>
-                              <span>{line.replace(/^[📸📷]\s*/, '')}</span>
-                            </span>
-                          ) : (
-                            line
-                          )}
-                        </React.Fragment>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {whatsappTestImageUrl && (
-                  <div className="bg-white rounded-xl p-2.5 border border-emerald-200 flex flex-col">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 mb-1">
-                      Generated WhatsApp Invoice Image (Uses Saved Shop Logo &amp; Conditional VAT)
-                    </div>
-                    <div className="bg-slate-50 rounded-lg p-1.5 max-h-48 overflow-y-auto flex justify-center border border-slate-200">
-                      <img
-                        id="settings-test-whatsapp-image-preview"
-                        src={whatsappTestImageUrl}
-                        alt="Generated WhatsApp Invoice Preview"
-                        className="max-h-44 w-auto object-contain rounded"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
 
           {/* WhatsApp Invoice Message Settings (Requirements: Exact 4-step order, arbitrary text & links including Facebook/TikTok, separate Instagram & Location) */}
           <div className="p-4 rounded-2xl bg-emerald-50/50 border border-emerald-200/90 space-y-4 text-xs">
@@ -2662,11 +2795,11 @@ export const SettingsView: React.FC = () => {
                   <p className="text-[11px] text-slate-600 leading-relaxed">
                     {whatsappInvoiceTextMessageEnabled ? (
                       <span>
-                        <strong className="text-emerald-700">Enabled:</strong> Sends the invoice PNG photo attachment <strong className="text-slate-900">plus</strong> the structured text message (Transaction details, Thanks &amp; Firm Name, Custom Message, Instagram, Location).
+                        <strong className="text-emerald-700">Enabled:</strong> Sends the invoice PNG photo attachment <strong className="text-slate-900">plus</strong> the structured text message (Custom Message 1, Transaction details, Thanks &amp; Firm Name, Custom Message 2, Instagram, Location).
                       </span>
                     ) : (
                       <span>
-                        <strong className="text-slate-700">Disabled:</strong> Sends <strong className="text-slate-900">only</strong> the invoice PNG photo attachment. Does <strong className="text-rose-600">not</strong> send transaction details, custom message, Instagram, or Location text.
+                        <strong className="text-slate-700">Disabled:</strong> Sends <strong className="text-slate-900">only</strong> the invoice PNG photo attachment. Does <strong className="text-rose-600">not</strong> send transaction details, custom messages, Instagram, or Location text.
                       </span>
                     )}
                   </p>
@@ -2720,16 +2853,67 @@ export const SettingsView: React.FC = () => {
             </div>
 
             <div className="space-y-3 pt-1">
-              {/* Custom Message Field (Any text and links, including Facebook & TikTok) */}
+              {/* Custom Message 1 Field (Appears at the very top, before the default invoice message) */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="input-whatsapp-custom-message-1"
+                    className="font-bold text-slate-800 text-[11px] flex items-center gap-1.5"
+                  >
+                    <span>Custom Message 1</span>
+                    <span className="text-[10px] font-normal text-slate-500">
+                      (Optional — appears at the very top before the default invoice message; skipped if empty)
+                    </span>
+                  </label>
+                  {!isAdmin && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                      Admin Only
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  id="input-whatsapp-custom-message-1"
+                  rows={2}
+                  disabled={!isAdmin}
+                  value={whatsappCustomMessage1}
+                  onChange={(e) => {
+                    if (!isAdmin) return;
+                    setWhatsappCustomMessage1(e.target.value);
+                  }}
+                  onBlur={() => {
+                    if (!isAdmin) return;
+                    storage.updateSettings(
+                      {
+                        whatsappCustomMessage1: whatsappCustomMessage1.trim(),
+                        whatsappCustomMessage: whatsappCustomMessage.trim(),
+                        whatsappInstagram: whatsappInstagram.trim(),
+                        whatsappLocation: whatsappLocation.trim(),
+                      },
+                      selectedShopId
+                    );
+                  }}
+                  placeholder="Optional top greeting or header note (appears at the very top, before Sale Invoice / Invoice Amount)..."
+                  className={`w-full px-3.5 py-2.5 border rounded-xl text-slate-800 leading-relaxed font-sans text-xs focus:outline-hidden ${
+                    !isAdmin
+                      ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                      : 'bg-white border-emerald-300 focus:border-emerald-600'
+                  }`}
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Appears at the very top, above the default invoice message. Skipped automatically without blank lines if left empty.
+                </p>
+              </div>
+
+              {/* Custom Message 2 Field (Appears after the default invoice message; allows any text and links including Facebook & TikTok) */}
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label
                     htmlFor="input-whatsapp-custom-message"
                     className="font-bold text-slate-800 text-[11px] flex items-center gap-1.5"
                   >
-                    <span>Custom Message</span>
+                    <span>Custom Message 2</span>
                     <span className="text-[10px] font-normal text-slate-500">
-                      (Optional — allows any text &amp; links, including Facebook and TikTok)
+                      (Optional — appears after the default invoice message; allows any text &amp; links, including Facebook and TikTok)
                     </span>
                   </label>
                   {!isAdmin && (
@@ -2751,6 +2935,7 @@ export const SettingsView: React.FC = () => {
                     if (!isAdmin) return;
                     storage.updateSettings(
                       {
+                        whatsappCustomMessage1: whatsappCustomMessage1.trim(),
                         whatsappCustomMessage: whatsappCustomMessage.trim(),
                         whatsappInstagram: whatsappInstagram.trim(),
                         whatsappLocation: whatsappLocation.trim(),
@@ -2837,6 +3022,7 @@ export const SettingsView: React.FC = () => {
                       if (!isAdmin) return;
                       storage.updateSettings(
                         {
+                          whatsappCustomMessage1: whatsappCustomMessage1.trim(),
                           whatsappCustomMessage: whatsappCustomMessage.trim(),
                           whatsappInstagram: whatsappInstagram.trim(),
                           whatsappLocation: whatsappLocation.trim(),
@@ -2890,6 +3076,7 @@ export const SettingsView: React.FC = () => {
                       if (!isAdmin) return;
                       storage.updateSettings(
                         {
+                          whatsappCustomMessage1: whatsappCustomMessage1.trim(),
                           whatsappCustomMessage: whatsappCustomMessage.trim(),
                           whatsappInstagram: whatsappInstagram.trim(),
                           whatsappLocation: whatsappLocation.trim(),
@@ -2964,6 +3151,7 @@ export const SettingsView: React.FC = () => {
                       invoiceAmount: isSale ? 430.0 : 1250.0,
                       transactionBalance: isSale ? 0.0 : 250.0,
                       firmName: shopName || 'Quick Line Phone',
+                      customMessage1: whatsappCustomMessage1,
                       customMessage: whatsappCustomMessage,
                       instagramUrl: whatsappInstagram,
                       locationUrl: whatsappLocation,
@@ -3045,131 +3233,7 @@ export const SettingsView: React.FC = () => {
               </label>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-1">
-                  <label
-                    htmlFor="input-whatsapp-test-number"
-                    className="block text-[11px] font-semibold text-slate-700"
-                  >
-                    WhatsApp Test Number (Test Recipient)
-                  </label>
-                  {!isAdmin && (
-                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
-                      Admin Only
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <input
-                    id="input-whatsapp-test-number"
-                    ref={testPhoneInputRef}
-                    type="text"
-                    value={whatsappBusinessPhone}
-                    disabled={!isAdmin}
-                    onChange={(e) => {
-                      if (!isAdmin) return;
-                      setWhatsappBusinessPhone(e.target.value);
-                    }}
-                    placeholder="Enter test WhatsApp number"
-                    className={`w-full px-3 py-2 border rounded-xl font-mono text-xs ${
-                      !isAdmin
-                        ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
-                        : isEditingTestPhone
-                        ? 'bg-white border-emerald-500 ring-2 ring-emerald-500/20 text-slate-900 font-bold'
-                        : 'bg-white border-slate-300 text-slate-800'
-                    }`}
-                  />
-                </div>
-
-                {isAdmin && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      id="btn-edit-whatsapp-test-number"
-                      onClick={() => {
-                        setIsEditingTestPhone(true);
-                        setShowDeleteTestPhoneConfirm(false);
-                        setTimeout(() => {
-                          testPhoneInputRef.current?.focus();
-                          testPhoneInputRef.current?.select();
-                        }, 20);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                      title="Edit WhatsApp Test Number"
-                    >
-                      <Edit3 className="w-3 h-3" />
-                      <span>Edit</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      id="btn-save-whatsapp-test-number"
-                      onClick={handleSaveTestWhatsAppPhone}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                      title="Save WhatsApp Test Number permanently"
-                    >
-                      <Save className="w-3 h-3" />
-                      <span>Save</span>
-                    </button>
-
-                    {(whatsappBusinessPhone.trim().length > 0 ||
-                      savedTestWhatsAppNumber.length > 0) && (
-                      <button
-                        type="button"
-                        id="btn-delete-whatsapp-test-number"
-                        onClick={() => setShowDeleteTestPhoneConfirm(true)}
-                        className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                        title="Delete / Remove saved WhatsApp Test Number"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Delete</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {showDeleteTestPhoneConfirm && isAdmin && (
-                  <div
-                    id="confirm-delete-whatsapp-test-number-box"
-                    className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-900 space-y-2 mt-1"
-                  >
-                    <div className="flex items-start gap-1.5 font-semibold">
-                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
-                      <span>
-                        Confirm removing saved WhatsApp Test Number (
-                        {savedTestWhatsAppNumber || whatsappBusinessPhone})?
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        id="btn-confirm-delete-whatsapp-test-number"
-                        onClick={handleConfirmDeleteTestWhatsAppPhone}
-                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] cursor-pointer"
-                      >
-                        Confirm Remove
-                      </button>
-                      <button
-                        type="button"
-                        id="btn-cancel-delete-whatsapp-test-number"
-                        onClick={() => setShowDeleteTestPhoneConfirm(false)}
-                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 font-semibold text-[11px] cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {testPhoneFeedback && (
-                  <div className="text-[11px] font-bold text-emerald-700 flex items-center gap-1 pt-0.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>{testPhoneFeedback}</span>
-                  </div>
-                )}
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                   WhatsApp Phone Number ID
@@ -3197,29 +3261,357 @@ export const SettingsView: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
+    )}
 
-        {/* Save Changes Button */}
-        <div className="flex items-center justify-between pt-2">
-          {savedSuccess ? (
-            <div className="flex items-center gap-1.5 text-emerald-700 font-bold text-xs">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>All changes saved &amp; persisted to storage!</span>
+    {/* TAB 6: Other Settings */}
+    {activeTab === 'other_settings' && (
+      <div className="space-y-6 animate-in fade-in-50 duration-150">
+        {/* Tab Header Banner */}
+        <div className="flex items-center justify-between p-4 bg-gradient-to-r from-purple-50/80 to-slate-50 border border-purple-100 rounded-2xl">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+              <Shield className="w-5 h-5" />
             </div>
-          ) : (
-            <div className="text-[11px] text-slate-400">
-              Changes take effect immediately across Sales, Invoices, and Print views.
+            <div>
+              <h3 className="font-bold text-sm text-slate-900">Other Settings &amp; Security</h3>
+              <p className="text-xs text-slate-500">
+                App passcode protection, window security, and cryptographic architecture
+              </p>
+            </div>
+          </div>
+          <button
+            type="submit"
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>Save Changes</span>
+          </button>
+        </div>
+
+        {/* 7. App Passcode & Window Security (Requirements 1, 2, 3, 5, 6) */}
+        <div
+          id="app-passcode-settings-section"
+          className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-purple-50 text-purple-600 flex items-center justify-center border border-purple-200 shrink-0">
+                <Lock className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                  <span>App Passcode &amp; Window Security</span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                    Optional 4-Digit Protection
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Protect application access when reopening the window. Standard browser page refreshes remain unlocked.
+                </p>
+              </div>
+            </div>
+
+            {/* Scope Switcher: Personal vs Shop Passcode */}
+            <div className="bg-slate-100 p-1 rounded-xl flex items-center border border-slate-200 text-xs font-semibold shrink-0">
+              <button
+                type="button"
+                onClick={() => setPasscodeScope('user')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all ${
+                  passcodeScope === 'user'
+                    ? 'bg-white text-slate-900 shadow-xs font-bold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                <span>My Passcode ({activeUser.name})</span>
+              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setPasscodeScope('shop')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all ${
+                    passcodeScope === 'shop'
+                      ? 'bg-white text-slate-900 shadow-xs font-bold'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Store className="w-3.5 h-3.5 text-purple-600" />
+                  <span>Shop Passcode ({currentShop.name})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Scope 1: Personal User Passcode */}
+          {passcodeScope === 'user' && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <div className="text-xs font-bold text-slate-800 flex items-center gap-2">
+                    <span>Personal Passcode Status:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        activeUser.passcodeEnabled && activeUser.passcodeHash
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {activeUser.passcodeEnabled && activeUser.passcodeHash ? 'Enabled (Active)' : 'Disabled'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    User account: <strong className="text-slate-700">{activeUser.name}</strong> ({activeUser.email || activeUser.username})
+                  </p>
+                </div>
+
+                {activeUser.passcodeEnabled && activeUser.passcodeHash && (
+                  <button
+                    type="button"
+                    onClick={handleDisableUserPasscode}
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Disable Passcode
+                  </button>
+                )}
+              </div>
+
+              {/* Set / Change Form */}
+              <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
+                <div className="font-bold text-xs text-slate-800">
+                  {activeUser.passcodeEnabled && activeUser.passcodeHash ? 'Change 4-Digit Passcode' : 'Set New 4-Digit Passcode'}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      New 4-Digit Passcode
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={userPinInput}
+                      onChange={(e) => setUserPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-center font-mono text-base tracking-widest text-slate-900 bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Confirm 4-Digit Passcode
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={userPinConfirm}
+                      onChange={(e) => setUserPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-center font-mono text-base tracking-widest text-slate-900 bg-white"
+                    />
+                  </div>
+                </div>
+
+                {userPasscodeFeedback && (
+                  <div
+                    className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                      userPasscodeFeedback.type === 'success'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border border-rose-200'
+                    }`}
+                  >
+                    {userPasscodeFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    )}
+                    <span>{userPasscodeFeedback.msg}</span>
+                  </div>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={handleSaveUserPasscode}
+                    disabled={userPinInput.length !== 4 || userPinConfirm.length !== 4}
+                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+                  >
+                    Save Personal Passcode
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
-          <button
-            type="submit"
-            className="flex items-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs shadow-md transition-all active:scale-98 cursor-pointer"
-          >
-            <Save className="w-4 h-4" />
-            <span>Save Settings Changes</span>
-          </button>
+          {/* Scope 2: Shop-Level Passcode (Admins) */}
+          {passcodeScope === 'shop' && isAdmin && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <div className="text-xs font-bold text-slate-800 flex items-center gap-2">
+                    <span>Shop Passcode Status:</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        initialConfig.appPasscodeEnabled && initialConfig.appPasscodeHash
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}
+                    >
+                      {initialConfig.appPasscodeEnabled && initialConfig.appPasscodeHash ? 'Enabled (Active)' : 'Disabled'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Branch: <strong className="text-slate-700">{currentShop.name}</strong> ({selectedShopId})
+                  </p>
+                </div>
+
+                {initialConfig.appPasscodeEnabled && initialConfig.appPasscodeHash && (
+                  <button
+                    type="button"
+                    onClick={handleDisableShopPasscode}
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Disable Shop Passcode
+                  </button>
+                )}
+              </div>
+
+              {/* Set / Change Form */}
+              <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
+                <div className="font-bold text-xs text-slate-800">
+                  {initialConfig.appPasscodeEnabled && initialConfig.appPasscodeHash ? 'Change Shop 4-Digit Passcode' : 'Set New Shop 4-Digit Passcode'}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      New 4-Digit Shop Passcode
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={shopPinInput}
+                      onChange={(e) => setShopPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-center font-mono text-base tracking-widest text-slate-900 bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Confirm 4-Digit Shop Passcode
+                    </label>
+                    <input
+                      type="password"
+                      maxLength={4}
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      value={shopPinConfirm}
+                      onChange={(e) => setShopPinConfirm(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-center font-mono text-base tracking-widest text-slate-900 bg-white"
+                    />
+                  </div>
+                </div>
+
+                {shopPasscodeFeedback && (
+                  <div
+                    className={`p-2.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 ${
+                      shopPasscodeFeedback.type === 'success'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-rose-50 text-rose-800 border border-rose-200'
+                    }`}
+                  >
+                    {shopPasscodeFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    )}
+                    <span>{shopPasscodeFeedback.msg}</span>
+                  </div>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={handleSaveShopPasscode}
+                    disabled={shopPinInput.length !== 4 || shopPinConfirm.length !== 4}
+                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-40 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+                  >
+                    Save Shop Passcode
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Cryptographic Security & Lifecycle Notice (Requirements 5 & 6) */}
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1.5">
+            <div className="font-bold text-slate-800 flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>Passcode Cryptographic Architecture &amp; Lifecycle Notice</span>
+            </div>
+            <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-500 leading-relaxed pl-1">
+              <li>
+                <strong>No Plain Text Storage:</strong> Passcodes are salted with a 16-byte random key and hashed using the Web Crypto SHA-256 standard. Plain text passcodes are never stored on disk or in the database.
+              </li>
+              <li>
+                <strong>Window Reopening vs Normal Refresh:</strong> When enabled, the passcode is required when reopening the app after the window has been closed. Normal browser page refreshes (F5/Ctrl+R or the Top Bar Refresh button) safely retain the active unlock state.
+              </li>
+              <li>
+                <strong>Browser Standards Limitation:</strong> Modern browsers and PWAs do not dispatch a pre-termination event for the OS-level X/close window button. To ensure maximum safety without false triggers, the system utilizes the W3C Web Storage specification (<code>sessionStorage</code>), which is reliably cleared upon window closure while persisting across page reloads.
+              </li>
+            </ul>
+          </div>
         </div>
-      </form>
+      </div>
+    )}
+
+    {/* Persistent Bottom Action Bar */}
+    <div className="sticky bottom-4 z-20 mt-6 p-3.5 sm:p-4 bg-white/95 backdrop-blur-md rounded-2xl border border-slate-200/90 shadow-lg flex flex-col sm:flex-row items-center justify-between gap-3">
+      <div className="flex items-center gap-2 text-xs">
+        {savedSuccess ? (
+          <div className="flex items-center gap-1.5 text-emerald-700 font-bold">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            <span>Settings saved successfully &amp; synced across Quick Line Phone!</span>
+          </div>
+        ) : (
+          <div className="text-slate-500 text-[11px] sm:text-xs">
+            <span className="font-semibold text-slate-700">Quick Tip:</span> Changes saved here apply immediately to POS billing, thermal prints, VAT invoices, and receipts.
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+        <button
+          type="submit"
+          className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs shadow-md transition-all active:scale-98 cursor-pointer"
+        >
+          <Save className="w-4 h-4" />
+          <span>Save Settings Changes</span>
+        </button>
+      </div>
     </div>
+  </form>
+
+  <ConfirmDeleteModal
+    isOpen={pendingMediaRemoval !== null}
+    title={pendingMediaRemoval === 'logo' ? 'Remove Shop Logo?' : 'Remove QR Code?'}
+    onCancel={() => setPendingMediaRemoval(null)}
+    onConfirm={() => {
+      if (pendingMediaRemoval === 'logo') {
+        executeRemoveLogo();
+      } else if (pendingMediaRemoval === 'qr') {
+        executeRemoveQrCode();
+      }
+    }}
+  />
+</div>
   );
 };

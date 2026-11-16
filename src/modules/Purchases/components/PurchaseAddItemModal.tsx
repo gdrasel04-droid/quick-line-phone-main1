@@ -105,13 +105,18 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
         setImeisText(editingItem.imeis || '');
         setVatRate(editingItem.vatRate || '10');
       } else {
-        // Add mode: Reset to pristine default
+        // Add mode: Reset to pristine default with auto-generated unique barcode
         setSelectedProductId(undefined);
         setName('');
         setItemType('product');
         setCategory('accessories');
         setItemCode(`SKU-${Date.now().toString().slice(-6)}`);
-        setBarcode('');
+        setBarcode(
+          storage.generateUniqueBarcode(
+            '200',
+            existingItemsBarcodes.map((b) => b.barcode)
+          )
+        );
         setDescription('');
         setWarranty('1 Year Warranty');
         setCostPrice('');
@@ -179,9 +184,16 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
     setSelectedProductId(undefined);
   };
 
-  // Auto generate barcode
+  // Auto generate barcode (only for unsaved/new items)
   const handleAutoGenerateBarcode = () => {
-    const newCode = storage.generateUniqueBarcode();
+    if (selectedProductId) return;
+    const extraExcluded = [
+      barcode,
+      ...existingItemsBarcodes
+        .filter((b) => editingIndex === undefined || b.rowIndex !== editingIndex)
+        .map((b) => b.barcode),
+    ];
+    const newCode = storage.generateUniqueBarcode('200', extraExcluded);
     setBarcode(newCode);
     setValidationError(null);
   };
@@ -194,15 +206,13 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
 
   // Duplicate barcode check
   const duplicateBarcodeWarning = useMemo(() => {
-    if (!barcode || !barcode.trim()) return null;
-    const clean = barcode.trim().toLowerCase();
+    const cleanRaw = barcode.trim();
+    if (!cleanRaw) return null;
+    const clean = cleanRaw.toLowerCase();
 
-    // Check catalog products other than selectedProductId
-    const conflictingProduct = state.products.find(
-      (p) => p.id !== selectedProductId && p.barcode && p.barcode.trim().toLowerCase() === clean
-    );
-    if (conflictingProduct) {
-      return `Barcode "${barcode}" is already assigned to "${conflictingProduct.name}" (SKU: ${conflictingProduct.sku || conflictingProduct.code}). Duplicate barcodes are not allowed.`;
+    // Check against catalog products, accessories, IMEIs, repairs, consignment in the same shop
+    if (!storage.isBarcodeUnique(cleanRaw, selectedProductId)) {
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
     // Check other items currently in the purchase table
@@ -210,11 +220,11 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
       (b) => b.barcode.trim().toLowerCase() === clean && (editingIndex === undefined || b.rowIndex !== editingIndex)
     );
     if (conflictingPurchaseRow) {
-      return `Barcode "${barcode}" is already used in row #${conflictingPurchaseRow.rowIndex + 1} of this purchase.`;
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
     return null;
-  }, [barcode, selectedProductId, state.products, existingItemsBarcodes, editingIndex]);
+  }, [barcode, selectedProductId, state.products, state.accessories, state.product_imei, state.repairs, existingItemsBarcodes, editingIndex, storage]);
 
   // Parsed IMEIs array
   const parsedImeis = useMemo(() => {
@@ -538,15 +548,17 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
                     }`}
                   />
                 </div>
-                <button
-                  type="button"
-                  onClick={handleAutoGenerateBarcode}
-                  className="px-2.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0 transition-colors shadow-2xs"
-                  title="Generate unique EAN-13 barcode"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Auto</span>
-                </button>
+                {!selectedProductId && (
+                  <button
+                    type="button"
+                    onClick={handleAutoGenerateBarcode}
+                    className="px-2.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0 transition-colors shadow-2xs"
+                    title="Generate unique EAN-13 barcode"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Auto</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

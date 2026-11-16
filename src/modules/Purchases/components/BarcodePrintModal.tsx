@@ -666,20 +666,43 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
 
   const handleBarcodeChange = (index: number, newBarcode: string) => {
     const clean = newBarcode.trim();
+    const it = printItems[index];
+    if (clean && it?.productId) {
+      const siblingConflict = printItems.some(
+        (other, i) =>
+          i !== index &&
+          other.productId !== it.productId &&
+          other.barcode.trim().toLowerCase() === clean.toLowerCase()
+      );
+      if (siblingConflict || !storage.isBarcodeUnique(clean, it.productId)) {
+        setPrintSuccessNotice('This barcode already exists. Please enter a different barcode.');
+        setTimeout(() => setPrintSuccessNotice(null), 4000);
+        return;
+      }
+      try {
+        storage.updateProduct(it.productId, { barcode: clean });
+      } catch (err: any) {
+        setPrintSuccessNotice(err?.message || 'This barcode already exists. Please enter a different barcode.');
+        setTimeout(() => setPrintSuccessNotice(null), 4000);
+        return;
+      }
+    }
     setPrintItems((prev) =>
       prev.map((item, i) => (i === index ? { ...item, barcode: clean } : item))
     );
-    const it = printItems[index];
-    if (it?.productId && clean) {
-      storage.updateProduct(it.productId, { barcode: clean });
-    }
     if (onUpdateItemBarcode) {
       onUpdateItemBarcode(index, clean, it.sellingPrice, it.sku);
     }
   };
 
   const handleAutoGenerateBarcodeForRow = (index: number) => {
-    const fresh = storage.generateUniqueBarcode();
+    const it = printItems[index];
+    const savedProd = it?.productId ? state.products.find((p) => p.id === it.productId) : undefined;
+    if (savedProd?.barcode?.trim()) {
+      return;
+    }
+    const extraExcluded = printItems.map((p) => p.barcode).filter(Boolean);
+    const fresh = storage.generateUniqueBarcode('200', extraExcluded);
     handleBarcodeChange(index, fresh);
   };
 
@@ -1040,7 +1063,7 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
                           </div>
                         </td>
 
-                        {/* 4. Barcode (editable + Auto) */}
+                        {/* 4. Barcode (editable + Auto only when no saved barcode exists) */}
                         <td className="py-2.5 px-2">
                           <div className="flex items-center gap-1">
                             <input
@@ -1050,14 +1073,16 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
                               className="w-full font-mono text-xs px-2 py-1 bg-slate-50 border border-slate-200 rounded focus:bg-white focus:border-blue-500 focus:outline-hidden font-semibold text-slate-800"
                               placeholder="Barcode..."
                             />
-                            <button
-                              type="button"
-                              onClick={() => handleAutoGenerateBarcodeForRow(idx)}
-                              className="p-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded shrink-0 cursor-pointer"
-                              title="Auto-generate unique barcode"
-                            >
-                              <Sparkles className="w-3 h-3" />
-                            </button>
+                            {!(item.productId && state.products.find((p) => p.id === item.productId)?.barcode?.trim()) && (
+                              <button
+                                type="button"
+                                onClick={() => handleAutoGenerateBarcodeForRow(idx)}
+                                className="p-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded shrink-0 cursor-pointer"
+                                title="Auto-generate unique barcode"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         </td>
 

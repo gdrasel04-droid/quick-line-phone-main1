@@ -23,7 +23,12 @@ import { formatBHD, getRolePermissionsForUser } from '../../../services/storage'
 import { useStorage } from '../../../hooks/useStorage';
 import { PrintInvoiceModal } from '../../../components/common/PrintInvoiceModal';
 import {
+  downloadItemTransactionStatementPdf,
+} from '../../../utils/statementPdfGenerator';
+import { formatBahrainDateTime } from '../../../utils/dateUtils';
+import {
   buildItemTransactionHistory,
+  computeItemHistorySummary,
   ItemTransactionHistoryEntry,
 } from '../utils/itemHistoryHelper';
 
@@ -85,6 +90,8 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
     movement?: StockMovement;
   } | null>(null);
 
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+
   const historyEntries = useMemo(() => {
     if (!product) return [];
     return buildItemTransactionHistory({
@@ -105,6 +112,99 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
     currentShopId,
     isSuperAdmin,
   ]);
+
+  const productBatches = useMemo(() => {
+    if (!product) return [];
+    return storage.getProductBatches(product.id);
+  }, [product, state.products, storage]);
+
+  const itemSummary = useMemo(() => {
+    return computeItemHistorySummary({
+      product,
+      entries: historyEntries,
+      activeBatches: productBatches,
+    });
+  }, [product, historyEntries, productBatches]);
+
+  const handleDownloadPdf = async () => {
+    if (!product) return;
+    setIsGeneratingPdf(true);
+    try {
+      const activeShop = storage.getActiveShop();
+      const shopName = state.settings.shopName || state.settings.storeName || activeShop.name || 'QUICK LINE PHONE';
+      const shopLocation = state.settings.location || state.settings.address || activeShop.location || 'Sitra Industrial Area, Kingdom of Bahrain';
+      const shopPhone = state.settings.phone || activeShop.phone || '+973 3458 6629';
+      const shopCr = state.settings.crNumber || activeShop.crNumber || '154823-1';
+      const shopVatNumber = state.settings.vatNumber || activeShop.vatNumber || '200014582300002';
+      const logoUrl = state.settings.logoUrl || activeShop.logoUrl;
+
+      await downloadItemTransactionStatementPdf({
+        shopName,
+        shopLocation,
+        shopPhone,
+        shopCr,
+        shopVatNumber,
+        logoUrl,
+        product: {
+          id: product.id,
+          name: product.name,
+          sku: product.sku || product.code,
+          barcode: product.barcode,
+          category: String(product.category || 'General'),
+          brand: product.brand || 'General',
+          unit: product.unit || 'pcs',
+          sellingPrice: itemSummary.currentSellingPrice,
+          purchasePrice: itemSummary.currentUnitCost,
+          stock: product.stock,
+          stockValue: itemSummary.currentStockValue,
+        },
+        batches: productBatches.map((b) => ({
+          id: b.id,
+          sourceType: b.sourceType,
+          referenceNumber: b.referenceNumber,
+          receivedAt: formatBahrainDateTime(b.receivedAt),
+          unitCost: b.unitCost,
+          initialQuantity: b.initialQuantity,
+          remainingQuantity: b.remainingQuantity,
+          notes: b.notes,
+        })),
+        entries: historyEntries.map((e) => ({
+          dateTime: formatBahrainDateTime(e.dateTime),
+          transactionTypeLabel: e.transactionTypeLabel,
+          transactionType: e.transactionType,
+          referenceNumber: e.referenceNumber,
+          party: e.party || 'N/A',
+          quantity: e.quantity,
+          stockChange: e.stockChange,
+          price: e.salePrice ?? e.costPrice,
+          costPrice: e.costPrice,
+          salePrice: e.salePrice,
+          profit: e.profit,
+          total:
+            e.transactionType === 'pos_sale' && e.totalRevenue !== undefined
+              ? e.totalRevenue
+              : e.totalCost,
+          totalCost: e.totalCost,
+          totalRevenue: e.totalRevenue,
+          isRefunded: e.isRefunded,
+          batchSummary:
+            e.batchAllocations && e.batchAllocations.length > 0
+              ? e.batchAllocations.map((b) => `${b.quantity}x ${formatBHD(b.unitCost)}`).join(' + ')
+              : undefined,
+          stockAfter: e.stockAfter,
+          notes: e.notes,
+          operator: e.operator,
+        })),
+        summary: itemSummary,
+        generatedByName: activeUser.name,
+        filterLabel: `Complete Transaction History (${historyEntries.length} entries)`,
+      });
+    } catch (err) {
+      console.error('Failed to generate item history PDF:', err);
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
 
   // Multi-tier purchase pricing analysis across historical purchases
   const purchaseTierAnalysis = useMemo(() => {
@@ -239,6 +339,16 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={isGeneratingPdf}
+                className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                title="Download Item History PDF"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>{isGeneratingPdf ? 'Generating...' : 'Download PDF'}</span>
+              </button>
               {canManageStock && (
                 <button
                   type="button"
@@ -261,13 +371,15 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
           </div>
 
           {/* Product Snapshot */}
-          <div className="bg-purple-50/50 p-4 rounded-xl border border-purple-100 mb-4 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div className="bg-purple-50/50 p-4 rounded-xl border border-purple-100 mb-3 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
             <div>
-              <div className="text-slate-400 font-semibold text-[10px] uppercase">SKU / Code</div>
-              <div className="font-mono font-bold text-slate-800 mt-0.5">{product.sku || product.code || 'N/A'}</div>
-              {product.barcode && (
-                <div className="text-[10px] text-slate-400 font-mono mt-0.5">Barcode: {product.barcode}</div>
-              )}
+              <div className="text-slate-400 font-semibold text-[10px] uppercase">Barcode / SKU</div>
+              <div className="font-mono font-bold text-indigo-800 mt-0.5">
+                {product.barcode || 'N/A'}
+              </div>
+              <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                SKU: {product.sku || product.code || 'N/A'}
+              </div>
             </div>
             <div>
               <div className="text-slate-400 font-semibold text-[10px] uppercase">Current Stock</div>
@@ -277,22 +389,119 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
               <div className="text-[10px] text-slate-500 mt-0.5">Min Alert: {product.minimumStock ?? 2} pcs</div>
             </div>
             <div>
-              <div className="text-slate-400 font-semibold text-[10px] uppercase">Cost / Selling</div>
+              <div className="text-slate-400 font-semibold text-[10px] uppercase">Latest Cost / Sell</div>
               <div className="font-mono font-bold text-slate-800 mt-0.5">
-                {formatBHD(product.purchasePrice ?? product.costPrice)}
+                {itemSummary.currentUnitCost !== null ? formatBHD(itemSummary.currentUnitCost) : 'N/A'}
               </div>
               <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                Sell: {formatBHD(product.sellingPrice)}
+                Sell: {itemSummary.currentSellingPrice !== null ? formatBHD(itemSummary.currentSellingPrice) : 'N/A'}
               </div>
             </div>
             <div>
-              <div className="text-slate-400 font-semibold text-[10px] uppercase">Asset Valuation</div>
+              <div className="text-violet-700 font-semibold text-[10px] uppercase">Expected Profit / Pc</div>
+              <div
+                className={`font-mono font-bold mt-0.5 ${
+                  itemSummary.expectedProfitPerPiece === null
+                    ? 'text-slate-500'
+                    : itemSummary.expectedProfitPerPiece >= 0
+                    ? 'text-violet-800'
+                    : 'text-rose-700'
+                }`}
+              >
+                {itemSummary.expectedProfitPerPiece !== null
+                  ? `${formatBHD(itemSummary.expectedProfitPerPiece)} / pc`
+                  : 'N/A'}
+              </div>
+              <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                Margin: {itemSummary.expectedProfitMargin !== null ? `${itemSummary.expectedProfitMargin.toFixed(2)}%` : 'N/A'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400 font-semibold text-[10px] uppercase">FIFO Batch Valuation</div>
               <div className="font-mono font-bold text-emerald-800 mt-0.5">
-                {formatBHD(product.stock * (product.purchasePrice ?? product.costPrice ?? 0))}
+                {formatBHD(itemSummary.currentStockValue)}
               </div>
               <div className="text-[10px] text-slate-500 mt-0.5">Category: {product.category?.replace('_', ' ')}</div>
             </div>
           </div>
+
+          {/* Compact 5-Metric Ledger Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-3">
+            <div className="px-2.5 py-2 rounded-lg bg-blue-50/70 border border-blue-100">
+              <div className="text-[10px] font-bold uppercase text-blue-700">Purchased</div>
+              <div className="font-mono font-bold text-slate-900 text-xs">{itemSummary.totalPurchasesQty} {product.unit || 'pcs'}</div>
+              <div className="text-[10px] font-mono text-blue-700">{formatBHD(itemSummary.totalPurchasesAmount)}</div>
+            </div>
+            <div className="px-2.5 py-2 rounded-lg bg-emerald-50/70 border border-emerald-100">
+              <div className="text-[10px] font-bold uppercase text-emerald-700">Sold (Net)</div>
+              <div className="font-mono font-bold text-slate-900 text-xs">{itemSummary.totalSalesQty} {product.unit || 'pcs'}</div>
+              <div className="text-[10px] font-mono text-emerald-700">{formatBHD(itemSummary.totalSalesAmount)}</div>
+            </div>
+            <div className="px-2.5 py-2 rounded-lg bg-amber-50/70 border border-amber-200">
+              <div className="text-[10px] font-bold uppercase text-amber-800">Adjustments</div>
+              <div className="font-mono font-bold text-slate-900 text-xs">+{itemSummary.totalAdjustmentsInQty} / -{itemSummary.totalAdjustmentsOutQty}</div>
+              <div className="text-[10px] font-mono text-amber-700">{itemSummary.totalAdjustmentsCount} records</div>
+            </div>
+            <div className="px-2.5 py-2 rounded-lg bg-teal-50/70 border border-teal-200">
+              <div className="text-[10px] font-bold uppercase text-teal-800">Remaining</div>
+              <div className="font-mono font-bold text-slate-900 text-xs">{itemSummary.remainingQty} {product.unit || 'pcs'}</div>
+              <div className="text-[10px] font-mono text-teal-700">{formatBHD(itemSummary.currentStockValue)}</div>
+            </div>
+            <div className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200">
+              <div className="text-[10px] font-bold uppercase text-slate-600">Realized Profit</div>
+              <div className={`font-mono font-bold text-xs ${itemSummary.totalProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                {formatBHD(itemSummary.totalProfit)}
+              </div>
+              <div className="text-[10px] font-mono text-slate-500">COGS: {formatBHD(itemSummary.totalCogs)}</div>
+            </div>
+          </div>
+
+          {/* FIFO Cost Batches */}
+          {productBatches.length > 0 && (
+            <div className="bg-slate-50/80 rounded-xl border border-slate-200 p-2.5 mb-3">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600">
+                  Cost Batches (FIFO Allocation Order)
+                </span>
+                <span className="text-[10px] font-mono text-slate-500">
+                  {productBatches.filter((b) => b.remainingQuantity > 0).length} active / {productBatches.length} total
+                </span>
+              </div>
+              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                {productBatches.map((b, bIdx) => {
+                  const isActive = b.remainingQuantity > 0;
+                  const srcLabel =
+                    b.sourceType === 'purchase'
+                      ? 'PO'
+                      : b.sourceType === 'adjustment_in'
+                      ? 'ADJ+'
+                      : b.sourceType === 'return_in'
+                      ? 'RET+'
+                      : 'OPEN';
+                  return (
+                    <div
+                      key={b.id}
+                      className={`shrink-0 px-2.5 py-1.5 rounded-lg border text-[11px] font-mono ${
+                        isActive ? 'bg-white border-blue-200 text-slate-800' : 'bg-slate-100/70 border-slate-200 text-slate-400'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className={`text-[9px] font-bold px-1 rounded ${isActive ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-500'}`}>
+                          #{bIdx + 1} {srcLabel}
+                        </span>
+                        <span className="font-bold">{b.remainingQuantity}/{b.initialQuantity} {product.unit || 'pcs'}</span>
+                        <span>@</span>
+                        <span className={isActive ? 'text-emerald-700 font-bold' : ''}>{formatBHD(b.unitCost)}</span>
+                      </div>
+                      <div className="text-[9px] text-slate-400 mt-0.5">
+                        {(b.receivedAt || '').slice(0, 10)} {b.referenceNumber ? `• ${b.referenceNumber}` : ''}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Multi-tier Purchase Pricing Callout (when item has multiple purchases at varied costs / prices) */}
           {purchaseTierAnalysis && (
@@ -354,6 +563,7 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
                     <th className="p-2.5 text-center">Qty</th>
                     <th className="p-2.5 text-right">Cost</th>
                     <th className="p-2.5 text-right">Sale Price</th>
+                    <th className="p-2.5 text-right">Profit</th>
                     <th className="p-2.5 text-center">Stock Change</th>
                     <th className="p-2.5">Notes &amp; Operator</th>
                     <th className="p-2.5 text-right">Action</th>
@@ -399,10 +609,24 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
                           {e.quantity}
                         </td>
                         <td className="p-2.5 text-right font-mono text-slate-700 whitespace-nowrap">
-                          {e.costPrice !== undefined ? formatBHD(e.costPrice) : '-'}
+                          <div>{e.costPrice !== undefined ? formatBHD(e.costPrice) : '-'}</div>
+                          {e.batchAllocations && e.batchAllocations.length > 1 && (
+                            <div className="text-[9px] text-slate-400">
+                              {e.batchAllocations.map((b) => `${b.quantity}×${b.unitCost.toFixed(3)}`).join('+')}
+                            </div>
+                          )}
                         </td>
                         <td className="p-2.5 text-right font-mono text-slate-700 whitespace-nowrap">
                           {e.salePrice !== undefined ? formatBHD(e.salePrice) : '-'}
+                        </td>
+                        <td className="p-2.5 text-right font-mono font-bold whitespace-nowrap">
+                          {typeof e.profit === 'number' ? (
+                            <span className={e.isRefunded ? 'line-through text-slate-400' : e.profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                              {formatBHD(e.profit)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-300 font-normal">-</span>
+                          )}
                         </td>
                         <td className="p-2.5 text-center whitespace-nowrap">
                           <span

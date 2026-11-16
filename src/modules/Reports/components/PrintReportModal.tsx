@@ -1086,7 +1086,7 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
               </div>
 
               <div className="mt-6 pt-3 border-t border-slate-200 text-center text-[9px] text-slate-400 font-mono flex flex-wrap items-center justify-between gap-2">
-                <span>Quick Line Phone POS &amp; Inventory ERP System • Kingdom of Bahrain</span>
+                <span>QUICK BILL POS &amp; Inventory ERP System • Kingdom of Bahrain</span>
                 <span>Audit ID: {reportDocNumber} • Generated on: {printTimestamp}</span>
                 <span>Page 1 of 1 (Continuous A4 Output)</span>
               </div>

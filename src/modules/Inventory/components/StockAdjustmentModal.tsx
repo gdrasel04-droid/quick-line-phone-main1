@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Product } from '../../../types';
 import { formatBHD } from '../../../services/storage';
 import { useStorage } from '../../../hooks/useStorage';
+import { getBahrainNowDateTime } from '../../../utils/dateUtils';
 import {
   Sliders,
   ArrowRight,
@@ -75,11 +76,8 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
       setCostPrice(String(product.purchasePrice ?? product.costPrice ?? 0));
       setSellingPrice(String(product.sellingPrice ?? 0));
 
-      const now = new Date();
-      const localIso = new Date(now.getTime() - now.getTimezoneOffset() * 60000)
-        .toISOString()
-        .slice(0, 16);
-      setDateTime(localIso);
+      const bahrainLocal = getBahrainNowDateTime().replace(' ', 'T');
+      setDateTime(bahrainLocal);
       setErrorMessage(null);
     }
   }, [product, isOpen]);
@@ -106,7 +104,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
     const safeDelta = isNaN(delta) ? 0 : delta;
     setDeltaQty(safeDelta);
     const calculated = prevStock + safeDelta;
-    setNewStock(Math.max(0, calculated));
+    setNewStock(calculated);
     setErrorMessage(null);
   };
 
@@ -115,7 +113,9 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
 
     // Validations
     if (newStock < 0) {
-      setErrorMessage('Resulting physical stock cannot be negative.');
+      setErrorMessage(
+        `Cannot reduce stock below 0. Only ${prevStock} ${product.unit || 'pcs'} available in stock (negative stock is not supported).`
+      );
       return;
     }
 
@@ -147,7 +147,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
 
     const formattedDateTime = dateTime
       ? dateTime.replace('T', ' ')
-      : new Date().toISOString().replace('T', ' ').slice(0, 16);
+      : getBahrainNowDateTime();
 
     onAdjust(product.id, newStock, {
       reason: finalReason,
@@ -340,17 +340,23 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Cost Price (BHD) *
+                {isDecrease ? 'FIFO Cost Basis (Read-only)' : 'New Batch Unit Cost (BHD) *'}
               </label>
               <input
                 type="number"
                 step="0.001"
                 min="0"
-                required
+                required={!isDecrease}
+                disabled={isDecrease}
                 value={costPrice}
                 onChange={(e) => setCostPrice(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-purple-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
               />
+              {isDecrease && (
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Reduction consumes FIFO batches without altering historical purchase rates.
+                </p>
+              )}
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">
@@ -360,10 +366,11 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
                 type="number"
                 step="0.001"
                 min="0"
-                required
+                required={!isDecrease}
+                disabled={isDecrease}
                 value={sellingPrice}
                 onChange={(e) => setSellingPrice(e.target.value)}
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-purple-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
               />
             </div>
           </div>

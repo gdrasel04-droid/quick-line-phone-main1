@@ -107,7 +107,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             <Store className="w-8 h-8 text-white" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Quick Line Phone
+            QUICK BILL
           </h1>
           <p className="mt-1.5 text-xs sm:text-sm text-slate-400 font-medium">
             Point of Sale & Shop Management System

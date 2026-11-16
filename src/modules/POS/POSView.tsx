@@ -285,6 +285,7 @@ export const POSView: React.FC<POSViewProps> = ({
               <option value="benefit_pay">BenefitPay</option>
               <option value="card">Card</option>
               <option value="customer_credit">Credit / Due</option>
+              <option value="customer_advance">Customer Advance</option>
               <option value="partial">Partial Payment</option>
             </select>
           </div>
@@ -332,8 +333,15 @@ export const POSView: React.FC<POSViewProps> = ({
                     <span className="capitalize font-semibold text-slate-700">
                       {sale.dueAmount > 0 && sale.paidAmount > 0
                         ? `Partial (${sale.paymentMethod.replace('_', ' ')})`
+                        : sale.paymentMethod === 'customer_advance'
+                        ? 'Customer Advance'
                         : sale.paymentMethod.replace('_', ' ')}
                     </span>
+                    {sale.advanceAmountUsed && sale.advanceAmountUsed > 0 && (
+                      <div className="text-[10px] text-emerald-700 font-mono font-medium">
+                        Advance Used: {formatBHD(sale.advanceAmountUsed)}
+                      </div>
+                    )}
                     {sale.paymentMethod === 'card' && sale.settlementDate && (
                       <div className="text-[10px] text-indigo-700 font-mono font-medium">
                         Settled: {sale.settlementDate}

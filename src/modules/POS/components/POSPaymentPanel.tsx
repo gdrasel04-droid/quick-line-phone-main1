@@ -28,6 +28,7 @@ interface POSPaymentPanelProps {
     paymentMethod: PaymentMethod;
     paidAmount: number;
     dueAmount: number;
+    advanceAmountUsed?: number;
     notes?: string;
     splitDetails?: { cash?: number; benefitPay?: number; card?: number };
     cardFeePercentage?: number;
@@ -62,6 +63,12 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   const [benefitRef, setBenefitRef] = useState('');
   const [cardAuthRef, setCardAuthRef] = useState('');
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+
+  // Customer Advance Balance state
+  const [useAdvance, setUseAdvance] = useState<boolean>(false);
+  const [advanceAmountToUse, setAdvanceAmountToUse] = useState<string>('');
+  const [advanceConfirmed, setAdvanceConfirmed] = useState<boolean>(false);
+  const [advanceRemainderMethod, setAdvanceRemainderMethod] = useState<'cash' | 'benefit_pay' | 'card' | 'customer_credit'>('cash');
 
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
   const [settlementDate, setSettlementDate] = useState<string>(todayStr);
@@ -122,6 +129,17 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   // Cash change calculation
   const tenderedNum = parseFloat(cashTendered) || grandTotal;
   const changeDue = Math.max(0, Number((tenderedNum - grandTotal).toFixed(3)));
+
+  // Customer Advance Balance memo & calculations
+  const customerAdvanceBalance = selectedCustomer?.advanceBalance || 0;
+  const effectiveAdvanceAmount = useMemo(() => {
+    if (!useAdvance || customerAdvanceBalance <= 0) return 0;
+    const maxAllowed = Math.min(customerAdvanceBalance, grandTotal);
+    if (advanceAmountToUse === '') return maxAllowed;
+    const parsed = parseFloat(advanceAmountToUse);
+    if (isNaN(parsed) || parsed <= 0) return 0;
+    return Math.min(maxAllowed, Number(parsed.toFixed(3)));
+  }, [useAdvance, customerAdvanceBalance, grandTotal, advanceAmountToUse]);
 
   // Card POS Fee calculations (Shop-specific & applied ONLY when paymentMethod === 'card')
   const currentShopId = storage.isSuperAdmin()
@@ -202,7 +220,26 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
     let effectivePaymentMethod: PaymentMethod = isPartialPayment ? partialReceivedMethod : paymentMethod;
     let splitDetails: { cash?: number; benefitPay?: number; card?: number } | undefined = undefined;
 
-    if (!isPartialPayment && paymentMethod === 'customer_credit') {
+    if (useAdvance && effectiveAdvanceAmount > 0) {
+      if (!advanceConfirmed) {
+        setCheckoutError('Please confirm deducting the customer advance balance before checking out.');
+        return;
+      }
+      const remainderAfterAdvance = Math.max(0, Number((grandTotal - effectiveAdvanceAmount).toFixed(3)));
+      if (remainderAfterAdvance === 0) {
+        paidAmount = grandTotal;
+        dueAmount = 0;
+        effectivePaymentMethod = 'customer_advance';
+      } else if (advanceRemainderMethod === 'customer_credit') {
+        paidAmount = effectiveAdvanceAmount;
+        dueAmount = remainderAfterAdvance;
+        effectivePaymentMethod = 'customer_credit';
+      } else {
+        paidAmount = grandTotal;
+        dueAmount = 0;
+        effectivePaymentMethod = advanceRemainderMethod;
+      }
+    } else if (!isPartialPayment && paymentMethod === 'customer_credit') {
       paidAmount = 0;
       dueAmount = grandTotal;
       effectivePaymentMethod = 'customer_credit';
@@ -219,6 +256,9 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
     }
 
     let notes = orderNotes.trim();
+    if (useAdvance && effectiveAdvanceAmount > 0) {
+      notes += ` [Customer Advance Used: ${formatBHD(effectiveAdvanceAmount)}]`;
+    }
     if (effectivePaymentMethod === 'benefit_pay' && benefitRef) {
       notes += ` [BenefitPay Ref: ${benefitRef}]`;
     } else if (effectivePaymentMethod === 'card' && cardAuthRef) {
@@ -229,6 +269,7 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
       paymentMethod: effectivePaymentMethod,
       paidAmount,
       dueAmount,
+      advanceAmountUsed: (useAdvance && effectiveAdvanceAmount > 0) ? effectiveAdvanceAmount : undefined,
       notes: notes || undefined,
       splitDetails,
       cardFeePercentage: isCardPayment && isCardFeeEnabled ? cardFeePercentage : undefined,
@@ -300,6 +341,9 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
                 onClick={() => {
                   onSelectCustomer(null);
                   setIsCustomerDropdownOpen(false);
+                  setUseAdvance(false);
+                  setAdvanceConfirmed(false);
+                  setAdvanceAmountToUse('');
                 }}
                 className="w-full p-2 text-left hover:bg-slate-50 rounded font-semibold text-slate-700"
               >
@@ -312,24 +356,70 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
                   onClick={() => {
                     onSelectCustomer(cust);
                     setIsCustomerDropdownOpen(false);
+                    setUseAdvance(false);
+                    setAdvanceConfirmed(false);
+                    setAdvanceAmountToUse('');
                   }}
-                  className="w-full p-2 text-left hover:bg-slate-50 rounded flex items-center justify-between"
+                  className="w-full p-2 text-left hover:bg-slate-50 rounded flex items-center justify-between gap-1"
                 >
-                  <div>
-                    <div className="font-bold text-slate-900">{cust.name}</div>
-                    <div className="text-[11px] text-slate-400 font-mono">{cust.phone}</div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-slate-900 truncate">{cust.name}</div>
+                    <div className="text-[11px] text-slate-400 font-mono truncate">{cust.phone}</div>
                   </div>
-                  {cust.dueBalance > 0 && (
-                    <span className="text-[10px] font-bold text-amber-700 font-mono">
-                      Due: {formatBHD(cust.dueBalance)}
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {cust.advanceBalance && cust.advanceBalance > 0 ? (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                        Adv: +{formatBHD(cust.advanceBalance)}
+                      </span>
+                    ) : null}
+                    {cust.dueBalance > 0 && (
+                      <span className="text-[10px] font-bold text-amber-700 font-mono">
+                        Due: {formatBHD(cust.dueBalance)}
+                      </span>
+                    )}
+                  </div>
                 </button>
               ))}
             </div>
           </div>
         )}
       </div>
+
+      {/* Customer advance deposit reminder - ONLY if customer has positive advance balance */}
+      {selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0 && (
+        <div className="p-2.5 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-950 flex items-center justify-between animate-in fade-in">
+          <div>
+            <div className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              <span className="font-bold text-emerald-950">Customer Advance Deposit:</span>
+            </div>
+            <span className="text-[10.5px] text-emerald-700">Available client deposit held by shop</span>
+          </div>
+          <div className="text-right">
+            <span className="font-mono font-bold text-emerald-900 text-sm block">
+              +{formatBHD(selectedCustomer.advanceBalance || 0)}
+            </span>
+            {!useAdvance ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setUseAdvance(true);
+                  setAdvanceConfirmed(true);
+                  setAdvanceAmountToUse(Math.min(selectedCustomer.advanceBalance || 0, grandTotal).toFixed(3));
+                  setIsPartialPayment(false);
+                }}
+                className="text-[10px] font-bold text-emerald-800 bg-emerald-200/90 hover:bg-emerald-300 px-2 py-0.5 rounded cursor-pointer transition-colors mt-0.5 inline-block"
+              >
+                Use Advance
+              </button>
+            ) : (
+              <span className="text-[10px] font-bold text-emerald-800 bg-emerald-200/70 px-1.5 py-0.5 rounded">
+                Active in Payment
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Financial Summary */}
       <div className="p-3 bg-white rounded-xl border border-slate-200 space-y-1.5 text-xs">
@@ -421,10 +511,145 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
       </div>
 
       {/* Payment Method Selector */}
-      <div>
-        <div className="text-[11px] font-bold text-slate-600 uppercase mb-1.5">
-          Payment Method
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <div className="text-[11px] font-bold text-slate-600 uppercase">
+            Payment Method
+          </div>
+          {selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0 && (
+            <span className="text-[10px] font-mono font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+              Advance: {formatBHD(selectedCustomer.advanceBalance || 0)}
+            </span>
+          )}
         </div>
+
+        {/* "Use Advance Balance" Card - ONLY shown if customer has positive advance balance */}
+        {selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0 && (
+          <div
+            className={`p-2.5 rounded-xl border transition-all ${
+              useAdvance
+                ? 'bg-emerald-50/90 border-emerald-400 shadow-xs'
+                : 'bg-emerald-50/30 hover:bg-emerald-50/60 border-emerald-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className={`p-1.5 rounded-lg shrink-0 ${useAdvance ? 'bg-emerald-600 text-white' : 'bg-emerald-100 text-emerald-800'}`}>
+                  <Banknote className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
+                    <span>Use Advance Balance</span>
+                    <span className="text-[10px] font-mono font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.2 rounded">
+                      Avail: {formatBHD(selectedCustomer.advanceBalance || 0)}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] text-slate-500 truncate">
+                    {useAdvance ? 'Deducting from deposit on confirmation' : 'Apply customer deposit towards invoice'}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (useAdvance) {
+                    setUseAdvance(false);
+                    setAdvanceConfirmed(false);
+                    setAdvanceAmountToUse('');
+                  } else {
+                    setUseAdvance(true);
+                    setAdvanceConfirmed(true);
+                    setAdvanceAmountToUse(Math.min(selectedCustomer.advanceBalance || 0, grandTotal).toFixed(3));
+                    setIsPartialPayment(false);
+                  }
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer shrink-0 ${
+                  useAdvance
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'bg-white text-emerald-800 border border-emerald-300 hover:bg-emerald-50'
+                }`}
+              >
+                {useAdvance ? '✓ Using Advance' : 'Apply Advance'}
+              </button>
+            </div>
+
+            {useAdvance && (
+              <div className="mt-2 pt-2 border-t border-emerald-200/80 space-y-2 text-xs animate-in fade-in">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                      Advance Amount:
+                    </label>
+                    <div className="relative flex items-center">
+                      <span className="absolute left-2 text-[11px] font-mono font-bold text-slate-500">BD</span>
+                      <input
+                        type="number"
+                        min="0.001"
+                        max={Math.min(selectedCustomer.advanceBalance || 0, grandTotal)}
+                        step="0.001"
+                        value={advanceAmountToUse}
+                        onChange={(e) => setAdvanceAmountToUse(e.target.value)}
+                        className="w-full pl-7 pr-2 py-1 border border-emerald-300 rounded-lg text-xs font-mono font-bold focus:ring-1 focus:ring-emerald-500 bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                      Remaining Amount:
+                    </label>
+                    <div className="py-1 px-2 bg-white border border-slate-200 rounded-lg font-mono font-bold text-slate-900 text-xs flex items-center h-[28px]">
+                      {formatBHD(Math.max(0, Number((grandTotal - effectiveAdvanceAmount).toFixed(3))))}
+                    </div>
+                  </div>
+                </div>
+
+                {Number((grandTotal - effectiveAdvanceAmount).toFixed(3)) > 0 && (
+                  <div className="p-2 bg-amber-50/80 border border-amber-200 rounded-lg space-y-1">
+                    <span className="font-bold text-[10px] text-amber-950 block">
+                      Pay remainder ({formatBHD(Number((grandTotal - effectiveAdvanceAmount).toFixed(3)))}) via:
+                    </span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[
+                        { id: 'cash' as const, label: 'Cash' },
+                        { id: 'card' as const, label: 'Card' },
+                        { id: 'benefit_pay' as const, label: 'Benefit' },
+                        { id: 'customer_credit' as const, label: 'Due' },
+                      ].map((rem) => (
+                        <button
+                          key={rem.id}
+                          type="button"
+                          onClick={() => setAdvanceRemainderMethod(rem.id)}
+                          className={`px-1 py-1 rounded text-[10px] font-bold transition-all cursor-pointer ${
+                            advanceRemainderMethod === rem.id
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {rem.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 cursor-pointer pt-0.5 select-none">
+                  <input
+                    type="checkbox"
+                    checked={advanceConfirmed}
+                    onChange={(e) => setAdvanceConfirmed(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span className="text-[10.5px] font-bold text-emerald-950">
+                    Confirm deducting {formatBHD(effectiveAdvanceAmount)} from advance balance
+                  </span>
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="grid grid-cols-3 gap-1.5 text-[11px]">
           {[
             { id: 'cash', label: 'Cash', icon: DollarSign },

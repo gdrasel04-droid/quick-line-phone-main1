@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   Info,
   X,
+  Sparkles,
 } from 'lucide-react';
 import { IMEIPhone, PhoneCondition, PhoneStatus } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -58,6 +59,9 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
   const [selectedPhoneDetails, setSelectedPhoneDetails] = useState<IMEIPhone | null>(null);
   const [editingPhone, setEditingPhone] = useState<IMEIPhone | null>(null);
   const [deletePhoneTarget, setDeletePhoneTarget] = useState<IMEIPhone | null>(null);
+  const [isDeletingPhone, setIsDeletingPhone] = useState(false);
+  const [deletePhoneError, setDeletePhoneError] = useState<string | null>(null);
+  const deletingPhoneRef = React.useRef(false);
   const [blockedDeleteTarget, setBlockedDeleteTarget] = useState<{
     phone: IMEIPhone;
     linkCheck: ReturnType<typeof storage.checkIMEIDeviceLinks>;
@@ -205,27 +209,48 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
     const costVal = parseFloat(editPurchaseCost) || 0;
     const sellVal = parseFloat(editSellingPrice) || 0;
     const supplierObj = state.suppliers.find((s) => s.id === editSupplierId);
+    const cleanBarcode = editBarcode.trim();
 
-    storage.updateIMEIPhone(editingPhone.id, {
-      brand: editBrand.trim(),
-      model: editModel.trim(),
-      color: editColor.trim(),
-      storage: editStorageCap,
-      condition: editCondition,
-      status: editStatus,
-      imei1: clean1,
-      imei2: clean2 || undefined,
-      serialNumber: editSerialNumber.trim() || undefined,
-      barcode: editBarcode.trim() || undefined,
-      purchasePrice: costVal,
-      purchaseCost: costVal,
-      sellingPrice: sellVal,
-      supplierId: editSupplierId || undefined,
-      supplierName: supplierObj ? supplierObj.companyName : undefined,
-      warranty: editWarrantyPeriod.trim(),
-      warrantyPeriod: editWarrantyPeriod.trim(),
-      notes: editNotes.trim() || undefined,
-    });
+    if (
+      cleanBarcode &&
+      cleanBarcode !== (editingPhone.barcode || '').trim() &&
+      !storage.isBarcodeUnique(
+        cleanBarcode,
+        [editingPhone.id, editingPhone.productId || ''].filter(Boolean),
+        editingPhone.shopId
+      )
+    ) {
+      setEditErrorMessage('This barcode already exists. Please enter a different barcode.');
+      return;
+    }
+
+    try {
+      storage.updateIMEIPhone(editingPhone.id, {
+        brand: editBrand.trim(),
+        model: editModel.trim(),
+        color: editColor.trim(),
+        storage: editStorageCap,
+        condition: editCondition,
+        status: editStatus,
+        imei1: clean1,
+        imei2: clean2 || undefined,
+        serialNumber: editSerialNumber.trim() || undefined,
+        barcode: cleanBarcode || undefined,
+        purchasePrice: costVal,
+        purchaseCost: costVal,
+        sellingPrice: sellVal,
+        supplierId: editSupplierId || undefined,
+        supplierName: supplierObj ? supplierObj.companyName : undefined,
+        warranty: editWarrantyPeriod.trim(),
+        warrantyPeriod: editWarrantyPeriod.trim(),
+        notes: editNotes.trim() || undefined,
+      });
+    } catch (err) {
+      setEditErrorMessage(
+        err instanceof Error ? err.message : 'This barcode already exists. Please enter a different barcode.'
+      );
+      return;
+    }
 
     const updatedImei = clean1;
     const updatedName = `${editBrand.trim()} ${editModel.trim()}`;
@@ -239,20 +264,29 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
     if (linkCheck.isLinked) {
       setBlockedDeleteTarget({ phone, linkCheck });
     } else {
+      setDeletePhoneError(null);
       setDeletePhoneTarget(phone);
     }
   };
 
   const handleConfirmDelete = () => {
-    if (!deletePhoneTarget) return;
-    const imei = deletePhoneTarget.imei1;
-    const name = `${deletePhoneTarget.brand} ${deletePhoneTarget.model}`;
-    const result = storage.deleteIMEIPhone(deletePhoneTarget.id);
-    if (result.success) {
-      setDeletePhoneTarget(null);
-      showToast(`Device "${name}" (IMEI: ${imei}) successfully deleted.`);
-    } else {
-      alert(result.error || 'Failed to delete device record.');
+    if (!deletePhoneTarget || isDeletingPhone || deletingPhoneRef.current) return;
+    deletingPhoneRef.current = true;
+    setIsDeletingPhone(true);
+    setDeletePhoneError(null);
+    try {
+      const imei = deletePhoneTarget.imei1;
+      const name = `${deletePhoneTarget.brand} ${deletePhoneTarget.model}`;
+      const result = storage.deleteIMEIPhone(deletePhoneTarget.id);
+      if (result.success) {
+        setDeletePhoneTarget(null);
+        showToast(`Device "${name}" (IMEI: ${imei}) successfully deleted.`);
+      } else {
+        setDeletePhoneError(result.error || 'Failed to delete device record.');
+      }
+    } finally {
+      deletingPhoneRef.current = false;
+      setIsDeletingPhone(false);
     }
   };
 
@@ -335,29 +369,45 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
     const sellVal = parseFloat(sellingPrice) || 0;
     const resolvedBarcode =
       barcode.trim() ||
-      (generateBarcodeAfterSave ? clean1 || storage.generateUniqueBarcode() : undefined);
+      (generateBarcodeAfterSave ? storage.generateUniqueBarcode() : undefined);
 
-    const created = storage.addIMEIPhone({
-      brand: brand.trim(),
-      model: model.trim(),
-      color: color.trim(),
-      storage: storageCap,
-      imei1: clean1,
-      imei2: clean2 || undefined,
-      serialNumber: serialNumber.trim() || undefined,
-      barcode: resolvedBarcode,
-      condition,
-      purchasePrice: costVal,
-      purchaseCost: costVal,
-      sellingPrice: sellVal,
-      status: 'in_stock',
-      supplierId: supplierId || undefined,
-      supplierName: supplierObj ? supplierObj.companyName : undefined,
-      purchaseDate: new Date().toISOString().split('T')[0],
-      warranty: warrantyPeriod,
-      warrantyPeriod,
-      notes: notes || undefined,
-    });
+    if (
+      resolvedBarcode &&
+      !storage.isBarcodeUnique(resolvedBarcode, matchedInventoryItem ? [matchedInventoryItem.id] : undefined)
+    ) {
+      setAddErrorMessage('This barcode already exists. Please enter a different barcode.');
+      return;
+    }
+
+    let created: IMEIPhone;
+    try {
+      created = storage.addIMEIPhone({
+        brand: brand.trim(),
+        model: model.trim(),
+        color: color.trim(),
+        storage: storageCap,
+        imei1: clean1,
+        imei2: clean2 || undefined,
+        serialNumber: serialNumber.trim() || undefined,
+        barcode: resolvedBarcode,
+        condition,
+        purchasePrice: costVal,
+        purchaseCost: costVal,
+        sellingPrice: sellVal,
+        status: 'in_stock',
+        supplierId: supplierId || undefined,
+        supplierName: supplierObj ? supplierObj.companyName : undefined,
+        purchaseDate: new Date().toISOString().split('T')[0],
+        warranty: warrantyPeriod,
+        warrantyPeriod,
+        notes: notes || undefined,
+      });
+    } catch (err) {
+      setAddErrorMessage(
+        err instanceof Error ? err.message : 'This barcode already exists. Please enter a different barcode.'
+      );
+      return;
+    }
 
     setAddModalOpen(false);
     // Reset
@@ -397,7 +447,11 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
 
         <button
           type="button"
-          onClick={() => setAddModalOpen(true)}
+          onClick={() => {
+            setAddErrorMessage(null);
+            setBarcode(storage.generateUniqueBarcode());
+            setAddModalOpen(true);
+          }}
           className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition-all"
         >
           <Plus className="w-4 h-4" />
@@ -789,15 +843,34 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Barcode / SKU (Optional)
+                    Barcode / SKU
                   </label>
-                  <input
-                    type="text"
-                    value={barcode}
-                    onChange={(e) => setBarcode(e.target.value)}
-                    placeholder="e.g. 195949042829"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono"
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={barcode}
+                      onChange={(e) => {
+                        setBarcode(e.target.value);
+                        if (addErrorMessage) setAddErrorMessage(null);
+                      }}
+                      placeholder="e.g. 195949042829"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBarcode(
+                          storage.generateUniqueBarcode('200', barcode.trim() ? [barcode.trim()] : [])
+                        );
+                        if (addErrorMessage) setAddErrorMessage(null);
+                      }}
+                      className="px-2.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                      title="Generate fresh unique barcode"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Auto</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -1430,26 +1503,36 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
 
               <div className="p-3 bg-rose-50 rounded-xl border border-rose-200 text-rose-900 text-[11px] leading-relaxed">
                 <span className="font-semibold block mb-0.5">Stock Adjustment Notice:</span>
-                This device is unlinked from sales, purchases, and repair tickets. Deleting it will permanently
+                Are you sure you want to delete this record? This device is unlinked from sales, purchases, and repair tickets. Deleting it will permanently
                 remove it from tracking and decrement the matched inventory product stock by 1.
               </div>
+              {deletePhoneError && (
+                <div className="p-2.5 bg-rose-100 border border-rose-300 rounded-xl text-rose-900 text-[11px] font-semibold">
+                  {deletePhoneError}
+                </div>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-4 border-t border-slate-200 mt-4">
               <button
                 type="button"
-                onClick={() => setDeletePhoneTarget(null)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                disabled={isDeletingPhone}
+                onClick={() => {
+                  setDeletePhoneError(null);
+                  setDeletePhoneTarget(null);
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isDeletingPhone}
                 onClick={handleConfirmDelete}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Confirm Delete</span>
+                <span>{isDeletingPhone ? 'Deleting...' : 'Confirm Delete'}</span>
               </button>
             </div>
           </div>

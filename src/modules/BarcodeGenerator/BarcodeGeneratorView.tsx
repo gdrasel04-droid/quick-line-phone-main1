@@ -815,7 +815,7 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
     setErrorMessage(null);
   };
 
-  // Requirement 6 & 7: Prevent duplicate barcode numbers across queue, products, IMEI records, and repair tickets
+  // Requirement 6 & 7: Prevent duplicate barcode numbers across queue, products, accessories, IMEI records, and repair tickets
   const getDuplicateConflictForItem = (productId: string, barcodeValue: string): string | null => {
     if (!barcodeValue || !barcodeValue.trim()) return null;
     const clean = barcodeValue.trim().toLowerCase();
@@ -828,30 +828,13 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
       (it) => it.productId !== productId && it.barcode.trim().toLowerCase() === clean
     );
     if (queueConflict) {
-      return `Duplicate with selected item "${queueConflict.product.name}"`;
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
-    // 2. Check against all other products in inventory database
-    const dbConflict = state.products.find(
-      (p) =>
-        p.id !== productId &&
-        p.id !== linkedParentProductId &&
-        p.barcode &&
-        p.barcode.trim().toLowerCase() === clean
-    );
-    if (dbConflict) {
-      return `Already assigned to "${dbConflict.name}" (SKU: ${dbConflict.sku || dbConflict.code || 'N/A'})`;
-    }
-
-    // 3. Check against repair tickets
-    const repairConflict = (state.repairs || []).find(
-      (r) =>
-        r.id !== productId &&
-        ((r.barcode && r.barcode.trim().toLowerCase() === clean) ||
-          r.ticketNumber.trim().toLowerCase() === clean)
-    );
-    if (repairConflict) {
-      return `Already assigned to Repair Ticket "${repairConflict.ticketNumber}" (${repairConflict.customerName})`;
+    // 2. Check against all other items in shop via centralized storage uniqueness check
+    const excludeIds = [productId, linkedParentProductId || ''].filter(Boolean);
+    if (!storage.isBarcodeUnique(barcodeValue.trim(), excludeIds, targetRecord?.shopId)) {
+      return 'This barcode already exists. Please enter a different barcode.';
     }
 
     return null;
@@ -896,13 +879,21 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
     return fallback;
   };
 
-  // Auto-generate barcode for a single item
+  // Auto-generate barcode only for items that do not have a saved barcode yet
   const handleAutoGenerateForItem = (productId: string) => {
+    const savedProd = allBarcodeRecords.find((p) => p.id === productId);
+    if (savedProd?.barcode?.trim()) {
+      return;
+    }
     const usedInBatch = new Set<string>(
       selectedQueue
         .filter((it) => it.productId !== productId && it.barcode.trim())
         .map((it) => it.barcode.trim().toLowerCase())
     );
+    const currentItem = selectedQueue.find((it) => it.productId === productId);
+    if (currentItem?.barcode?.trim()) {
+      usedInBatch.add(currentItem.barcode.trim().toLowerCase());
+    }
     const newBarcode = generateBatchSafeUniqueBarcode(new Set([productId]), usedInBatch);
     updateQueueItem(productId, { barcode: newBarcode });
   };
@@ -1047,20 +1038,23 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
     if (detailedSelectedItems.length === 0) return;
 
     if (hasAnyDuplicateConflict) {
-      const firstConflictId = Object.keys(duplicateConflictsMap)[0];
-      const conflictItem = detailedSelectedItems.find((i) => i.productId === firstConflictId);
-      setErrorMessage(
-        `Cannot save duplicate barcode on "${conflictItem?.product.name}": ${duplicateConflictsMap[firstConflictId]}`
-      );
+      setErrorMessage('This barcode already exists. Please enter a different barcode.');
       return;
     }
 
     let savedCount = 0;
-    detailedSelectedItems.forEach((item) => {
-      if (persistBarcodeForItem(item)) {
-        savedCount++;
-      }
-    });
+    try {
+      detailedSelectedItems.forEach((item) => {
+        if (persistBarcodeForItem(item)) {
+          savedCount++;
+        }
+      });
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'This barcode already exists. Please enter a different barcode.'
+      );
+      return;
+    }
 
     setSaveSuccessNotice(
       savedCount === 1
@@ -1796,21 +1790,10 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
                       onClick={() => handleBulkAutoGenerateBarcodes(true)}
                       disabled={detailedSelectedItems.length === 0}
                       className="px-2.5 py-1 bg-indigo-500/30 hover:bg-indigo-500/50 border border-indigo-400/40 text-indigo-100 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-                      title="Auto-generate unique barcodes for selected items that have no barcode"
+                      title="Auto-generate unique barcodes only for selected items that have no saved barcode"
                     >
                       <Sparkles className="w-3 h-3 text-indigo-300" />
                       <span>Generate Missing</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleBulkAutoGenerateBarcodes(false)}
-                      disabled={detailedSelectedItems.length === 0}
-                      className="px-2.5 py-1 bg-white/10 hover:bg-white/20 border border-white/15 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
-                      title="Auto-generate new unique barcodes for all selected items"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      <span>Auto-Generate All</span>
                     </button>
 
                     <button
@@ -1947,14 +1930,16 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
                                           : 'border-slate-200 bg-slate-50 focus:bg-white focus:border-indigo-500 text-slate-900'
                                       }`}
                                     />
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAutoGenerateForItem(item.productId)}
-                                      className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 shrink-0 cursor-pointer"
-                                      title="Auto-generate unique barcode for this item"
-                                    >
-                                      <Sparkles className="w-3.5 h-3.5" />
-                                    </button>
+                                    {!item.product.barcode?.trim() && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleAutoGenerateForItem(item.productId)}
+                                        className="p-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 shrink-0 cursor-pointer"
+                                        title="Auto-generate unique barcode for this item"
+                                      >
+                                        <Sparkles className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                   {rowConflict && (
                                     <div className="text-[10px] text-rose-600 font-semibold mt-0.5">
@@ -2383,17 +2368,18 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
                       )}
                     </div>
 
-                    {/* Auto Generate Button */}
-                    <button
-                      type="button"
-                      onClick={() => selectedProduct && handleAutoGenerateForItem(selectedProduct.id)}
-                      disabled={!selectedProduct}
-                      className="px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-40 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 shadow-2xs"
-                      title="Generate a unique retail barcode"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                      <span>Auto</span>
-                    </button>
+                    {/* Auto Generate Button - only for items with no saved barcode yet */}
+                    {selectedProduct && !selectedProduct.barcode?.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleAutoGenerateForItem(selectedProduct.id)}
+                        className="px-3 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0 shadow-2xs"
+                        title="Generate a unique retail barcode"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Auto</span>
+                      </button>
+                    )}
 
                     {/* Revert to Saved Barcode */}
                     {selectedProduct?.barcode && selectedProduct.barcode !== currentBarcode && (

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Smartphone,
   MapPin,
@@ -21,12 +21,14 @@ import {
   Globe,
   WifiOff,
   Cloud,
+  RefreshCw,
 } from 'lucide-react';
 import { ModuleId, UserStaff } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { isSuperAdminEmail } from '../../services/authService';
+import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from './FirebaseAuthModal';
 import { getCurrentTime12h } from '../../utils/dateUtils';
 
@@ -36,6 +38,7 @@ interface HeaderProps {
   onOpenMobileMenu: () => void;
   onOpenNewSale?: () => void;
   onOpenNewPurchase?: () => void;
+  onRefreshData?: (message: string) => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -44,6 +47,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenMobileMenu,
   onOpenNewSale,
   onOpenNewPurchase,
+  onRefreshData,
 }) => {
   const { state, metrics, storage, activeUser } = useStorage();
   const { user: firebaseUser, isAuthenticated, logout: firebaseLogout } = useFirebaseAuth();
@@ -52,6 +56,51 @@ export const Header: React.FC<HeaderProps> = ({
   const [shopDropdownOpen, setShopDropdownOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(() => getCurrentTime12h());
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const userDropdownRef = useRef<HTMLDivElement>(null);
+  const shopDropdownRef = useRef<HTMLDivElement>(null);
+
+  // Close dropdowns when clicking outside
+  useEffect(() => {
+    const handleDocumentClick = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node;
+      if (userDropdownRef.current && !userDropdownRef.current.contains(target)) {
+        setUserDropdownOpen(false);
+      }
+      if (shopDropdownRef.current && !shopDropdownRef.current.contains(target)) {
+        setShopDropdownOpen(false);
+      }
+    };
+
+    if (userDropdownOpen || shopDropdownOpen) {
+      document.addEventListener('mousedown', handleDocumentClick);
+      document.addEventListener('touchstart', handleDocumentClick);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleDocumentClick);
+      document.removeEventListener('touchstart', handleDocumentClick);
+    };
+  }, [userDropdownOpen, shopDropdownOpen]);
+
+  const handleRefreshData = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      // Safely pull latest cloud documents without duplicating transactions or signing user out
+      await syncService.triggerSync(0);
+      storage.notify();
+      if (onRefreshData) {
+        onRefreshData('App data safely refreshed from database.');
+      }
+    } catch (err) {
+      console.warn('Manual refresh note:', err);
+    } finally {
+      setTimeout(() => {
+        setIsRefreshing(false);
+      }, 500);
+    }
+  };
 
   const isSuper =
     storage.isSuperAdmin(activeUser) ||
@@ -96,7 +145,7 @@ export const Header: React.FC<HeaderProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-bold text-slate-900 text-base leading-none">
-                  {state.settings.shopName || state.settings.storeName}
+                  {state.settings.shopName || state.settings.storeName || 'QUICK BILL'}
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
@@ -183,6 +232,19 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Right: Cloud Sync, Time, Active User */}
         <div className="flex items-center gap-2.5">
+          {/* Requirement 4: Clearly Visible Refresh Button near top of app */}
+          <button
+            type="button"
+            id="btn-header-refresh-app"
+            onClick={handleRefreshData}
+            disabled={isRefreshing}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-800 text-xs font-bold transition-all shadow-2xs cursor-pointer disabled:opacity-50"
+            title="Safely refresh shop data from database without signing out"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-blue-600 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span className="hidden sm:inline font-bold">Refresh</span>
+          </button>
+
           {/* Firebase Authentication & Cloud Sync Status Indicator */}
           <button
             type="button"
@@ -236,7 +298,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Multi-Shop Branch Switcher / Assigned Shop Indicator */}
           {isSuper ? (
-            <div className="relative">
+            <div ref={shopDropdownRef} className="relative">
               <button
                 type="button"
                 onClick={() => setShopDropdownOpen(!shopDropdownOpen)}
@@ -346,7 +408,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {/* User Profile / Switcher Dropdown */}
-          <div className="relative">
+          <div ref={userDropdownRef} className="relative">
             <button
               type="button"
               onClick={() => setUserDropdownOpen(!userDropdownOpen)}

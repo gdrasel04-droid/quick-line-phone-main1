@@ -20,6 +20,7 @@ import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
 import { PrintExpenseVoucherModal, categoryDisplayNames } from './components/PrintExpenseVoucherModal';
 import { PrintExpenseStatementModal } from './components/PrintExpenseStatementModal';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 
 export type PeriodFilter = 'all' | 'today' | 'this_week' | 'this_month' | 'custom';
 
@@ -54,9 +55,25 @@ export const ExpensesView: React.FC = () => {
   const [editReceiptNumber, setEditReceiptNumber] = useState('');
   const [editNotes, setEditNotes] = useState('');
 
-  // Print Modals
+  // Print & Delete Modals
   const [voucherExpense, setVoucherExpense] = useState<ExpenseItem | null>(null);
   const [printStatementOpen, setPrintStatementOpen] = useState(false);
+  const [expenseToDelete, setExpenseToDelete] = useState<ExpenseItem | null>(null);
+  const [isDeletingExpense, setIsDeletingExpense] = useState(false);
+  const deletingExpenseRef = React.useRef(false);
+
+  const handleConfirmDeleteExpense = () => {
+    if (!expenseToDelete || isDeletingExpense || deletingExpenseRef.current) return;
+    deletingExpenseRef.current = true;
+    setIsDeletingExpense(true);
+    try {
+      storage.deleteExpense(expenseToDelete.id);
+      setExpenseToDelete(null);
+    } finally {
+      deletingExpenseRef.current = false;
+      setIsDeletingExpense(false);
+    }
+  };
 
   const filteredExpenses = useMemo(() => {
     const now = new Date();
@@ -543,11 +560,7 @@ export const ExpensesView: React.FC = () => {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (confirm(`Delete expense "${expense.title}"?`)) {
-                            storage.deleteExpense(expense.id);
-                          }
-                        }}
+                        onClick={() => setExpenseToDelete(expense)}
                         className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
                         title="Delete Expense"
                       >
@@ -888,6 +901,16 @@ export const ExpensesView: React.FC = () => {
           onClose={() => setPrintStatementOpen(false)}
         />
       )}
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(expenseToDelete)}
+        title="Delete Expense?"
+        itemName={expenseToDelete?.title}
+        details={expenseToDelete ? `Amount: ${formatBHD(expenseToDelete.amount)}` : undefined}
+        isDeleting={isDeletingExpense}
+        onCancel={() => setExpenseToDelete(null)}
+        onConfirm={handleConfirmDeleteExpense}
+      />
     </div>
   );
 };

@@ -182,6 +182,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
         selectedFields.barcode ||
         selectedFields.imei ||
         selectedFields.description ||
+        selectedFields.returnRefundStatus ||
         selectedFields.quantity ||
         selectedFields.purchaseCostPrice ||
         selectedFields.saleUnitPrice ||
@@ -253,6 +254,8 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
         customers: state.customers,
         products: state.products,
         salesmen: state.salesmen,
+        imeiPhones: state.imeiPhones,
+        payments: state.payments,
       });
       triggerBlobDownload(pdfBlob, targetFileName);
       setShareSuccessNotice(`Downloaded ${targetFileName} (${selectedCount} selected fields)`);
@@ -300,6 +303,8 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
         customers: state.customers,
         products: state.products,
         salesmen: state.salesmen,
+        imeiPhones: state.imeiPhones,
+        payments: state.payments,
       });
       const pdfFile = new File([pdfBlob], targetFileName, { type: 'application/pdf' });
 
@@ -355,6 +360,9 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
         selectedFields,
         customers: state.customers,
         products: state.products,
+        salesmen: state.salesmen,
+        imeiPhones: state.imeiPhones,
+        payments: state.payments,
       });
       triggerBlobDownload(pdfBlob, targetFileName);
     } catch {
@@ -1128,6 +1136,11 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                   {selectedFields.description && (
                                     <th className="py-1.5 px-2">Description</th>
                                   )}
+                                  {selectedFields.returnRefundStatus && (
+                                    <th className="py-1.5 px-2 text-center text-rose-700">
+                                      Return / Refund
+                                    </th>
+                                  )}
                                   {selectedFields.quantity && (
                                     <th className="py-1.5 px-2 text-center">Qty</th>
                                   )}
@@ -1164,7 +1177,9 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                     const meta = resolveDetailedInvoiceItemMetadata(
                                       item,
                                       sale,
-                                      state.products
+                                      state.products,
+                                      state.imeiPhones,
+                                      state.payments
                                     );
 
                                     return (
@@ -1195,6 +1210,21 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                         {selectedFields.description && (
                                           <td className="py-1.5 px-2 text-slate-600 break-words [overflow-wrap:anywhere]">
                                             {meta.description}
+                                          </td>
+                                        )}
+                                        {selectedFields.returnRefundStatus && (
+                                          <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                                            {meta.returnRefundStatus === 'RETURNED' ? (
+                                              <span className="font-bold text-rose-600">
+                                                RETURNED
+                                              </span>
+                                            ) : meta.returnRefundStatus === 'REFUNDED' ? (
+                                              <span className="font-bold text-rose-600">
+                                                REFUNDED{meta.refundDate ? ` (${meta.refundDate})` : ''}
+                                              </span>
+                                            ) : (
+                                              <span className="text-slate-300 font-mono text-[9px]">—</span>
+                                            )}
                                           </td>
                                         )}
                                         {selectedFields.quantity && (

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Users,
   Search,
@@ -37,11 +37,22 @@ export const CustomersView: React.FC = () => {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [customerToDelete, setCustomerToDelete] = useState<Customer | null>(null);
+  const deletingCustomerRef = useRef(false);
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [statementCustomer, setStatementCustomer] = useState<Customer | null>(null);
   const [collectDueCustomer, setCollectDueCustomer] = useState<Customer | null>(null);
   const [actionNotice, setActionNotice] = useState<string>('');
 
+  // Advance Deposit / Refund / Correction Modal state
+  const [advanceModalCustomer, setAdvanceModalCustomer] = useState<Customer | null>(null);
+  const [advanceActionTab, setAdvanceActionTab] = useState<'deposit' | 'refund' | 'correction'>('deposit');
+  const [advanceAmountInput, setAdvanceAmountInput] = useState('');
+  const [advancePaymentMethod, setAdvancePaymentMethod] = useState<'cash' | 'card' | 'benefit_pay' | 'bank_transfer'>('cash');
+  const [advanceReference, setAdvanceReference] = useState('');
+  const [advanceNotes, setAdvanceNotes] = useState('');
+  const [advanceCorrectionBalance, setAdvanceCorrectionBalance] = useState('');
+  const [advanceCorrectionReason, setAdvanceCorrectionReason] = useState('');
+  const [advanceSubmitting, setAdvanceSubmitting] = useState(false);
   const isAdmin = storage.isAdmin();
 
   // New / Edit customer form
@@ -66,6 +77,116 @@ export const CustomersView: React.FC = () => {
 
   const getCustomerTotalPaid = (c: Customer): number => {
     return storage.getCustomerTotalPaid(c);
+  };
+
+  const handleAdvanceSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!advanceModalCustomer) return;
+
+    setAdvanceSubmitting(true);
+    try {
+      const activeUser = storage.getActiveUser();
+
+      if (advanceActionTab === 'deposit') {
+        const amount = parseFloat(advanceAmountInput);
+        if (isNaN(amount) || amount <= 0) {
+          alert('Please enter a valid deposit amount greater than zero.');
+          setAdvanceSubmitting(false);
+          return;
+        }
+
+        const res = storage.recordCustomerAdvanceDeposit({
+          customerId: advanceModalCustomer.id,
+          amount,
+          paymentMethod: advancePaymentMethod,
+          reference: advanceReference.trim() || undefined,
+          notes: advanceNotes.trim() || undefined,
+          cashierName: activeUser?.name || 'Staff',
+        });
+
+        if (res.success && res.customer) {
+          const updatedCust = res.customer;
+          if (selectedCustomer?.id === updatedCust.id) {
+            setSelectedCustomer(updatedCust);
+          }
+          setActionNotice(`Advance deposit of ${formatBHD(amount)} recorded for ${updatedCust.name}. New advance balance: ${formatBHD(updatedCust.advanceBalance || 0)}.`);
+          setTimeout(() => setActionNotice(''), 5000);
+        } else if (!res.success && res.error) {
+          alert(res.error);
+          return;
+        }
+      } else if (advanceActionTab === 'refund') {
+        const amount = parseFloat(advanceAmountInput);
+        if (isNaN(amount) || amount <= 0) {
+          alert('Please enter a valid refund amount greater than zero.');
+          setAdvanceSubmitting(false);
+          return;
+        }
+
+        const res = storage.recordCustomerAdvanceRefund({
+          customerId: advanceModalCustomer.id,
+          amount,
+          paymentMethod: advancePaymentMethod,
+          notes: advanceNotes.trim() || undefined,
+          cashierName: activeUser?.name || 'Staff',
+        });
+
+        if (res.success && res.customer) {
+          const updatedCust = res.customer;
+          if (selectedCustomer?.id === updatedCust.id) {
+            setSelectedCustomer(updatedCust);
+          }
+          setActionNotice(`Advance refund of ${formatBHD(amount)} returned to ${updatedCust.name}. Remaining advance: ${formatBHD(updatedCust.advanceBalance || 0)}.`);
+          setTimeout(() => setActionNotice(''), 5000);
+        } else if (!res.success && res.error) {
+          alert(res.error);
+          return;
+        }
+      } else if (advanceActionTab === 'correction') {
+        const newBal = parseFloat(advanceCorrectionBalance);
+        if (isNaN(newBal) || newBal < 0) {
+          alert('Please enter a valid balance of 0 or greater.');
+          setAdvanceSubmitting(false);
+          return;
+        }
+        if (!advanceCorrectionReason.trim()) {
+          alert('Please provide a reason or note for this audit correction.');
+          setAdvanceSubmitting(false);
+          return;
+        }
+
+        const res = storage.recordCustomerAdvanceCorrection({
+          customerId: advanceModalCustomer.id,
+          newBalance: newBal,
+          reason: advanceCorrectionReason.trim(),
+          cashierName: activeUser?.name || 'Admin',
+        });
+
+        if (res.success && res.customer) {
+          const updatedCust = res.customer;
+          if (selectedCustomer?.id === updatedCust.id) {
+            setSelectedCustomer(updatedCust);
+          }
+          setActionNotice(`Advance balance corrected to ${formatBHD(newBal)} for ${updatedCust.name}.`);
+          setTimeout(() => setActionNotice(''), 5000);
+        } else if (!res.success && res.error) {
+          alert(res.error);
+          return;
+        }
+      }
+
+      setAdvanceModalCustomer(null);
+      setAdvanceAmountInput('');
+      setAdvanceReference('');
+      setAdvanceNotes('');
+      setAdvanceCorrectionBalance('');
+      setAdvanceCorrectionReason('');
+      setAdvanceActionTab('deposit');
+    } catch (err: any) {
+      alert(err.message || 'Operation failed');
+    } finally {
+      setAdvanceSubmitting(false);
+    }
   };
 
   const hasCustomerHistory = (c: Customer): boolean => {
@@ -101,6 +222,7 @@ export const CustomersView: React.FC = () => {
 
   const totalCustomerDue = state.customers.reduce((acc, c) => acc + c.balanceDue, 0);
   const totalCustomerPaid = state.customers.reduce((acc, c) => acc + getCustomerTotalPaid(c), 0);
+  const totalCustomerAdvance = state.customers.reduce((acc, c) => acc + (c.advanceBalance || 0), 0);
 
   const handleOpenEditCustomer = (cust: Customer) => {
     setEditingCustomer(cust);
@@ -134,16 +256,21 @@ export const CustomersView: React.FC = () => {
   };
 
   const handleConfirmDeleteCustomer = () => {
-    if (!customerToDelete) return;
-    const res = storage.deleteOrArchiveCustomer(customerToDelete.id);
-    if (res.success) {
-      if (selectedCustomer?.id === customerToDelete.id) {
-        setSelectedCustomer(null);
+    if (!customerToDelete || deletingCustomerRef.current) return;
+    deletingCustomerRef.current = true;
+    try {
+      const res = storage.deleteOrArchiveCustomer(customerToDelete.id);
+      if (res.success) {
+        if (selectedCustomer?.id === customerToDelete.id) {
+          setSelectedCustomer(null);
+        }
+        setActionNotice(res.message);
+        setTimeout(() => setActionNotice(''), 5000);
       }
-      setActionNotice(res.message);
-      setTimeout(() => setActionNotice(''), 5000);
+      setCustomerToDelete(null);
+    } finally {
+      deletingCustomerRef.current = false;
     }
-    setCustomerToDelete(null);
   };
 
   const handleAddCustomer = (e: React.FormEvent) => {
@@ -203,7 +330,7 @@ export const CustomersView: React.FC = () => {
       </div>
 
       {/* Stats Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className="bg-white p-3.5 rounded-xl border border-slate-200">
           <div className="text-slate-400 text-xs font-semibold">Registered Clients</div>
           <div className="text-lg font-bold text-slate-900 font-mono mt-1">
@@ -214,6 +341,12 @@ export const CustomersView: React.FC = () => {
           <div className="text-emerald-700 text-xs font-semibold">Total Paid (Collected)</div>
           <div className="text-lg font-bold text-emerald-800 font-mono mt-1">
             {formatBHD(totalCustomerPaid)}
+          </div>
+        </div>
+        <div className="bg-white p-3.5 rounded-xl border border-emerald-300 bg-emerald-50/50">
+          <div className="text-emerald-800 text-xs font-semibold">Customer Advance Balance</div>
+          <div className="text-lg font-bold text-emerald-900 font-mono mt-1">
+            {formatBHD(totalCustomerAdvance)}
           </div>
         </div>
         <div className="bg-white p-3.5 rounded-xl border border-amber-200 bg-amber-50/30">
@@ -284,6 +417,7 @@ export const CustomersView: React.FC = () => {
                 <th className="p-3">Location</th>
                 <th className="p-3 text-right">Total Purchases</th>
                 <th className="p-3 text-right">Total Paid</th>
+                <th className="p-3 text-right">Advance Balance</th>
                 <th className="p-3 text-right">Outstanding Due</th>
                 <th className="p-3 text-right">Actions</th>
               </tr>
@@ -337,6 +471,16 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right font-mono font-bold">
+                      {(customer.advanceBalance || 0) > 0 ? (
+                        <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                          +{formatBHD(customer.advanceBalance || 0)}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 font-normal">0.000 BD</span>
+                      )}
+                    </td>
+
+                    <td className="p-3 text-right font-mono font-bold">
                       {hasDue ? (
                         <button
                           type="button"
@@ -353,6 +497,21 @@ export const CustomersView: React.FC = () => {
 
                     <td className="p-3 text-right">
                       <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdvanceModalCustomer(customer);
+                            setAdvanceAmountInput('');
+                            setAdvanceReference('');
+                            setAdvanceNotes('');
+                            setAdvancePaymentMethod('cash');
+                          }}
+                          className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                          title="Record Customer Advance Deposit"
+                        >
+                          <Plus className="w-3 h-3 text-emerald-600" />
+                          <span>Advance</span>
+                        </button>
                         {hasDue && (
                           <button
                             type="button"
@@ -605,6 +764,26 @@ export const CustomersView: React.FC = () => {
                   <span className="text-emerald-700 text-[11px] block font-medium">Total Paid</span>
                   <span className="font-mono font-bold text-emerald-800 text-sm">{formatBHD(getCustomerTotalPaid(selectedCustomer))}</span>
                 </div>
+                <div className="bg-emerald-100/60 p-2 rounded-lg border border-emerald-300">
+                  <div className="flex items-center justify-between">
+                    <span className="text-emerald-900 text-[11px] block font-medium">Advance Balance</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdvanceModalCustomer(selectedCustomer);
+                        setAdvanceAmountInput('');
+                        setAdvanceReference('');
+                        setAdvanceNotes('');
+                        setAdvancePaymentMethod('cash');
+                      }}
+                      className="text-[10px] font-bold text-emerald-800 bg-emerald-200/90 hover:bg-emerald-300 px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+                      title="Deposit Advance to Customer"
+                    >
+                      + Deposit
+                    </button>
+                  </div>
+                  <span className="font-mono font-bold text-emerald-950 text-sm">+{formatBHD(selectedCustomer.advanceBalance || 0)}</span>
+                </div>
                 <div className="bg-amber-50/70 p-2 rounded-lg border border-amber-200">
                   <div className="flex items-center justify-between">
                     <span className="text-amber-800 text-[11px] block font-medium">Outstanding Due</span>
@@ -760,6 +939,79 @@ export const CustomersView: React.FC = () => {
                     ))}
                   {state.payments.filter((p) => p.partyId === selectedCustomer.id).length === 0 && (
                     <div className="text-slate-400 italic py-1 text-[11px]">No separate payment receipts recorded.</div>
+                  )}
+                </div>
+              </div>
+
+              {/* Customer Advance Balance Ledger */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="font-bold text-slate-800 flex items-center gap-1.5">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                    <span>Customer Advance Ledger (Deposits &amp; Invoiced Deductions):</span>
+                  </div>
+                  <span className="font-mono text-[11px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                    Available: {formatBHD(selectedCustomer.advanceBalance || 0)}
+                  </span>
+                </div>
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {storage.getCustomerAdvanceHistory(selectedCustomer.id).map((tx) => (
+                    <div
+                      key={tx.id}
+                      className={`p-2 rounded-lg border flex items-center justify-between ${
+                        tx.type === 'deposit'
+                          ? 'border-emerald-200 bg-emerald-50/30'
+                          : tx.type === 'deduction'
+                          ? 'border-blue-200 bg-blue-50/30'
+                          : tx.type === 'refund'
+                          ? 'border-rose-200 bg-rose-50/30'
+                          : 'border-purple-200 bg-purple-50/30'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold uppercase ${
+                            tx.type === 'deposit'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : tx.type === 'deduction'
+                              ? 'bg-blue-100 text-blue-800'
+                              : tx.type === 'refund'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-purple-100 text-purple-800'
+                          }`}>
+                            {tx.type === 'deposit'
+                              ? 'Advance Deposit'
+                              : tx.type === 'deduction'
+                              ? `Used on ${tx.invoiceNumber || 'Invoice'}`
+                              : tx.type === 'refund'
+                              ? 'Refund Paid'
+                              : 'Correction'}
+                          </span>
+                          <span className="text-slate-400 font-mono text-[10px]">{formatDateTime12h(tx.date || tx.createdAt)}</span>
+                        </div>
+                        {tx.notes && <div className="text-[10px] text-slate-500 truncate max-w-xs mt-0.5">{tx.notes}</div>}
+                        {tx.reference && <div className="text-[10px] text-slate-400 font-mono">Ref: {tx.reference}</div>}
+                      </div>
+                      <div className="text-right">
+                        <div className={`font-mono font-bold ${
+                          tx.type === 'deposit'
+                            ? 'text-emerald-700'
+                            : tx.type === 'deduction'
+                            ? 'text-blue-700'
+                            : tx.type === 'refund'
+                            ? 'text-rose-700'
+                            : 'text-purple-700'
+                        }`}>
+                          {tx.type === 'deposit' || (tx.type === 'correction' && tx.balanceAfter >= tx.previousBalance) ? '+' : '-'}{formatBHD(tx.amount)}
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-mono">
+                          Bal: {formatBHD(tx.balanceAfter)}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                  {storage.getCustomerAdvanceHistory(selectedCustomer.id).length === 0 && (
+                    <div className="text-slate-400 italic py-1 text-[11px]">No advance deposits or deductions recorded for this customer.</div>
                   )}
                 </div>
               </div>
@@ -986,6 +1238,250 @@ export const CustomersView: React.FC = () => {
                 )}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal 7: Manage Customer Advance (Deposit, Refund, Correction) */}
+      {advanceModalCustomer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h3 className="font-bold text-base text-slate-900">
+                  {advanceActionTab === 'deposit'
+                    ? 'Record Customer Advance Deposit'
+                    : advanceActionTab === 'refund'
+                    ? 'Refund Customer Advance'
+                    : 'Advance Balance Correction'}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  {advanceActionTab === 'deposit'
+                    ? 'Client deposits funds in advance with shop (kept strictly separate from due)'
+                    : advanceActionTab === 'refund'
+                    ? 'Return unused deposited funds back to customer'
+                    : 'Audit adjustment for bookkeeping corrections'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdvanceModalCustomer(null)}
+                className="text-slate-400 hover:text-slate-600"
+              >
+                ✕
+              </button>
+            </div>
+
+            {/* Action Switcher Tabs */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl mb-3 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setAdvanceActionTab('deposit')}
+                className={`py-1.5 rounded-lg transition-all ${
+                  advanceActionTab === 'deposit'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                + Deposit
+              </button>
+              <button
+                type="button"
+                disabled={(advanceModalCustomer.advanceBalance || 0) <= 0}
+                onClick={() => setAdvanceActionTab('refund')}
+                className={`py-1.5 rounded-lg transition-all ${
+                  (advanceModalCustomer.advanceBalance || 0) <= 0
+                    ? 'opacity-40 cursor-not-allowed text-slate-400'
+                    : advanceActionTab === 'refund'
+                    ? 'bg-rose-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title={(advanceModalCustomer.advanceBalance || 0) <= 0 ? 'No advance balance available to refund' : undefined}
+              >
+                Refund
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdvanceActionTab('correction')}
+                className={`py-1.5 rounded-lg transition-all ${
+                  advanceActionTab === 'correction'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Correction
+              </button>
+            </div>
+
+            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl mb-3 flex items-center justify-between text-xs">
+              <div>
+                <span className="font-bold text-slate-900 block">{advanceModalCustomer.name}</span>
+                <span className="font-mono text-slate-500 text-[11px]">{advanceModalCustomer.phone}</span>
+              </div>
+              <div className="text-right">
+                <span className="text-[10px] font-bold text-emerald-800 uppercase block">Available Advance</span>
+                <span className="font-mono font-bold text-emerald-900 text-sm">
+                  {formatBHD(advanceModalCustomer.advanceBalance || 0)}
+                </span>
+              </div>
+            </div>
+
+            <form onSubmit={handleAdvanceSubmit} className="space-y-3 text-xs">
+              {advanceActionTab !== 'correction' ? (
+                <>
+                  <div>
+                    <label className="block font-bold text-slate-800 mb-1">
+                      {advanceActionTab === 'deposit' ? 'Deposit Amount (BD) *' : 'Refund Amount (BD) *'}
+                    </label>
+                    <div className="relative flex items-center">
+                      <span className="absolute left-3 text-xs font-mono font-bold text-slate-400">BD</span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0.001"
+                        max={advanceActionTab === 'refund' ? advanceModalCustomer.advanceBalance || 0 : undefined}
+                        required
+                        autoFocus
+                        placeholder="0.000"
+                        value={advanceAmountInput}
+                        onChange={(e) => setAdvanceAmountInput(e.target.value)}
+                        className="w-full pl-10 pr-4 py-2 text-sm font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      />
+                    </div>
+                    {advanceActionTab === 'refund' && (
+                      <span className="text-[10px] text-slate-500 mt-0.5 block">
+                        Maximum refundable: {formatBHD(advanceModalCustomer.advanceBalance || 0)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-800 mb-1">
+                      {advanceActionTab === 'deposit' ? 'Received Via *' : 'Paid Out Via *'}
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {[
+                        { id: 'cash' as const, label: 'Cash in Hand' },
+                        { id: 'benefit_pay' as const, label: 'BenefitPay' },
+                        { id: 'card' as const, label: 'Card / POS' },
+                        { id: 'bank_transfer' as const, label: 'Bank Transfer' },
+                      ].map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setAdvancePaymentMethod(m.id)}
+                          className={`p-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer text-center ${
+                            advancePaymentMethod === m.id
+                              ? advanceActionTab === 'refund'
+                                ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
+                                : 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {advanceActionTab === 'deposit' && (
+                    <div>
+                      <label className="block font-semibold text-slate-700 mb-1">Payment Reference / Trx ID (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. BenefitPay Ref # or Card Auth #"
+                        value={advanceReference}
+                        onChange={(e) => setAdvanceReference(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Notes / Remarks (Optional)</label>
+                    <textarea
+                      rows={2}
+                      placeholder={advanceActionTab === 'deposit' ? 'e.g. Pre-order deposit for iPhone...' : 'e.g. Customer cancelled order, refunded deposit'}
+                      value={advanceNotes}
+                      onChange={(e) => setAdvanceNotes(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl resize-none"
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block font-bold text-slate-800 mb-1">Target New Advance Balance (BD) *</label>
+                    <div className="relative flex items-center">
+                      <span className="absolute left-3 text-xs font-mono font-bold text-slate-400">BD</span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0"
+                        required
+                        autoFocus
+                        placeholder="0.000"
+                        value={advanceCorrectionBalance}
+                        onChange={(e) => setAdvanceCorrectionBalance(e.target.value)}
+                        className="w-full pl-10 pr-4 py-2 text-sm font-mono font-bold border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                      />
+                    </div>
+                    <span className="text-[10px] text-slate-500 mt-0.5 block">
+                      Current balance: {formatBHD(advanceModalCustomer.advanceBalance || 0)}
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-800 mb-1">Reason for Correction (Required) *</label>
+                    <textarea
+                      rows={2}
+                      required
+                      placeholder="e.g. Bookkeeping typo correction, authorized manual reconciliation..."
+                      value={advanceCorrectionReason}
+                      onChange={(e) => setAdvanceCorrectionReason(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl resize-none"
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
+                <span className="font-bold block">✓ Safe Isolation Notice:</span>
+                Customer Advance is kept strictly separate from Customer Due. Outstanding due balances and receivables remain untouched.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setAdvanceModalCustomer(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={advanceSubmitting}
+                  className={`px-4 py-2 rounded-xl text-white font-bold shadow-xs cursor-pointer flex items-center gap-1.5 ${
+                    advanceActionTab === 'deposit'
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : advanceActionTab === 'refund'
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-indigo-600 hover:bg-indigo-700'
+                  }`}
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>
+                    {advanceSubmitting
+                      ? 'Processing...'
+                      : advanceActionTab === 'deposit'
+                      ? 'Confirm Advance Deposit'
+                      : advanceActionTab === 'refund'
+                      ? 'Process Advance Refund'
+                      : 'Save Balance Correction'}
+                  </span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

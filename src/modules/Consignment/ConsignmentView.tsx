@@ -45,6 +45,7 @@ import {
   BarcodePrintModal,
   BarcodePrintItem,
 } from '../Purchases/components/BarcodePrintModal';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 
 interface DeliveryRowDraft {
   rowId: string;
@@ -172,6 +173,11 @@ export const ConsignmentView: React.FC = () => {
   const [editSku, setEditSku] = useState<string>('');
   const [editBarcode, setEditBarcode] = useState<string>('');
   const [editNotes, setEditNotes] = useState<string>('');
+  const [editModalError, setEditModalError] = useState<string | null>(null);
+  const [consignmentItemToDelete, setConsignmentItemToDelete] =
+    useState<ConsignmentStockItem | null>(null);
+  const [isDeletingConsignment, setIsDeletingConsignment] = useState(false);
+  const deletingConsignmentRef = React.useRef(false);
 
   // Settlement Modal
   const [settlementModalOpen, setSettlementModalOpen] = useState(false);
@@ -227,13 +233,33 @@ export const ConsignmentView: React.FC = () => {
   };
 
   // Filtered Consignment Stock Items
+  // Note: When a date/month/range filter is active, include consignment items delivered in that period
+  // OR items that had consignment sales/settlements during that period so monthly statements remain accurate.
   const filteredConsignmentStocks = useMemo(() => {
+    const stockIdsWithPeriodActivity =
+      dateFilterMode === 'all'
+        ? null
+        : new Set<string>([
+            ...consignmentSales
+              .filter((sale) => matchesDateFilter(sale.date, sale.periodMonth))
+              .map((sale) => sale.consignmentStockId),
+            ...consignmentSettlements
+              .filter((st) => matchesDateFilter(st.date, st.periodMonth))
+              .flatMap((st) => (st.items || []).map((it) => it.consignmentStockId)),
+          ]);
+
     return consignmentStocks.filter((cs) => {
       if (selectedSupplierId !== 'all' && cs.supplierId !== selectedSupplierId)
         return false;
       if (selectedProductId !== 'all' && cs.productId !== selectedProductId)
         return false;
-      if (!matchesDateFilter(cs.receivedDate, cs.periodMonth)) return false;
+      if (
+        dateFilterMode !== 'all' &&
+        !matchesDateFilter(cs.receivedDate, cs.periodMonth) &&
+        !stockIdsWithPeriodActivity?.has(cs.id)
+      ) {
+        return false;
+      }
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
@@ -248,6 +274,8 @@ export const ConsignmentView: React.FC = () => {
     });
   }, [
     consignmentStocks,
+    consignmentSales,
+    consignmentSettlements,
     selectedSupplierId,
     selectedProductId,
     dateFilterMode,
@@ -321,6 +349,38 @@ export const ConsignmentView: React.FC = () => {
     searchQuery,
   ]);
 
+  // Filtered Consignment Movement Logs
+  const filteredConsignmentLogs = useMemo(() => {
+    return consignmentLogs.filter((log) => {
+      if (selectedSupplierId !== 'all' && log.supplierId !== selectedSupplierId)
+        return false;
+      if (selectedProductId !== 'all' && log.productId !== selectedProductId)
+        return false;
+      if (!matchesDateFilter(log.date, log.periodMonth)) return false;
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase().trim();
+        const matchName = (log.productName || '').toLowerCase().includes(q);
+        const matchSup = (log.supplierName || '').toLowerCase().includes(q);
+        const matchSku = (log.sku || '').toLowerCase().includes(q);
+        const matchRef = (log.referenceNo || '').toLowerCase().includes(q);
+        const matchNotes = (log.notes || '').toLowerCase().includes(q);
+        if (!matchName && !matchSup && !matchSku && !matchRef && !matchNotes)
+          return false;
+      }
+      return true;
+    });
+  }, [
+    consignmentLogs,
+    selectedSupplierId,
+    selectedProductId,
+    dateFilterMode,
+    specificDate,
+    selectedMonth,
+    customStartDate,
+    customEndDate,
+    searchQuery,
+  ]);
+
   // Aggregate KPI Metrics for currently filtered Consignment Stock
   const summaryTotals = useMemo(() => {
     const totalItemsCount = filteredConsignmentStocks.length;
@@ -328,28 +388,31 @@ export const ConsignmentView: React.FC = () => {
       (s, c) => s + c.receivedQuantity,
       0
     );
-    const totalSoldQty = filteredConsignmentStocks.reduce(
-      (s, c) => s + c.soldQuantity,
-      0
-    );
     const totalRemainingQty = filteredConsignmentStocks.reduce(
       (s, c) => s + c.remainingQuantity,
       0
     );
+    const isPeriodFiltered = dateFilterMode !== 'all';
+    const totalSoldQty = isPeriodFiltered
+      ? filteredConsignmentSales.reduce((s, c) => s + c.quantity, 0)
+      : filteredConsignmentStocks.reduce((s, c) => s + c.soldQuantity, 0);
     const totalSoldCost = Number(
-      filteredConsignmentStocks
-        .reduce((s, c) => s + c.soldCostTotal, 0)
-        .toFixed(3)
+      (isPeriodFiltered
+        ? filteredConsignmentSales.reduce((s, c) => s + c.soldCostTotal, 0)
+        : filteredConsignmentStocks.reduce((s, c) => s + c.soldCostTotal, 0)
+      ).toFixed(3)
     );
     const totalSales = Number(
-      filteredConsignmentStocks
-        .reduce((s, c) => s + c.salesTotal, 0)
-        .toFixed(3)
+      (isPeriodFiltered
+        ? filteredConsignmentSales.reduce((s, c) => s + c.salesTotal, 0)
+        : filteredConsignmentStocks.reduce((s, c) => s + c.salesTotal, 0)
+      ).toFixed(3)
     );
     const totalProfit = Number(
-      filteredConsignmentStocks
-        .reduce((s, c) => s + c.consignmentProfit, 0)
-        .toFixed(3)
+      (isPeriodFiltered
+        ? filteredConsignmentSales.reduce((s, c) => s + c.consignmentProfit, 0)
+        : filteredConsignmentStocks.reduce((s, c) => s + c.consignmentProfit, 0)
+      ).toFixed(3)
     );
     const totalPayable = Number(
       filteredConsignmentStocks
@@ -357,9 +420,10 @@ export const ConsignmentView: React.FC = () => {
         .toFixed(3)
     );
     const totalSettledAmount = Number(
-      filteredConsignmentStocks
-        .reduce((s, c) => s + c.settledAmountTotal, 0)
-        .toFixed(3)
+      (isPeriodFiltered
+        ? filteredSettlements.reduce((s, st) => s + (st.paidAmount || 0), 0)
+        : filteredConsignmentStocks.reduce((s, c) => s + c.settledAmountTotal, 0)
+      ).toFixed(3)
     );
     return {
       totalItemsCount,
@@ -372,10 +436,16 @@ export const ConsignmentView: React.FC = () => {
       totalPayable,
       totalSettledAmount,
     };
-  }, [filteredConsignmentStocks]);
+  }, [
+    filteredConsignmentStocks,
+    filteredConsignmentSales,
+    filteredSettlements,
+    dateFilterMode,
+  ]);
 
   // Supplier Statements Summary (grouped by Supplier)
   const supplierStatements = useMemo(() => {
+    const isPeriodFiltered = dateFilterMode !== 'all';
     const map = new Map<
       string,
       {
@@ -413,36 +483,66 @@ export const ConsignmentView: React.FC = () => {
       };
       existing.itemsCount += 1;
       existing.receivedQty += cs.receivedQuantity;
-      existing.soldQty += cs.soldQuantity;
       existing.remainingQty += cs.remainingQuantity;
-      existing.soldCostTotal = Number(
-        (existing.soldCostTotal + cs.soldCostTotal).toFixed(3)
-      );
-      existing.salesTotal = Number(
-        (existing.salesTotal + cs.salesTotal).toFixed(3)
-      );
-      existing.consignmentProfit = Number(
-        (existing.consignmentProfit + cs.consignmentProfit).toFixed(3)
-      );
-      existing.settledAmountTotal = Number(
-        (existing.settledAmountTotal + cs.settledAmountTotal).toFixed(3)
-      );
       existing.payableAmount = Number(
         (existing.payableAmount + cs.supplierPayable).toFixed(3)
       );
+      if (!isPeriodFiltered) {
+        existing.soldQty += cs.soldQuantity;
+        existing.soldCostTotal = Number(
+          (existing.soldCostTotal + cs.soldCostTotal).toFixed(3)
+        );
+        existing.salesTotal = Number(
+          (existing.salesTotal + cs.salesTotal).toFixed(3)
+        );
+        existing.consignmentProfit = Number(
+          (existing.consignmentProfit + cs.consignmentProfit).toFixed(3)
+        );
+        existing.settledAmountTotal = Number(
+          (existing.settledAmountTotal + cs.settledAmountTotal).toFixed(3)
+        );
+      }
       existing.stocks.push(cs);
       map.set(cs.supplierId, existing);
     });
+
+    if (isPeriodFiltered) {
+      filteredConsignmentSales.forEach((sale) => {
+        const existing = map.get(sale.supplierId);
+        if (existing) {
+          existing.soldQty += sale.quantity;
+          existing.soldCostTotal = Number(
+            (existing.soldCostTotal + sale.soldCostTotal).toFixed(3)
+          );
+          existing.salesTotal = Number(
+            (existing.salesTotal + sale.salesTotal).toFixed(3)
+          );
+          existing.consignmentProfit = Number(
+            (existing.consignmentProfit + sale.consignmentProfit).toFixed(3)
+          );
+        }
+      });
+    }
 
     filteredSettlements.forEach((st) => {
       const existing = map.get(st.supplierId);
       if (existing) {
         existing.settlements.push(st);
+        if (isPeriodFiltered) {
+          existing.settledAmountTotal = Number(
+            (existing.settledAmountTotal + (st.paidAmount || 0)).toFixed(3)
+          );
+        }
       }
     });
 
     return Array.from(map.values());
-  }, [filteredConsignmentStocks, filteredSettlements]);
+  }, [
+    filteredConsignmentStocks,
+    filteredConsignmentSales,
+    filteredSettlements,
+    dateFilterMode,
+  ]);
 
   // ==========================================
   // HANDLERS FOR RECEIVE / REPLENISH FORM
@@ -451,7 +551,7 @@ export const ConsignmentView: React.FC = () => {
     setTargetRowIdForNewItem(targetRowId);
     setModalItemName('');
     setModalItemSku(`SKU-${Date.now().toString().slice(-6)}`);
-    setModalItemBarcode('');
+    setModalItemBarcode(storage.generateUniqueBarcode());
     setModalItemCategory('accessories');
     setModalItemBrand('');
     setModalItemModel('');
@@ -477,47 +577,52 @@ export const ConsignmentView: React.FC = () => {
   };
 
   const handleAutoGenerateModalBarcode = () => {
-    const code = storage.generateUniqueBarcode();
+    const excluded = modalItemBarcode.trim() ? [modalItemBarcode.trim()] : [];
+    const code = storage.generateUniqueBarcode('200', excluded);
     setModalItemBarcode(code);
   };
 
   const duplicateModalBarcodeWarning = useMemo(() => {
-    const clean = modalItemBarcode.trim().toLowerCase();
+    const clean = modalItemBarcode.trim();
     if (!clean) return null;
     const cleanName = modalItemName.trim().toLowerCase();
-    const conflictingProduct = products.find(
-      (p) =>
-        p.barcode &&
-        p.barcode.trim().toLowerCase() === clean &&
-        (!cleanName || p.name.trim().toLowerCase() !== cleanName)
-    );
-    if (conflictingProduct) {
-      return `Barcode "${modalItemBarcode.trim()}" is already assigned to "${conflictingProduct.name}" (SKU: ${conflictingProduct.sku || conflictingProduct.code}). Duplicate barcodes are not allowed.`;
+    const sameNameProd = cleanName
+      ? products.find((p) => p.name.trim().toLowerCase() === cleanName)
+      : undefined;
+    const excludeIds = sameNameProd ? [sameNameProd.id] : undefined;
+    if (!storage.isBarcodeUnique(clean, excludeIds)) {
+      return 'This barcode already exists. Please enter a different barcode.';
     }
     return null;
-  }, [modalItemBarcode, modalItemName, products]);
+  }, [modalItemBarcode, modalItemName, products, storage]);
 
   const handleAddRow = (initialMode: 'existing' | 'new' = 'existing') => {
-    setFormRows((prev) => [
-      ...prev,
-      {
-        rowId: `row_${Date.now()}_${prev.length}`,
-        mode: initialMode,
-        productId: '',
-        itemSearch: '',
-        newItemName: '',
-        newItemSku: initialMode === 'new' ? `SKU-${Date.now().toString().slice(-6)}` : '',
-        newItemBarcode: '',
-        newItemCategory: 'accessories',
-        newItemBrand: '',
-        newItemModel: '',
-        warranty: initialMode === 'new' ? '1 Year Warranty' : '',
-        quantity: '10',
-        supplierCost: '',
-        sellingPrice: '',
-        notes: '',
-      },
-    ]);
+    setFormRows((prev) => {
+      const usedBarcodes = prev
+        .map((r) => r.newItemBarcode.trim())
+        .filter(Boolean);
+      return [
+        ...prev,
+        {
+          rowId: `row_${Date.now()}_${prev.length}`,
+          mode: initialMode,
+          productId: '',
+          itemSearch: '',
+          newItemName: '',
+          newItemSku: initialMode === 'new' ? `SKU-${Date.now().toString().slice(-6)}` : '',
+          newItemBarcode:
+            initialMode === 'new' ? storage.generateUniqueBarcode('200', usedBarcodes) : '',
+          newItemCategory: 'accessories',
+          newItemBrand: '',
+          newItemModel: '',
+          warranty: initialMode === 'new' ? '1 Year Warranty' : '',
+          quantity: '10',
+          supplierCost: '',
+          sellingPrice: '',
+          notes: '',
+        },
+      ];
+    });
   };
 
   const handleRemoveRow = (rowId: string) => {
@@ -576,22 +681,32 @@ export const ConsignmentView: React.FC = () => {
 
     const sup = suppliers.find((s) => s.id === formSupplierId);
     const cleanWarranty = modalItemWarranty.trim();
-    const { product, isExisting } = storage.createOrFindConsignmentProduct({
-      name: cleanName,
-      sku: modalItemSku.trim() || undefined,
-      barcode: modalItemBarcode.trim() || undefined,
-      category: modalItemCategory || 'accessories',
-      brand: modalItemBrand.trim() || 'General',
-      model: modalItemModel.trim() || undefined,
-      description: modalItemModel.trim() || undefined,
-      warranty: cleanWarranty,
-      unit: modalItemUnit || 'pcs',
-      minimumStock: Number(modalItemMinStock || 0),
-      supplierCost: Number(modalItemSupplierCost || 0),
-      sellingPrice: Number(modalItemSellingPrice || 0),
-      supplierId: sup?.id,
-      supplierName: sup?.companyName,
-    });
+    let result: { product: Product; isExisting: boolean };
+    try {
+      result = storage.createOrFindConsignmentProduct({
+        name: cleanName,
+        sku: modalItemSku.trim() || undefined,
+        barcode: modalItemBarcode.trim() || undefined,
+        category: modalItemCategory || 'accessories',
+        brand: modalItemBrand.trim() || 'General',
+        model: modalItemModel.trim() || undefined,
+        description: modalItemModel.trim() || undefined,
+        warranty: cleanWarranty,
+        unit: modalItemUnit || 'pcs',
+        minimumStock: Number(modalItemMinStock || 0),
+        supplierCost: Number(modalItemSupplierCost || 0),
+        sellingPrice: Number(modalItemSellingPrice || 0),
+        supplierId: sup?.id,
+        supplierName: sup?.companyName,
+      });
+    } catch (err) {
+      showBanner(
+        'error',
+        err instanceof Error ? err.message : 'This barcode already exists. Please enter a different barcode.'
+      );
+      return;
+    }
+    const { product, isExisting } = result;
 
     const costStr =
       modalItemSupplierCost.trim() !== ''
@@ -726,41 +841,49 @@ export const ConsignmentView: React.FC = () => {
       notes?: string;
     }> = [];
 
+    const seenRowBarcodes = new Set<string>();
     for (const r of formRows) {
       let resolvedProductId = r.productId;
       if (r.mode === 'new' && r.newItemName.trim()) {
         // Check for duplicate barcode conflict before creating
         const cleanRowBarcode = r.newItemBarcode.trim();
         if (cleanRowBarcode) {
-          const conflict = products.find(
-            (p) =>
-              p.barcode &&
-              p.barcode.trim().toLowerCase() === cleanRowBarcode.toLowerCase() &&
-              p.name.trim().toLowerCase() !== r.newItemName.trim().toLowerCase()
+          const lowerRowBarcode = cleanRowBarcode.toLowerCase();
+          const sameNameProd = products.find(
+            (p) => p.name.trim().toLowerCase() === r.newItemName.trim().toLowerCase()
           );
-          if (conflict) {
-            showBanner(
-              'error',
-              `Barcode "${cleanRowBarcode}" is already assigned to "${conflict.name}". Please use a unique barcode or click Auto.`
-            );
+          if (
+            seenRowBarcodes.has(lowerRowBarcode) ||
+            !storage.isBarcodeUnique(cleanRowBarcode, sameNameProd ? [sameNameProd.id] : undefined)
+          ) {
+            showBanner('error', 'This barcode already exists. Please enter a different barcode.');
             return;
           }
+          seenRowBarcodes.add(lowerRowBarcode);
         }
-        const { product } = storage.createOrFindConsignmentProduct({
-          name: r.newItemName.trim(),
-          sku: r.newItemSku.trim() || undefined,
-          barcode: r.newItemBarcode.trim() || undefined,
-          category: r.newItemCategory || 'accessories',
-          brand: r.newItemBrand.trim() || 'General',
-          model: r.newItemModel.trim() || undefined,
-          description: r.newItemModel.trim() || undefined,
-          warranty: r.warranty.trim(),
-          supplierCost: Number(r.supplierCost || 0),
-          sellingPrice: Number(r.sellingPrice || 0),
-          supplierId: sup?.id,
-          supplierName: sup?.companyName,
-        });
-        resolvedProductId = product.id;
+        try {
+          const { product } = storage.createOrFindConsignmentProduct({
+            name: r.newItemName.trim(),
+            sku: r.newItemSku.trim() || undefined,
+            barcode: r.newItemBarcode.trim() || undefined,
+            category: r.newItemCategory || 'accessories',
+            brand: r.newItemBrand.trim() || 'General',
+            model: r.newItemModel.trim() || undefined,
+            description: r.newItemModel.trim() || undefined,
+            warranty: r.warranty.trim(),
+            supplierCost: Number(r.supplierCost || 0),
+            sellingPrice: Number(r.sellingPrice || 0),
+            supplierId: sup?.id,
+            supplierName: sup?.companyName,
+          });
+          resolvedProductId = product.id;
+        } catch (err) {
+          showBanner(
+            'error',
+            err instanceof Error ? err.message : 'This barcode already exists. Please enter a different barcode.'
+          );
+          return;
+        }
       }
 
       if (resolvedProductId && Number(r.quantity) > 0) {
@@ -879,11 +1002,27 @@ export const ConsignmentView: React.FC = () => {
     setEditSku(item.sku || linkedProd?.sku || linkedProd?.code || '');
     setEditBarcode(item.barcode || linkedProd?.barcode || '');
     setEditNotes(item.notes || '');
+    setEditModalError(null);
   };
 
   const handleSaveEditItem = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingItem) return;
+    setEditModalError(null);
+
+    const cleanBarcode = editBarcode.trim();
+    if (
+      cleanBarcode &&
+      !storage.isBarcodeUnique(
+        cleanBarcode,
+        [editingItem.id, editingItem.productId].filter(Boolean),
+        editingItem.shopId
+      )
+    ) {
+      setEditModalError('This barcode already exists. Please enter a different barcode.');
+      return;
+    }
+
     const res = storage.updateConsignmentStockItem(editingItem.id, {
       receivedQuantity: Number(editReceivedQty),
       supplierCost: Number(editSupplierCost),
@@ -891,23 +1030,44 @@ export const ConsignmentView: React.FC = () => {
       receivedDate: editReceivedDate,
       warranty: editWarranty,
       sku: editSku,
-      barcode: editBarcode,
+      barcode: cleanBarcode,
       notes: editNotes,
     });
     if (res.success) {
       showBanner('success', res.message);
       setEditingItem(null);
+      setEditModalError(null);
     } else {
+      setEditModalError(res.message);
       showBanner('error', res.message);
     }
   };
 
   const handleDeleteConsignmentItem = (item: ConsignmentStockItem) => {
-    const res = storage.deleteConsignmentStockItem(item.id);
-    if (res.success) {
-      showBanner('success', res.message);
-    } else {
-      showBanner('error', res.message);
+    setConsignmentItemToDelete(item);
+  };
+
+  const handleConfirmDeleteConsignmentItem = () => {
+    if (
+      !consignmentItemToDelete ||
+      isDeletingConsignment ||
+      deletingConsignmentRef.current
+    ) {
+      return;
+    }
+    deletingConsignmentRef.current = true;
+    setIsDeletingConsignment(true);
+    try {
+      const res = storage.deleteConsignmentStockItem(consignmentItemToDelete.id);
+      if (res.success) {
+        showBanner('success', res.message);
+        setConsignmentItemToDelete(null);
+      } else {
+        showBanner('error', res.message);
+      }
+    } finally {
+      deletingConsignmentRef.current = false;
+      setIsDeletingConsignment(false);
     }
   };
 
@@ -2090,7 +2250,13 @@ export const ConsignmentView: React.FC = () => {
                                       <button
                                         type="button"
                                         onClick={() => {
-                                          const genBarcode = storage.generateUniqueBarcode();
+                                          const excluded = formRows
+                                            .map((r) => r.newItemBarcode.trim())
+                                            .filter(Boolean);
+                                          const genBarcode = storage.generateUniqueBarcode(
+                                            '200',
+                                            excluded
+                                          );
                                           setFormRows((prev) =>
                                             prev.map((r) =>
                                               r.rowId === row.rowId
@@ -2750,7 +2916,7 @@ export const ConsignmentView: React.FC = () => {
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div className="p-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Consignment Stock Movement Log ({consignmentLogs.length})
+                Consignment Stock Movement Log ({filteredConsignmentLogs.length})
               </h3>
               <p className="text-xs text-slate-500">
                 Complete audit trail of deliveries, replenishments, POS sales,
@@ -2768,7 +2934,7 @@ export const ConsignmentView: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {consignmentLogs.map((log) => (
+                  {filteredConsignmentLogs.map((log) => (
                     <tr key={log.id}>
                       <td className="py-2.5 px-3 text-slate-500 whitespace-nowrap">
                         {log.date}
@@ -3062,21 +3228,27 @@ export const ConsignmentView: React.FC = () => {
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <label className="block font-semibold">Barcode</label>
-                    <button
-                      type="button"
-                      onClick={() => setEditBarcode(storage.generateUniqueBarcode())}
-                      className="text-[10px] font-bold text-indigo-600 hover:underline cursor-pointer"
-                    >
-                      Auto
-                    </button>
+                    <span className="text-[10px] text-slate-400">Manual edit only</span>
                   </div>
                   <input
                     type="text"
                     value={editBarcode}
-                    onChange={(e) => setEditBarcode(e.target.value)}
+                    onChange={(e) => {
+                      setEditBarcode(e.target.value);
+                      if (editModalError) setEditModalError(null);
+                    }}
                     placeholder="Barcode"
-                    className="w-full px-3 py-2 font-mono rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    className={`w-full px-3 py-2 font-mono rounded-xl border bg-white dark:bg-slate-800 ${
+                      editModalError
+                        ? 'border-rose-400 text-rose-800'
+                        : 'border-slate-200 dark:border-slate-700'
+                    }`}
                   />
+                  {editModalError && (
+                    <p className="text-[11px] font-semibold text-rose-600 mt-1">
+                      {editModalError}
+                    </p>
+                  )}
                 </div>
               </div>
               <div>
@@ -3567,6 +3739,20 @@ export const ConsignmentView: React.FC = () => {
           }}
         />
       )}
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(consignmentItemToDelete)}
+        title="Delete Consignment Record"
+        itemName={consignmentItemToDelete?.productName}
+        details={
+          consignmentItemToDelete
+            ? `Supplier: ${consignmentItemToDelete.supplierName} • Remaining Qty: ${consignmentItemToDelete.remainingQuantity} pcs`
+            : undefined
+        }
+        isDeleting={isDeletingConsignment}
+        onCancel={() => setConsignmentItemToDelete(null)}
+        onConfirm={handleConfirmDeleteConsignmentItem}
+      />
     </div>
   );
 };

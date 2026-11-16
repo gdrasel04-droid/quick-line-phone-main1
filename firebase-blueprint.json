@@ -113,6 +113,371 @@
         }
       },
       "required": ["id", "ownerId"]
+    },
+    "CreditNote": {
+      "title": "CreditNote",
+      "description": "Commercial credit note document adjusting customer balance and daily sales without altering stock",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "creditNoteNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "amount": {
+          "type": "number"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "hasProductReturn": {
+          "type": "boolean"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": ["id", "creditNoteNumber", "amount", "reason", "date"]
+    },
+    "BusinessPaymentTransaction": {
+      "title": "BusinessPaymentTransaction",
+      "description": "Business payment in/out transaction for till cash or bank account adjustment",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paymentNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["in", "out"]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "destinationSource": {
+          "type": "string",
+          "enum": ["cash", "bank"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "partyType": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "partyName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reference": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": ["id", "paymentNumber", "direction", "amount", "destinationSource", "date"]
+    },
+    "BusinessOrderDocument": {
+      "title": "BusinessOrderDocument",
+      "description": "Sale Order or Proforma Invoice document pending conversion to sale",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "docType": {
+          "type": "string",
+          "enum": ["sale_order", "proforma_invoice"]
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "validUntil": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "deliveryDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "converted", "cancelled"]
+        },
+        "customerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "customerAddress": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "items": {
+          "type": "array"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discountTotal": {
+          "type": "number"
+        },
+        "vatTotal": {
+          "type": "number"
+        },
+        "grandTotal": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "termsAndConditions": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "convertedSaleId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "convertedInvoiceNumber": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "convertedDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "convertedAt": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "cancelledAt": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "cancelledReason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "required": ["id", "orderNumber", "docType", "date", "status", "grandTotal"]
+    },
+    "PublicInvoiceReceipt": {
+      "title": "PublicInvoiceReceipt",
+      "description": "Read-only customer-facing VAT tax invoice snapshot shared via unique QR verification link",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shopId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accessToken": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sellerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "sellerTagline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "sellerLogoUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "vatNumber": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "crNumber": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "sellerAddress": {
+          "type": "string",
+          "maxLength": 250
+        },
+        "sellerPhone": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "sellerEmail": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "invoiceDateTime": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "items": {
+          "type": "array"
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "discount": {
+          "type": "number"
+        },
+        "vatRate": {
+          "type": "number"
+        },
+        "vatAmount": {
+          "type": "number"
+        },
+        "grandTotal": {
+          "type": "number"
+        },
+        "paidAmount": {
+          "type": "number"
+        },
+        "dueAmount": {
+          "type": "number"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12
+        },
+        "status": {
+          "type": "string",
+          "enum": ["completed", "partial_due", "refunded"]
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "footerText": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "termsText": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
+        }
+      },
+      "required": [
+        "id",
+        "shopId",
+        "saleId",
+        "accessToken",
+        "sellerName",
+        "vatNumber",
+        "invoiceNumber",
+        "invoiceDateTime",
+        "items",
+        "subtotal",
+        "discount",
+        "vatRate",
+        "vatAmount",
+        "grandTotal",
+        "paidAmount",
+        "dueAmount",
+        "currency",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -127,6 +492,10 @@
     "/store_sync/{docId}": {
       "schema": { "$ref": "#/entities/StoreSyncSnapshot" },
       "description": "Cloud store sync records scoped per branch or globally"
+    },
+    "/public_invoices/{publicInvoiceId}": {
+      "schema": { "$ref": "#/entities/PublicInvoiceReceipt" },
+      "description": "Read-only public tax invoice snapshots keyed by unguessable public invoice IDs for QR verification"
     }
   }
 }

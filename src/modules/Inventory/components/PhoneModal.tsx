@@ -69,7 +69,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
       setWarranty(phone.warranty ?? phone.warrantyPeriod ?? '');
       setSupplier(phone.supplier || phone.supplierName || '');
       setNotes(phone.notes || '');
-    } else {
+    } else if (isOpen) {
       setModel('');
       setBrandOption('Apple');
       setCustomBrand('');
@@ -77,7 +77,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
       setImei1('');
       setImei2('');
       setSerialNumber('');
-      setBarcode('');
+      setBarcode(storage.generateUniqueBarcode());
       setStorageCap('256GB');
       setRam('8GB');
       setColor('Natural Titanium');
@@ -94,12 +94,13 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
   const duplicateBarcodeWarning = useMemo(() => {
     const clean = barcode.trim();
     if (!clean) return null;
-    const isUnique = storage.isBarcodeUnique(clean, phone?.id);
+    const excludeIds = phone ? [phone.id, phone.productId || ''].filter(Boolean) : undefined;
+    const isUnique = storage.isBarcodeUnique(clean, excludeIds, phone?.shopId);
     if (!isUnique) {
-      return `Barcode "${clean}" is already assigned to another record.`;
+      return 'This barcode already exists. Please enter a different barcode.';
     }
     return null;
-  }, [barcode, phone?.id, state.products, state.product_imei, state.repairs, storage]);
+  }, [barcode, phone?.id, phone?.productId, phone?.shopId, state.products, state.accessories, state.product_imei, state.repairs, storage]);
 
   if (!isOpen) return null;
 
@@ -113,8 +114,9 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
     }
 
     const cleanBarcode = barcode.trim();
-    if (cleanBarcode && !storage.isBarcodeUnique(cleanBarcode, phone?.id)) {
-      setFormError(`Duplicate barcode detected: "${cleanBarcode}" is already in use.`);
+    const excludeIds = phone ? [phone.id, phone.productId || ''].filter(Boolean) : undefined;
+    if (cleanBarcode && !storage.isBarcodeUnique(cleanBarcode, excludeIds, phone?.shopId)) {
+      setFormError('This barcode already exists. Please enter a different barcode.');
       return;
     }
 
@@ -128,37 +130,41 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
         ? cleanModel
         : `${finalBrand} ${cleanModel}`);
 
-    const resolvedBarcode =
-      cleanBarcode ||
-      (generateBarcodeAfterSave ? imei1.trim() || storage.generateUniqueBarcode() : undefined);
+    const resolvedBarcode = phone
+      ? cleanBarcode || undefined
+      : cleanBarcode || storage.generateUniqueBarcode();
 
     setFormError(null);
-    onSave(
-      {
-        model: cleanModel,
-        brand: finalBrand,
-        productName: fullTitle,
-        imei1: imei1.trim(),
-        imei2: imei2.trim() || undefined,
-        serialNumber: serialNumber.trim() || undefined,
-        barcode: resolvedBarcode,
-        storage: storageCap.trim(),
-        ram: ram.trim() || undefined,
-        color: color.trim(),
-        condition,
-        purchasePrice: costNum,
-        purchaseCost: costNum,
-        sellingPrice: priceNum,
-        status,
-        warranty: warranty.trim() || undefined,
-        warrantyPeriod: warranty.trim() || undefined,
-        supplier: supplier.trim() || undefined,
-        supplierName: supplier.trim() || undefined,
-        notes: notes.trim() || undefined,
-      },
-      generateBarcodeAfterSave
-    );
-    onClose();
+    try {
+      onSave(
+        {
+          model: cleanModel,
+          brand: finalBrand,
+          productName: fullTitle,
+          imei1: imei1.trim(),
+          imei2: imei2.trim() || undefined,
+          serialNumber: serialNumber.trim() || undefined,
+          barcode: resolvedBarcode,
+          storage: storageCap.trim(),
+          ram: ram.trim() || undefined,
+          color: color.trim(),
+          condition,
+          purchasePrice: costNum,
+          purchaseCost: costNum,
+          sellingPrice: priceNum,
+          status,
+          warranty: warranty.trim() || undefined,
+          warrantyPeriod: warranty.trim() || undefined,
+          supplier: supplier.trim() || undefined,
+          supplierName: supplier.trim() || undefined,
+          notes: notes.trim() || undefined,
+        },
+        !phone && generateBarcodeAfterSave
+      );
+      onClose();
+    } catch (err: any) {
+      setFormError(err?.message || 'This barcode already exists. Please enter a different barcode.');
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -300,18 +306,20 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center justify-between">
                 <span>Barcode (Optional)</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setBarcode(storage.generateUniqueBarcode());
-                    setFormError(null);
-                  }}
-                  className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer"
-                  title="Generate unique barcode"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Auto</span>
-                </button>
+                {!phone && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBarcode(storage.generateUniqueBarcode('200', [barcode]));
+                      setFormError(null);
+                    }}
+                    className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 flex items-center gap-0.5 cursor-pointer"
+                    title="Generate unique barcode"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Auto</span>
+                  </button>
+                )}
               </label>
               <input
                 type="text"
@@ -498,14 +506,16 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
             >
               {phone ? 'Update Phone Record' : 'Add Phone to Inventory'}
             </button>
-            <button
-              type="button"
-              onClick={() => submitPhoneData(true)}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <Barcode className="w-3.5 h-3.5" />
-              <span>Save &amp; Generate Barcode</span>
-            </button>
+            {!phone && (
+              <button
+                type="button"
+                onClick={() => submitPhoneData(true)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Barcode className="w-3.5 h-3.5" />
+                <span>Save &amp; Generate Barcode</span>
+              </button>
+            )}
           </div>
         </form>
       </div>

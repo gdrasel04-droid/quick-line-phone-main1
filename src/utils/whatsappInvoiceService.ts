@@ -9,7 +9,10 @@ import {
   getInvoiceThemePalette,
   getQrCodeDimensions,
 } from './invoicePdfGenerator';
-import { generateVatInvoiceQrDataUrl, isVatQrEnabledForShop } from './vatInvoiceQr';
+import {
+  generateVatInvoiceQrResult,
+  isVatQrOptionEnabledForShop,
+} from './vatInvoiceQr';
 
 /**
  * Official Shop Test WhatsApp Number (Requirements 14 & 15):
@@ -307,6 +310,8 @@ export function formatStructuredWhatsAppCustomBlock(
 /**
  * Formats the exact WhatsApp Invoice Text Message when Enabled:
  *
+ * [Custom Message 1, if provided]
+ *
  * [Transaction_Type] :
  * Invoice Amount: [Invoice_Amount]
  * Balance: [Transaction_Balance]
@@ -315,7 +320,7 @@ export function formatStructuredWhatsAppCustomBlock(
  * Regards,
  * [Firm_Name]
  *
- * [Custom Message, if provided]
+ * [Custom Message 2, if provided]
  *
  * Instagram: [Instagram link, if provided]
  * Location: [Location link, if provided]
@@ -328,6 +333,7 @@ export function formatWhatsAppInvoiceTextMessage(params: {
   invoiceAmount: number;
   transactionBalance: number;
   firmName?: string;
+  customMessage1?: string;
   customMessage?: string;
   instagramUrl?: string;
   locationUrl?: string;
@@ -338,6 +344,7 @@ export function formatWhatsAppInvoiceTextMessage(params: {
     invoiceAmount,
     transactionBalance,
     firmName = 'Quick Line Phone',
+    customMessage1,
     customMessage,
     instagramUrl,
     locationUrl,
@@ -349,7 +356,8 @@ export function formatWhatsAppInvoiceTextMessage(params: {
   }
 
   const cleanFirm = (firmName || 'Quick Line Phone').trim();
-  const cleanCustom = (customMessage || '').trim();
+  const cleanCustom1 = (customMessage1 || '').trim();
+  const cleanCustom2 = (customMessage || '').trim();
 
   // Clean Instagram link (skip empty field and label)
   const rawInsta = (instagramUrl || '').trim();
@@ -365,21 +373,29 @@ export function formatWhatsAppInvoiceTextMessage(params: {
     .replace(/^location\s*:?\s*/i, '')
     .trim();
 
-  // Core required block
-  const lines: string[] = [
+  const lines: string[] = [];
+
+  // 1. Optional Custom Message 1 at the very top (skip cleanly if empty)
+  if (cleanCustom1) {
+    lines.push(cleanCustom1);
+    lines.push('');
+  }
+
+  // 2. Existing Default Invoice Message (all existing default text and fields preserved unchanged)
+  lines.push(
     `${transactionType} :`,
     `Invoice Amount: ${formatBHD(invoiceAmount)}`,
     `Balance: ${formatBHD(transactionBalance)}`,
     '',
     'Thanks for doing business with us.',
     'Regards,',
-    cleanFirm,
-  ];
+    cleanFirm
+  );
 
-  // Optional Custom Message (skip if empty)
-  if (cleanCustom) {
+  // 3. Optional Custom Message 2 after default invoice message (skip cleanly if empty)
+  if (cleanCustom2) {
     lines.push('');
-    lines.push(cleanCustom);
+    lines.push(cleanCustom2);
   }
 
   // Optional Links (skip empty fields and labels)
@@ -408,6 +424,7 @@ export function composeWhatsAppInvoiceMessage(params: {
   invoiceAmount?: number;
   transactionBalance?: number;
   firmName?: string;
+  customMessage1?: string;
   customMessage?: string;
   instagramUrl?: string;
   locationUrl?: string;
@@ -422,6 +439,7 @@ export function composeWhatsAppInvoiceMessage(params: {
     invoiceAmount: params.invoiceAmount ?? 0,
     transactionBalance: params.transactionBalance ?? 0,
     firmName: params.firmName,
+    customMessage1: params.customMessage1,
     customMessage: params.customMessage,
     instagramUrl: params.instagramUrl,
     locationUrl: params.locationUrl,
@@ -432,6 +450,8 @@ export function composeWhatsAppInvoiceMessage(params: {
 /**
  * Builds the exact WhatsApp invoice message using the persistent "WhatsApp Invoice Text Message" setting:
  *
+ * [Custom Message 1, if provided]
+ *
  * [Transaction_Type] :
  * Invoice Amount: [Invoice_Amount]
  * Balance: [Transaction_Balance]
@@ -440,7 +460,7 @@ export function composeWhatsAppInvoiceMessage(params: {
  * Regards,
  * [Firm_Name]
  *
- * [Custom Message, if provided]
+ * [Custom Message 2, if provided]
  *
  * Instagram: [Instagram link, if provided]
  * Location: [Location link, if provided]
@@ -476,14 +496,15 @@ export function buildWhatsAppInvoiceMessage(params: {
   const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
   const firmName = settings?.shopName || settings?.storeName || (isMainShop ? 'Quick Line Phone' : '');
 
-  // Extract custom message and optional link fields
-  let customText = (settings?.whatsappCustomMessage || '').trim();
+  // Extract custom message 1, custom message 2, and optional link fields
+  const customText1 = (settings?.whatsappCustomMessage1 || '').trim();
+  let customText2 = (settings?.whatsappCustomMessage || '').trim();
   let instaUrl = (settings?.whatsappInstagram !== undefined ? settings.whatsappInstagram : '').trim();
   let locUrl = (settings?.whatsappLocation !== undefined ? settings.whatsappLocation : '').trim();
 
   if (settings?.whatsappInstagram === undefined && settings?.whatsappLocation === undefined && settings?.whatsappCustomMessage) {
     const parsed = parseWhatsAppCustomMessageParts(settings.whatsappCustomMessage);
-    customText = parsed.customText;
+    customText2 = parsed.customText;
     instaUrl = parsed.instaInputValue;
     locUrl = parsed.locInputValue;
   }
@@ -494,7 +515,8 @@ export function buildWhatsAppInvoiceMessage(params: {
       invoiceAmount: sale.grandTotal ?? 0,
       transactionBalance: sale.dueAmount ?? 0,
       firmName,
-      customMessage: customText,
+      customMessage1: customText1,
+      customMessage: customText2,
       instagramUrl: instaUrl,
       locationUrl: locUrl,
       isEnabled: isTextEnabled,
@@ -507,7 +529,8 @@ export function buildWhatsAppInvoiceMessage(params: {
       invoiceAmount: purchase.grandTotal ?? 0,
       transactionBalance: purchase.dueAmount ?? 0,
       firmName,
-      customMessage: customText,
+      customMessage1: customText1,
+      customMessage: customText2,
       instagramUrl: instaUrl,
       locationUrl: locUrl,
       isEnabled: isTextEnabled,
@@ -521,7 +544,8 @@ export function buildWhatsAppInvoiceMessage(params: {
       invoiceAmount: fin.repairTotal ?? repairTicket.finalCost ?? 0,
       transactionBalance: fin.balanceDue ?? 0,
       firmName,
-      customMessage: customText,
+      customMessage1: customText1,
+      customMessage: customText2,
       instagramUrl: instaUrl,
       locationUrl: locUrl,
       isEnabled: isTextEnabled,
@@ -534,7 +558,8 @@ export function buildWhatsAppInvoiceMessage(params: {
       invoiceAmount: params.invoiceAmount,
       transactionBalance: params.transactionBalance ?? 0,
       firmName,
-      customMessage: customText,
+      customMessage1: customText1,
+      customMessage: customText2,
       instagramUrl: instaUrl,
       locationUrl: locUrl,
       isEnabled: isTextEnabled,
@@ -828,18 +853,44 @@ export async function generateInvoiceImageBlob(params: {
     const qrImg = await loadSavedShopLogoImage(savedQrSrc);
 
     let vatQrImg: HTMLImageElement | null = null;
-    if (isVatQrEnabledForShop(settings) && isSale && sale && shopVatNumber) {
+    let vatQrMissingNotice: string | null = null;
+    if (isVatEnabled && isVatQrOptionEnabledForShop(settings) && isSale && sale) {
       try {
-        const vatQrDataUrl = await generateVatInvoiceQrDataUrl({
+        const normalizedSaleTaxRate =
+          typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
+            ? sale.taxRate > 0 && sale.taxRate < 1
+              ? Number((sale.taxRate * 100).toFixed(2))
+              : sale.taxRate
+            : configuredTaxRate;
+        const vatRes = await generateVatInvoiceQrResult({
+          saleId: sale.id,
+          shopId: (sale.shopId || settings?.id || 'branch_1').trim(),
+          publicQrId: sale.publicQrId,
+          publicQrToken: sale.publicQrToken,
+          baseUrl: settings?.publicInvoiceBaseUrl,
           sellerName: shopName,
           vatNumber: shopVatNumber,
-          invoiceNumber: docNumber,
+          invoiceNumber: (sale.invoiceNumber || '').trim(),
           invoiceDateTime: invoiceDateTime.full,
-          totalWithVat: sale.grandTotal,
-          vatAmount: sale.taxAmount || 0,
+          items: (sale.items || []).map((item) => ({
+            name: item.productName,
+            quantity: Number(item.quantity) || 1,
+            unitPrice: Number(item.unitPrice) || 0,
+            discount: Number(item.discount || 0),
+            total: Number(item.total ?? (Number(item.unitPrice) || 0) * (Number(item.quantity) || 1)) || 0,
+          })),
+          subtotal: Number(sale.subtotal) || 0,
+          discount: Number(sale.discount || 0),
+          vatRate: normalizedSaleTaxRate,
+          vatAmount: Number(sale.taxAmount || 0),
+          totalWithVat: Number(sale.grandTotal) || 0,
+          paidAmount: Number(sale.paidAmount || 0),
+          dueAmount: Number(sale.dueAmount || 0),
         });
-        if (vatQrDataUrl) {
-          vatQrImg = await loadSavedShopLogoImage(vatQrDataUrl);
+        if (vatRes.dataUrl) {
+          vatQrImg = await loadSavedShopLogoImage(vatRes.dataUrl);
+        } else if (vatRes.warningMessage) {
+          vatQrMissingNotice = vatRes.warningMessage;
         }
       } catch {
         // ignore
@@ -1677,7 +1728,7 @@ export async function generateInvoiceImageBlob(params: {
         const totalsCardH =
           (sale.discount > 0 ? 210 : 188) - (isVatEnabled ? 0 : 22) + wordsBoxH;
 
-        // Left: VAT Verification QR Card on Canvas (Requirement 4)
+        // Left: VAT Verification QR Card on Canvas
         if (vatQrImg && !dryRun) {
           ctx.fillStyle = '#f8fafc';
           ctx.strokeStyle = '#e2e8f0';
@@ -1690,33 +1741,37 @@ export async function generateInvoiceImageBlob(params: {
           ctx.font = '700 12.5px Inter, system-ui, sans-serif';
           ctx.fillText('VAT VERIFICATION QR', padX + 16, y + 24);
 
-          const qrBoxSize = 104;
+          const qrBoxSize = 118;
           const qrX = padX + 16;
-          const qrY = y + 36;
+          const qrY = y + 34;
           ctx.fillStyle = '#ffffff';
-          ctx.strokeStyle = '#cbd5e1';
+          ctx.strokeStyle = '#e2e8f0';
           drawRoundedRectPath(ctx, qrX, qrY, qrBoxSize, qrBoxSize, 8);
           ctx.fill();
           ctx.stroke();
-          ctx.drawImage(vatQrImg, qrX + 4, qrY + 4, qrBoxSize - 8, qrBoxSize - 8);
+          ctx.save();
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(vatQrImg, qrX + 2, qrY + 2, qrBoxSize - 4, qrBoxSize - 4);
+          ctx.restore();
 
           const vyX = qrX + qrBoxSize + 14;
-          let vty = qrY + 14;
+          let vty = qrY + 12;
 
           const drawVatDetail = (lbl: string, val: string) => {
             ctx.fillStyle = '#64748b';
             ctx.font = '700 10px Inter, system-ui, sans-serif';
             ctx.fillText(lbl, vyX, vty);
             ctx.fillStyle = '#0f172a';
-            ctx.font = '600 11.5px monospace';
-            ctx.fillText(val, vyX, vty + 15);
-            vty += 32;
+            ctx.font = '600 11px monospace';
+            ctx.fillText(val, vyX, vty + 14);
+            vty += 28;
           };
 
           drawVatDetail('VAT Registration (TRN):', shopVatNumber);
           drawVatDetail('Invoice Ref:', docNumber);
           drawVatDetail('Total VAT:', `${formatBHD(sale.taxAmount || 0)} (${configuredTaxRate}%)`);
           drawVatDetail('Total Incl. VAT:', formatBHD(sale.grandTotal));
+          drawVatDetail('Paid / Due:', `${formatBHD(sale.paidAmount || 0)} / ${formatBHD(sale.dueAmount || 0)}`);
 
           const vCardBottomY = y + totalsCardH - 18;
           ctx.strokeStyle = '#e2e8f0';
@@ -1732,6 +1787,21 @@ export async function generateInvoiceImageBlob(params: {
             padX + 16,
             vCardBottomY + 2
           );
+        } else if (vatQrMissingNotice && !dryRun) {
+          ctx.fillStyle = '#fffbeb';
+          ctx.strokeStyle = '#fde68a';
+          ctx.lineWidth = 1;
+          drawRoundedRectPath(ctx, padX, y, cardW, 74, 12);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#92400e';
+          ctx.font = '700 11.5px Inter, system-ui, sans-serif';
+          ctx.fillText('VAT VERIFICATION QR', padX + 16, y + 24);
+          ctx.font = '500 11px Inter, system-ui, sans-serif';
+          const warnLines = wrapCanvasMultilineText(ctx, vatQrMissingNotice, cardW - 32);
+          warnLines.slice(0, 2).forEach((ln, idx) => {
+            ctx.fillText(ln, padX + 16, y + 44 + idx * 15);
+          });
         }
 
         // Right Formal Totals Card

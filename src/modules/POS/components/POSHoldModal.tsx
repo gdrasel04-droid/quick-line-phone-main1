@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { HeldCart } from '../../../types';
 import { Clock, ShoppingCart, Trash2, ArrowRight, X } from 'lucide-react';
 import { formatBHD } from '../../../services/storage';
 import { formatDateTime12h } from '../../../utils/dateUtils';
+import { ConfirmDeleteModal } from '../../../components/common/ConfirmDeleteModal';
 
 interface POSHoldModalProps {
   isOpen: boolean;
@@ -19,6 +20,8 @@ export const POSHoldModal: React.FC<POSHoldModalProps> = ({
   onRestoreCart,
   onDeleteHeldCart,
 }) => {
+  const [cartToDiscard, setCartToDiscard] = useState<HeldCart | null>(null);
+
   if (!isOpen) return null;
 
   return (
@@ -84,7 +87,7 @@ export const POSHoldModal: React.FC<POSHoldModalProps> = ({
                   <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-200/60">
                     <button
                       type="button"
-                      onClick={() => onDeleteHeldCart(hc.id)}
+                      onClick={() => setCartToDiscard(hc)}
                       className="px-2.5 py-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -115,6 +118,24 @@ export const POSHoldModal: React.FC<POSHoldModalProps> = ({
           </button>
         </div>
       </div>
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(cartToDiscard)}
+        title="Discard Held Cart?"
+        itemName={cartToDiscard?.customerName}
+        details={
+          cartToDiscard
+            ? `${cartToDiscard.items.reduce((s, it) => s + it.quantity, 0)} items parked in cart`
+            : undefined
+        }
+        onCancel={() => setCartToDiscard(null)}
+        onConfirm={() => {
+          if (cartToDiscard) {
+            onDeleteHeldCart(cartToDiscard.id);
+            setCartToDiscard(null);
+          }
+        }}
+      />
     </div>
   );
 };

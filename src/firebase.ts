@@ -6,10 +6,11 @@ import firebaseConfig from '../firebase-applet-config.json';
 // Initialize Firebase using the project's provisioned configuration
 export const firebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore with the configured database ID
-export const db = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(firebaseApp);
+// Initialize Firestore with the provisioned custom database ID
+export const db = getFirestore(
+  firebaseApp,
+  firebaseConfig.firestoreDatabaseId || undefined
+);
 
 // Initialize Firebase Authentication
 export const auth = getAuth(firebaseApp);
@@ -68,11 +69,15 @@ export function handleFirestoreError(
 
 async function testConnection() {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    const probePromise = getDocFromServer(doc(db, 'test', 'connection'));
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('connection probe timeout')), 4000)
+    );
+    await Promise.race([probePromise, timeoutPromise]);
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (error instanceof Error && (error.message.includes('the client is offline') || error.message.includes('timeout'))) {
       console.warn(
-        'Cloud Firestore is currently offline or the database is initializing in project quick-line-phone-main.'
+        `Cloud Firestore initializing connection for project ${firebaseConfig.projectId}.`
       );
     }
   }

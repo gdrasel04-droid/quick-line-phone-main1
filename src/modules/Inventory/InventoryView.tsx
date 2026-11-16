@@ -39,6 +39,7 @@ import { StockTransferModal } from './components/StockTransferModal';
 import { SparePartsView, isSparePartProduct } from './components/SparePartsView';
 import { ItemHistoryAdjustmentView } from './components/ItemHistoryAdjustmentView';
 import { ItemHistoryModal } from './components/ItemHistoryModal';
+import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 
 export type InventoryTabType =
   | 'all_products'
@@ -360,10 +361,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   };
 
+  const [pendingDelete, setPendingDelete] = useState<
+    | { type: 'product'; record: Product }
+    | { type: 'phone'; record: ProductIMEI }
+    | null
+  >(null);
+  const [isDeletingRecord, setIsDeletingRecord] = useState(false);
+  const deletingRecordRef = React.useRef(false);
+
   const handleDeleteProduct = (p: Product) => {
-    if (confirm(`Are you sure you want to delete "${p.name}"?`)) {
-      storage.deleteProduct(p.id);
-    }
+    setPendingDelete({ type: 'product', record: p });
   };
 
   // Handlers for phone add/edit/delete
@@ -382,8 +389,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   };
 
   const handleDeletePhone = (ph: ProductIMEI) => {
-    if (confirm(`Delete phone record IMEI: ${ph.imei1} (${ph.model})?`)) {
-      storage.deleteIMEIPhone(ph.id);
+    setPendingDelete({ type: 'phone', record: ph });
+  };
+
+  const handleConfirmPendingDelete = () => {
+    if (!pendingDelete || isDeletingRecord || deletingRecordRef.current) return;
+    deletingRecordRef.current = true;
+    setIsDeletingRecord(true);
+    try {
+      if (pendingDelete.type === 'product') {
+        storage.deleteProduct(pendingDelete.record.id);
+      } else {
+        storage.deleteIMEIPhone(pendingDelete.record.id);
+      }
+      setPendingDelete(null);
+    } finally {
+      deletingRecordRef.current = false;
+      setIsDeletingRecord(false);
     }
   };
 
@@ -1582,6 +1604,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           setAdjustProduct(prod);
           setAdjustModalOpen(true);
         }}
+      />
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(pendingDelete)}
+        title={pendingDelete?.type === 'phone' ? 'Delete Phone Record?' : 'Delete Product?'}
+        itemName={
+          pendingDelete?.type === 'phone'
+            ? `${pendingDelete.record.brand} ${pendingDelete.record.model} (IMEI: ${pendingDelete.record.imei1})`
+            : pendingDelete?.record.name
+        }
+        isDeleting={isDeletingRecord}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={handleConfirmPendingDelete}
       />
     </div>
   );

@@ -70,7 +70,15 @@ export const initialStoreSettings: StoreSettings = {
   whatsappAccessToken: '',
   whatsappAutoDownloadPdf: true,
   whatsappCopyImageToClipboard: true,
+  whatsappCustomMessage1: '',
   whatsappCustomMessage: '',
+  whatsappConnected: false,
+  whatsappConnectedPhone: '+973 34586629',
+  whatsappConnectedAt: '',
+  whatsappConnectionMethod: 'qr_linked_device',
+  whatsappDeviceLabel: 'QUICK BILL PC Workstation (Main Branch)',
+  whatsappSessionId: '',
+  whatsappLastActiveAt: '',
   autoPrintReceipt: true,
   lowStockAlertThreshold: 5,
   enableSound: true,
@@ -1061,6 +1069,7 @@ export const initialCustomers: Customer[] = [
     totalPaid: 432.5,
     dueBalance: 0.0,
     balanceDue: 0.0,
+    advanceBalance: 25.0, // Has 25.000 BD advance deposit with shop
     lastVisit: '2026-09-14',
     createdAt: '2026-06-10',
   },
@@ -1076,6 +1085,7 @@ export const initialCustomers: Customer[] = [
     totalPaid: 170.0,
     dueBalance: 15.0, // Has outstanding due
     balanceDue: 15.0,
+    advanceBalance: 0.0, // Zero advance
     lastVisit: '2026-09-13',
     createdAt: '2026-07-02',
   },
@@ -1091,6 +1101,7 @@ export const initialCustomers: Customer[] = [
     totalPaid: 845.0,
     dueBalance: 45.0, // Outstanding due
     balanceDue: 45.0,
+    advanceBalance: 0.0, // Zero advance
     lastVisit: '2026-09-12',
     createdAt: '2026-05-18',
   },
@@ -1106,8 +1117,9 @@ export const initialCustomers: Customer[] = [
     totalPaid: 24.5,
     dueBalance: 0.0,
     balanceDue: 0.0,
-    lastVisit: '2026-09-14',
-    createdAt: '2026-08-25',
+    advanceBalance: 10.0, // Has 10.000 BD advance deposit
+    lastVisit: '2026-09-10',
+    createdAt: '2026-08-01',
   },
 ];
 

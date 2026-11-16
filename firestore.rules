@@ -16,7 +16,12 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'password');
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'password' ||
+        request.auth.token.email == "gdrasel04@gmail.com" ||
+        request.auth.token.email == "vrsstar8767@gmail.com"
+      );
     }
 
     function isValidId(id) {
@@ -57,7 +62,8 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == "gdrasel04@gmail.com"
+        request.auth.token.email == "gdrasel04@gmail.com" ||
+        request.auth.token.email == "vrsstar8767@gmail.com"
       );
     }
 
@@ -65,7 +71,7 @@ service cloud.firestore {
       return isSuperAdmin() || (
         isVerifiedUser() &&
         getUserRole() == 'admin' &&
-        (getUserShopId() == targetShopId || getUserShopId() == 'all')
+        getUserShopId() == targetShopId
       );
     }
 
@@ -93,10 +99,12 @@ service cloud.firestore {
       );
     }
 
+    // Strict Shop Isolation: A user can access targetShopId ONLY if they belong to targetShopId,
+    // or if they are the verified Super Admin.
     function canAccessShop(targetShopId) {
       return isSuperAdmin() || (
         isVerifiedUser() &&
-        (getUserShopId() == targetShopId || getUserShopId() == 'all')
+        getUserShopId() == targetShopId
       );
     }
 
@@ -150,6 +158,94 @@ service cloud.firestore {
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60));
     }
 
+    function isValidPublicInvoice(data) {
+      return data.keys().hasAll([
+          'id',
+          'shopId',
+          'saleId',
+          'accessToken',
+          'sellerName',
+          'vatNumber',
+          'invoiceNumber',
+          'invoiceDateTime',
+          'items',
+          'subtotal',
+          'discount',
+          'vatRate',
+          'vatAmount',
+          'grandTotal',
+          'paidAmount',
+          'dueAmount',
+          'currency',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'shopId',
+          'saleId',
+          'accessToken',
+          'sellerName',
+          'sellerTagline',
+          'sellerLogoUrl',
+          'vatNumber',
+          'crNumber',
+          'sellerAddress',
+          'sellerPhone',
+          'sellerEmail',
+          'invoiceNumber',
+          'invoiceDateTime',
+          'items',
+          'subtotal',
+          'discount',
+          'vatRate',
+          'vatAmount',
+          'grandTotal',
+          'paidAmount',
+          'dueAmount',
+          'paymentMethod',
+          'currency',
+          'status',
+          'notes',
+          'footerText',
+          'termsText',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.shopId) &&
+        isValidId(data.saleId) &&
+        data.accessToken is string && data.accessToken.size() >= 12 && data.accessToken.size() <= 128 && data.accessToken.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.sellerName is string && data.sellerName.size() >= 1 && data.sellerName.size() <= 150 &&
+        (!('sellerTagline' in data) || (data.sellerTagline is string && data.sellerTagline.size() <= 200)) &&
+        (!('sellerLogoUrl' in data) || (data.sellerLogoUrl is string && data.sellerLogoUrl.size() <= 350000)) &&
+        data.vatNumber is string && data.vatNumber.size() <= 50 &&
+        (!('crNumber' in data) || (data.crNumber is string && data.crNumber.size() <= 50)) &&
+        (!('sellerAddress' in data) || (data.sellerAddress is string && data.sellerAddress.size() <= 250)) &&
+        (!('sellerPhone' in data) || (data.sellerPhone is string && data.sellerPhone.size() <= 60)) &&
+        (!('sellerEmail' in data) || (data.sellerEmail is string && data.sellerEmail.size() <= 150)) &&
+        data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60 &&
+        data.invoiceDateTime is string && data.invoiceDateTime.size() >= 1 && data.invoiceDateTime.size() <= 80 &&
+        data.items is list && data.items.size() <= 200 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        data.subtotal is number &&
+        data.discount is number &&
+        data.vatRate is number &&
+        data.vatAmount is number &&
+        data.grandTotal is number &&
+        data.paidAmount is number &&
+        data.dueAmount is number &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 80)) &&
+        data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 12 &&
+        data.status in ['completed', 'partial_due', 'refunded'] &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 500)) &&
+        (!('termsText' in data) || (data.termsText is string && data.termsText.size() <= 1000)) &&
+        data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 60 &&
+        data.updatedAt is string && data.updatedAt.size() >= 1 && data.updatedAt.size() <= 60;
+    }
+
     // ----------------------------------------------------
     // Collection Rules
     // ----------------------------------------------------
@@ -164,7 +260,7 @@ service cloud.firestore {
     match /shops/{shopId} {
       // Super Admin can read all shops; Shop Admin / Staff can only read their authorized shop
       allow get: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
-      allow list: if isVerifiedUser() && (isSuperAdmin() || resource.data.id == getUserShopId() || getUserShopId() == 'all');
+      allow list: if isVerifiedUser() && (isSuperAdmin() || resource.data.id == getUserShopId());
       
       // Super Admin creates and deletes shops
       allow create: if isSuperAdmin() && isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == shopId;
@@ -184,22 +280,24 @@ service cloud.firestore {
         allow read: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
         
         allow create, update: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (
+          isSuperAdmin() ||
           isShopManager(shopId) ||
           (isCashier(shopId) && subcollection == 'sales') ||
           (isTechnician(shopId) && subcollection == 'repairs')
         );
         
-        allow delete: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && isShopAdmin(shopId);
+        allow delete: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (isSuperAdmin() || isShopAdmin(shopId));
       }
     }
 
     // Users & Staff Management
     match /users/{userId} {
-      // Super Admin can read all; Users can read self; Shop Admin/staff can read users in their shop
+      // Super Admin can read all; Users can read self; Shop Admin/staff can read users in their own shop
       allow get: if isVerifiedUser() && isValidId(userId) && (
+        resource == null ||
         request.auth.uid == userId ||
         isSuperAdmin() ||
-        (existing().shopId != null && canAccessShop(existing().shopId))
+        (('shopId' in existing()) && canAccessShop(existing().shopId))
       );
       
       allow list: if isVerifiedUser() && (
@@ -208,12 +306,14 @@ service cloud.firestore {
         (resource.data.shopId != null && resource.data.shopId == getUserShopId())
       );
       
-      // Super Admin can create any user; Shop Admin can only create users for their assigned shop (cannot create super_admin)
+      // Super Admin can create any user; Shop Admin can only create users for their assigned shop (cannot create super_admin);
+      // Authenticated users can register their own initial profile document (cannot self-assign super_admin)
       allow create: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == userId && (
         isSuperAdmin() || (
           isShopAdmin(incoming().shopId) &&
           incoming().role != 'super_admin'
-        )
+        ) ||
+        (request.auth.uid == userId && incoming().role != 'super_admin')
       );
       
       // Super Admin can update any user; Shop Admin can only update users in their shop (cannot promote to super_admin or edit super_admin)
@@ -223,7 +323,8 @@ service cloud.firestore {
           incoming().shopId == existing().shopId &&
           incoming().role != 'super_admin' &&
           existing().role != 'super_admin'
-        )
+        ) ||
+        (request.auth.uid == userId && incoming().role == existing().role && incoming().shopId == existing().shopId)
       );
       
       // Super Admin can delete any user; Shop Admin can only delete users in their shop (cannot delete super_admin or self)
@@ -238,37 +339,33 @@ service cloud.firestore {
 
     // Store Sync Snapshots (Cloud Persistence)
     match /store_sync/{docId} {
+      // Global snapshot (snapshot_all): STRICTLY Super Admin only!
+      // Shop snapshot (snapshot_{shopId}): Super Admin OR staff of that specific shop!
       allow get: if isVerifiedUser() && isValidId(docId) && (
-        existing().ownerId == request.auth.uid ||
+        resource == null ||
         isSuperAdmin() ||
-        (('shopId' in existing()) && canAccessShop(existing().shopId))
+        (docId != 'snapshot_all' && ('shopId' in existing()) && canAccessShop(existing().shopId))
       );
       
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
-        resource.data.ownerId == request.auth.uid ||
-        (('shopId' in resource.data) && resource.data.shopId == getUserShopId())
+        (resource.data.id != 'snapshot_all' && ('shopId' in resource.data) && resource.data.shopId == getUserShopId())
       );
       
       allow create: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) && incoming().id == docId && (
-        isSuperAdmin() || (
-          ('shopId' in incoming()) &&
-          (isShopManager(incoming().shopId) || incoming().ownerId == request.auth.uid)
-        )
+        (docId == 'snapshot_all' && isSuperAdmin()) ||
+        (docId != 'snapshot_all' && ('shopId' in incoming()) && canAccessShop(incoming().shopId))
       );
       
       allow update: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) &&
-        incoming().id == existing().id && incoming().ownerId == existing().ownerId && (
-          isSuperAdmin() || (
-            ('shopId' in existing()) &&
-            isShopManager(existing().shopId) &&
-            incoming().shopId == existing().shopId
-          ) ||
-          existing().ownerId == request.auth.uid
+        incoming().id == existing().id && (
+          (docId == 'snapshot_all' && isSuperAdmin()) ||
+          (docId != 'snapshot_all' && ('shopId' in existing()) && canAccessShop(existing().shopId))
         );
       
       allow delete: if isValidId(docId) && (
         isSuperAdmin() || (
+          docId != 'snapshot_all' &&
           ('shopId' in existing()) &&
           isShopAdmin(existing().shopId)
         )
@@ -278,17 +375,51 @@ service cloud.firestore {
     // Atomic Sequence Counters (Concurrent invoice reservation per shop)
     match /store_sequences/{docId} {
       allow get, list: if isVerifiedUser() && isValidId(docId) && (
+        resource == null ||
         isSuperAdmin() ||
-        (('shopId' in resource.data) && canAccessShop(resource.data.shopId)) ||
-        resource.data.ownerId == request.auth.uid
+        (('shopId' in resource.data) && canAccessShop(resource.data.shopId))
       );
       
       allow create, update: if isVerifiedUser() && isValidId(docId) && (
         isSuperAdmin() || (
           ('shopId' in incoming()) &&
-          (canAccessShop(incoming().shopId) || incoming().ownerId == request.auth.uid)
+          canAccessShop(incoming().shopId)
         )
       );
+    }
+
+    // Read-Only Public Tax Invoices (Accessed solely by unguessable publicInvoiceId + accessToken from QR links)
+    match /public_invoices/{publicInvoiceId} {
+      // Unauthenticated customers can fetch ONLY a single invoice when holding its exact unguessable document ID.
+      // Listing/querying/scraping invoices across any shop is strictly disabled.
+      allow get: if isValidId(publicInvoiceId);
+      allow list: if false;
+
+      // Only verified, shop-authorized staff can publish or update public invoice snapshots for their own shop
+      allow create: if isVerifiedUser() &&
+        isValidId(publicInvoiceId) &&
+        isValidPublicInvoice(incoming()) &&
+        incoming().id == publicInvoiceId &&
+        canAccessShop(incoming().shopId);
+
+      allow update: if isVerifiedUser() &&
+        isValidId(publicInvoiceId) &&
+        isValidPublicInvoice(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().shopId == existing().shopId &&
+        incoming().saleId == existing().saleId &&
+        incoming().createdAt == existing().createdAt &&
+        canAccessShop(existing().shopId);
+
+      allow delete: if isValidId(publicInvoiceId) && (
+        isSuperAdmin() ||
+        isShopAdmin(existing().shopId)
+      );
+    }
+
+    // Diagnostic test connection probe
+    match /test/{docId} {
+      allow read, write: if isValidId(docId);
     }
   }
 }

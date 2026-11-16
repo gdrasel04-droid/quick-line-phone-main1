@@ -381,6 +381,7 @@ export const ReportsView: React.FC = () => {
       cash: 0,
       card: 0,
       customer_credit: 0,
+      customer_advance: 0,
     };
     filteredSales.forEach((s) => {
       map[s.paymentMethod] = (map[s.paymentMethod] || 0) + s.paidAmount;
@@ -1199,6 +1200,7 @@ export const ReportsView: React.FC = () => {
                   { id: 'benefit_pay', label: 'BenefitPay (Bahrain QR / Mobile IBAN)', color: 'bg-rose-600', val: paymentStats.benefit_pay },
                   { id: 'cash', label: 'Cash in Shop Till', color: 'bg-emerald-600', val: paymentStats.cash },
                   { id: 'card', label: 'Debit / Credit POS Terminal', color: 'bg-blue-600', val: paymentStats.card },
+                  { id: 'customer_advance', label: 'Customer Advance Applied', color: 'bg-indigo-600', val: paymentStats.customer_advance || 0 },
                   { id: 'customer_credit', label: 'Customer Account Credit / Due', color: 'bg-amber-600', val: paymentStats.customer_credit },
                 ].map((pm) => {
                   const pct = totalRevenue > 0 ? ((pm.val / totalRevenue) * 100).toFixed(0) : '0';

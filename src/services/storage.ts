@@ -6,6 +6,7 @@ import {
   IMEIPhone,
   AccessoryItem,
   Customer,
+  CustomerAdvanceTransaction,
   Supplier,
   RepairTicket,
   RepairStatus,
@@ -26,6 +27,9 @@ import {
   HeldCart,
   OutstandingDueRecord,
   Salesman,
+  StaffCommissionType,
+  StaffCommissionResult,
+  StaffCommissionPayment,
   SalesmanRemittance,
   CashHandover,
   CashBankTransaction,
@@ -40,7 +44,23 @@ import {
   ConsignmentStockLog,
   ShopBranch,
   ModuleId,
+  OwnerHandoverPurchase,
+  OwnerHandoverExpense,
+  OwnerHandoverRecord,
+  CreditNote,
+  CreditNoteItem,
+  BusinessPaymentTransaction,
+  BusinessPaymentDirection,
+  BusinessPaymentDestinationSource,
+  BusinessOrderDocument,
+  BusinessOrderItem,
+  BusinessDocType,
+  BusinessDocStatus,
+  StockBatch,
+  StockBatchAllocation,
 } from '../types';
+import { createRandomPublicQrCredentials } from '../utils/publicInvoiceLinks';
+import { publishPublicInvoiceForSale } from './publicInvoiceService';
 import {
   initialProducts,
   initialCategories,
@@ -66,6 +86,13 @@ import {
 import { doc, runTransaction, setDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
+import {
+  getBahrainNowDate,
+  getBahrainNowDateTime,
+  parseBahrainTimestampMs,
+} from '../utils/dateUtils';
+
+let fifoBatchMonotonicSeq = 0;
 
 export interface DeletionMarker {
   id: string;
@@ -96,6 +123,14 @@ export interface DatabaseState {
   sale_items: SaleItemRecord[];
   // Table 9: customers
   customers: Customer[];
+  // Customer advance deposits & deductions ledger
+  customer_advances?: CustomerAdvanceTransaction[];
+  // Business Transactions: Credit Notes ledger
+  credit_notes?: CreditNote[];
+  // Business Transactions: Payment In & Payment Out ledger
+  business_payments?: BusinessPaymentTransaction[];
+  // Business Transactions: Sale Orders & Proforma Invoices ledger
+  business_orders?: BusinessOrderDocument[];
   // Table 10: suppliers
   suppliers: Supplier[];
   // Table 11: repairs
@@ -144,12 +179,129 @@ export interface DatabaseState {
   consignment_settlements: ConsignmentSettlement[];
   consignment_logs: ConsignmentStockLog[];
 
+  // Owner Handover Module Collections (Completely isolated from normal purchases and accounting)
+  owner_handover_purchases?: OwnerHandoverPurchase[];
+  owner_handover_expenses?: OwnerHandoverExpense[];
+  owner_handover_records?: OwnerHandoverRecord[];
+
+  // Staff Profit Commission Settlements
+  staff_commission_payments?: StaffCommissionPayment[];
+
   // Permanent Deletion Tombstone Tracking
   deleted_markers?: DeletionMarker[];
 }
 
 const STORAGE_KEY = 'quick_line_phone_db_v2';
 const DELETED_MARKERS_KEY = 'quickline_deleted_markers_v1';
+
+/**
+ * Safely writes a key-value pair to localStorage with automatic quota management,
+ * garbage collection of obsolete logs, and graceful quota recovery.
+ */
+export function safeLocalStorageSet(key: string, value: string): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err: any) {
+    const isQuotaError =
+      err &&
+      (err.name === 'QuotaExceededError' ||
+        err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err.code === 22 ||
+        err.code === 1014);
+
+    if (!isQuotaError) {
+      console.warn(`[Storage] Storage write warning for ${key}:`, err?.message || err);
+      return false;
+    }
+
+    // Free up space by purging expendable cache keys and compacting audit logs
+    try {
+      // 1. Purge heavy temporary & duplicate keys
+      localStorage.removeItem('qlp_last_whatsapp_dispatch_v1');
+      localStorage.removeItem('quickline_latest_backup_recovery_v1');
+
+      // 2. Compact audit logs to the latest 50 entries
+      const rawAudit = localStorage.getItem('qlp_audit_logs_v1');
+      if (rawAudit) {
+        try {
+          const parsed = JSON.parse(rawAudit);
+          if (Array.isArray(parsed) && parsed.length > 50) {
+            localStorage.setItem('qlp_audit_logs_v1', JSON.stringify(parsed.slice(0, 50)));
+          }
+        } catch {
+          localStorage.removeItem('qlp_audit_logs_v1');
+        }
+      }
+
+      // 3. Compact deleted markers if oversized
+      const rawMarkers = localStorage.getItem(DELETED_MARKERS_KEY);
+      if (rawMarkers) {
+        try {
+          const markers = JSON.parse(rawMarkers);
+          if (Array.isArray(markers) && markers.length > 150) {
+            localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(markers.slice(-150)));
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 4. Clean up any temporary or debug keys
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('temp_') || k.includes('_cache_') || k.startsWith('test_'))) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      // ignore cleanup errors
+    }
+
+    // Retry setting the item after garbage collection
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (retryErr) {
+      // If still failing, check if value has heavy base64 images that can be trimmed in auxiliary caches
+      try {
+        if (value.includes('data:image/')) {
+          const parsed = JSON.parse(value);
+          let modified = false;
+          const stripHeavy = (obj: any) => {
+            if (!obj || typeof obj !== 'object') return;
+            for (const prop of Object.keys(obj)) {
+              if (
+                typeof obj[prop] === 'string' &&
+                obj[prop].startsWith('data:image/') &&
+                obj[prop].length > 10000
+              ) {
+                obj[prop] = '';
+                modified = true;
+              } else if (typeof obj[prop] === 'object') {
+                stripHeavy(obj[prop]);
+              }
+            }
+          };
+          stripHeavy(parsed);
+          if (modified) {
+            localStorage.setItem(key, JSON.stringify(parsed));
+            return true;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      console.warn(`[Storage] Storage quota managed for key: ${key}. Primary state retained in memory.`);
+      return false;
+    }
+  }
+}
 
 export const formatBHD = (amount: number): string => {
   const safeNum = isNaN(amount) ? 0 : amount;
@@ -285,7 +437,10 @@ export const getSaleConsignmentBreakdown = (sale: Sale): SaleConsignmentBreakdow
           : typeof (it as any).purchasePrice === 'number'
           ? (it as any).purchasePrice
           : 0;
-      const lineCost = uCost * qty;
+      const lineCost =
+        typeof it.totalCost === 'number' && !isNaN(it.totalCost) && it.totalCost >= 0
+          ? it.totalCost
+          : uCost * qty;
 
       if (it.stockType === 'consignment' || Boolean(it.consignmentStockId)) {
         consignmentSalesTotal += lineTotal;
@@ -344,10 +499,17 @@ export const getSaleCost = (sale: Sale): number => {
     return sale.totalCost;
   }
   if (Array.isArray(sale.items) && sale.items.length > 0) {
-    return sale.items.reduce((sum, it) => {
-      const uCost = typeof it.unitCost === 'number' ? it.unitCost : (typeof (it as any).purchasePrice === 'number' ? (it as any).purchasePrice : 0);
-      return sum + (uCost * (it.quantity || 1));
-    }, 0);
+    return Number(
+      sale.items
+        .reduce((sum, it) => {
+          if (typeof it.totalCost === 'number' && !isNaN(it.totalCost) && it.totalCost >= 0) {
+            return sum + it.totalCost;
+          }
+          const uCost = typeof it.unitCost === 'number' ? it.unitCost : (typeof (it as any).purchasePrice === 'number' ? (it as any).purchasePrice : 0);
+          return sum + uCost * (it.quantity || 1);
+        }, 0)
+        .toFixed(3)
+    );
   }
   return 0;
 };
@@ -926,7 +1088,8 @@ export function isModuleAllowedForUser(
         moduleId === 'reports' ||
         moduleId === 'item_history_adjustment' ||
         moduleId === 'vat_report' ||
-        moduleId === 'audit_log'
+        moduleId === 'audit_log' ||
+        moduleId === 'owner_handover'
       );
 
     case 'cashier':
@@ -1072,6 +1235,97 @@ export function generateStableUniqueId(prefix: string, seed?: string): string {
   return `${prefix}_${timestamp}_${perfPart}_${randomPart}`;
 }
 
+/**
+ * Calculates staff profit commission strictly based on actual gross profit.
+ * Never calculates commission from total sales.
+ * Supports:
+ * 1. Percentage of actual gross profit.
+ * 2. Fixed commission per profit block (e.g. every 5 BHD profit = 0.500 BHD).
+ * 3. None / No commission.
+ */
+export function calculateStaffProfitCommission(
+  salesman: Pick<
+    Salesman,
+    'commissionType' | 'commissionRate' | 'profitBlockSize' | 'commissionPerBlock' | 'monthlySalary'
+  >,
+  actualGrossProfit: number
+): StaffCommissionResult {
+  const profit = Math.max(0, Number(actualGrossProfit || 0));
+  const salary =
+    typeof salesman.monthlySalary === 'number' && salesman.monthlySalary > 0
+      ? Number(salesman.monthlySalary.toFixed(3))
+      : 0;
+
+  // Resolve commission type (preserve legacy commissionRate as percentage if commissionType not set)
+  let type: StaffCommissionType =
+    salesman.commissionType || (salesman.commissionRate && salesman.commissionRate > 0 ? 'percentage' : 'none');
+
+  if (type === 'percentage') {
+    const rate = typeof salesman.commissionRate === 'number' ? salesman.commissionRate : 0;
+    if (rate > 0 && profit > 0) {
+      const earned = Number(((profit * rate) / 100).toFixed(3));
+      return {
+        commissionType: 'percentage',
+        actualGrossProfit: profit,
+        earnedCommission: earned,
+        monthlySalary: salary,
+        description: `${rate}% of profit (${profit.toFixed(3)} BHD)`,
+      };
+    }
+    return {
+      commissionType: 'percentage',
+      actualGrossProfit: profit,
+      earnedCommission: 0,
+      monthlySalary: salary,
+      description: rate > 0 ? `${rate}% of profit (0.000 BHD earned)` : 'No percentage set',
+    };
+  }
+
+  if (type === 'fixed_block') {
+    const blockSize =
+      typeof salesman.profitBlockSize === 'number' && salesman.profitBlockSize > 0
+        ? salesman.profitBlockSize
+        : 0;
+    const perBlock =
+      typeof salesman.commissionPerBlock === 'number' && salesman.commissionPerBlock > 0
+        ? salesman.commissionPerBlock
+        : 0;
+
+    if (blockSize > 0 && perBlock > 0 && profit > 0) {
+      // Proportional calculation using exact saved values including partial profit blocks
+      const earned = Number(((profit / blockSize) * perBlock).toFixed(3));
+      const blocksCount = Number((profit / blockSize).toFixed(3));
+      return {
+        commissionType: 'fixed_block',
+        actualGrossProfit: profit,
+        earnedCommission: earned,
+        monthlySalary: salary,
+        blocksCount,
+        description: `Every ${blockSize} BHD profit = ${perBlock} BHD (${earned.toFixed(3)} BHD earned)`,
+      };
+    }
+    return {
+      commissionType: 'fixed_block',
+      actualGrossProfit: profit,
+      earnedCommission: 0,
+      monthlySalary: salary,
+      blocksCount: 0,
+      description:
+        blockSize > 0
+          ? `Every ${blockSize} BHD profit = ${perBlock} BHD (0.000 BHD earned)`
+          : 'Block size not set',
+    };
+  }
+
+  return {
+    commissionType: 'none',
+    actualGrossProfit: profit,
+    earnedCommission: 0,
+    monthlySalary: salary,
+    description: 'No commission configured',
+  };
+}
+
 export class StorageRepository {
   private state: DatabaseState;
   private listeners: Set<() => void> = new Set();
@@ -1089,10 +1343,7 @@ export class StorageRepository {
     } catch {}
     this.persist();
     try {
-      const existingRecovery = localStorage.getItem('quickline_latest_backup_recovery_v1');
-      if (!existingRecovery && this.state) {
-        localStorage.setItem('quickline_latest_backup_recovery_v1', JSON.stringify(this.state, null, 2));
-      }
+      localStorage.removeItem('quickline_latest_backup_recovery_v1');
     } catch {
       // ignore
     }
@@ -1335,8 +1586,10 @@ export class StorageRepository {
             .map((c: any) => ({
               ...c,
               shopId: c.shopId || defaultShopId,
+              advanceBalance: typeof c.advanceBalance === 'number' ? Math.max(0, c.advanceBalance) : 0,
               totalPaid: typeof c.totalPaid === 'number' ? c.totalPaid : Math.max(0, (c.totalPurchases || 0) - (c.dueBalance ?? c.balanceDue ?? 0)),
             })),
+          customer_advances: Array.isArray(parsed.customer_advances) ? parsed.customer_advances : [],
           suppliers: (parsed.suppliers || initialSuppliers)
             .filter((s: Supplier) => !isDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId))
             .map((s: Supplier) => ({
@@ -1443,6 +1696,8 @@ export class StorageRepository {
               loaded.qrCodeUrl = loaded.qrCodeUrl || loaded.qrCode || '';
               loaded.qrCode = loaded.qrCodeUrl;
             }
+            loaded.whatsappCustomMessage1 =
+              typeof loaded.whatsappCustomMessage1 === 'string' ? loaded.whatsappCustomMessage1 : '';
             loaded.whatsappCustomMessage =
               typeof loaded.whatsappCustomMessage === 'string' ? loaded.whatsappCustomMessage : '';
             try {
@@ -1654,6 +1909,48 @@ export class StorageRepository {
           consignment_logs: (Array.isArray(parsed.consignment_logs) ? parsed.consignment_logs : [])
             .filter((cl: any) => !isDeleted(cl.id, 'consignment_logs', undefined, cl.shopId))
             .map((cl: any) => ({ ...cl, shopId: cl.shopId || defaultShopId })),
+          owner_handover_purchases: (Array.isArray(parsed.owner_handover_purchases)
+            ? parsed.owner_handover_purchases
+            : []
+          )
+            .filter((p: any) => !isDeleted(p.id, 'owner_handover_purchases', undefined, p.shopId))
+            .map((p: any) => ({ ...p, shopId: p.shopId || defaultShopId })),
+          owner_handover_expenses: (Array.isArray(parsed.owner_handover_expenses)
+            ? parsed.owner_handover_expenses
+            : []
+          )
+            .filter((e: any) => !isDeleted(e.id, 'owner_handover_expenses', undefined, e.shopId))
+            .map((e: any) => ({ ...e, shopId: e.shopId || defaultShopId })),
+          owner_handover_records: (Array.isArray(parsed.owner_handover_records)
+            ? parsed.owner_handover_records
+            : []
+          )
+            .filter((r: any) => !isDeleted(r.id, 'owner_handover_records', r.handoverNumber, r.shopId))
+            .map((r: any) => ({ ...r, shopId: r.shopId || defaultShopId })),
+          staff_commission_payments: (Array.isArray(parsed.staff_commission_payments)
+            ? parsed.staff_commission_payments
+            : []
+          )
+            .filter((cp: any) => !isDeleted(cp.id, 'staff_commission_payments', undefined, cp.shopId))
+            .map((cp: any) => ({ ...cp, shopId: cp.shopId || defaultShopId })),
+          credit_notes: (Array.isArray(parsed.credit_notes)
+            ? parsed.credit_notes
+            : []
+          )
+            .filter((cn: any) => !isDeleted(cn.id, 'credit_notes', cn.creditNoteNumber, cn.shopId))
+            .map((cn: any) => ({ ...cn, shopId: cn.shopId || defaultShopId })),
+          business_payments: (Array.isArray(parsed.business_payments)
+            ? parsed.business_payments
+            : []
+          )
+            .filter((bp: any) => !isDeleted(bp.id, 'business_payments', bp.paymentNumber, bp.shopId))
+            .map((bp: any) => ({ ...bp, shopId: bp.shopId || defaultShopId })),
+          business_orders: (Array.isArray(parsed.business_orders)
+            ? parsed.business_orders
+            : []
+          )
+            .filter((bo: any) => !isDeleted(bo.id, 'business_orders', bo.docNumber, bo.shopId))
+            .map((bo: any) => ({ ...bo, shopId: bo.shopId || defaultShopId })),
 
           deleted_markers: deletedMarkers,
         };
@@ -1729,6 +2026,7 @@ export class StorageRepository {
       sales: filteredInitialSales,
       sale_items: filteredInitialSaleItems,
       customers: filteredInitialCustomers,
+      customer_advances: [],
       suppliers: filteredInitialSuppliers,
       repairs: filteredInitialRepairs,
       repair_parts: filteredInitialRepairParts,
@@ -1924,6 +2222,13 @@ export class StorageRepository {
       consignment_sales: [],
       consignment_settlements: [],
       consignment_logs: [],
+      owner_handover_purchases: [],
+      owner_handover_expenses: [],
+      owner_handover_records: [],
+      staff_commission_payments: [],
+      credit_notes: [],
+      business_payments: [],
+      business_orders: [],
       deleted_markers: fallbackMarkers,
       branches: [
         {
@@ -1950,24 +2255,38 @@ export class StorageRepository {
     this.state.held_sales = this.state.heldCarts || [];
 
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
       if (this.state.settings) {
-        localStorage.setItem('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
+        safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
       }
       if (Array.isArray(this.state.users)) {
-        localStorage.setItem('quickline_users_v1', JSON.stringify(this.state.users));
+        safeLocalStorageSet('quickline_users_v1', JSON.stringify(this.state.users));
       }
       if (Array.isArray(this.state.branches)) {
-        localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+        const leanBranches = this.state.branches.map((b) => {
+          if (!b.settings) return b;
+          const { logoUrl, logo, qrCodeUrl, qrCode, ...restSettings } = b.settings;
+          return {
+            ...b,
+            settings: {
+              ...restSettings,
+              logoUrl: logoUrl && logoUrl.length < 500 ? logoUrl : '',
+              logo: logo && logo.length < 500 ? logo : '',
+              qrCodeUrl: qrCodeUrl && qrCodeUrl.length < 500 ? qrCodeUrl : '',
+              qrCode: qrCode && qrCode.length < 500 ? qrCode : '',
+            },
+          };
+        });
+        safeLocalStorageSet('quickline_shop_branches_v1', JSON.stringify(leanBranches));
       }
       if (this.state.activeShopId) {
-        localStorage.setItem('quickline_active_shop_id_v1', this.state.activeShopId);
+        safeLocalStorageSet('quickline_active_shop_id_v1', this.state.activeShopId);
       }
       if (Array.isArray(this.state.deleted_markers)) {
-        localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers));
+        safeLocalStorageSet(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers.slice(-150)));
       }
     } catch (err) {
-      console.error('Error saving state to localStorage', err);
+      console.warn('Managed state persistence notice:', err);
     }
     this.notify();
   }
@@ -2131,7 +2450,7 @@ export class StorageRepository {
     };
   }
 
-  private notify() {
+  public notify() {
     this.listeners.forEach((listener) => {
       try {
         listener();
@@ -2206,6 +2525,7 @@ export class StorageRepository {
       repairs: filterByShop(raw.repairs),
       repair_parts: filterByShop(raw.repair_parts),
       customers: filterByShop(raw.customers),
+      customer_advances: filterByShop(raw.customer_advances || []),
       suppliers: filterByShop(raw.suppliers),
       invoices: filterByShop(raw.invoices),
       payments: filterByShop(raw.payments),
@@ -2215,6 +2535,13 @@ export class StorageRepository {
       consignment_sales: filterByShop(raw.consignment_sales),
       consignment_settlements: filterByShop(raw.consignment_settlements),
       consignment_logs: filterByShop(raw.consignment_logs || []),
+      owner_handover_purchases: filterByShop(raw.owner_handover_purchases || []),
+      owner_handover_expenses: filterByShop(raw.owner_handover_expenses || []),
+      owner_handover_records: filterByShop(raw.owner_handover_records || []),
+      staff_commission_payments: filterByShop(raw.staff_commission_payments || []),
+      credit_notes: filterByShop(raw.credit_notes || []),
+      business_payments: filterByShop(raw.business_payments || []),
+      business_orders: filterByShop(raw.business_orders || []),
       heldCarts: filterByShop(raw.heldCarts || []),
       users: isAll ? raw.users : filterByShop(raw.users),
       branches: syncBranches,
@@ -2395,6 +2722,14 @@ export class StorageRepository {
     }
     if (cloudData.customers) {
       this.state.customers = mergeRecords('customers', this.state.customers || [], cloudData.customers, (c) => (c.phone && c.phone.trim().length > 3 ? `${shopPrefix(c)}_${c.phone.trim().replace(/\D/g, '')}` : `${shopPrefix(c)}_${c.id}`));
+    }
+    if (cloudData.customer_advances) {
+      this.state.customer_advances = mergeRecords(
+        'customer_advances',
+        this.state.customer_advances || [],
+        cloudData.customer_advances,
+        (ca) => `${shopPrefix(ca)}_${ca.id}`
+      );
     }
     if (cloudData.suppliers) {
       this.state.suppliers = mergeRecords('suppliers', this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? `${shopPrefix(s)}_${s.phone.replace(/\D/g, '')}` : `${shopPrefix(s)}_${(s.companyName || s.name || s.id).trim().toLowerCase()}`));
@@ -2616,7 +2951,11 @@ export class StorageRepository {
       this.state.product_brands = mergeRecords('product_brands', this.state.product_brands || [], cloudData.product_brands, (b) => (b.name ? b.name.trim().toLowerCase() : undefined));
     }
     if (cloudData.salesmen) {
-      this.state.salesmen = mergeRecords('salesmen', this.state.salesmen || [], cloudData.salesmen, (sm) => (sm.phone ? sm.phone.replace(/\D/g, '') : (sm.name || '').trim().toLowerCase()));
+      this.state.salesmen = mergeRecords('salesmen', this.state.salesmen || [], cloudData.salesmen, (sm) => {
+        const cleanPhone = sm.phone ? sm.phone.replace(/\D/g, '') : '';
+        const keyPart = cleanPhone || (sm.name || sm.id || '').trim().toLowerCase();
+        return `${shopPrefix(sm)}_${keyPart}`;
+      });
     }
     if (cloudData.accessories) {
       this.state.accessories = mergeRecords('accessories', this.state.accessories || [], cloudData.accessories, (a) => a.barcode || (a.name ? a.name.trim().toLowerCase() : undefined));
@@ -2634,7 +2973,16 @@ export class StorageRepository {
         'consignment_sales',
         this.state.consignment_sales || [],
         cloudData.consignment_sales,
-        (csl) => (csl.saleId && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.saleId}_${csl.consignmentStockId}` : (csl.invoiceNumber && csl.consignmentStockId ? `${shopPrefix(csl)}_${csl.invoiceNumber}_${csl.consignmentStockId}` : `${shopPrefix(csl)}_${csl.id}`))
+        (csl) => {
+          const lineSuffix = csl.saleLineIndex !== undefined ? `_${csl.saleLineIndex}` : '';
+          if (csl.saleId && csl.consignmentStockId) {
+            return `${shopPrefix(csl)}_${csl.saleId}_${csl.consignmentStockId}${lineSuffix}`;
+          }
+          if (csl.invoiceNumber && csl.consignmentStockId) {
+            return `${shopPrefix(csl)}_${csl.invoiceNumber}_${csl.consignmentStockId}${lineSuffix}`;
+          }
+          return `${shopPrefix(csl)}_${csl.id}`;
+        }
       );
     }
     if (cloudData.consignment_settlements) {
@@ -2650,7 +2998,7 @@ export class StorageRepository {
         'consignment_logs',
         this.state.consignment_logs || [],
         cloudData.consignment_logs,
-        (csl) => (csl.consignmentStockId && csl.type && csl.quantity && csl.date ? `${shopPrefix(csl)}_${csl.consignmentStockId}_${csl.type}_${csl.date}_${csl.quantity}` : `${shopPrefix(csl)}_${csl.id}`)
+        (csl) => `${shopPrefix(csl)}_${csl.id}`
       );
     }
     if (cloudData.heldCarts) {
@@ -2661,6 +3009,62 @@ export class StorageRepository {
         (hc) => (hc.timestamp && hc.customerName ? `${shopPrefix(hc)}_${hc.timestamp}_${hc.customerName}` : `${shopPrefix(hc)}_${hc.id}`)
       );
       this.state.held_sales = this.state.heldCarts;
+    }
+    if (cloudData.owner_handover_purchases) {
+      this.state.owner_handover_purchases = mergeRecords(
+        'owner_handover_purchases',
+        this.state.owner_handover_purchases || [],
+        cloudData.owner_handover_purchases,
+        (ohp) => `${shopPrefix(ohp)}_${ohp.id}`
+      );
+    }
+    if (cloudData.owner_handover_expenses) {
+      this.state.owner_handover_expenses = mergeRecords(
+        'owner_handover_expenses',
+        this.state.owner_handover_expenses || [],
+        cloudData.owner_handover_expenses,
+        (ohe) => `${shopPrefix(ohe)}_${ohe.id}`
+      );
+    }
+    if (cloudData.owner_handover_records) {
+      this.state.owner_handover_records = mergeRecords(
+        'owner_handover_records',
+        this.state.owner_handover_records || [],
+        cloudData.owner_handover_records,
+        (ohr) => `${shopPrefix(ohr)}_${ohr.handoverNumber || ohr.id}`
+      );
+    }
+    if (cloudData.staff_commission_payments) {
+      this.state.staff_commission_payments = mergeRecords(
+        'staff_commission_payments',
+        this.state.staff_commission_payments || [],
+        cloudData.staff_commission_payments,
+        (scp) => `${shopPrefix(scp)}_${scp.id}`
+      );
+    }
+    if (cloudData.credit_notes) {
+      this.state.credit_notes = mergeRecords(
+        'credit_notes',
+        this.state.credit_notes || [],
+        cloudData.credit_notes,
+        (cn) => `${shopPrefix(cn)}_${cn.creditNoteNumber || cn.id}`
+      );
+    }
+    if (cloudData.business_payments) {
+      this.state.business_payments = mergeRecords(
+        'business_payments',
+        this.state.business_payments || [],
+        cloudData.business_payments,
+        (bp) => `${shopPrefix(bp)}_${bp.paymentNumber || bp.id}`
+      );
+    }
+    if (cloudData.business_orders) {
+      this.state.business_orders = mergeRecords(
+        'business_orders',
+        this.state.business_orders || [],
+        cloudData.business_orders,
+        (bo) => `${shopPrefix(bo)}_${bo.docNumber || bo.id}`
+      );
     }
 
     if (updatedCount > 0) {
@@ -2791,7 +3195,7 @@ export class StorageRepository {
         activeRepairsCount: 0,
       };
     }
-    const matches = (id?: string) => id === shopId || (!id && shopId === 'branch_1');
+    const matches = (id?: string) => shopId === 'all' || id === shopId || (!id && shopId === 'branch_1');
     const shopProducts = (this.state.products || []).filter((p) => matches(p.shopId));
     const productsCount = shopProducts.length;
     const totalQuantity = shopProducts.reduce((sum, p) => sum + (Number(p.stock ?? p.quantity) || 0), 0);
@@ -2880,6 +3284,16 @@ export class StorageRepository {
     );
     const filteredConsignmentLogs = (this.state.consignment_logs || []).filter((c) => matchesShop(c.shopId));
 
+    const filteredOwnerHandoverPurchases = (this.state.owner_handover_purchases || []).filter((p) =>
+      matchesShop(p.shopId)
+    );
+    const filteredOwnerHandoverExpenses = (this.state.owner_handover_expenses || []).filter((e) =>
+      matchesShop(e.shopId)
+    );
+    const filteredOwnerHandoverRecords = (this.state.owner_handover_records || []).filter((r) =>
+      matchesShop(r.shopId)
+    );
+
     const filteredCategories = (this.state.product_categories || []).filter(
       (c) => !c.shopId || matchesShop(c.shopId)
     );
@@ -2940,6 +3354,12 @@ export class StorageRepository {
       consignment_sales: filteredConsignmentSales,
       consignment_settlements: filteredConsignmentSettlements,
       consignment_logs: filteredConsignmentLogs,
+      owner_handover_purchases: filteredOwnerHandoverPurchases,
+      owner_handover_expenses: filteredOwnerHandoverExpenses,
+      owner_handover_records: filteredOwnerHandoverRecords,
+      staff_commission_payments: (this.state.staff_commission_payments || []).filter((cp) =>
+        matchesShop(cp.shopId)
+      ),
       heldCarts: filteredHeldCarts,
       held_sales: filteredHeldCarts,
       users: filteredUsers,
@@ -2960,7 +3380,7 @@ export class StorageRepository {
       this.state.users[0] ||
       initialStaff[0];
     const email = (resolved.email || '').trim().toLowerCase();
-    const isSuperAdminAccount = email === 'gdrasel04@gmail.com';
+    const isSuperAdminAccount = email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com';
     const normalizedRole = normalizeUserRole(resolved.role);
     const effectiveRole = isSuperAdminAccount
       ? 'super_admin'
@@ -3120,14 +3540,25 @@ export class StorageRepository {
   // ==========================================
 
   public recordStockMovement(
-    movement: Omit<StockMovement, 'id' | 'createdAt'> & { createdAt?: string }
+    movement: Omit<StockMovement, 'id' | 'createdAt'> & {
+      createdAt?: string;
+      allowMultiple?: boolean;
+    }
   ): StockMovement {
-    const nowStr = movement.createdAt || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const { allowMultiple, ...movementData } = movement;
+    const nowStr = movementData.createdAt || getBahrainNowDateTime();
     const assignedShopId = this.isSuperAdmin()
-      ? (movement.shopId || this.resolveNewItemShopId())
+      ? (movementData.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
-    const seed = movement.referenceId ? `${movement.referenceId}_${movement.productId}_${movement.movementType}` : undefined;
-    const smId = generateStableUniqueId('sm', seed);
+    fifoBatchMonotonicSeq += 1;
+    const seed =
+      !allowMultiple && movementData.referenceId
+        ? `${movementData.referenceId}_${movementData.productId}_${movementData.movementType}`
+        : undefined;
+    const smId = generateStableUniqueId(
+      'sm',
+      seed || `mv_${movementData.productId}_${movementData.movementType}_${Date.now()}_${fifoBatchMonotonicSeq}`
+    );
     if (seed) {
       const existing = (this.state.stock_movements || []).find((sm) => sm.id === smId);
       if (existing) {
@@ -3135,7 +3566,7 @@ export class StorageRepository {
       }
     }
     const newMovement: StockMovement = {
-      ...movement,
+      ...movementData,
       id: smId,
       shopId: assignedShopId,
       createdAt: nowStr,
@@ -3166,6 +3597,269 @@ export class StorageRepository {
   }
 
   // ==========================================
+  // FIFO COST BATCH ENGINE HELPERS
+  // ==========================================
+
+  private roundQty(val: number): number {
+    return Math.round(val * 1_000_000) / 1_000_000;
+  }
+
+  private sortBatchesFifo(batches: StockBatch[]): StockBatch[] {
+    return [...batches].sort((a, b) => {
+      const tA = parseBahrainTimestampMs(a.receivedAt || a.createdAt || '');
+      const tB = parseBahrainTimestampMs(b.receivedAt || b.createdAt || '');
+      if (tA !== tB) return tA - tB;
+      const cA = new Date(a.createdAt || '').getTime() || parseBahrainTimestampMs(a.createdAt || '');
+      const cB = new Date(b.createdAt || '').getTime() || parseBahrainTimestampMs(b.createdAt || '');
+      return cA - cB;
+    });
+  }
+
+  private cloneBatches(batches?: StockBatch[]): StockBatch[] {
+    if (!Array.isArray(batches)) return [];
+    return this.sortBatchesFifo(batches).map((b) => ({ ...b }));
+  }
+
+  private ensureBatchesForMutation(prod: Product): StockBatch[] {
+    if (Array.isArray(prod.stockBatches)) {
+      return this.cloneBatches(prod.stockBatches);
+    }
+    const existingQty = prod.stock ?? prod.quantity ?? 0;
+    if (existingQty > 0) {
+      const legacyCost = prod.purchasePrice ?? prod.costPrice;
+      const hasKnownCost = typeof legacyCost === 'number' && !isNaN(legacyCost) && legacyCost >= 0;
+      const openingBatch: StockBatch = {
+        id: generateStableUniqueId('bat', `${prod.id}_opening`),
+        productId: prod.id,
+        shopId: prod.shopId,
+        sourceType: 'opening',
+        referenceNumber: 'OPENING-STOCK',
+        unitCost: hasKnownCost ? legacyCost : 0,
+        sellingPrice: prod.sellingPrice,
+        initialQuantity: existingQty,
+        remainingQuantity: existingQty,
+        receivedAt: prod.createdAt || getBahrainNowDateTime(),
+        notes: 'Existing inventory stock batch prior to FIFO batch ledger',
+        createdAt: prod.createdAt || new Date().toISOString(),
+      };
+      return [openingBatch];
+    }
+    return [];
+  }
+
+  public getProductBatches(productId: string): StockBatch[] {
+    const prod =
+      this.getState().products.find((p) => p.id === productId) ||
+      this.state.products.find((p) => p.id === productId);
+    if (!prod) return [];
+    if (Array.isArray(prod.stockBatches)) {
+      return this.cloneBatches(prod.stockBatches);
+    }
+    const existingQty = prod.stock ?? prod.quantity ?? 0;
+    if (existingQty > 0) {
+      const legacyCost = prod.purchasePrice ?? prod.costPrice ?? 0;
+      return [
+        {
+          id: `opening_${prod.id}`,
+          productId: prod.id,
+          shopId: prod.shopId,
+          sourceType: 'opening',
+          referenceNumber: 'OPENING-STOCK',
+          unitCost: legacyCost,
+          sellingPrice: prod.sellingPrice,
+          initialQuantity: existingQty,
+          remainingQuantity: existingQty,
+          receivedAt: prod.createdAt || '',
+          notes: 'Opening / prior stock',
+          createdAt: prod.createdAt || '',
+        },
+      ];
+    }
+    return [];
+  }
+
+  private consumeBatchesFifoMut(
+    prod: Product,
+    qty: number,
+    preferredRefOrBatchId?: string
+  ): {
+    updatedBatches: StockBatch[];
+    allocations: StockBatchAllocation[];
+    totalCost: number;
+    averageUnitCost: number;
+  } {
+    const batches = this.ensureBatchesForMutation(prod);
+    const safeQty = Math.max(0, qty);
+    let remainingToTake = safeQty;
+    const allocations: StockBatchAllocation[] = [];
+    let totalCost = 0;
+    const nowIso = new Date().toISOString();
+
+    const takeFromBatch = (batch: StockBatch) => {
+      if (remainingToTake <= 0 || batch.remainingQuantity <= 0) return;
+      const take = this.roundQty(Math.min(batch.remainingQuantity, remainingToTake));
+      if (take <= 0) return;
+      batch.remainingQuantity = this.roundQty(Math.max(0, batch.remainingQuantity - take));
+      batch.updatedAt = nowIso;
+      const allocCost = Number((take * batch.unitCost).toFixed(3));
+      allocations.push({
+        batchId: batch.id,
+        sourceType: batch.sourceType,
+        referenceNumber: batch.referenceNumber,
+        receivedAt: batch.receivedAt,
+        quantity: take,
+        unitCost: batch.unitCost,
+        totalCost: allocCost,
+      });
+      totalCost += take * batch.unitCost;
+      remainingToTake = this.roundQty(Math.max(0, remainingToTake - take));
+    };
+
+    // Optional targeted batch (for IMEI-matched purchase invoice or explicit batch reduction)
+    if (preferredRefOrBatchId) {
+      const prefLower = preferredRefOrBatchId.trim().toLowerCase();
+      for (const batch of batches) {
+        if (remainingToTake <= 0) break;
+        if (
+          batch.id === preferredRefOrBatchId ||
+          (batch.referenceNumber && batch.referenceNumber.trim().toLowerCase() === prefLower)
+        ) {
+          takeFromBatch(batch);
+        }
+      }
+    }
+
+    // Standard chronological FIFO allocation across active batches
+    for (const batch of batches) {
+      if (remainingToTake <= 0) break;
+      takeFromBatch(batch);
+    }
+
+    // Safety fallback if stock > total batch remaining (e.g. legacy unbatched discrepancy)
+    if (remainingToTake > 0) {
+      const fallbackCost = prod.purchasePrice ?? prod.costPrice ?? 0;
+      const shortfallCost = Number((remainingToTake * fallbackCost).toFixed(3));
+      allocations.push({
+        batchId: 'unbatched_fallback',
+        sourceType: 'opening',
+        referenceNumber: 'STOCK-BALANCE',
+        quantity: remainingToTake,
+        unitCost: fallbackCost,
+        totalCost: shortfallCost,
+      });
+      totalCost += remainingToTake * fallbackCost;
+    }
+
+    const roundedTotalCost = Number(totalCost.toFixed(3));
+    const avgUnitCost = safeQty > 0 ? Number((roundedTotalCost / safeQty).toFixed(6)) : 0;
+
+    return {
+      updatedBatches: batches,
+      allocations,
+      totalCost: roundedTotalCost,
+      averageUnitCost: avgUnitCost,
+    };
+  }
+
+  private restoreBatchesMut(
+    prod: Product,
+    qtyToRestore: number,
+    allocations?: StockBatchAllocation[],
+    fallbackUnitCost?: number,
+    returnMeta?: { referenceNumber?: string; sourceId?: string; notes?: string }
+  ): StockBatch[] {
+    const batches = Array.isArray(prod.stockBatches)
+      ? this.cloneBatches(prod.stockBatches)
+      : this.ensureBatchesForMutation(prod);
+    let remainingToRestore = Math.max(0, qtyToRestore);
+    if (remainingToRestore <= 0) return batches;
+
+    const nowIso = new Date().toISOString();
+    const nowStr = getBahrainNowDateTime();
+
+    if (Array.isArray(allocations) && allocations.length > 0) {
+      // Restore in reverse allocation order (LIFO of FIFO allocations)
+      const reversed = [...allocations].reverse();
+      for (const alloc of reversed) {
+        if (remainingToRestore <= 0) break;
+        const restoreAmt = this.roundQty(Math.min(remainingToRestore, Math.max(0, alloc.quantity || 0)));
+        if (restoreAmt <= 0) continue;
+
+        const targetBatch = batches.find((b) => b.id === alloc.batchId);
+        if (targetBatch) {
+          targetBatch.remainingQuantity = this.roundQty(targetBatch.remainingQuantity + restoreAmt);
+          targetBatch.updatedAt = nowIso;
+        } else {
+          fifoBatchMonotonicSeq += 1;
+          batches.push({
+            id: generateStableUniqueId('bat', `ret_${prod.id}_${Date.now()}_${fifoBatchMonotonicSeq}`),
+            productId: prod.id,
+            shopId: prod.shopId,
+            sourceType: 'return_in',
+            sourceId: returnMeta?.sourceId,
+            referenceNumber: returnMeta?.referenceNumber || alloc.referenceNumber || 'RETURN-IN',
+            unitCost: typeof alloc.unitCost === 'number' ? alloc.unitCost : (fallbackUnitCost ?? prod.costPrice ?? 0),
+            sellingPrice: prod.sellingPrice,
+            initialQuantity: restoreAmt,
+            remainingQuantity: restoreAmt,
+            receivedAt: nowStr,
+            notes: returnMeta?.notes || 'Returned stock batch restoration',
+            createdAt: nowIso,
+          });
+        }
+        remainingToRestore = this.roundQty(Math.max(0, remainingToRestore - restoreAmt));
+      }
+    }
+
+    if (remainingToRestore > 0) {
+      fifoBatchMonotonicSeq += 1;
+      const unitCost =
+        typeof fallbackUnitCost === 'number' && !isNaN(fallbackUnitCost) && fallbackUnitCost >= 0
+          ? fallbackUnitCost
+          : (prod.purchasePrice ?? prod.costPrice ?? 0);
+      batches.push({
+        id: generateStableUniqueId('bat', `ret_${prod.id}_${Date.now()}_${fifoBatchMonotonicSeq}`),
+        productId: prod.id,
+        shopId: prod.shopId,
+        sourceType: 'return_in',
+        sourceId: returnMeta?.sourceId,
+        referenceNumber: returnMeta?.referenceNumber || 'RETURN-IN',
+        unitCost,
+        sellingPrice: prod.sellingPrice,
+        initialQuantity: remainingToRestore,
+        remainingQuantity: remainingToRestore,
+        receivedAt: nowStr,
+        notes: returnMeta?.notes || 'Returned stock added to inventory',
+        createdAt: nowIso,
+      });
+    }
+
+    return this.sortBatchesFifo(batches);
+  }
+
+  public previewFifoCost(
+    productId: string,
+    quantity: number
+  ): {
+    allocations: StockBatchAllocation[];
+    totalCost: number;
+    averageUnitCost: number;
+  } {
+    const prod =
+      this.getState().products.find((p) => p.id === productId) ||
+      this.state.products.find((p) => p.id === productId);
+    if (!prod || quantity <= 0) {
+      return { allocations: [], totalCost: 0, averageUnitCost: 0 };
+    }
+    const res = this.consumeBatchesFifoMut(prod, quantity);
+    return {
+      allocations: res.allocations,
+      totalCost: res.totalCost,
+      averageUnitCost: res.averageUnitCost,
+    };
+  }
+
+  // ==========================================
   // TABLE 1: PRODUCTS
   // ==========================================
 
@@ -3179,14 +3873,55 @@ export class StorageRepository {
     const assignedShopId = this.isSuperAdmin()
       ? (product.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
-    const seed = product.barcode || product.sku;
-    const prodId = generateStableUniqueId('prod', seed);
-    if (seed) {
-      const existing = (this.state.products || []).find((p) => p.id === prodId || (product.barcode && p.barcode === product.barcode) || (product.sku && p.sku === product.sku));
+    const isMain = assignedShopId === 'branch_1';
+    const matchesShop = (p: Product) => p.shopId === assignedShopId || (!p.shopId && isMain);
+    const cleanBarcode = product.barcode ? product.barcode.trim() : '';
+    if (cleanBarcode && !this.isBarcodeUnique(cleanBarcode, undefined, assignedShopId)) {
+      throw new Error('This barcode already exists. Please enter a different barcode.');
+    }
+
+    const rawSeed = cleanBarcode || product.sku;
+    const scopedSeed = rawSeed ? `${assignedShopId}_${rawSeed}` : undefined;
+    const prodId = generateStableUniqueId('prod', scopedSeed);
+    if (rawSeed) {
+      const existing = (this.state.products || []).find(
+        (p) =>
+          matchesShop(p) &&
+          (p.id === prodId ||
+            (cleanBarcode && p.barcode && p.barcode.trim().toLowerCase() === cleanBarcode.toLowerCase()) ||
+            (product.sku && p.sku === product.sku))
+      );
       if (existing) {
         return existing;
       }
     }
+    const nowStr = getBahrainNowDateTime();
+    const resolvedCost = product.purchasePrice ?? product.costPrice ?? 0;
+    const hasPrebuiltNonOpeningBatches =
+      Array.isArray(product.stockBatches) &&
+      product.stockBatches.length > 0 &&
+      product.stockBatches.every((b) => b.sourceType !== 'opening');
+    const initialBatches: StockBatch[] = Array.isArray(product.stockBatches)
+      ? this.cloneBatches(product.stockBatches)
+      : initialQty > 0
+      ? [
+          {
+            id: generateStableUniqueId('bat', `${prodId}_init`),
+            productId: prodId,
+            shopId: assignedShopId,
+            sourceType: 'opening',
+            referenceNumber: 'INITIAL-STOCK',
+            unitCost: resolvedCost,
+            sellingPrice: product.sellingPrice || 0,
+            initialQuantity: initialQty,
+            remainingQuantity: initialQty,
+            receivedAt: nowStr,
+            notes: 'Initial catalog creation stock entry',
+            createdAt: nowIso,
+          },
+        ]
+      : [];
+
     const newProduct: Product = {
       ...product,
       id: prodId,
@@ -3195,8 +3930,9 @@ export class StorageRepository {
       code: product.code || product.sku || `SKU-${Date.now().toString().slice(-6)}`,
       quantity: initialQty,
       stock: initialQty,
-      purchasePrice: product.purchasePrice ?? product.costPrice ?? 0,
-      costPrice: product.purchasePrice ?? product.costPrice ?? 0,
+      stockBatches: initialBatches,
+      purchasePrice: resolvedCost,
+      costPrice: resolvedCost,
       sellingPrice: product.sellingPrice || 0,
       wholesalePrice: product.wholesalePrice ?? product.sellingPrice ?? 0,
       minimumStock: product.minimumStock ?? product.reorderLevel ?? 2,
@@ -3207,8 +3943,8 @@ export class StorageRepository {
     };
     this.state.products = [newProduct, ...this.state.products];
 
-    // Log stock movement if initial quantity > 0
-    if (initialQty > 0) {
+    // Log INITIAL-STOCK adjustment movement ONLY for genuine initial/opening catalog stock (not PO creation)
+    if (initialQty > 0 && !hasPrebuiltNonOpeningBatches) {
       this.recordStockMovement({
         productId: newProduct.id,
         productName: newProduct.name,
@@ -3222,9 +3958,19 @@ export class StorageRepository {
         referenceNumber: 'INITIAL-STOCK',
         unitCost: newProduct.costPrice,
         totalValue: newProduct.costPrice * initialQty,
+        batchAllocations: initialBatches.map((b) => ({
+          batchId: b.id,
+          sourceType: b.sourceType,
+          referenceNumber: b.referenceNumber,
+          receivedAt: b.receivedAt,
+          quantity: b.initialQuantity,
+          unitCost: b.unitCost,
+          totalCost: Number((b.initialQuantity * b.unitCost).toFixed(3)),
+        })),
         performedById: this.getActiveUser().id,
         performedByName: this.getActiveUser().name,
         notes: 'Initial catalog creation stock entry',
+        createdAt: nowStr,
       });
     }
 
@@ -3238,6 +3984,18 @@ export class StorageRepository {
 
     if (!this.isSuperAdmin()) {
       delete updates.shopId;
+    }
+
+    const targetShopId = updates.shopId || prod.shopId || 'branch_1';
+    if (updates.barcode !== undefined) {
+      const cleanBarcode = (updates.barcode || '').trim();
+      if (cleanBarcode && !this.isBarcodeUnique(cleanBarcode, id, targetShopId)) {
+        throw new Error('This barcode already exists. Please enter a different barcode.');
+      }
+      updates = {
+        ...updates,
+        barcode: cleanBarcode || undefined,
+      };
     }
 
     this.state.products = this.state.products.map((p) => {
@@ -3294,9 +4052,16 @@ export class StorageRepository {
   /**
    * Generates a standard retail EAN-13 barcode with valid Modulo 10 check digit.
    * Prefix '200' is standard in-store private barcode allocation.
-   * Guarantees uniqueness against all existing products.
+   * Guarantees uniqueness against all existing products and any extra unsaved candidates.
    */
-  public generateUniqueBarcode(prefix: string = '200'): string {
+  public generateUniqueBarcode(
+    prefix: string = '200',
+    extraExcluded: string[] = [],
+    shopId?: string
+  ): string {
+    const excludedSet = new Set(
+      (extraExcluded || []).map((b) => (b || '').trim().toLowerCase()).filter(Boolean)
+    );
     let attempts = 0;
     while (attempts < 1000) {
       attempts++;
@@ -3312,28 +4077,67 @@ export class StorageRepository {
       const checkDigit = (10 - (sum % 10)) % 10;
       const barcode = body + checkDigit.toString();
 
-      if (this.isBarcodeUnique(barcode)) {
+      if (
+        !excludedSet.has(barcode.toLowerCase()) &&
+        this.isBarcodeUnique(barcode, undefined, shopId)
+      ) {
         return barcode;
       }
     }
-    return `${prefix}${Date.now().toString().slice(-9)}${Math.floor(Math.random() * 10)}`;
+    let fallback = `${prefix}${Date.now().toString().slice(-9)}${Math.floor(Math.random() * 10)}`;
+    while (
+      excludedSet.has(fallback.toLowerCase()) ||
+      !this.isBarcodeUnique(fallback, undefined, shopId)
+    ) {
+      fallback = `${prefix}${Math.floor(1000000000 + Math.random() * 9000000000)}`.slice(0, 13);
+    }
+    return fallback;
   }
 
-  public isBarcodeUnique(barcode: string, excludeId?: string): boolean {
+  public isBarcodeUnique(
+    barcode: string,
+    excludeId?: string | string[],
+    shopId?: string
+  ): boolean {
     if (!barcode || !barcode.trim()) return true;
     const clean = barcode.trim().toLowerCase();
-    const productConflict = this.state.products.some(
+    const excludeSet = new Set(
+      (Array.isArray(excludeId) ? excludeId : excludeId ? [excludeId] : []).filter(Boolean)
+    );
+
+    const targetShopId =
+      shopId || this.resolveNewItemShopId() || this.getActiveShopId() || 'branch_1';
+    const isSameShop = (recShopId?: string) => {
+      if (targetShopId === 'all') {
+        return this.isItemAccessible(recShopId);
+      }
+      return (recShopId || 'branch_1') === targetShopId;
+    };
+
+    const productConflict = (this.state.products || []).some(
       (p) =>
-        p.id !== excludeId &&
+        isSameShop(p.shopId) &&
+        !excludeSet.has(p.id) &&
         ((p.barcode && p.barcode.trim().toLowerCase() === clean) ||
           (p.code && p.code.trim().toLowerCase() === clean))
     );
     if (productConflict) return false;
 
+    const accessoryConflict = (this.state.accessories || []).some(
+      (a) =>
+        isSameShop(a.shopId) &&
+        !excludeSet.has(a.id) &&
+        !(a.productId && excludeSet.has(a.productId)) &&
+        a.barcode &&
+        a.barcode.trim().toLowerCase() === clean
+    );
+    if (accessoryConflict) return false;
+
     const imeiConflict = (this.state.product_imei || []).some(
       (ph) =>
-        ph.id !== excludeId &&
-        ph.productId !== excludeId &&
+        isSameShop(ph.shopId) &&
+        !excludeSet.has(ph.id) &&
+        !(ph.productId && excludeSet.has(ph.productId)) &&
         ph.barcode &&
         ph.barcode.trim().toLowerCase() === clean
     );
@@ -3341,12 +4145,23 @@ export class StorageRepository {
 
     const repairConflict = (this.state.repairs || []).some(
       (r) =>
-        r.id !== excludeId &&
-        r.ticketNumber !== excludeId &&
+        isSameShop(r.shopId) &&
+        !excludeSet.has(r.id) &&
+        !excludeSet.has(r.ticketNumber) &&
         ((r.barcode && r.barcode.trim().toLowerCase() === clean) ||
           (r.ticketNumber && r.ticketNumber.trim().toLowerCase() === clean))
     );
     if (repairConflict) return false;
+
+    const consignmentConflict = (this.state.consignment_stocks || []).some(
+      (cs) =>
+        isSameShop(cs.shopId) &&
+        !excludeSet.has(cs.id) &&
+        !(cs.productId && excludeSet.has(cs.productId)) &&
+        cs.barcode &&
+        cs.barcode.trim().toLowerCase() === clean
+    );
+    if (consignmentConflict) return false;
 
     return true;
   }
@@ -3403,34 +4218,147 @@ export class StorageRepository {
           performedByName?: string;
           referenceNumber?: string;
           shopId?: string;
+          batchId?: string;
         }
-  ) {
+  ): {
+    success: boolean;
+    error?: string;
+    previousStock?: number;
+    newStock?: number;
+    batchAllocations?: StockBatchAllocation[];
+  } {
     const prod = this.state.products.find((p) => p.id === id);
-    if (!prod || !this.isItemAccessible(prod.shopId)) return;
+    if (!prod || !this.isItemAccessible(prod.shopId)) {
+      return { success: false, error: 'Product not found or access denied.' };
+    }
 
     const prevStock = prod.stock;
-    const diff = newStock - prevStock;
-    if (diff === 0) return;
+    if (newStock < 0) {
+      return {
+        success: false,
+        error: `Cannot reduce stock below 0. Available stock is ${prevStock} ${prod.unit || 'pcs'}.`,
+      };
+    }
 
-    const safeNewStock = Math.max(0, newStock);
+    const diff = this.roundQty(newStock - prevStock);
+    if (diff === 0) {
+      return { success: false, error: 'Adjustment change quantity cannot be 0.' };
+    }
 
+    const safeNewStock = this.roundQty(newStock);
     const isObj = typeof reasonOrOptions === 'object' && reasonOrOptions !== null;
     const reason = isObj ? reasonOrOptions.reason : (reasonOrOptions as string | undefined);
-    const newCostPrice =
-      isObj && typeof reasonOrOptions.costPrice === 'number' && reasonOrOptions.costPrice >= 0
-        ? reasonOrOptions.costPrice
-        : (prod.purchasePrice ?? prod.costPrice);
-    const newSellingPrice =
-      isObj && typeof reasonOrOptions.sellingPrice === 'number' && reasonOrOptions.sellingPrice >= 0
-        ? reasonOrOptions.sellingPrice
-        : prod.sellingPrice;
     const customDateTime = isObj ? reasonOrOptions.dateTime : undefined;
+    const nowIso = new Date().toISOString();
+    const resolvedDateTime = customDateTime || getBahrainNowDateTime();
+    fifoBatchMonotonicSeq += 1;
+    const baseAdjRef = `ADJ-${Date.now().toString().slice(-6)}`;
+    const hasCollision = (ref: string) =>
+      (prod.stockBatches || []).some((b) => b.referenceNumber === ref) ||
+      (this.state.stock_movements || []).some((m) => m.referenceNumber === ref);
     const customRefNumber =
       isObj && reasonOrOptions.referenceNumber
         ? reasonOrOptions.referenceNumber
-        : `ADJ-${Date.now().toString().slice(-6)}`;
+        : hasCollision(baseAdjRef)
+        ? `${baseAdjRef}-${fifoBatchMonotonicSeq}`
+        : baseAdjRef;
     const assignedShopId =
       isObj && reasonOrOptions.shopId ? reasonOrOptions.shopId : (prod.shopId || this.getActiveShopId());
+
+    if (diff > 0) {
+      // STOCK INCREASE (+): Always creates a completely separate cost batch (even at identical price)
+      const addedQty = diff;
+      const newCostPrice =
+        isObj && typeof reasonOrOptions.costPrice === 'number' && !isNaN(reasonOrOptions.costPrice) && reasonOrOptions.costPrice >= 0
+          ? reasonOrOptions.costPrice
+          : (prod.purchasePrice ?? prod.costPrice ?? 0);
+      const newSellingPrice =
+        isObj && typeof reasonOrOptions.sellingPrice === 'number' && !isNaN(reasonOrOptions.sellingPrice) && reasonOrOptions.sellingPrice >= 0
+          ? reasonOrOptions.sellingPrice
+          : prod.sellingPrice;
+
+      const existingBatches = this.ensureBatchesForMutation(prod);
+      const maxExistingMs = existingBatches.reduce((maxMs, b) => {
+        const ms = new Date(b.createdAt || 0).getTime();
+        return !isNaN(ms) && ms > maxMs ? ms : maxMs;
+      }, 0);
+      const monotonicCreatedIso = new Date(Math.max(Date.now(), maxExistingMs + 1)).toISOString();
+      const newBatch: StockBatch = {
+        id: generateStableUniqueId('bat', `${prod.id}_adj_${customRefNumber}_${Date.now()}_${fifoBatchMonotonicSeq}`),
+        productId: prod.id,
+        shopId: assignedShopId,
+        sourceType: 'adjustment_in',
+        referenceNumber: customRefNumber,
+        unitCost: newCostPrice,
+        sellingPrice: newSellingPrice,
+        initialQuantity: addedQty,
+        remainingQuantity: addedQty,
+        receivedAt: resolvedDateTime,
+        notes: reason || `Stock Increase (+${addedQty})`,
+        createdAt: monotonicCreatedIso,
+      };
+      const updatedBatches = this.sortBatchesFifo([...existingBatches, newBatch]);
+      const batchAlloc: StockBatchAllocation[] = [
+        {
+          batchId: newBatch.id,
+          sourceType: 'adjustment_in',
+          referenceNumber: customRefNumber,
+          receivedAt: resolvedDateTime,
+          quantity: addedQty,
+          unitCost: newCostPrice,
+          totalCost: Number((addedQty * newCostPrice).toFixed(3)),
+        },
+      ];
+
+      this.state.products = this.state.products.map((p) =>
+        p.id === id
+          ? {
+              ...p,
+              stock: safeNewStock,
+              quantity: safeNewStock,
+              stockBatches: updatedBatches,
+              costPrice: newCostPrice,
+              purchasePrice: newCostPrice,
+              sellingPrice: newSellingPrice,
+              updatedAt: nowIso,
+            }
+          : p
+      );
+
+      this.recordStockMovement({
+        productId: prod.id,
+        productName: prod.name,
+        sku: prod.sku || prod.code,
+        shopId: assignedShopId,
+        movementType: 'adjustment_in',
+        quantity: addedQty,
+        previousStock: prevStock,
+        newStock: safeNewStock,
+        referenceType: 'manual_adjustment',
+        referenceNumber: customRefNumber,
+        unitCost: newCostPrice,
+        unitPrice: newSellingPrice,
+        totalValue: Number((addedQty * newCostPrice).toFixed(3)),
+        batchAllocations: batchAlloc,
+        performedById: (isObj && reasonOrOptions.performedById) || this.getActiveUser().id,
+        performedByName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser().name,
+        notes: reason || `Stock Added (+${addedQty})`,
+        createdAt: resolvedDateTime,
+      });
+
+      this.persist();
+      return {
+        success: true,
+        previousStock: prevStock,
+        newStock: safeNewStock,
+        batchAllocations: batchAlloc,
+      };
+    }
+
+    // STOCK DECREASE (-): Removes quantity from batches using FIFO (or explicit batchId) without modifying historical purchase costs or past sale profits
+    const reduceQty = Math.abs(diff);
+    const targetBatchId = isObj ? reasonOrOptions.batchId : undefined;
+    const fifoResult = this.consumeBatchesFifoMut(prod, reduceQty, targetBatchId);
 
     this.state.products = this.state.products.map((p) =>
       p.id === id
@@ -3438,36 +4366,41 @@ export class StorageRepository {
             ...p,
             stock: safeNewStock,
             quantity: safeNewStock,
-            costPrice: newCostPrice,
-            purchasePrice: newCostPrice,
-            sellingPrice: newSellingPrice,
-            updatedAt: new Date().toISOString(),
+            stockBatches: fifoResult.updatedBatches,
+            // Preserve product's existing costPrice / purchasePrice / sellingPrice on decrease
+            updatedAt: nowIso,
           }
         : p
     );
 
-    // Record traceable movement as a separate history record (never touches sales/purchases)
     this.recordStockMovement({
       productId: prod.id,
       productName: prod.name,
       sku: prod.sku || prod.code,
       shopId: assignedShopId,
-      movementType: diff > 0 ? 'adjustment_in' : 'adjustment_out',
-      quantity: diff,
+      movementType: 'adjustment_out',
+      quantity: -reduceQty,
       previousStock: prevStock,
       newStock: safeNewStock,
       referenceType: 'manual_adjustment',
       referenceNumber: customRefNumber,
-      unitCost: newCostPrice,
-      unitPrice: newSellingPrice,
-      totalValue: Math.abs(diff) * newCostPrice,
+      unitCost: fifoResult.averageUnitCost,
+      unitPrice: prod.sellingPrice,
+      totalValue: fifoResult.totalCost,
+      batchAllocations: fifoResult.allocations,
       performedById: (isObj && reasonOrOptions.performedById) || this.getActiveUser().id,
       performedByName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser().name,
-      notes: reason || `Manual stock level adjustment (${diff > 0 ? '+' : ''}${diff})`,
-      createdAt: customDateTime || new Date().toISOString().replace('T', ' ').slice(0, 16),
+      notes: reason || `Stock Reduction (-${reduceQty})`,
+      createdAt: resolvedDateTime,
     });
 
     this.persist();
+    return {
+      success: true,
+      previousStock: prevStock,
+      newStock: safeNewStock,
+      batchAllocations: fifoResult.allocations,
+    };
   }
 
   public transferProductStock(
@@ -3664,9 +4597,17 @@ export class StorageRepository {
   }
 
   public findMatchingInventoryProductForPhone(phone: Partial<ProductIMEI>): Product | undefined {
+    const targetShopId =
+      phone.shopId || (this.isSuperAdmin() ? this.resolveNewItemShopId() : this.getActiveShopId());
+    const isMain = targetShopId === 'branch_1';
+    const matchesShop = (p: Product) => {
+      if (!targetShopId) return true;
+      return p.shopId === targetShopId || (!p.shopId && isMain);
+    };
+
     // 1. Direct productId match
     if (phone.productId) {
-      const byId = this.state.products.find((p) => p.id === phone.productId);
+      const byId = this.state.products.find((p) => matchesShop(p) && p.id === phone.productId);
       if (byId) return byId;
     }
 
@@ -3675,8 +4616,9 @@ export class StorageRepository {
       const skuClean = phone.sku.trim().toLowerCase();
       const bySku = this.state.products.find(
         (p) =>
-          (p.sku && p.sku.trim().toLowerCase() === skuClean) ||
-          (p.code && p.code.trim().toLowerCase() === skuClean)
+          matchesShop(p) &&
+          ((p.sku && p.sku.trim().toLowerCase() === skuClean) ||
+            (p.code && p.code.trim().toLowerCase() === skuClean))
       );
       if (bySku) return bySku;
     }
@@ -3684,7 +4626,7 @@ export class StorageRepository {
     if (phone.barcode && phone.barcode.trim()) {
       const bcClean = phone.barcode.trim().toLowerCase();
       const byBc = this.state.products.find(
-        (p) => p.barcode && p.barcode.trim().toLowerCase() === bcClean
+        (p) => matchesShop(p) && p.barcode && p.barcode.trim().toLowerCase() === bcClean
       );
       if (byBc) return byBc;
     }
@@ -3696,6 +4638,7 @@ export class StorageRepository {
     const storageClean = (phone.storage || '').trim().toLowerCase();
 
     const candidates = this.state.products.filter((p) => {
+      if (!matchesShop(p)) return false;
       const pName = (p.name || '').trim().toLowerCase();
       const pModel = (p.model || '').trim().toLowerCase();
       const pBrand = (p.brand || '').trim().toLowerCase();
@@ -3883,6 +4826,9 @@ export class StorageRepository {
       phone.sellingPrice || (costPrice > 0 ? Number((costPrice * 1.15).toFixed(3)) : 0)
     );
     const desiredStatus = phone.status || 'in_stock';
+    const assignedShopId = this.isSuperAdmin()
+      ? (phone.shopId || this.resolveNewItemShopId())
+      : this.getActiveShopId();
 
     // Requirement 5 & 8: If the same IMEI already exists, link it instead of creating a duplicate
     const existing = this.findIMEI(cleanImei1);
@@ -3893,6 +4839,7 @@ export class StorageRepository {
       let linkedProd = this.findMatchingInventoryProductForPhone({
         ...existing,
         ...phone,
+        shopId: assignedShopId,
         productId: phone.productId || existing.productId,
       });
 
@@ -3935,6 +4882,7 @@ export class StorageRepository {
           productType: 'phone',
           warranty: phone.warranty || phone.warrantyPeriod || existing.warranty || '1 Year Official Warranty',
           status: 'active',
+          shopId: assignedShopId,
         });
       } else {
         let updatedStock = linkedProd.stock || 0;
@@ -3992,12 +4940,45 @@ export class StorageRepository {
     }
 
     // Requirement 1, 2, 3, 4: Find or automatically create corresponding Inventory Product
-    let matchingProd = this.findMatchingInventoryProductForPhone(phone);
+    // Do not match an unrelated catalog item solely by phone.barcode during new phone creation
+    let matchingProd = this.findMatchingInventoryProductForPhone({ ...phone, barcode: undefined });
     const isInStock = desiredStatus === 'in_stock';
+    const cleanPhoneBarcode = (phone.barcode || '').trim();
+
+    if (cleanPhoneBarcode) {
+      const canReuseMatchingProdBarcode =
+        Boolean(matchingProd) &&
+        Boolean(phone.productId) &&
+        phone.productId === matchingProd!.id &&
+        !(this.state.product_imei || []).some((ph) => ph.productId === matchingProd!.id);
+      const excludeForCheck = canReuseMatchingProdBarcode ? [matchingProd!.id] : undefined;
+      if (!this.isBarcodeUnique(cleanPhoneBarcode, excludeForCheck, assignedShopId)) {
+        throw new Error('This barcode already exists. Please enter a different barcode.');
+      }
+    }
 
     if (matchingProd) {
       const previousStock = matchingProd.stock || 0;
       const newStock = isInStock ? previousStock + 1 : previousStock;
+      const updatedBatches = isInStock
+        ? this.sortBatchesFifo([
+            ...this.ensureBatchesForMutation(matchingProd),
+            {
+              id: generateStableUniqueId('bat', `${matchingProd.id}_imei_${cleanImei1}`),
+              productId: matchingProd.id,
+              shopId: assignedShopId,
+              sourceType: 'adjustment_in',
+              referenceNumber: cleanImei1,
+              unitCost: costPrice > 0 ? costPrice : (matchingProd.costPrice ?? 0),
+              sellingPrice: sellingPrice > 0 ? sellingPrice : matchingProd.sellingPrice,
+              initialQuantity: 1,
+              remainingQuantity: 1,
+              receivedAt: nowStr,
+              notes: `IMEI phone added (${cleanImei1})`,
+              createdAt: new Date().toISOString(),
+            },
+          ])
+        : matchingProd.stockBatches;
       this.updateProduct(matchingProd.id, {
         brand: phone.brand || matchingProd.brand,
         model: phone.model || matchingProd.model,
@@ -4005,12 +4986,13 @@ export class StorageRepository {
         storage: phone.storage || matchingProd.storage,
         costPrice: costPrice > 0 ? costPrice : matchingProd.costPrice,
         sellingPrice: sellingPrice > 0 ? sellingPrice : matchingProd.sellingPrice,
-        barcode: phone.barcode?.trim() || matchingProd.barcode || '',
+        barcode: matchingProd.barcode?.trim() ? matchingProd.barcode : cleanPhoneBarcode,
         hasImei: true,
         isImeiTracked: true,
         productType: 'phone',
         stock: newStock,
         quantity: newStock,
+        ...(updatedBatches ? { stockBatches: updatedBatches } : {}),
       });
       matchingProd = this.state.products.find((p) => p.id === matchingProd!.id) || matchingProd;
 
@@ -4068,6 +5050,7 @@ export class StorageRepository {
         productType: 'phone',
         warranty: phone.warranty || phone.warrantyPeriod || '1 Year Official Warranty',
         status: 'active',
+        shopId: assignedShopId,
       });
     }
 
@@ -4087,9 +5070,7 @@ export class StorageRepository {
       sellingPrice,
       warranty: phone.warranty || phone.warrantyPeriod || '1 Year Warranty',
       warrantyPeriod: phone.warranty || phone.warrantyPeriod || '1 Year Warranty',
-      shopId: this.isSuperAdmin()
-        ? (phone.shopId || matchingProd.shopId || this.resolveNewItemShopId())
-        : this.getActiveShopId(),
+      shopId: assignedShopId,
       createdAt: nowStr,
     };
 
@@ -4103,6 +5084,25 @@ export class StorageRepository {
     const existing = this.state.product_imei.find((p) => p.id === id);
     if (!existing || !this.isItemAccessible(existing.shopId)) return;
     if (!this.isSuperAdmin()) delete updates.shopId;
+
+    if (updates.barcode !== undefined) {
+      const cleanBarcode = (updates.barcode || '').trim();
+      const targetShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+      if (cleanBarcode && cleanBarcode !== (existing.barcode || '').trim()) {
+        const linkedProd = this.findMatchingInventoryProductForPhone(existing);
+        const excludeIds =
+          linkedProd && (linkedProd.barcode || '').trim().toLowerCase() === cleanBarcode.toLowerCase()
+            ? [id, linkedProd.id]
+            : [id, ...(existing.productId && existing.barcode === cleanBarcode ? [existing.productId] : [])];
+        if (!this.isBarcodeUnique(cleanBarcode, excludeIds, targetShopId)) {
+          throw new Error('This barcode already exists. Please enter a different barcode.');
+        }
+      }
+      updates = {
+        ...updates,
+        barcode: cleanBarcode || undefined,
+      };
+    }
 
     const oldImei1 = existing.imei1;
     const oldImei2 = existing.imei2;
@@ -4467,12 +5467,34 @@ export class StorageRepository {
       offset++;
       purchaseNumber = `PO-${year}-${String(count + offset).padStart(4, '0')}`;
     }
-    const nowStr = purchase.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const nowStr = purchase.date || getBahrainNowDateTime();
     const today = nowStr.split(' ')[0];
 
     const assignedShopId = this.isSuperAdmin()
       ? (purchase.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
+
+    // Validate barcode uniqueness across items in the same shop before mutating supplier balances or stock
+    const batchBarcodes = new Set<string>();
+    for (const item of purchase.items || []) {
+      const itemBarcode = ((item as any).barcode || '').trim();
+      if (!itemBarcode) continue;
+      const cleanLower = itemBarcode.toLowerCase();
+      const matchedProd = (this.state.products || []).find(
+        (p) =>
+          (p.shopId || 'branch_1') === assignedShopId &&
+          (p.id === (item as any).productId ||
+            p.name.toLowerCase() === item.name.toLowerCase() ||
+            (p.sku && (item as any).sku && p.sku.toLowerCase() === (item as any).sku.toLowerCase()))
+      );
+      if (batchBarcodes.has(cleanLower)) {
+        throw new Error('This barcode already exists. Please enter a different barcode.');
+      }
+      batchBarcodes.add(cleanLower);
+      if (!this.isBarcodeUnique(itemBarcode, matchedProd ? [matchedProd.id] : undefined, assignedShopId)) {
+        throw new Error('This barcode already exists. Please enter a different barcode.');
+      }
+    }
 
     const nowIso = new Date().toISOString();
     const newPO: PurchaseOrder = {
@@ -4511,11 +5533,40 @@ export class StorageRepository {
       const previousStock = prod ? prod.stock : 0;
       const addedQty = item.quantity;
       const newStock = previousStock + addedQty;
+      const itemSellingPriceResolved =
+        (item as any).sellingPrice && Number((item as any).sellingPrice) > 0
+          ? Number((item as any).sellingPrice)
+          : (prod?.sellingPrice ?? Number((item.costPrice * 1.25).toFixed(3)));
+      const existingProdBatches = prod ? this.ensureBatchesForMutation(prod) : [];
+      const maxPoBatchMs = existingProdBatches.reduce((maxMs, b) => {
+        const ms = new Date(b.createdAt || 0).getTime();
+        return !isNaN(ms) && ms > maxMs ? ms : maxMs;
+      }, 0);
+      fifoBatchMonotonicSeq += 1;
+      const monotonicPoCreatedIso = new Date(Math.max(Date.now(), maxPoBatchMs + 1)).toISOString();
+      const newBatch: StockBatch = {
+        id: generateStableUniqueId('bat', `${newPO.id}_${itemIdx}_${prod?.id || 'new'}_${fifoBatchMonotonicSeq}`),
+        productId: prod?.id || '',
+        shopId: newPO.shopId,
+        sourceType: 'purchase',
+        sourceId: newPO.id,
+        referenceNumber: newPO.purchaseNumber,
+        unitCost: item.costPrice,
+        sellingPrice: itemSellingPriceResolved,
+        initialQuantity: addedQty,
+        remainingQuantity: addedQty,
+        receivedAt: nowStr,
+        notes: `Purchase ${newPO.purchaseNumber} (${purchase.supplierName})`,
+        createdAt: monotonicPoCreatedIso,
+      };
 
       if (prod) {
+        newBatch.productId = prod.id;
+        const updatedBatches = this.sortBatchesFifo([...existingProdBatches, newBatch]);
         const updates: Partial<Product> = {
           stock: newStock,
           quantity: newStock,
+          stockBatches: updatedBatches,
           costPrice: item.costPrice || prod.costPrice,
           purchasePrice: item.costPrice || prod.purchasePrice,
         };
@@ -4542,12 +5593,11 @@ export class StorageRepository {
       } else {
         const itemBarcode =
           ((item as any).barcode || '').trim() || this.generateUniqueBarcode();
-        const itemSellingPrice =
-          (item as any).sellingPrice && Number((item as any).sellingPrice) > 0
-            ? Number((item as any).sellingPrice)
-            : Number((item.costPrice * 1.25).toFixed(3));
+        const itemSellingPrice = itemSellingPriceResolved;
 
+        // Pass pre-built PO batch so addProduct creates a clean PO batch without an INITIAL-STOCK movement
         prod = this.addProduct({
+          shopId: newPO.shopId,
           sku: (item as any).sku || `SKU-${Date.now().toString().slice(-6)}`,
           code: itemBarcode,
           barcode: itemBarcode,
@@ -4560,6 +5610,7 @@ export class StorageRepository {
           wholesalePrice: Number((item.costPrice * 1.15).toFixed(3)),
           quantity: addedQty,
           stock: addedQty,
+          stockBatches: [newBatch],
           minimumStock: 2,
           reorderLevel: 2,
           supplier: purchase.supplierName,
@@ -4569,6 +5620,10 @@ export class StorageRepository {
           unit: 'pcs',
           hasImei: Boolean(item.imeis && item.imeis.length > 0),
           productType: item.category === 'phones' ? 'phone' : 'accessory',
+        });
+        newBatch.productId = prod.id;
+        this.updateProduct(prod.id, {
+          stockBatches: [{ ...newBatch, productId: prod.id }],
         });
       }
 
@@ -4676,6 +5731,17 @@ export class StorageRepository {
             ? Number((item as any).sellingPrice)
             : prod.sellingPrice,
         totalValue: item.costPrice * addedQty,
+        batchAllocations: [
+          {
+            batchId: newBatch.id,
+            sourceType: 'purchase',
+            referenceNumber: newPO.purchaseNumber,
+            receivedAt: newBatch.receivedAt,
+            quantity: addedQty,
+            unitCost: item.costPrice,
+            totalCost: Number((item.costPrice * addedQty).toFixed(3)),
+          },
+        ],
         performedById: this.getActiveUser().id,
         performedByName: this.getActiveUser().name,
         notes: `Purchase order ${newPO.purchaseNumber} from ${purchase.supplierName}`,
@@ -4848,7 +5914,15 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = Math.max(0, prod.stock - item.quantity);
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        const fifoReversal = this.consumeBatchesFifoMut(prod, item.quantity, po.purchaseNumber);
+        const cleanedBatches = fifoReversal.updatedBatches.filter(
+          (b) => !(b.sourceId === po.id && b.remainingQuantity <= 0)
+        );
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          stockBatches: cleanedBatches,
+        });
 
         // Record stock movement (purchase_return / reversal)
         this.recordStockMovement({
@@ -4974,125 +6048,222 @@ export class StorageRepository {
   }
 
   /**
-   * Generates next sequential invoice number synchronously using local state and persistent register sequence.
+   * Helper to parse integer sequence number from existing invoice numbers.
+   * Supports formats like "1001", "1002", "QLP-INV-2026-0044" -> 44, "INV-1005" -> 1005, etc.
    */
-  public generateNextInvoiceNumberSync(targetShopId?: string): string {
-    const year = new Date().getFullYear();
+  public parseInvoiceSequence(invStr?: string): number {
+    if (!invStr) return 0;
+    const trimmed = String(invStr).trim();
+    if (/^\d+$/.test(trimmed)) {
+      return parseInt(trimmed, 10) || 0;
+    }
+    const m = trimmed.match(/(?:QLP-INV-\d{4}-|INV-|\D+)(\d+)/i) || trimmed.match(/(\d+)/);
+    if (m && m[1]) {
+      return parseInt(m[1], 10) || 0;
+    }
+    return 0;
+  }
+
+  /**
+   * Scans existing sales and invoices strictly belonging to the specified shop
+   * and returns the highest numeric sequence number found.
+   */
+  public getHighestInvoiceNumberForShop(targetShopId?: string): number {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
-    const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+    const cleanShopId = activeShopId.trim();
 
-    const existingNums = (this.state.sales || []).map((s) => {
-      const m = (s.invoiceNumber || '').match(/QLP-INV-\d{4}-(\d+)/);
-      return m ? parseInt(m[1], 10) : 0;
-    });
-    const invNums = (this.state.invoices || []).map((inv) => {
-      const m = (inv.invoiceNumber || '').match(/QLP-INV-\d{4}-(\d+)/);
-      return m ? parseInt(m[1], 10) : 0;
-    });
-    const maxLocal = Math.max(0, ...existingNums, ...invNums);
-    const localBaseCount = Math.max((this.state.sales || []).length + 45, maxLocal);
+    const shopSales = (this.state.sales || []).filter(
+      (s) => (s.shopId || 'branch_1').trim() === cleanShopId
+    );
+    const shopInvoices = (this.state.invoices || []).filter(
+      (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId
+    );
 
-    const lastIssuedKey = `quickline_last_invoice_seq_${cleanShopId}_${year}`;
+    let maxNum = 0;
+    for (const s of shopSales) {
+      const num = this.parseInvoiceSequence(s.invoiceNumber);
+      if (num > maxNum) maxNum = num;
+    }
+    for (const inv of shopInvoices) {
+      const num = this.parseInvoiceSequence(inv.invoiceNumber);
+      if (num > maxNum) maxNum = num;
+    }
+
+    return maxNum;
+  }
+
+  /**
+   * Pure, read-only preview of what the next invoice number will be for a shop.
+   * Strictly NO state mutation, NO localStorage writes, NO Firestore reservation.
+   * Calling this multiple times will return the exact same value without consuming sequence.
+   * Newly created shops start at 1001. Existing shops continue from max(1000, highestExisting) + 1.
+   */
+  public peekNextInvoiceNumber(targetShopId?: string): string {
+    const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const cleanShopId = activeShopId.trim();
+    const safeShopDocId = cleanShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+
+    const maxExisting = this.getHighestInvoiceNumberForShop(cleanShopId);
+
+    // Read stored sequence if present, but strictly do NOT write or increment
+    const lastIssuedKey = `quickline_last_invoice_seq_${safeShopDocId}`;
     let savedSeq = 0;
     try {
       const raw = localStorage.getItem(lastIssuedKey);
       if (raw) savedSeq = parseInt(raw, 10) || 0;
     } catch {}
 
-    const nextSeq = Math.max(localBaseCount + 1, savedSeq + 1);
-    try {
-      localStorage.setItem(lastIssuedKey, String(nextSeq));
-    } catch {}
+    const baseSeq = Math.max(1000, maxExisting, savedSeq);
+    const nextSeq = baseSeq + 1;
 
-    let invoiceNumber = `QLP-INV-${year}-${String(nextSeq).padStart(4, '0')}`;
-    let offset = 0;
-    while (
-      (this.state.sales || []).some((s) => s.invoiceNumber === invoiceNumber) ||
-      (this.state.invoices || []).some((inv) => inv.invoiceNumber === invoiceNumber)
-    ) {
-      offset++;
-      invoiceNumber = `QLP-INV-${year}-${String(nextSeq + offset).padStart(4, '0')}`;
-    }
-    return invoiceNumber;
+    return String(nextSeq);
   }
 
   /**
-   * Concurrently-safe atomic invoice reservation.
-   * Ensures two users in the same shop confirming sales at the same time
-   * can never receive the same invoice number.
-   * The earlier confirmed sale receives the earlier sequential number.
+   * Non-consuming preview alias for backwards compatibility.
    */
-  public async reserveNextInvoiceNumber(targetShopId?: string): Promise<string> {
-    const year = new Date().getFullYear();
+  public generateNextInvoiceNumberSync(targetShopId?: string): string {
+    return this.peekNextInvoiceNumber(targetShopId);
+  }
+
+  /**
+   * Concurrently-safe atomic invoice acquisition.
+   * Called ONLY at the final moment of completing and saving a sale.
+   * Uses Firestore atomic runTransaction when online to guarantee no two devices
+   * in the same shop can get the same invoice number simultaneously.
+   * Falls back gracefully to atomic local inspection when offline.
+   */
+  public async acquireNextInvoiceNumber(targetShopId?: string): Promise<string> {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
-    const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+    const cleanShopId = activeShopId.trim();
+    const safeShopDocId = cleanShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+    const lastIssuedKey = `quickline_last_invoice_seq_${safeShopDocId}`;
 
-    // Instant, collision-proof sequential generation without stalling the checkout UI
-    const invoiceNumber = this.generateNextInvoiceNumberSync(activeShopId);
+    const highestLocal = this.getHighestInvoiceNumberForShop(cleanShopId);
+    let assignedNumber = 0;
 
-    // Asynchronously update cloud sequence in background without blocking POS checkout
-    if (typeof navigator !== 'undefined' && navigator.onLine) {
+    // Try Firestore atomic transaction if online and db is initialized
+    if (typeof navigator !== 'undefined' && navigator.onLine && db) {
       try {
-        const m = invoiceNumber.match(/QLP-INV-\d{4}-(\d+)/);
-        const seqVal = m ? parseInt(m[1], 10) : 0;
-        if (seqVal > 0) {
-          const seqDocRef = doc(db, 'store_sequences', `invoice_${cleanShopId}`);
-          const ownerId = auth.currentUser?.uid || `staff_${cleanShopId}`;
-          setDoc(
+        const seqDocRef = doc(db, 'store_sequences', `invoice_${safeShopDocId}`);
+        assignedNumber = await runTransaction(db, async (transaction) => {
+          const seqSnap = await transaction.get(seqDocRef);
+          let currentVal = 0;
+          if (seqSnap.exists()) {
+            const data = seqSnap.data();
+            currentVal = Number(data?.lastSeq) || 0;
+          }
+          const base = Math.max(1000, highestLocal, currentVal);
+          const nextVal = base + 1;
+
+          const ownerId = auth.currentUser?.uid || `staff_${safeShopDocId}`;
+          transaction.set(
             seqDocRef,
             sanitizeForFirestore({
-              id: `invoice_${cleanShopId}`,
+              id: `invoice_${safeShopDocId}`,
               shopId: cleanShopId,
               ownerId: ownerId,
-              lastSeq: seqVal,
+              lastSeq: nextVal,
               updatedAt: new Date().toISOString(),
             }),
             { merge: true }
-          ).catch((e) => console.warn('Async cloud sequence sync note:', e));
-        }
-      } catch (seqErr) {
-        // Non-fatal background sync note
+          );
+          return nextVal;
+        });
+      } catch (cloudErr) {
+        console.warn('Firestore sequence transaction unavailable, using atomic local sequence fallback:', cloudErr);
       }
     }
 
-    return invoiceNumber;
+    // Offline or fallback handling
+    if (!assignedNumber || assignedNumber < 1001) {
+      let savedSeq = 0;
+      try {
+        const raw = localStorage.getItem(lastIssuedKey);
+        if (raw) savedSeq = parseInt(raw, 10) || 0;
+      } catch {}
+
+      const base = Math.max(1000, highestLocal, savedSeq);
+      assignedNumber = base + 1;
+    }
+
+    // Verify against existing local sales/invoices in case of collision
+    let candidate = assignedNumber;
+    while (
+      (this.state.sales || []).some(
+        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === String(candidate)
+      ) ||
+      (this.state.invoices || []).some(
+        (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId && inv.invoiceNumber === String(candidate)
+      )
+    ) {
+      candidate++;
+    }
+    assignedNumber = candidate;
+
+    // Persist to local sequence tracker
+    try {
+      localStorage.setItem(lastIssuedKey, String(assignedNumber));
+    } catch {}
+
+    return String(assignedNumber);
+  }
+
+  /**
+   * Alias for acquireNextInvoiceNumber.
+   */
+  public async reserveNextInvoiceNumber(targetShopId?: string): Promise<string> {
+    return this.acquireNextInvoiceNumber(targetShopId);
   }
 
   public completeSale(
     saleData: Omit<Sale, 'id' | 'invoiceNumber' | 'date'> & { date?: string; invoiceNumber?: string }
   ): Sale {
+    const resolvedSaleShopId = (
+      saleData.shopId ||
+      (this.isSuperAdmin() ? this.resolveNewItemShopId() : this.getActiveShopId()) ||
+      'branch_1'
+    ).trim();
+    const cleanShopId = resolvedSaleShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+
     let invoiceNumber = saleData.invoiceNumber;
     if (invoiceNumber) {
-      const existing = (this.state.sales || []).find((s) => s.invoiceNumber === invoiceNumber);
+      const existing = (this.state.sales || []).find(
+        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === invoiceNumber
+      );
       if (existing) {
         // Idempotency: Return existing completed sale without duplicate stock deduction
         return existing;
       }
     } else {
-      invoiceNumber = this.generateNextInvoiceNumberSync(saleData.shopId);
+      invoiceNumber = this.peekNextInvoiceNumber(cleanShopId);
     }
 
-    let offset = 0;
-    const baseInvoice = invoiceNumber;
+    // Ensure strictly unique invoice number for this specific shop
+    let candidate = this.parseInvoiceSequence(invoiceNumber);
+    if (candidate < 1001) candidate = 1001;
     while (
-      (this.state.sales || []).some((s) => s.invoiceNumber === invoiceNumber) ||
-      (this.state.invoices || []).some((inv) => inv.invoiceNumber === invoiceNumber)
+      (this.state.sales || []).some(
+        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === String(candidate)
+      ) ||
+      (this.state.invoices || []).some(
+        (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId && inv.invoiceNumber === String(candidate)
+      )
     ) {
-      offset++;
-      const m = baseInvoice.match(/QLP-INV-(\d{4})-(\d+)/);
-      if (m) {
-        const yr = m[1];
-        const num = parseInt(m[2], 10) + offset;
-        invoiceNumber = `QLP-INV-${yr}-${String(num).padStart(4, '0')}`;
-      } else {
-        invoiceNumber = `${baseInvoice}-${offset}`;
-      }
+      candidate++;
     }
-    const nowStr = saleData.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
-    const saleId = generateStableUniqueId('sale', invoiceNumber);
-    const resolvedSaleShopId = this.isSuperAdmin()
-      ? (saleData.shopId || this.resolveNewItemShopId())
-      : this.getActiveShopId();
+    invoiceNumber = String(candidate);
+
+    // Keep internal document IDs separate from customer-visible invoice numbers (Requirement 10)
+    const nowStr = saleData.date || getBahrainNowDateTime();
+    const uniqueEntropy = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const saleId = generateStableUniqueId('sale', `${cleanShopId}_inv_${invoiceNumber}_${uniqueEntropy}`);
+
+    // Update local shop sequence tracker
+    try {
+      const lastIssuedKey = `quickline_last_invoice_seq_${cleanShopId}`;
+      localStorage.setItem(lastIssuedKey, String(candidate));
+    } catch {}
 
     // 1. CRITICAL VALIDATION: Check for duplicate / already-sold IMEIs
     const requestedImeis: string[] = [];
@@ -5109,16 +6280,18 @@ export class StorageRepository {
       }
     }
 
-    // 2. AUTOMATIC PROFIT CALCULATION (Shop COGS excludes Consignment Supplier Cost; Shop Profit includes Consignment Profit)
+    // 2. AUTOMATIC PROFIT CALCULATION (Shop COGS uses FIFO Batches & excludes Consignment Supplier Cost; Shop Profit includes Consignment Profit)
     let totalSaleCost = 0;
     let consignmentSupplierCostOnSale = 0;
     const processedSaleItems: SaleItemRecord[] = [];
+    const saleItems: SaleItem[] = (saleData.items || []).map((it) => ({ ...it }));
+    const workingProdById = new Map<string, Product>();
 
-    saleData.items.forEach((item, itemIdx) => {
-      // Find matching product (by productId, name, or linked IMEI phone) to retrieve accurate unit cost if not provided
+    saleItems.forEach((item, itemIdx) => {
+      // Find matching product (by productId, name, or linked IMEI phone)
       const matchedImeiPhone =
         item.imeiNumbers && item.imeiNumbers.length > 0 ? this.findIMEI(item.imeiNumbers[0]) : undefined;
-      const prod =
+      const baseProd =
         this.state.products.find(
           (p) =>
             p.id === item.productId ||
@@ -5126,9 +6299,11 @@ export class StorageRepository {
             p.name.toLowerCase() === item.productName.toLowerCase()
         ) || (matchedImeiPhone ? this.findMatchingInventoryProductForPhone(matchedImeiPhone) : undefined);
 
-      if (prod && item.productId !== prod.id) {
-        item.productId = prod.id;
+      if (baseProd && item.productId !== baseProd.id) {
+        item.productId = baseProd.id;
       }
+
+      const prod = baseProd ? (workingProdById.get(baseProd.id) || { ...baseProd }) : undefined;
 
       const isConsignmentItem = item.stockType === 'consignment' || Boolean(item.consignmentStockId);
       const matchedConsignmentStock = isConsignmentItem
@@ -5141,13 +6316,12 @@ export class StorageRepository {
           )
         : undefined;
 
-      const unitCost = isConsignmentItem
-        ? item.unitCost ?? matchedConsignmentStock?.supplierCost ?? 0
-        : item.unitCost ??
-          (matchedImeiPhone ? matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost : undefined) ??
-          (prod ? prod.costPrice : 0);
-      item.unitCost = unitCost;
+      let unitCost = 0;
+      let lineCost = 0;
+
       if (isConsignmentItem) {
+        unitCost = item.unitCost ?? matchedConsignmentStock?.supplierCost ?? 0;
+        lineCost = Number((unitCost * item.quantity).toFixed(3));
         item.stockType = 'consignment';
         if (matchedConsignmentStock) {
           item.consignmentStockId = matchedConsignmentStock.id;
@@ -5156,11 +6330,49 @@ export class StorageRepository {
         }
       } else {
         item.stockType = 'shop_owned';
+        const explicitImeiCost =
+          matchedImeiPhone && (matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost)
+            ? Number(matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost)
+            : undefined;
+
+        if (prod) {
+          const hasBatchPool =
+            Array.isArray(prod.stockBatches) ? prod.stockBatches.some((b) => b.remainingQuantity > 0) : prod.stock > 0;
+          if (explicitImeiCost !== undefined && explicitImeiCost > 0) {
+            unitCost = explicitImeiCost;
+            lineCost = Number((unitCost * item.quantity).toFixed(3));
+            const syncFifo = this.consumeBatchesFifoMut(prod, item.quantity, matchedImeiPhone?.purchaseInvoiceNo);
+            item.batchAllocations = syncFifo.allocations;
+            prod.stock = Math.max(0, prod.stock - item.quantity);
+            prod.quantity = prod.stock;
+            prod.stockBatches = syncFifo.updatedBatches;
+            workingProdById.set(prod.id, prod);
+          } else if (hasBatchPool && item.quantity > 0) {
+            // Allocate FIFO across active cost batches
+            const fifoResult = this.consumeBatchesFifoMut(prod, item.quantity);
+            unitCost = fifoResult.averageUnitCost;
+            lineCost = fifoResult.totalCost;
+            item.batchAllocations = fifoResult.allocations;
+            prod.stock = Math.max(0, prod.stock - item.quantity);
+            prod.quantity = prod.stock;
+            prod.stockBatches = fifoResult.updatedBatches;
+            workingProdById.set(prod.id, prod);
+          } else {
+            unitCost = item.unitCost ?? prod.costPrice ?? 0;
+            lineCost = Number((unitCost * item.quantity).toFixed(3));
+          }
+        } else {
+          unitCost = item.unitCost ?? explicitImeiCost ?? 0;
+          lineCost = Number((unitCost * item.quantity).toFixed(3));
+        }
       }
 
-      const lineCost = unitCost * item.quantity;
+      item.unitCost = unitCost;
+      item.totalCost = lineCost;
       const lineRevenue = item.total;
-      const lineProfit = lineRevenue - lineCost;
+      const lineProfit = Number((lineRevenue - lineCost).toFixed(3));
+      item.profit = lineProfit;
+
       if (isConsignmentItem) {
         consignmentSupplierCostOnSale += lineCost;
       } else {
@@ -5195,6 +6407,7 @@ export class StorageRepository {
         subtotal: item.unitPrice * item.quantity,
         discount: 0,
         total: item.total,
+        totalCost: lineCost,
         profit: lineProfit,
         imeiNumbers: item.imeiNumbers || [],
         warranty: resolvedWarranty,
@@ -5202,12 +6415,15 @@ export class StorageRepository {
         consignmentStockId: item.consignmentStockId,
         consignmentSupplierId: item.consignmentSupplierId,
         consignmentSupplierName: item.consignmentSupplierName,
+        batchAllocations: item.batchAllocations,
         shopId: resolvedSaleShopId,
         createdAt: nowStr,
       };
 
       processedSaleItems.push(saleItemRecord);
     });
+    totalSaleCost = Number(totalSaleCost.toFixed(3));
+    consignmentSupplierCostOnSale = Number(consignmentSupplierCostOnSale.toFixed(3));
 
     // Card POS Fee Calculation (Shop-Scoped & applied ONLY when paymentMethod is 'card'):
     const shopConfig = this.getShopSettings(resolvedSaleShopId);
@@ -5249,14 +6465,18 @@ export class StorageRepository {
     const finalNotes = saleData.notes ? saleData.notes.trim() : undefined;
 
     const nowIso = new Date().toISOString();
+    const publicQrCreds = createRandomPublicQrCredentials(resolvedSaleShopId, saleId, invoiceNumber);
     const newSale: Sale = {
       ...saleData,
+      items: saleItems,
       id: saleId,
       shopId: resolvedSaleShopId,
       invoiceNumber,
       date: nowStr,
       createdAt: nowIso,
       updatedAt: nowIso,
+      publicQrId: saleData.publicQrId || publicQrCreds.publicQrId,
+      publicQrToken: saleData.publicQrToken || publicQrCreds.publicQrToken,
       salesmanId: saleData.salesmanId || undefined,
       salesmanName: saleData.salesmanName || undefined,
       isFieldSale: !!saleData.isFieldSale,
@@ -5274,10 +6494,10 @@ export class StorageRepository {
     };
 
     // 3. INVENTORY DEDUCTION & STOCK MOVEMENT TRACEABILITY
-    newSale.items.forEach((item) => {
+    newSale.items.forEach((item, itemIdx) => {
       // If item is from Consignment Stock, deduct ONLY from Consignment Stock and NEVER from Shop-Owned stock
       if (item.stockType === 'consignment' || Boolean(item.consignmentStockId)) {
-        this.recordConsignmentSaleFromInvoice(newSale, item);
+        this.recordConsignmentSaleFromInvoice(newSale, item, itemIdx);
         return;
       }
 
@@ -5294,10 +6514,12 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = Math.max(0, prod.stock - item.quantity);
+        const workingProd = workingProdById.get(prod.id);
 
         this.updateProduct(prod.id, {
           stock: newStock,
           quantity: newStock,
+          ...(workingProd?.stockBatches ? { stockBatches: workingProd.stockBatches } : {}),
         });
 
         // Traceable Stock Movement (Table 17)
@@ -5313,8 +6535,10 @@ export class StorageRepository {
           referenceId: newSale.id,
           referenceNumber: invoiceNumber,
           imeis: item.imeiNumbers || [],
-          unitCost: item.unitCost || prod.costPrice,
-          totalValue: (item.unitCost || prod.costPrice) * item.quantity,
+          unitCost: item.unitCost ?? prod.costPrice,
+          unitPrice: item.unitPrice,
+          totalValue: item.totalCost ?? Number(((item.unitCost ?? prod.costPrice) * item.quantity).toFixed(3)),
+          batchAllocations: item.batchAllocations,
           performedById: this.getActiveUser().id,
           performedByName: newSale.cashierName || this.getActiveUser().name,
           notes: `POS Sale to ${newSale.customerName} (${invoiceNumber})`,
@@ -5351,7 +6575,7 @@ export class StorageRepository {
 
     // 6. AUTO-CREATE OFFICIAL INVOICE (Table 15)
     const newInvoice: InvoiceRecord = {
-      id: generateStableUniqueId('inv', invoiceNumber),
+      id: generateStableUniqueId('inv', `${cleanShopId}_inv_${invoiceNumber}_${uniqueEntropy}`),
       invoiceNumber,
       invoiceType: 'pos_sale',
       referenceId: newSale.id,
@@ -5389,23 +6613,72 @@ export class StorageRepository {
     };
     this.state.invoices = [newInvoice, ...this.state.invoices];
 
-    // 7. CUSTOMER DUE BALANCE UPDATE (Table 9)
+    // 7. CUSTOMER DUE & ADVANCE BALANCE UPDATE (Table 9)
     if (newSale.customerId) {
       const cust = this.state.customers.find((c) => c.id === newSale.customerId);
       if (cust) {
         const currentPaid = this.getCustomerTotalPaid(cust);
+        let updatedAdvance = typeof cust.advanceBalance === 'number' ? cust.advanceBalance : 0;
+        if (newSale.advanceAmountUsed && newSale.advanceAmountUsed > 0) {
+          const advTxId = generateStableUniqueId('cadv', `${cust.id}_inv_${newSale.id}`);
+          const alreadyDeducted = (this.state.customer_advances || []).some(
+            (ca) =>
+              ca.id === advTxId ||
+              (ca.type === 'deduction' &&
+                ((ca.invoiceId && ca.invoiceId === newSale.id) ||
+                  (ca.invoiceNumber && ca.invoiceNumber === newSale.invoiceNumber)))
+          );
+
+          if (!alreadyDeducted) {
+            const used = Math.min(newSale.advanceAmountUsed, updatedAdvance);
+            const previousAdv = updatedAdvance;
+            updatedAdvance = Number(Math.max(0, updatedAdvance - used).toFixed(3));
+            // Record traceable advance deduction transaction
+            const advTx: CustomerAdvanceTransaction = {
+              id: advTxId,
+              customerId: cust.id,
+              customerName: cust.name,
+              customerPhone: cust.phone,
+              type: 'deduction',
+              amount: used,
+              previousBalance: previousAdv,
+              balanceAfter: updatedAdvance,
+              paymentMethod: 'customer_advance',
+              invoiceNumber: newSale.invoiceNumber,
+              invoiceId: newSale.id,
+              notes: `Applied ${formatBHD(used)} advance deposit to Invoice ${newSale.invoiceNumber}`,
+              cashierName: newSale.cashierName,
+              cashierId: newSale.cashierId || this.getActiveUser().id,
+              shopId: resolvedSaleShopId,
+              date: nowStr,
+              createdAt: nowIso,
+            };
+            if (!this.state.customer_advances) {
+              this.state.customer_advances = [];
+            }
+            this.state.customer_advances = [advTx, ...this.state.customer_advances];
+          }
+        }
+
         this.updateCustomer(cust.id, {
           totalPurchases: cust.totalPurchases + newSale.grandTotal,
           totalPaid: currentPaid + (newSale.paidAmount || 0),
           dueBalance: cust.dueBalance + newSale.dueAmount,
           balanceDue: cust.dueBalance + newSale.dueAmount,
+          advanceBalance: updatedAdvance,
           lastVisit: nowStr.split(' ')[0],
         });
       }
     }
 
     // 8. PAYMENT TRANSACTION RECORD (Table 14)
-    if (newSale.paidAmount > 0) {
+    // Direct cash/bank checkout receipts (exclude advance used so cash register doesn't duplicate advance deposit receipts)
+    const advanceUsedOnSale = (newSale.advanceAmountUsed && newSale.advanceAmountUsed > 0)
+      ? Math.min(newSale.advanceAmountUsed, newSale.paidAmount)
+      : 0;
+    const directPaidAmount = Math.max(0, Number((newSale.paidAmount - advanceUsedOnSale).toFixed(3)));
+
+    if (directPaidAmount > 0) {
       const invoiceSuffix = invoiceNumber.replace(/^QLP-INV-/, '');
       if (newSale.paymentMethod === 'split' && newSale.splitDetails) {
         if ((newSale.splitDetails.cash || 0) > 0) {
@@ -5466,14 +6739,14 @@ export class StorageRepository {
           shopId: resolvedSaleShopId,
           partyId: newSale.customerId || 'cust_walkin',
           partyName: newSale.customerName,
-          amount: newSale.paidAmount,
+          amount: directPaidAmount,
           paymentMethod: newSale.paymentMethod as any,
           referenceInvoice: invoiceNumber,
           date: nowStr,
           previousBalance: newSale.grandTotal,
           newBalance: newSale.dueAmount,
           processedBy: newSale.cashierName,
-          notes: `POS Sale Invoice ${invoiceNumber}`,
+          notes: `POS Sale Invoice ${invoiceNumber}${advanceUsedOnSale > 0 ? ` (Advance Applied: ${formatBHD(advanceUsedOnSale)})` : ''}`,
         });
       }
     }
@@ -5481,7 +6754,26 @@ export class StorageRepository {
     this.state.sales = [newSale, ...this.state.sales];
     this.reconcileCustomerDues();
     this.persist();
+    this.publishSalePublicInvoice(newSale);
     return newSale;
+  }
+
+  public publishSalePublicInvoice(sale: Sale, force: boolean = false): void {
+    try {
+      if (!sale || !sale.invoiceNumber) return;
+      const targetShopId = sale.shopId || this.getActiveShopId() || 'branch_1';
+      const settings = this.getShopSettings(targetShopId);
+      const branch =
+        (this.state.branches || []).find((b) => b.id === targetShopId) || null;
+      publishPublicInvoiceForSale({
+        sale,
+        settings,
+        branch,
+        force,
+      }).catch(() => {});
+    } catch {
+      // Non-blocking background publish
+    }
   }
 
   public refundSale(saleId: string) {
@@ -5505,7 +6797,22 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = prod.stock + item.quantity;
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        const restoredBatches = this.restoreBatchesMut(
+          prod,
+          item.quantity,
+          item.batchAllocations,
+          item.unitCost ?? prod.costPrice,
+          {
+            referenceNumber: sale.invoiceNumber,
+            sourceId: sale.id,
+            notes: `Returned items for refunded sale ${sale.invoiceNumber}`,
+          }
+        );
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          stockBatches: restoredBatches,
+        });
 
         // Record stock movement (Table 17)
         this.recordStockMovement({
@@ -5520,11 +6827,14 @@ export class StorageRepository {
           referenceId: sale.id,
           referenceNumber: sale.invoiceNumber,
           imeis: item.imeiNumbers || [],
-          unitCost: item.unitCost || prod.costPrice,
-          totalValue: (item.unitCost || prod.costPrice) * item.quantity,
+          unitCost: item.unitCost ?? prod.costPrice,
+          unitPrice: item.unitPrice,
+          totalValue: item.totalCost ?? (item.unitCost ?? prod.costPrice) * item.quantity,
+          batchAllocations: item.batchAllocations,
           performedById: this.getActiveUser().id,
           performedByName: this.getActiveUser().name,
           notes: `Returned items for refunded sale ${sale.invoiceNumber}`,
+          createdAt: getBahrainNowDateTime(),
         });
       }
 
@@ -5576,7 +6886,7 @@ export class StorageRepository {
         amount: sale.paidAmount,
         paymentMethod: (sale.paymentMethod === 'split' ? 'cash' : sale.paymentMethod) as any,
         referenceInvoice: sale.invoiceNumber,
-        date: new Date().toISOString().replace('T', ' ').slice(0, 16),
+        date: getBahrainNowDateTime(),
         previousBalance: 0,
         newBalance: 0,
         processedBy: this.getActiveUser().name,
@@ -5592,13 +6902,60 @@ export class StorageRepository {
         : inv
     );
 
-    this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
+    // If sale had used customer advance, restore the advance balance (preventing duplicate restoration)
+    if (sale.advanceAmountUsed && sale.advanceAmountUsed > 0 && sale.customerId) {
+      const cust = this.state.customers.find((c) => c.id === sale.customerId);
+      if (cust) {
+        const refTxId = generateStableUniqueId('cadv', `ref_${cust.id}_${sale.id}`);
+        const alreadyRestored = (this.state.customer_advances || []).some(
+          (ca) => ca.id === refTxId || (ca.type === 'refund' && ca.invoiceId === sale.id)
+        );
+        if (!alreadyRestored) {
+          const prevAdv = cust.advanceBalance || 0;
+          const restoredAdv = Number((prevAdv + sale.advanceAmountUsed).toFixed(3));
+          this.updateCustomer(cust.id, { advanceBalance: restoredAdv });
+          const refTx: CustomerAdvanceTransaction = {
+            id: refTxId,
+            customerId: cust.id,
+            customerName: cust.name,
+            customerPhone: cust.phone,
+            type: 'refund',
+            amount: sale.advanceAmountUsed,
+            previousBalance: prevAdv,
+            balanceAfter: restoredAdv,
+            paymentMethod: 'customer_advance',
+            invoiceNumber: sale.invoiceNumber,
+            invoiceId: sale.id,
+            notes: `Restored ${formatBHD(sale.advanceAmountUsed)} advance balance from refunded invoice ${sale.invoiceNumber}`,
+            cashierName: this.getActiveUser().name,
+            cashierId: this.getActiveUser().id,
+            shopId: sale.shopId || this.getActiveShopId(),
+            date: getBahrainNowDateTime(),
+            createdAt: nowIso,
+          };
+          if (!this.state.customer_advances) {
+            this.state.customer_advances = [];
+          }
+          this.state.customer_advances = [refTx, ...this.state.customer_advances];
+        }
+      }
+    }
 
-    this.state.sales = this.state.sales.map((s) =>
-      s.id === saleId ? { ...s, status: 'refunded' as const, updatedAt: nowIso } : s
-    );
+    this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber, sale.shopId);
+
+    let refundedSale: Sale | undefined;
+    this.state.sales = this.state.sales.map((s) => {
+      if (s.id === saleId) {
+        refundedSale = { ...s, status: 'refunded' as const, updatedAt: nowIso };
+        return refundedSale;
+      }
+      return s;
+    });
     this.reconcileCustomerDues();
     this.persist();
+    if (refundedSale) {
+      this.publishSalePublicInvoice(refundedSale, true);
+    }
   }
 
   /**
@@ -5681,8 +7038,13 @@ export class StorageRepository {
     }
 
     // Conflict Check: Check if any consignment items sold on this invoice have already been settled with the supplier
+    const consignmentCheckShopId = sale.shopId || 'branch_1';
     const matchingConsignmentSales = (this.state.consignment_sales || []).filter(
-      (link) => link.saleId === sale.id || (sale.invoiceNumber && link.invoiceNumber === sale.invoiceNumber)
+      (link) =>
+        link.saleId === sale.id ||
+        (sale.invoiceNumber &&
+          link.invoiceNumber === sale.invoiceNumber &&
+          (link.shopId || 'branch_1') === consignmentCheckShopId)
     );
     const settledLinks = matchingConsignmentSales.filter(
       (link) => link.isSettled || (link.settledAmount && link.settledAmount > 0)
@@ -5701,7 +7063,7 @@ export class StorageRepository {
 
     // Always release consignment sales links for this invoice so they don't remain stuck
     if (matchingConsignmentSales.length > 0) {
-      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
+      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber, sale.shopId);
     }
 
     // 3. Stock restoration & movement reversal (Requirement 3 & 7)
@@ -5724,7 +7086,22 @@ export class StorageRepository {
         if (prod) {
           const previousStock = prod.stock;
           const newStock = prod.stock + item.quantity;
-          this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+          const restoredBatches = this.restoreBatchesMut(
+            prod,
+            item.quantity,
+            item.batchAllocations,
+            item.unitCost ?? prod.costPrice,
+            {
+              referenceNumber: sale.invoiceNumber,
+              sourceId: sale.id,
+              notes: `Restocked items upon deleting/voiding sales invoice ${sale.invoiceNumber}`,
+            }
+          );
+          this.updateProduct(prod.id, {
+            stock: newStock,
+            quantity: newStock,
+            stockBatches: restoredBatches,
+          });
           restoredItemsCount += item.quantity;
 
           this.recordStockMovement({
@@ -5739,8 +7116,10 @@ export class StorageRepository {
             referenceId: sale.id,
             referenceNumber: sale.invoiceNumber,
             imeis: item.imeiNumbers || [],
-            unitCost: item.unitCost || prod.costPrice,
-            totalValue: (item.unitCost || prod.costPrice) * item.quantity,
+            unitCost: item.unitCost ?? prod.costPrice,
+            unitPrice: item.unitPrice,
+            totalValue: item.totalCost ?? (item.unitCost ?? prod.costPrice) * item.quantity,
+            batchAllocations: item.batchAllocations,
             performedById: this.getActiveUser().id,
             performedByName: this.getActiveUser().name,
             notes: `Restocked items upon deleting/voiding sales invoice ${sale.invoiceNumber}`,
@@ -5748,11 +7127,11 @@ export class StorageRepository {
         }
 
         // Restock accessory if matched
-        const acc = this.state.accessories.find(
-          (a) => a.name.toLowerCase() === item.productName.toLowerCase()
+        const acc = (this.state.accessories || []).find(
+          (a) => a?.name && item.productName && a.name.toLowerCase() === item.productName.toLowerCase()
         );
         if (acc) {
-          this.updateAccessory(acc.id, { stockQty: acc.stockQty + item.quantity });
+          this.updateAccessory(acc.id, { stockQty: (acc.stockQty || 0) + item.quantity });
         }
 
         // Release sold IMEIs back to 'in_stock'
@@ -5875,6 +7254,19 @@ export class StorageRepository {
       (inv) => inv.invoiceNumber !== sale.invoiceNumber && inv.referenceId !== sale.id
     );
 
+    // If deleted sale had advance applied, restore the customer's advance balance (ONLY if not already refunded!)
+    if (sale.advanceAmountUsed && sale.advanceAmountUsed > 0 && sale.customerId && sale.status !== 'refunded') {
+      const cust = this.state.customers.find((c) => c.id === sale.customerId);
+      if (cust) {
+        const prevAdv = cust.advanceBalance || 0;
+        const restoredAdv = Number((prevAdv + sale.advanceAmountUsed).toFixed(3));
+        this.updateCustomer(cust.id, { advanceBalance: restoredAdv });
+      }
+    }
+    this.state.customer_advances = (this.state.customer_advances || []).filter(
+      (ca) => ca.invoiceId !== sale.id && ca.invoiceNumber !== sale.invoiceNumber
+    );
+
     // 8. Remove sale from sales table (Table 7)
     this.state.sales = this.state.sales.filter((s) => s.id !== saleId);
 
@@ -5976,6 +7368,15 @@ export class StorageRepository {
       newQtyByProd.set(key, { item, qty: (prev?.qty || 0) + (item.quantity || 0) });
     });
 
+    const reconciledLineCostByProd = new Map<
+      string,
+      {
+        allocations: StockBatchAllocation[];
+        unitCost: number;
+        totalCost: number;
+      }
+    >();
+
     const allKeys = new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
     allKeys.forEach((key) => {
       const oldEntry = oldQtyByProd.get(key);
@@ -5992,7 +7393,101 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = Math.max(0, prod.stock + delta);
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        let updatedBatches = prod.stockBatches;
+        const fallbackUnitCost = oldEntry?.item?.unitCost ?? refItem.unitCost ?? prod.costPrice ?? 0;
+        let movementUnitCost = fallbackUnitCost;
+        let movementTotalVal = Number((movementUnitCost * Math.abs(delta)).toFixed(3));
+        let movementAllocs: StockBatchAllocation[] | undefined;
+
+        if (delta > 0) {
+          const oldAllocs = oldEntry?.item?.batchAllocations;
+          updatedBatches = this.restoreBatchesMut(
+            prod,
+            delta,
+            oldAllocs,
+            fallbackUnitCost,
+            {
+              referenceNumber: sale.invoiceNumber,
+              sourceId: sale.id,
+              notes: `Returned ${delta} unit(s) to inventory from editing invoice ${sale.invoiceNumber}`,
+            }
+          );
+
+          if (Array.isArray(oldAllocs) && oldAllocs.length > 0) {
+            const workingKept = oldAllocs.map((a) => ({ ...a }));
+            const returnedRev: StockBatchAllocation[] = [];
+            let remReturn = delta;
+            for (let i = workingKept.length - 1; i >= 0 && remReturn > 0; i--) {
+              const alloc = workingKept[i];
+              const take = this.roundQty(Math.min(remReturn, Math.max(0, alloc.quantity || 0)));
+              if (take > 0) {
+                returnedRev.push({
+                  ...alloc,
+                  quantity: take,
+                  totalCost: Number((take * alloc.unitCost).toFixed(3)),
+                });
+                alloc.quantity = this.roundQty(Math.max(0, alloc.quantity - take));
+                alloc.totalCost = Number((alloc.quantity * alloc.unitCost).toFixed(3));
+                remReturn = this.roundQty(Math.max(0, remReturn - take));
+              }
+            }
+            const returnedAllocs = returnedRev.reverse();
+            if (remReturn > 0) {
+              returnedAllocs.push({
+                batchId: 'return_fallback',
+                sourceType: 'opening',
+                referenceNumber: 'STOCK-BALANCE',
+                quantity: remReturn,
+                unitCost: fallbackUnitCost,
+                totalCost: Number((remReturn * fallbackUnitCost).toFixed(3)),
+              });
+            }
+            movementAllocs = returnedAllocs;
+            movementTotalVal = Number(
+              returnedAllocs.reduce((sum, a) => sum + a.quantity * a.unitCost, 0).toFixed(3)
+            );
+            movementUnitCost = delta > 0 ? Number((movementTotalVal / delta).toFixed(6)) : fallbackUnitCost;
+
+            const keptAllocs = workingKept.filter((a) => a.quantity > 0);
+            const keptTotalCost = Number(
+              keptAllocs.reduce((sum, a) => sum + a.quantity * a.unitCost, 0).toFixed(3)
+            );
+            const keptQty = keptAllocs.reduce((sum, a) => sum + a.quantity, 0);
+            reconciledLineCostByProd.set(key, {
+              allocations: keptAllocs,
+              totalCost: keptTotalCost,
+              unitCost: keptQty > 0 ? Number((keptTotalCost / keptQty).toFixed(6)) : fallbackUnitCost,
+            });
+          } else {
+            movementUnitCost = fallbackUnitCost;
+            movementTotalVal = Number((fallbackUnitCost * delta).toFixed(3));
+          }
+        } else {
+          const fifoRes = this.consumeBatchesFifoMut(prod, Math.abs(delta));
+          updatedBatches = fifoRes.updatedBatches;
+          movementUnitCost = fifoRes.averageUnitCost;
+          movementTotalVal = fifoRes.totalCost;
+          movementAllocs = fifoRes.allocations;
+
+          const combinedAllocs = [...(oldEntry?.item?.batchAllocations || []), ...fifoRes.allocations];
+          if (combinedAllocs.length > 0 && newQty > 0) {
+            const combinedTotalCost = Number(
+              combinedAllocs.reduce((sum, a) => sum + a.quantity * a.unitCost, 0).toFixed(3)
+            );
+            const combinedQty = combinedAllocs.reduce((sum, a) => sum + a.quantity, 0);
+            reconciledLineCostByProd.set(key, {
+              allocations: combinedAllocs,
+              totalCost: combinedTotalCost,
+              unitCost: combinedQty > 0 ? Number((combinedTotalCost / combinedQty).toFixed(6)) : fifoRes.averageUnitCost,
+            });
+          }
+        }
+
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          ...(updatedBatches ? { stockBatches: updatedBatches } : {}),
+        });
 
         this.recordStockMovement({
           productId: prod.id,
@@ -6006,14 +7501,18 @@ export class StorageRepository {
           referenceId: sale.id,
           referenceNumber: sale.invoiceNumber,
           imeis: refItem.imeiNumbers || [],
-          unitCost: refItem.unitCost || prod.costPrice,
-          totalValue: (refItem.unitCost || prod.costPrice) * Math.abs(delta),
+          unitCost: movementUnitCost,
+          unitPrice: refItem.unitPrice,
+          totalValue: movementTotalVal,
+          batchAllocations: movementAllocs,
           performedById: this.getActiveUser().id,
           performedByName: this.getActiveUser().name,
           notes:
             delta > 0
               ? `Returned ${delta} unit(s) to inventory from editing invoice ${sale.invoiceNumber}`
               : `Deducted ${Math.abs(delta)} unit(s) from inventory for edited invoice ${sale.invoiceNumber}`,
+          createdAt: getBahrainNowDateTime(),
+          allowMultiple: true,
         });
       }
 
@@ -6063,20 +7562,26 @@ export class StorageRepository {
     // 2. Recalculate Invoice Financials, COGS & Gross Profit
     const normalizedItems: SaleItem[] = safeUpdatedItems.map((it) => {
       const prod = resolveProduct(it);
+      const itemKey = prod?.id || it.productId || it.productName.toLowerCase();
+      const reconciledBatchInfo = reconciledLineCostByProd.get(itemKey);
       const matchedImeiPhone =
         it.imeiNumbers && it.imeiNumbers.length > 0 ? this.findIMEI(it.imeiNumbers[0]) : undefined;
       const qty = Math.max(1, Number(it.quantity) || 1);
       const price = Math.max(0, Number(it.unitPrice) || 0);
       const disc = Number(it.discount) || 0;
-      const resolvedCost = Number(
-        (it.unitCost !== undefined && it.unitCost > 0
-          ? it.unitCost
-          : matchedImeiPhone
-          ? matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost
-          : prod?.costPrice) || 0
-      );
+      const resolvedCost = reconciledBatchInfo
+        ? reconciledBatchInfo.unitCost
+        : Number(
+            (it.unitCost !== undefined && it.unitCost > 0
+              ? it.unitCost
+              : matchedImeiPhone
+              ? matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost
+              : prod?.costPrice) || 0
+          );
       const lineTotal = Number(Math.max(0, qty * price - disc).toFixed(3));
-      const lineCost = Number((resolvedCost * qty).toFixed(3));
+      const lineCost = reconciledBatchInfo
+        ? reconciledBatchInfo.totalCost
+        : Number((resolvedCost * qty).toFixed(3));
       return {
         ...it,
         productId: prod?.id || it.productId,
@@ -6088,6 +7593,7 @@ export class StorageRepository {
         total: lineTotal,
         totalCost: lineCost,
         profit: Number((lineTotal - lineCost).toFixed(3)),
+        ...(reconciledBatchInfo ? { batchAllocations: reconciledBatchInfo.allocations } : {}),
       };
     });
 
@@ -6109,7 +7615,13 @@ export class StorageRepository {
     const newTotalCost = Number(
       normalizedItems
         .filter((it) => !(it.stockType === 'consignment' || Boolean(it.consignmentStockId)))
-        .reduce((sum, it) => sum + (Number(it.unitCost) || 0) * (Number(it.quantity) || 1), 0)
+        .reduce((sum, it) => {
+          const lineC =
+            typeof it.totalCost === 'number' && !isNaN(it.totalCost) && it.totalCost >= 0
+              ? it.totalCost
+              : (Number(it.unitCost) || 0) * (Number(it.quantity) || 1);
+          return sum + lineC;
+        }, 0)
         .toFixed(3)
     );
     const updatedConsignmentCost = Number(
@@ -6220,12 +7732,93 @@ export class StorageRepository {
     const hadConsignment = sale.items.some((it) => it.stockType === 'consignment' || Boolean(it.consignmentStockId));
     const hasConsignmentNow = normalizedItems.some((it) => it.stockType === 'consignment' || Boolean(it.consignmentStockId));
     if (hadConsignment || hasConsignmentNow) {
-      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber);
-      normalizedItems.forEach((it) => {
+      const saleShopResolved = sale.shopId || 'branch_1';
+      // Capture prior settlement allocation per consignmentStockId so editing/partial-returning a settled invoice
+      // does not erase settlement progress on the remaining consignment units.
+      const priorSettledByStock = new Map<string, { remainingSettledAmt: number; settlementIds: string[] }>();
+      (this.state.consignment_sales || [])
+        .filter(
+          (link) =>
+            link.saleId === sale.id ||
+            (sale.invoiceNumber &&
+              link.invoiceNumber === sale.invoiceNumber &&
+              (link.shopId || 'branch_1') === saleShopResolved)
+        )
+        .forEach((link) => {
+          if ((link.settledAmount || 0) > 0 || (link.settlementIds && link.settlementIds.length > 0)) {
+            const cur = priorSettledByStock.get(link.consignmentStockId) || {
+              remainingSettledAmt: 0,
+              settlementIds: [],
+            };
+            cur.remainingSettledAmt = Number((cur.remainingSettledAmt + (link.settledAmount || 0)).toFixed(3));
+            (link.settlementIds || []).forEach((sid) => {
+              if (!cur.settlementIds.includes(sid)) cur.settlementIds.push(sid);
+            });
+            priorSettledByStock.set(link.consignmentStockId, cur);
+          }
+        });
+
+      const oldLinksForSale = (this.state.consignment_sales || []).filter(
+        (link) =>
+          link.saleId === sale.id ||
+          (sale.invoiceNumber &&
+            link.invoiceNumber === sale.invoiceNumber &&
+            (link.shopId || 'branch_1') === saleShopResolved)
+      );
+
+      this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber, sale.shopId, { skipDeletionMarkers: true });
+      normalizedItems.forEach((it, itemIdx) => {
         if (it.stockType === 'consignment' || Boolean(it.consignmentStockId)) {
-          this.recordConsignmentSaleFromInvoice(updatedSaleRecord, it);
+          this.recordConsignmentSaleFromInvoice(updatedSaleRecord, it, itemIdx);
         }
       });
+
+      const rebuiltLinkIds = new Set(
+        (this.state.consignment_sales || [])
+          .filter((link) => link.saleId === sale.id)
+          .map((link) => link.id)
+      );
+      const actuallyRemovedLinks = oldLinksForSale.filter((oldLink) => !rebuiltLinkIds.has(oldLink.id));
+      if (actuallyRemovedLinks.length > 0) {
+        this.recordDeletions(
+          actuallyRemovedLinks.map((link) => {
+            const linkShop = link.shopId || saleShopResolved;
+            const lineSuffix = link.saleLineIndex !== undefined ? `_${link.saleLineIndex}` : '';
+            return {
+              id: link.id,
+              collection: 'consignment_sales',
+              shopId: linkShop,
+              secondaryKey:
+                link.saleId && link.consignmentStockId
+                  ? `${linkShop}_${link.saleId}_${link.consignmentStockId}${lineSuffix}`
+                  : undefined,
+            };
+          })
+        );
+      }
+
+      // Re-apply captured settlement amounts to newly recreated consignment_sales links for this invoice
+      if (priorSettledByStock.size > 0) {
+        this.state.consignment_sales = (this.state.consignment_sales || []).map((link) => {
+          if (link.saleId !== sale.id) return link;
+          const bucket = priorSettledByStock.get(link.consignmentStockId);
+          if (!bucket || bucket.remainingSettledAmt <= 0.0001) return link;
+          const applyAmt = Number(Math.min(link.soldCostTotal, bucket.remainingSettledAmt).toFixed(3));
+          bucket.remainingSettledAmt = Number(Math.max(0, bucket.remainingSettledAmt - applyAmt).toFixed(3));
+          const fullySettled = Math.abs(applyAmt - link.soldCostTotal) <= 0.001;
+          return {
+            ...link,
+            settledAmount: applyAmt,
+            settledQuantity: fullySettled
+              ? link.quantity
+              : link.supplierCost > 0
+              ? Number((applyAmt / link.supplierCost).toFixed(2))
+              : link.quantity,
+            isSettled: fullySettled,
+            settlementIds: [...bucket.settlementIds],
+          };
+        });
+      }
     }
 
     this.state.invoices = (this.state.invoices || []).map((inv) =>
@@ -6254,23 +7847,23 @@ export class StorageRepository {
     );
 
     // Update sale_items table with customized date
-    const oldSaleItems = (this.state.sale_items || []).filter(
-      (si) => si.saleId === saleId || si.invoiceNumber === sale.invoiceNumber
-    );
+    const saleItemShopId = sale.shopId || 'branch_1';
+    const isMatchingSaleItem = (si: any) =>
+      si.saleId === saleId ||
+      (si.invoiceNumber === sale.invoiceNumber && ((si as any).shopId || 'branch_1') === saleItemShopId);
+    const oldSaleItems = (this.state.sale_items || []).filter(isMatchingSaleItem);
     if (oldSaleItems.length > 0) {
       this.recordDeletions(
         oldSaleItems.map((si) => ({
           id: si.id,
           collection: 'sale_items',
-          shopId: (si as any).shopId || sale.shopId || this.getActiveShopId() || 'branch_1',
+          shopId: (si as any).shopId || saleItemShopId,
         }))
       );
     }
-    const filteredSaleItems = (this.state.sale_items || []).filter(
-      (si) => si.saleId !== saleId && si.invoiceNumber !== sale.invoiceNumber
-    );
+    const filteredSaleItems = (this.state.sale_items || []).filter((si) => !isMatchingSaleItem(si));
     const rebuiltSaleItems = normalizedItems.map((it, idx) => ({
-      id: `sli_${Date.now()}_${idx}`,
+      id: generateStableUniqueId('sli', `${sale.id}_${idx}_${it.productId || 'item'}`),
       saleId: sale.id,
       invoiceNumber: sale.invoiceNumber,
       productId: it.productId,
@@ -6285,6 +7878,11 @@ export class StorageRepository {
       profit: (it.total || 0) - (it.unitCost || 0) * (it.quantity || 1),
       imeiNumbers: it.imeiNumbers || [],
       warranty: it.warranty,
+      stockType: it.stockType,
+      consignmentStockId: it.consignmentStockId,
+      consignmentSupplierId: it.consignmentSupplierId,
+      consignmentSupplierName: it.consignmentSupplierName,
+      shopId: saleItemShopId,
       createdAt: newDate,
       date: newDate,
     }));
@@ -6344,6 +7942,7 @@ export class StorageRepository {
 
     this.reconcileCustomerDues();
     this.persist();
+    this.publishSalePublicInvoice(updatedSaleRecord, true);
 
     return {
       success: true,
@@ -6532,7 +8131,7 @@ export class StorageRepository {
 
     const newCust: Customer = {
       ...cust,
-      id: generateStableUniqueId('cust', inputPhoneDigits ? `phone_${inputPhoneDigits}` : undefined),
+      id: generateStableUniqueId('cust', inputPhoneDigits ? `${targetShopId}_phone_${inputPhoneDigits}` : undefined),
       shopId: targetShopId,
       totalPurchases: 0,
       totalPaid: 0,
@@ -6754,6 +8353,328 @@ export class StorageRepository {
   }
 
   // ==========================================
+  // CUSTOMER ADVANCE DEPOSIT & BALANCE LEDGER
+  // ==========================================
+
+  /**
+   * Retrieves the available advance deposit balance for a customer.
+   */
+  public getCustomerAdvanceBalance(customerId: string): number {
+    const cust = this.state.customers.find((c) => c.id === customerId);
+    if (!cust) return 0;
+    return Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+  }
+
+  /**
+   * Records a customer advance deposit.
+   * Increases customer's advanceBalance and appends a transaction to customer_advances history.
+   */
+  public recordCustomerAdvanceDeposit(params: {
+    customerId: string;
+    amount: number;
+    paymentMethod: PaymentMethod | string;
+    reference?: string;
+    notes?: string;
+    cashierName?: string;
+    date?: string;
+  }): { success: boolean; error?: string; transaction?: CustomerAdvanceTransaction; customer?: Customer } {
+    const cust = this.state.customers.find((c) => c.id === params.customerId);
+    if (!cust) {
+      return { success: false, error: 'Customer not found.' };
+    }
+    const amount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Please enter a valid deposit amount greater than zero.' };
+    }
+
+    const previousBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    const newBalance = Number((previousBalance + amount).toFixed(3));
+    const nowStr = params.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const cashier = this.getActiveUser();
+
+    const txId = generateStableUniqueId('cadv', `${cust.id}_${Date.now()}`);
+    const transaction: CustomerAdvanceTransaction = {
+      id: txId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: 'deposit',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: params.paymentMethod || 'cash',
+      reference: params.reference?.trim() || undefined,
+      notes: params.notes?.trim() || `Advance deposit of ${formatBHD(amount)} received`,
+      cashierName: params.cashierName || cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+    };
+
+    // Update customer's advance balance (leaving Due balance strictly separate and untouched)
+    this.updateCustomer(cust.id, {
+      advanceBalance: newBalance,
+    });
+
+    if (!this.state.customer_advances) {
+      this.state.customer_advances = [];
+    }
+    this.state.customer_advances = [transaction, ...this.state.customer_advances];
+
+    // Record in PaymentTransactions for Cash Drawer / Bank tracking (scoped under advance_deposit so it never pollutes customer due collections or sales revenue)
+    this.addPaymentTransaction({
+      voucherNo: `ADV-${cust.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: 'customer_receipt',
+      shopId: resolvedShopId,
+      partyId: cust.id,
+      partyName: cust.name,
+      amount,
+      paymentMethod: params.paymentMethod as any,
+      referenceType: 'advance_deposit',
+      date: nowStr,
+      previousBalance,
+      newBalance,
+      processedBy: params.cashierName || cashier.name,
+      notes: `Customer Advance Deposit - ${params.notes || 'Recorded in Advance Ledger'}`,
+    });
+
+    this.persist();
+    const updatedCust = this.state.customers.find((c) => c.id === params.customerId);
+    return { success: true, transaction, customer: updatedCust };
+  }
+
+  /**
+   * Deducts advance money when applied towards an invoice payment.
+   * Can only deduct up to the customer's available advance balance.
+   */
+  public deductCustomerAdvance(params: {
+    customerId: string;
+    amount: number;
+    invoiceNumber: string;
+    invoiceId?: string;
+    notes?: string;
+  }): { success: boolean; error?: string; transaction?: CustomerAdvanceTransaction } {
+    const cust = this.state.customers.find((c) => c.id === params.customerId);
+    if (!cust) {
+      return { success: false, error: 'Customer not found.' };
+    }
+    const amount = Number(Number(params.amount).toFixed(3));
+    const previousBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Invalid deduction amount.' };
+    }
+    if (amount > previousBalance) {
+      return {
+        success: false,
+        error: `Deduction amount (${formatBHD(amount)}) cannot exceed available advance balance (${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    const newBalance = Number(Math.max(0, previousBalance - amount).toFixed(3));
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const cashier = this.getActiveUser();
+
+    // Prevent duplicate deduction if already recorded for this invoice
+    if (params.invoiceNumber || params.invoiceId) {
+      const alreadyDeducted = (this.state.customer_advances || []).some(
+        (ca) =>
+          ca.type === 'deduction' &&
+          ((params.invoiceId && ca.invoiceId === params.invoiceId) ||
+            (params.invoiceNumber && ca.invoiceNumber === params.invoiceNumber))
+      );
+      if (alreadyDeducted) {
+        return { success: false, error: 'Advance balance was already applied to this invoice.' };
+      }
+    }
+
+    const txId = generateStableUniqueId('cadv', `${cust.id}_deduct_${Date.now()}`);
+    const transaction: CustomerAdvanceTransaction = {
+      id: txId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: 'deduction',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: 'customer_advance',
+      invoiceNumber: params.invoiceNumber,
+      invoiceId: params.invoiceId,
+      notes: params.notes?.trim() || `Applied ${formatBHD(amount)} advance to Invoice ${params.invoiceNumber}`,
+      cashierName: cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.updateCustomer(cust.id, {
+      advanceBalance: newBalance,
+    });
+
+    if (!this.state.customer_advances) {
+      this.state.customer_advances = [];
+    }
+    this.state.customer_advances = [transaction, ...this.state.customer_advances];
+
+    this.persist();
+    return { success: true, transaction };
+  }
+
+  /**
+   * Directly refunds advance money back to the customer (e.g. customer withdrew deposited funds).
+   */
+  public recordCustomerAdvanceRefund(params: {
+    customerId: string;
+    amount: number;
+    paymentMethod: PaymentMethod | string;
+    notes?: string;
+    cashierName?: string;
+    date?: string;
+  }): { success: boolean; error?: string; transaction?: CustomerAdvanceTransaction; customer?: Customer } {
+    const cust = this.state.customers.find((c) => c.id === params.customerId);
+    if (!cust) {
+      return { success: false, error: 'Customer not found.' };
+    }
+    const amount = Number(Number(params.amount).toFixed(3));
+    const previousBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Please enter a valid refund amount greater than zero.' };
+    }
+    if (amount > previousBalance) {
+      return {
+        success: false,
+        error: `Refund amount (${formatBHD(amount)}) cannot exceed available advance balance (${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    const newBalance = Number(Math.max(0, previousBalance - amount).toFixed(3));
+    const nowStr = params.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const cashier = this.getActiveUser();
+
+    const txId = generateStableUniqueId('cadv', `ref_${cust.id}_${Date.now()}`);
+    const transaction: CustomerAdvanceTransaction = {
+      id: txId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: 'refund',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: params.paymentMethod || 'cash',
+      notes: params.notes?.trim() || `Customer advance deposit refund of ${formatBHD(amount)} returned`,
+      cashierName: params.cashierName || cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.updateCustomer(cust.id, {
+      advanceBalance: newBalance,
+    });
+
+    if (!this.state.customer_advances) {
+      this.state.customer_advances = [];
+    }
+    this.state.customer_advances = [transaction, ...this.state.customer_advances];
+
+    // Record cash/bank drawer refund payout record so the register stays balanced
+    this.addPaymentTransaction({
+      voucherNo: `ADV-REF-${cust.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: 'refund',
+      shopId: resolvedShopId,
+      partyId: cust.id,
+      partyName: cust.name,
+      amount,
+      paymentMethod: params.paymentMethod as any,
+      referenceType: 'advance_refund',
+      date: nowStr,
+      previousBalance,
+      newBalance,
+      processedBy: params.cashierName || cashier.name,
+      notes: `Advance Deposit Refund Payout - ${params.notes || 'Returned to Customer'}`,
+    });
+
+    this.persist();
+    const updatedCust = this.state.customers.find((c) => c.id === params.customerId);
+    return { success: true, transaction, customer: updatedCust };
+  }
+
+  /**
+   * Corrects or adjusts a customer's advance balance (audit record for bookkeeping corrections).
+   */
+  public recordCustomerAdvanceCorrection(params: {
+    customerId: string;
+    newBalance: number;
+    reason: string;
+    cashierName?: string;
+  }): { success: boolean; error?: string; transaction?: CustomerAdvanceTransaction; customer?: Customer } {
+    const cust = this.state.customers.find((c) => c.id === params.customerId);
+    if (!cust) {
+      return { success: false, error: 'Customer not found.' };
+    }
+    const newBal = Number(Number(params.newBalance).toFixed(3));
+    if (isNaN(newBal) || newBal < 0) {
+      return { success: false, error: 'Please enter a valid balance of 0 or greater.' };
+    }
+    const previousBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    const delta = Number((newBal - previousBalance).toFixed(3));
+    if (Math.abs(delta) < 0.0001) {
+      return { success: false, error: 'The new balance is identical to the current balance.' };
+    }
+
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const cashier = this.getActiveUser();
+
+    const txId = generateStableUniqueId('cadv', `corr_${cust.id}_${Date.now()}`);
+    const transaction: CustomerAdvanceTransaction = {
+      id: txId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: 'correction',
+      amount: Math.abs(delta),
+      previousBalance,
+      balanceAfter: newBal,
+      paymentMethod: 'correction',
+      notes: params.reason.trim() || `Advance balance corrected from ${formatBHD(previousBalance)} to ${formatBHD(newBal)}`,
+      cashierName: params.cashierName || cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+    };
+
+    this.updateCustomer(cust.id, {
+      advanceBalance: newBal,
+    });
+
+    if (!this.state.customer_advances) {
+      this.state.customer_advances = [];
+    }
+    this.state.customer_advances = [transaction, ...this.state.customer_advances];
+
+    this.persist();
+    const updatedCust = this.state.customers.find((c) => c.id === params.customerId);
+    return { success: true, transaction, customer: updatedCust };
+  }
+
+  /**
+   * Retrieves transaction history for customer advance deposits & deductions.
+   */
+  public getCustomerAdvanceHistory(customerId: string): CustomerAdvanceTransaction[] {
+    const all = this.state.customer_advances || [];
+    return all.filter((tx) => tx.customerId === customerId);
+  }
+
+  // ==========================================
   // TABLE 10: SUPPLIERS
   // ==========================================
 
@@ -6785,7 +8706,7 @@ export class StorageRepository {
 
     const newSup: Supplier = {
       ...sup,
-      id: generateStableUniqueId('sup', cleanCompany ? `co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}` : undefined),
+      id: generateStableUniqueId('sup', cleanCompany ? `${targetShopId}_co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}` : undefined),
       shopId: targetShopId,
       name: cleanCompany,
       companyName: cleanCompany,
@@ -7738,7 +9659,22 @@ export class StorageRepository {
           if (prod) {
             const previousStock = prod.stock;
             const newStock = prod.stock + qty;
-            this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+            const restoredBatches = this.restoreBatchesMut(
+              prod,
+              qty,
+              undefined,
+              costPrice || prod.costPrice,
+              {
+                referenceNumber: ticket.ticketNumber,
+                sourceId: ticket.id,
+                notes: `Restored ${qty}x ${part.partName} upon permanent deletion of ticket ${ticket.ticketNumber}`,
+              }
+            );
+            this.updateProduct(prod.id, {
+              stock: newStock,
+              quantity: newStock,
+              stockBatches: restoredBatches,
+            });
 
             this.recordStockMovement({
               productId: prod.id,
@@ -7878,7 +9814,12 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = Math.max(0, prod.stock - part.quantity);
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        const fifoUse = this.consumeBatchesFifoMut(prod, part.quantity);
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          stockBatches: fifoUse.updatedBatches,
+        });
 
         // Record stock movement (Table 17)
         this.recordStockMovement({
@@ -7970,7 +9911,22 @@ export class StorageRepository {
       if (prod) {
         const previousStock = prod.stock;
         const newStock = prod.stock + quantity;
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        const restoredBatches = this.restoreBatchesMut(
+          prod,
+          quantity,
+          undefined,
+          unitCost || prod.costPrice,
+          {
+            referenceNumber: ticketNumber,
+            sourceId: repairId,
+            notes: `Restored stock: removed "${partName}" from repair ticket ${ticketNumber}`,
+          }
+        );
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          stockBatches: restoredBatches,
+        });
 
         this.recordStockMovement({
           productId: prod.id,
@@ -8069,7 +10025,18 @@ export class StorageRepository {
         }
         const previousStock = prod.stock;
         const newStock = Math.max(0, prod.stock - delta);
-        this.updateProduct(prod.id, { stock: newStock, quantity: newStock });
+        const updatedBatches =
+          delta > 0
+            ? this.consumeBatchesFifoMut(prod, delta).updatedBatches
+            : this.restoreBatchesMut(prod, Math.abs(delta), undefined, unitCost || prod.costPrice, {
+                referenceNumber: ticketNumber,
+                sourceId: repairId,
+              });
+        this.updateProduct(prod.id, {
+          stock: newStock,
+          quantity: newStock,
+          stockBatches: updatedBatches,
+        });
 
         this.recordStockMovement({
           productId: prod.id,
@@ -8199,6 +10166,994 @@ export class StorageRepository {
 
     this.state.expenses = this.state.expenses.filter((e) => e.id !== id);
     this.persist();
+  }
+
+  // ==========================================
+  // OWNER HANDOVER MODULE (COMPLETELY ISOLATED)
+  // ==========================================
+
+  public getOwnerHandoverPurchases(targetShopId?: string): OwnerHandoverPurchase[] {
+    const isSuper = this.isSuperAdmin();
+    const activeShopId = isSuper
+      ? (targetShopId || this.getActiveShopId() || 'branch_1')
+      : (this.getActiveShopId() || 'branch_1');
+    const isAll = isSuper && activeShopId === 'all';
+    return (this.state.owner_handover_purchases || []).filter(
+      (p) => isAll || (p.shopId || 'branch_1') === activeShopId
+    );
+  }
+
+  public addOwnerHandoverPurchase(
+    data: Omit<OwnerHandoverPurchase, 'id' | 'createdAt' | 'updatedAt'> & { shopId?: string }
+  ): OwnerHandoverPurchase {
+    const assignedShopId = this.isSuperAdmin()
+      ? (data.shopId && data.shopId !== 'all' ? data.shopId : this.resolveNewItemShopId())
+      : (this.getActiveShopId() || 'branch_1');
+
+    const nowIso = new Date().toISOString();
+    const cleanDate = data.billDate ? data.billDate.split('T')[0] : nowIso.split('T')[0];
+    const newRecord: OwnerHandoverPurchase = {
+      id: generateStableUniqueId('ohp', `${assignedShopId}_${cleanDate}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+      shopId: assignedShopId,
+      supplierOrShopName: data.supplierOrShopName.trim(),
+      amount: Number(data.amount) || 0,
+      billDate: cleanDate,
+      notes: data.notes?.trim() || undefined,
+      createdById: this.getActiveUser()?.id,
+      createdByName: this.getActiveUser()?.name,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.owner_handover_purchases = [newRecord, ...(this.state.owner_handover_purchases || [])];
+    this.persist();
+    return newRecord;
+  }
+
+  public updateOwnerHandoverPurchase(id: string, updates: Partial<OwnerHandoverPurchase>): boolean {
+    const list = this.state.owner_handover_purchases || [];
+    const target = list.find((p) => p.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    if (!this.isSuperAdmin()) delete updates.shopId;
+
+    this.state.owner_handover_purchases = list.map((p) =>
+      p.id === id
+        ? {
+            ...p,
+            ...updates,
+            supplierOrShopName: updates.supplierOrShopName ? updates.supplierOrShopName.trim() : p.supplierOrShopName,
+            amount: updates.amount !== undefined ? Number(updates.amount) || 0 : p.amount,
+            billDate: updates.billDate ? updates.billDate.split('T')[0] : p.billDate,
+            notes: updates.notes !== undefined ? (updates.notes ? updates.notes.trim() : undefined) : p.notes,
+            updatedAt: new Date().toISOString(),
+          }
+        : p
+    );
+    this.persist();
+    return true;
+  }
+
+  public deleteOwnerHandoverPurchase(id: string): boolean {
+    const list = this.state.owner_handover_purchases || [];
+    const target = list.find((p) => p.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    const pShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'owner_handover_purchases',
+      shopId: pShopId,
+    });
+
+    this.state.owner_handover_purchases = list.filter((p) => p.id !== id);
+    this.persist();
+    return true;
+  }
+
+  // --- OTHER SHOP EXPENSES (OWNER HANDOVER) ---
+
+  public getOwnerHandoverExpenses(targetShopId?: string): OwnerHandoverExpense[] {
+    const isSuper = this.isSuperAdmin();
+    const activeShopId = isSuper
+      ? (targetShopId || this.getActiveShopId() || 'branch_1')
+      : (this.getActiveShopId() || 'branch_1');
+    const isAll = isSuper && activeShopId === 'all';
+    return (this.state.owner_handover_expenses || []).filter(
+      (e) => isAll || (e.shopId || 'branch_1') === activeShopId
+    );
+  }
+
+  public addOwnerHandoverExpense(
+    data: Omit<OwnerHandoverExpense, 'id' | 'createdAt' | 'updatedAt'> & { shopId?: string }
+  ): OwnerHandoverExpense {
+    const assignedShopId = this.isSuperAdmin()
+      ? (data.shopId && data.shopId !== 'all' ? data.shopId : this.resolveNewItemShopId())
+      : (this.getActiveShopId() || 'branch_1');
+
+    const nowIso = new Date().toISOString();
+    const cleanDate = data.date ? data.date.split('T')[0] : nowIso.split('T')[0];
+    const newRecord: OwnerHandoverExpense = {
+      id: generateStableUniqueId('ohe', `${assignedShopId}_${cleanDate}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+      shopId: assignedShopId,
+      expenseName: data.expenseName.trim(),
+      amount: Number(data.amount) || 0,
+      date: cleanDate,
+      notes: data.notes?.trim() || undefined,
+      createdById: this.getActiveUser()?.id,
+      createdByName: this.getActiveUser()?.name,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.owner_handover_expenses = [newRecord, ...(this.state.owner_handover_expenses || [])];
+    this.persist();
+    return newRecord;
+  }
+
+  public updateOwnerHandoverExpense(id: string, updates: Partial<OwnerHandoverExpense>): boolean {
+    const list = this.state.owner_handover_expenses || [];
+    const target = list.find((e) => e.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    if (!this.isSuperAdmin()) delete updates.shopId;
+
+    this.state.owner_handover_expenses = list.map((e) =>
+      e.id === id
+        ? {
+            ...e,
+            ...updates,
+            expenseName: updates.expenseName ? updates.expenseName.trim() : e.expenseName,
+            amount: updates.amount !== undefined ? Number(updates.amount) || 0 : e.amount,
+            date: updates.date ? updates.date.split('T')[0] : e.date,
+            notes: updates.notes !== undefined ? (updates.notes ? updates.notes.trim() : undefined) : e.notes,
+            updatedAt: new Date().toISOString(),
+          }
+        : e
+    );
+    this.persist();
+    return true;
+  }
+
+  public deleteOwnerHandoverExpense(id: string): boolean {
+    const list = this.state.owner_handover_expenses || [];
+    const target = list.find((e) => e.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    const eShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'owner_handover_expenses',
+      shopId: eShopId,
+    });
+
+    this.state.owner_handover_expenses = list.filter((e) => e.id !== id);
+    this.persist();
+    return true;
+  }
+
+  // --- COMPLETED OWNER HANDOVERS ---
+
+  public getOwnerHandovers(targetShopId?: string): OwnerHandoverRecord[] {
+    const isSuper = this.isSuperAdmin();
+    const activeShopId = isSuper
+      ? (targetShopId || this.getActiveShopId() || 'branch_1')
+      : (this.getActiveShopId() || 'branch_1');
+    const isAll = isSuper && activeShopId === 'all';
+    return (this.state.owner_handover_records || [])
+      .filter((r) => isAll || (r.shopId || 'branch_1') === activeShopId)
+      .sort((a, b) => (b.toDate || b.createdAt).localeCompare(a.toDate || a.createdAt));
+  }
+
+  /**
+   * Checks if a completed handover already covers the specified date range for a shop.
+   * Prevents duplicate handovers for the same period.
+   */
+  public isPeriodAlreadyHandedOver(fromDate: string, toDate: string, targetShopId?: string): boolean {
+    const isSuper = this.isSuperAdmin();
+    const activeShopId = isSuper
+      ? (targetShopId || this.getActiveShopId() || 'branch_1')
+      : (this.getActiveShopId() || 'branch_1');
+    const resolvedShopId = activeShopId === 'all' ? this.resolveNewItemShopId() : activeShopId;
+    const list = this.getOwnerHandovers(resolvedShopId);
+    return list.some(
+      (h) => h.status === 'completed' && h.fromDate === fromDate && h.toDate === toDate
+    );
+  }
+
+  /**
+   * Suggests the next handover period.
+   * If a previous handover was completed, the next period starts on the following day.
+   */
+  public getNextSuggestedPeriod(targetShopId?: string): { fromDate: string; toDate: string } {
+    const isSuper = this.isSuperAdmin();
+    const activeShopId = isSuper
+      ? (targetShopId || this.getActiveShopId() || 'branch_1')
+      : (this.getActiveShopId() || 'branch_1');
+    const list = this.getOwnerHandovers(activeShopId).filter((h) => h.status === 'completed');
+
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const now = new Date();
+    const today = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+
+    if (list.length === 0) {
+      const firstDay = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-01`;
+      return { fromDate: firstDay, toDate: today };
+    }
+
+    // Find the latest completed handover by toDate
+    const sorted = [...list].sort((a, b) => b.toDate.localeCompare(a.toDate));
+    const latest = sorted[0];
+
+    try {
+      const [yy, mm, dd] = (latest.toDate || '').slice(0, 10).split('-').map(Number);
+      if (!yy || !mm || !dd) {
+        return { fromDate: latest.toDate, toDate: today };
+      }
+      const nextUtc = new Date(Date.UTC(yy, mm - 1, dd + 1));
+      const nextFrom = `${nextUtc.getUTCFullYear()}-${pad2(nextUtc.getUTCMonth() + 1)}-${pad2(nextUtc.getUTCDate())}`;
+      const nextTo = nextFrom > today ? nextFrom : today;
+      return { fromDate: nextFrom, toDate: nextTo };
+    } catch {
+      return { fromDate: latest.toDate, toDate: today };
+    }
+  }
+
+  public addOwnerHandover(
+    data: Omit<OwnerHandoverRecord, 'id' | 'createdAt' | 'updatedAt' | 'handoverNumber' | 'completedAt'> & {
+      shopId?: string;
+      handoverNumber?: string;
+      completedAt?: string;
+    }
+  ): OwnerHandoverRecord {
+    const assignedShopId = this.isSuperAdmin()
+      ? (data.shopId && data.shopId !== 'all' ? data.shopId : this.resolveNewItemShopId())
+      : (this.getActiveShopId() || 'branch_1');
+
+    const year = new Date().getFullYear();
+    const prefix = `OH-${year}-`;
+    const existingList = (this.state.owner_handover_records || []).filter(
+      (r) => (r.shopId || 'branch_1') === assignedShopId
+    );
+    let maxSeq = 0;
+    const scanSeq = (numStr?: string) => {
+      if (!numStr) return;
+      const clean = numStr.includes(prefix) ? numStr.slice(numStr.indexOf(prefix) + prefix.length) : '';
+      if (clean) {
+        const parsedSeq = parseInt(clean, 10);
+        if (!isNaN(parsedSeq) && parsedSeq > maxSeq) maxSeq = parsedSeq;
+      }
+    };
+    existingList.forEach((r) => scanSeq(r.handoverNumber));
+    this.getDeletedMarkers().forEach((m) => {
+      if (m.collection === 'owner_handover_records' && (!m.shopId || m.shopId === 'all' || m.shopId === assignedShopId)) {
+        scanSeq(m.secondaryKey);
+      }
+    });
+    const handoverNumber =
+      data.handoverNumber || `${prefix}${String(maxSeq + 1).padStart(4, '0')}`;
+
+    const nowIso = new Date().toISOString();
+    const finalHandoverAmount = Number(
+      (data.totalSales - data.totalManualPurchases - data.totalOtherExpenses).toFixed(3)
+    );
+
+    const newHandover: OwnerHandoverRecord = {
+      ...data,
+      id: generateStableUniqueId('ohrec', `${assignedShopId}_${data.fromDate}_${data.toDate}_${Date.now()}`),
+      shopId: assignedShopId,
+      handoverNumber,
+      finalHandoverAmount,
+      status: 'completed',
+      completedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      completedById: this.getActiveUser()?.id,
+      completedByName: this.getActiveUser()?.name,
+    };
+
+    this.state.owner_handover_records = [newHandover, ...(this.state.owner_handover_records || [])];
+    this.persist();
+    return newHandover;
+  }
+
+  public deleteOwnerHandover(id: string): boolean {
+    const list = this.state.owner_handover_records || [];
+    const target = list.find((h) => h.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    const hShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'owner_handover_records',
+      shopId: hShopId,
+      secondaryKey: target.handoverNumber ? `${hShopId}_${target.handoverNumber}` : undefined,
+    });
+
+    this.state.owner_handover_records = list.filter((h) => h.id !== id);
+    this.persist();
+    return true;
+  }
+
+  // ==========================================
+  // BUSINESS TRANSACTIONS: CREDIT NOTES
+  // ==========================================
+
+  public getCreditNotes(targetShopId?: string): CreditNote[] {
+    const raw = this.state.credit_notes || [];
+    const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const isSuper = this.isSuperAdmin(this.getActiveUser());
+    if (isSuper && (!activeShopId || activeShopId === 'all')) {
+      return [...raw].sort(
+        (a, b) =>
+          new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+      );
+    }
+    return raw
+      .filter((cn) => cn.shopId === activeShopId || (!cn.shopId && activeShopId === 'branch_1'))
+      .sort(
+        (a, b) =>
+          new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+      );
+  }
+
+  public generateNextCreditNoteNumber(targetShopId?: string): string {
+    const resolvedShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const allNotes = this.state.credit_notes || [];
+    const shopNotes = allNotes.filter(
+      (cn) => cn.shopId === resolvedShopId || (!cn.shopId && resolvedShopId === 'branch_1')
+    );
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const prefix = `CN-${todayStr}-`;
+
+    let maxSeq = 0;
+    shopNotes.forEach((cn) => {
+      if (cn.creditNoteNumber && cn.creditNoteNumber.startsWith(prefix)) {
+        const seqPart = parseInt(cn.creditNoteNumber.replace(prefix, ''), 10);
+        if (!isNaN(seqPart) && seqPart > maxSeq) {
+          maxSeq = seqPart;
+        }
+      } else if (cn.creditNoteNumber && cn.creditNoteNumber.startsWith('CN-')) {
+        const match = cn.creditNoteNumber.match(/CN-(\d+)/);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        }
+      }
+    });
+
+    const nextSeq = String(maxSeq + 1).padStart(4, '0');
+    return `${prefix}${nextSeq}`;
+  }
+
+  public addCreditNote(params: {
+    amount: number;
+    date?: string;
+    customerId?: string;
+    customerName?: string;
+    customerPhone?: string;
+    invoiceId?: string;
+    invoiceNumber?: string;
+    reason: string;
+    notes?: string;
+    hasProductReturn?: boolean;
+    items?: CreditNoteItem[];
+    shopId?: string;
+  }): { success: boolean; error?: string; creditNote?: CreditNote } {
+    const creditAmount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(creditAmount) || creditAmount <= 0) {
+      return { success: false, error: 'Please enter a valid credit amount greater than 0.000 BHD.' };
+    }
+
+    const resolvedShopId = params.shopId || this.getActiveShopId() || 'branch_1';
+    const currentUser = this.getActiveUser();
+    const creditDate = params.date || getBahrainNowDate();
+    const uniqueNumber = this.generateNextCreditNoteNumber(resolvedShopId);
+
+    if (!this.state.credit_notes) {
+      this.state.credit_notes = [];
+    }
+
+    // Prevent duplicate entries
+    const isDuplicate = this.state.credit_notes.some(
+      (cn) => cn.creditNoteNumber === uniqueNumber && cn.shopId === resolvedShopId
+    );
+    if (isDuplicate) {
+      return { success: false, error: 'Credit note number collision detected. Please try again.' };
+    }
+
+    // 1. Customer Balance Adjustment (if customer selected)
+    let resolvedCustomerName = params.customerName?.trim();
+    let resolvedCustomerPhone = params.customerPhone?.trim();
+    if (params.customerId) {
+      const cust = this.state.customers.find((c) => c.id === params.customerId);
+      if (cust) {
+        resolvedCustomerName = cust.name;
+        resolvedCustomerPhone = cust.phone;
+
+        const currentDue = Number(Math.max(0, cust.dueBalance ?? cust.balanceDue ?? 0).toFixed(3));
+        const currentAdvance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+
+        let newDue = currentDue;
+        let newAdvance = currentAdvance;
+
+        if (currentDue > 0) {
+          const amountToDeduct = Math.min(currentDue, creditAmount);
+          const surplus = Number((creditAmount - amountToDeduct).toFixed(3));
+          newDue = Number(Math.max(0, currentDue - amountToDeduct).toFixed(3));
+          newAdvance = Number((currentAdvance + surplus).toFixed(3));
+        } else {
+          newAdvance = Number((currentAdvance + creditAmount).toFixed(3));
+        }
+
+        const newPurchases = Math.max(0, Number(((cust.totalPurchases || 0) - creditAmount).toFixed(3)));
+
+        this.updateCustomer(cust.id, {
+          dueBalance: newDue,
+          balanceDue: newDue,
+          advanceBalance: newAdvance,
+          totalPurchases: newPurchases,
+        });
+
+        // If linked to an open invoice, reduce invoice dueAmount
+        if (params.invoiceId || params.invoiceNumber) {
+          const linkedInv = this.state.invoices.find(
+            (inv) =>
+              (params.invoiceId && inv.id === params.invoiceId) ||
+              (params.invoiceNumber && inv.invoiceNumber === params.invoiceNumber)
+          );
+          if (linkedInv && linkedInv.dueAmount > 0) {
+            const invDue = linkedInv.dueAmount;
+            const invDeduct = Math.min(invDue, creditAmount);
+            linkedInv.dueAmount = Math.max(0, Number((invDue - invDeduct).toFixed(3)));
+          }
+
+          const linkedSale = this.state.sales.find(
+            (s) =>
+              (params.invoiceId && s.id === params.invoiceId) ||
+              (params.invoiceNumber && s.invoiceNumber === params.invoiceNumber)
+          );
+          if (linkedSale && linkedSale.dueAmount > 0) {
+            const saleDue = linkedSale.dueAmount;
+            const saleDeduct = Math.min(saleDue, creditAmount);
+            linkedSale.dueAmount = Math.max(0, Number((saleDue - saleDeduct).toFixed(3)));
+          }
+        }
+      }
+    }
+
+    // 2. Inventory Stock Adjustment ONLY when explicitly recorded as a product return
+    const hasProductReturn = Boolean(params.hasProductReturn && params.items && params.items.length > 0);
+    if (hasProductReturn && params.items) {
+      params.items.forEach((item) => {
+        if (item.productId && item.returnToStock !== false && item.quantity > 0) {
+          const product = this.state.products.find((p) => p.id === item.productId);
+          if (product) {
+            const oldStock = product.stock || product.quantity || 0;
+            const newStock = oldStock + item.quantity;
+            const restoredBatches = this.restoreBatchesMut(
+              product,
+              item.quantity,
+              undefined,
+              product.costPrice || product.purchasePrice || 0,
+              {
+                referenceNumber: uniqueNumber,
+                sourceId: uniqueNumber,
+                notes: `Credit Note Return (${uniqueNumber})`,
+              }
+            );
+            product.stock = newStock;
+            product.quantity = newStock;
+            product.stockBatches = restoredBatches;
+            product.updatedAt = new Date().toISOString();
+
+            const smId = generateStableUniqueId('sm', `${uniqueNumber}_${item.productId}_${Date.now()}`);
+            this.state.stock_movements.push({
+              id: smId,
+              productId: product.id,
+              productName: product.name,
+              sku: product.sku || product.barcode || '',
+              movementType: 'return_in',
+              quantity: item.quantity,
+              previousStock: oldStock,
+              newStock,
+              unitCost: product.costPrice || product.purchasePrice || 0,
+              unitPrice: item.unitPrice || product.sellingPrice || 0,
+              referenceType: 'refund',
+              referenceNumber: uniqueNumber,
+              referenceId: uniqueNumber,
+              notes: params.notes || `Credit Note Return: ${params.reason || 'Goods returned to store'} (${uniqueNumber})`,
+              performedByName: currentUser.name,
+              performedById: currentUser.id,
+              shopId: resolvedShopId,
+              createdAt: getBahrainNowDateTime(),
+            });
+          }
+        }
+      });
+    }
+
+    // 3. Save Credit Note Record
+    const noteId = generateStableUniqueId('cn', `${uniqueNumber}_${Date.now()}`);
+    const newCreditNote: CreditNote = {
+      id: noteId,
+      creditNoteNumber: uniqueNumber,
+      date: creditDate,
+      customerId: params.customerId,
+      customerName: resolvedCustomerName,
+      customerPhone: resolvedCustomerPhone,
+      invoiceId: params.invoiceId,
+      invoiceNumber: params.invoiceNumber,
+      amount: creditAmount,
+      reason: params.reason || 'Manual Credit Note',
+      notes: params.notes?.trim() || undefined,
+      hasProductReturn,
+      items: params.items || [],
+      createdByName: currentUser.name,
+      createdById: currentUser.id,
+      shopId: resolvedShopId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.state.credit_notes.unshift(newCreditNote);
+    this.persist();
+
+    return { success: true, creditNote: newCreditNote };
+  }
+
+  public deleteCreditNote(id: string): boolean {
+    const list = this.state.credit_notes || [];
+    const target = list.find((cn) => cn.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
+
+    const cnShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'credit_notes',
+      shopId: cnShopId,
+      secondaryKey: target.creditNoteNumber ? `${cnShopId}_${target.creditNoteNumber}` : undefined,
+    });
+
+    this.state.credit_notes = list.filter((cn) => cn.id !== id);
+    this.persist();
+    return true;
+  }
+
+  // ==========================================
+  // BUSINESS TRANSACTIONS: PAYMENT IN & PAYMENT OUT
+  // ==========================================
+
+  public getBusinessPayments(direction?: 'in' | 'out', targetShopId?: string): BusinessPaymentTransaction[] {
+    const raw = this.state.business_payments || [];
+    const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const isSuper = this.isSuperAdmin(this.getActiveUser());
+    let filtered = raw;
+    if (!isSuper || (activeShopId && activeShopId !== 'all')) {
+      filtered = raw.filter((bp) => bp.shopId === activeShopId || (!bp.shopId && activeShopId === 'branch_1'));
+    }
+    if (direction) {
+      filtered = filtered.filter((bp) => bp.direction === direction);
+    }
+    return [...filtered].sort(
+      (a, b) =>
+        new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+    );
+  }
+
+  public generateNextBusinessPaymentNumber(direction: 'in' | 'out', targetShopId?: string): string {
+    const resolvedShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const allPayments = this.state.business_payments || [];
+    const shopPayments = allPayments.filter(
+      (bp) => bp.direction === direction && (bp.shopId === resolvedShopId || (!bp.shopId && resolvedShopId === 'branch_1'))
+    );
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const prefix = direction === 'in' ? `PAYIN-${todayStr}-` : `PAYOUT-${todayStr}-`;
+
+    let maxSeq = 0;
+    shopPayments.forEach((bp) => {
+      if (bp.paymentNumber && bp.paymentNumber.startsWith(prefix)) {
+        const seqPart = parseInt(bp.paymentNumber.replace(prefix, ''), 10);
+        if (!isNaN(seqPart) && seqPart > maxSeq) {
+          maxSeq = seqPart;
+        }
+      } else if (bp.paymentNumber) {
+        const match = bp.paymentNumber.match(/(?:PAYIN|PAYOUT)-(?:\d+-)?(\d+)/);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        }
+      }
+    });
+
+    const nextSeq = String(maxSeq + 1).padStart(4, '0');
+    return `${prefix}${nextSeq}`;
+  }
+
+  public addBusinessPayment(params: {
+    direction: 'in' | 'out';
+    amount: number;
+    date?: string;
+    destinationSource: 'cash' | 'bank';
+    paymentMethod: string;
+    partyType?: 'customer' | 'supplier' | 'other';
+    partyId?: string;
+    partyName?: string;
+    partyPhone?: string;
+    reference?: string;
+    notes?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; payment?: BusinessPaymentTransaction } {
+    const numAmount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(numAmount) || numAmount <= 0) {
+      return { success: false, error: 'Please enter a valid amount greater than 0.000 BHD.' };
+    }
+    if (!params.destinationSource || (params.destinationSource !== 'cash' && params.destinationSource !== 'bank')) {
+      return { success: false, error: 'Please select a valid account (Shop Cash or Bank).' };
+    }
+
+    const resolvedShopId = params.shopId || this.getActiveShopId() || 'branch_1';
+    const currentUser = this.getActiveUser();
+    const paymentDate = params.date || new Date().toISOString().slice(0, 10);
+    const uniqueNumber = this.generateNextBusinessPaymentNumber(params.direction, resolvedShopId);
+
+    if (!this.state.business_payments) {
+      this.state.business_payments = [];
+    }
+
+    // Prevent duplicate entries
+    const isDuplicate = this.state.business_payments.some(
+      (bp) => bp.paymentNumber === uniqueNumber && bp.shopId === resolvedShopId
+    );
+    if (isDuplicate) {
+      return { success: false, error: 'Transaction number collision detected. Please try again.' };
+    }
+
+    const newPayment: BusinessPaymentTransaction = {
+      id: `bp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      paymentNumber: uniqueNumber,
+      direction: params.direction,
+      amount: numAmount,
+      date: paymentDate,
+      destinationSource: params.destinationSource,
+      paymentMethod: params.paymentMethod || (params.destinationSource === 'cash' ? 'cash' : 'bank_transfer'),
+      partyType: params.partyType,
+      partyId: params.partyId,
+      partyName: params.partyName?.trim(),
+      partyPhone: params.partyPhone?.trim(),
+      reference: params.reference?.trim(),
+      notes: params.notes?.trim(),
+      createdById: currentUser?.id,
+      createdByName: currentUser?.name || currentUser?.username || 'Staff',
+      shopId: resolvedShopId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.state.business_payments.unshift(newPayment);
+    this.persist();
+
+    return { success: true, payment: newPayment };
+  }
+
+  public deleteBusinessPayment(id: string): { success: boolean; error?: string } {
+    const list = this.state.business_payments || [];
+    const target = list.find((bp) => bp.id === id);
+    if (!target) {
+      return { success: false, error: 'Payment transaction record not found.' };
+    }
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Permission denied: Cannot delete records from another shop.' };
+    }
+
+    const bpShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'business_payments',
+      shopId: bpShopId,
+      secondaryKey: target.paymentNumber ? `${bpShopId}_${target.paymentNumber}` : undefined,
+    });
+
+    this.state.business_payments = list.filter((bp) => bp.id !== id);
+    this.persist();
+    return { success: true };
+  }
+
+  // ==========================================
+  // BUSINESS TRANSACTIONS: SALE ORDERS & PROFORMA INVOICES
+  // ==========================================
+
+  public getBusinessOrders(docType?: BusinessDocType, targetShopId?: string): BusinessOrderDocument[] {
+    const raw = this.state.business_orders || [];
+    const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const isSuper = this.isSuperAdmin(this.getActiveUser());
+    let filtered = raw;
+    if (!isSuper || (activeShopId && activeShopId !== 'all')) {
+      filtered = raw.filter((o) => o.shopId === activeShopId || (!o.shopId && activeShopId === 'branch_1'));
+    }
+    if (docType) {
+      filtered = filtered.filter((o) => o.docType === docType);
+    }
+    return [...filtered].sort(
+      (a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()
+    );
+  }
+
+  public generateNextBusinessDocNumber(docType: BusinessDocType, targetShopId?: string): string {
+    const resolvedShopId = targetShopId || this.getActiveShopId() || 'branch_1';
+    const allOrders = this.state.business_orders || [];
+    const shopOrders = allOrders.filter(
+      (o) => o.docType === docType && (o.shopId === resolvedShopId || (!o.shopId && resolvedShopId === 'branch_1'))
+    );
+    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const prefix = docType === 'sale_order' ? `SO-${todayStr}-` : `PI-${todayStr}-`;
+
+    let maxSeq = 0;
+    shopOrders.forEach((o) => {
+      if (o.docNumber && o.docNumber.startsWith(prefix)) {
+        const seqPart = parseInt(o.docNumber.replace(prefix, ''), 10);
+        if (!isNaN(seqPart) && seqPart > maxSeq) {
+          maxSeq = seqPart;
+        }
+      } else if (o.docNumber) {
+        const match = o.docNumber.match(/(?:SO|PI)-(?:\d+-)?(\d+)/);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (!isNaN(num) && num > maxSeq) maxSeq = num;
+        }
+      }
+    });
+
+    const nextSeq = String(maxSeq + 1).padStart(4, '0');
+    return `${prefix}${nextSeq}`;
+  }
+
+  public addBusinessOrder(params: {
+    docType: BusinessDocType;
+    date?: string;
+    customerId?: string;
+    customerName: string;
+    customerPhone?: string;
+    customerEmail?: string;
+    customerAddress?: string;
+    items: BusinessOrderItem[];
+    discount?: number;
+    notes?: string;
+    validUntil?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; order?: BusinessOrderDocument } {
+    if (!params.items || params.items.length === 0) {
+      return { success: false, error: 'Please add at least one line item.' };
+    }
+    if (!params.customerName || !params.customerName.trim()) {
+      return { success: false, error: 'Please provide a customer name.' };
+    }
+
+    const resolvedShopId = params.shopId || this.getActiveShopId() || 'branch_1';
+    const currentUser = this.getActiveUser();
+    const docDate = params.date || new Date().toISOString().slice(0, 10);
+    const uniqueNumber = this.generateNextBusinessDocNumber(params.docType, resolvedShopId);
+
+    if (!this.state.business_orders) {
+      this.state.business_orders = [];
+    }
+
+    // Calculate subtotal and grandTotal
+    let subtotal = 0;
+    params.items.forEach((it) => {
+      const lineTotal = Number(((it.quantity * it.rate) - (it.discount || 0)).toFixed(3));
+      it.total = lineTotal;
+      subtotal += lineTotal;
+    });
+    subtotal = Number(subtotal.toFixed(3));
+    const orderDiscount = Number(Math.max(0, params.discount || 0).toFixed(3));
+    const grandTotal = Number(Math.max(0, subtotal - orderDiscount).toFixed(3));
+
+    const newOrder: BusinessOrderDocument = {
+      id: `bo_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      docNumber: uniqueNumber,
+      docType: params.docType,
+      date: docDate,
+      status: 'pending',
+      customerId: params.customerId,
+      customerName: params.customerName.trim(),
+      customerPhone: params.customerPhone?.trim(),
+      customerEmail: params.customerEmail?.trim(),
+      customerAddress: params.customerAddress?.trim(),
+      items: params.items,
+      subtotal,
+      discount: orderDiscount,
+      grandTotal,
+      notes: params.notes?.trim(),
+      validUntil: params.validUntil?.trim(),
+      createdById: currentUser?.id,
+      createdByName: currentUser?.name || currentUser?.username || 'Staff',
+      shopId: resolvedShopId,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.state.business_orders.unshift(newOrder);
+    this.persist();
+
+    return { success: true, order: newOrder };
+  }
+
+  public updateBusinessOrderStatus(
+    id: string,
+    status: BusinessDocStatus,
+    cancelReason?: string
+  ): { success: boolean; error?: string } {
+    const list = this.state.business_orders || [];
+    const order = list.find((o) => o.id === id);
+    if (!order) return { success: false, error: 'Document not found.' };
+    if (!this.isItemAccessible(order.shopId)) return { success: false, error: 'Permission denied.' };
+    if (order.status === 'converted' && status !== 'converted') {
+      return { success: false, error: 'Cannot modify a document that has already been converted to Sale.' };
+    }
+
+    order.status = status;
+    if (status === 'cancelled') {
+      order.cancelledAt = new Date().toISOString();
+      order.cancelledReason = cancelReason?.trim() || undefined;
+    }
+    order.updatedAt = new Date().toISOString();
+    this.persist();
+    return { success: true };
+  }
+
+  public deleteBusinessOrder(id: string): { success: boolean; error?: string } {
+    const list = this.state.business_orders || [];
+    const target = list.find((o) => o.id === id);
+    if (!target) return { success: false, error: 'Document not found.' };
+    if (!this.isItemAccessible(target.shopId)) return { success: false, error: 'Permission denied.' };
+    if (target.status === 'converted') {
+      return { success: false, error: 'Cannot delete a converted document. It is linked to an official Sales Invoice.' };
+    }
+
+    const orderShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'business_orders',
+      shopId: orderShopId,
+      secondaryKey: target.docNumber ? `${orderShopId}_${target.docNumber}` : undefined,
+    });
+
+    this.state.business_orders = list.filter((o) => o.id !== id);
+    this.persist();
+    return { success: true };
+  }
+
+  public async convertBusinessOrderToSale(params: {
+    orderId: string;
+    saleDate: string; // Selected actual sale date (YYYY-MM-DD)
+    paymentMethod: PaymentMethod | string;
+    paidAmount?: number;
+    splitDetails?: any;
+    cashierName?: string;
+    customSaleNotes?: string;
+  }): Promise<{ success: boolean; error?: string; sale?: Sale }> {
+    const list = this.state.business_orders || [];
+    const order = list.find((o) => o.id === params.orderId);
+    if (!order) {
+      return { success: false, error: 'Order document not found.' };
+    }
+    if (order.status === 'converted') {
+      return {
+        success: false,
+        error: `This document has already been converted to Sale Invoice #${order.convertedInvoiceNumber || ''}. Duplicate conversion is prevented.`,
+      };
+    }
+    if (order.status === 'cancelled') {
+      return { success: false, error: 'Cannot convert a cancelled document. Please create a new order or estimate.' };
+    }
+    if (!this.isItemAccessible(order.shopId)) {
+      return { success: false, error: 'Permission denied: Cannot convert orders from another branch.' };
+    }
+
+    if (!order.items || order.items.length === 0) {
+      return { success: false, error: 'Cannot convert document without any line items.' };
+    }
+
+    const resolvedShopId = order.shopId || this.getActiveShopId() || 'branch_1';
+    const currentUser = this.getActiveUser();
+    const cashier = params.cashierName || currentUser?.name || currentUser?.username || 'Staff';
+
+    // 1. Convert BusinessOrderItems to SaleItems with proper unit costs and warranties
+    const saleItems: SaleItem[] = order.items.map((item, index) => {
+      const prod = item.productId
+        ? this.state.products.find((p) => p.id === item.productId)
+        : this.state.products.find((p) => p.name.toLowerCase() === item.productName.toLowerCase());
+
+      const unitCost = item.unitCost !== undefined
+        ? item.unitCost
+        : prod
+        ? prod.costPrice
+        : 0;
+
+      return {
+        productId: item.productId || (prod ? prod.id : `custom_${index}`),
+        productName: item.productName,
+        barcode: item.barcode || prod?.barcode,
+        sku: item.sku || prod?.sku,
+        category: prod?.category || 'General',
+        quantity: item.quantity,
+        unitPrice: item.rate,
+        unitCost: unitCost,
+        discount: item.discount || 0,
+        total: item.total,
+        warranty: item.warranty || prod?.warranty,
+        imeiNumbers: item.imeiNumbers,
+        stockType: 'shop_owned',
+      };
+    });
+
+    const grandTotal = Number(order.grandTotal.toFixed(3));
+    let paidAmount = params.paidAmount !== undefined
+      ? Number(Math.max(0, params.paidAmount).toFixed(3))
+      : (params.paymentMethod === 'customer_credit' ? 0 : grandTotal);
+
+    if (params.paymentMethod === 'customer_credit') {
+      paidAmount = 0;
+    } else if (paidAmount > grandTotal) {
+      paidAmount = grandTotal;
+    }
+
+    const dueAmount = Number(Math.max(0, grandTotal - paidAmount).toFixed(3));
+    const saleStatus: 'completed' | 'partial_due' = dueAmount > 0.0001 ? 'partial_due' : 'completed';
+
+    // Format chosen saleDate: YYYY-MM-DD HH:mm
+    const dateOnly = params.saleDate.includes('T') ? params.saleDate.split('T')[0] : params.saleDate.split(' ')[0];
+    const nowTime = new Date().toTimeString().slice(0, 5); // HH:mm
+    const fullSaleDate = `${dateOnly} ${nowTime}`;
+
+    // Note linkage to original order/proforma
+    const docTypeLabel = order.docType === 'sale_order' ? 'Sale Order' : 'Proforma Invoice';
+    const linkageNote = `Converted from ${docTypeLabel} #${order.docNumber}${order.notes ? ` (${order.notes})` : ''}${params.customSaleNotes ? ` - ${params.customSaleNotes}` : ''}`;
+
+    try {
+      // 2. Reserve official consecutive invoice number atomically
+      const invoiceNumber = await this.acquireNextInvoiceNumber(resolvedShopId);
+
+      // 3. Complete sale with all normal stock deduction, accounting, customer due, payments, and profit rules
+      const sale = this.completeSale({
+        shopId: resolvedShopId,
+        invoiceNumber,
+        date: fullSaleDate,
+        customerId: order.customerId,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        items: saleItems,
+        subtotal: order.subtotal,
+        taxAmount: order.tax || 0,
+        taxRate: 10,
+        discount: order.discount || 0,
+        discountType: 'fixed',
+        grandTotal,
+        paidAmount,
+        dueAmount,
+        paymentMethod: params.paymentMethod as any,
+        splitDetails: params.paymentMethod === 'split' ? params.splitDetails : undefined,
+        cashierName: cashier,
+        cashierId: currentUser?.id,
+        notes: linkageNote,
+        status: saleStatus,
+      });
+
+      // 4. Mark original order document as converted
+      order.status = 'converted';
+      order.convertedSaleId = sale.id;
+      order.convertedInvoiceNumber = sale.invoiceNumber;
+      order.convertedDate = dateOnly;
+      order.convertedAt = new Date().toISOString();
+      order.updatedAt = new Date().toISOString();
+
+      this.persist();
+
+      return { success: true, sale };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to complete sale from order document.' };
+    }
   }
 
   // ==========================================
@@ -8613,14 +11568,17 @@ export class StorageRepository {
 
     // Update related invoice(s) and sale(s)
     let remainingToAllocate = paymentVal;
+    const invoiceAllocations: Array<{ invoiceNumber: string; amount: number }> = [];
 
     if (targetInvoiceNo) {
       // Allocate to specific invoice first
       const allocTarget = (due: number) => Math.min(remainingToAllocate, due);
+      let specificAllocated = 0;
 
       this.state.invoices = this.state.invoices.map((inv) => {
         if (inv.invoiceNumber === targetInvoiceNo && inv.dueAmount > 0) {
           const alloc = allocTarget(inv.dueAmount);
+          specificAllocated = Math.max(specificAllocated, alloc);
           const newPaidAmt = Number((inv.paidAmount + alloc).toFixed(3));
           const newDueAmt = Number(Math.max(0, inv.dueAmount - alloc).toFixed(3));
           return {
@@ -8637,6 +11595,7 @@ export class StorageRepository {
       this.state.sales = this.state.sales.map((sale) => {
         if (sale.invoiceNumber === targetInvoiceNo && sale.dueAmount > 0) {
           const alloc = allocTarget(sale.dueAmount);
+          specificAllocated = Math.max(specificAllocated, alloc);
           const newPaidAmt = Number((sale.paidAmount + alloc).toFixed(3));
           const newDueAmt = Number(Math.max(0, sale.dueAmount - alloc).toFixed(3));
           return {
@@ -8649,8 +11608,11 @@ export class StorageRepository {
         return sale;
       });
 
-      const allocDone = Math.min(paymentVal, maxCollectable);
-      remainingToAllocate = Math.max(0, remainingToAllocate - allocDone);
+      const allocDone = specificAllocated > 0 ? specificAllocated : Math.min(paymentVal, maxCollectable);
+      if (allocDone > 0) {
+        invoiceAllocations.push({ invoiceNumber: targetInvoiceNo, amount: Number(allocDone.toFixed(3)) });
+      }
+      remainingToAllocate = Math.max(0, Number((remainingToAllocate - allocDone).toFixed(3)));
     }
 
     // Allocate any remaining collected amount across oldest outstanding sales/invoices for this customer
@@ -8662,7 +11624,15 @@ export class StorageRepository {
           (sale.customerName && sale.customerName.toLowerCase() === cust.name.toLowerCase());
         if (isCustSale && sale.dueAmount > 0 && remainingForSales > 0) {
           const alloc = Math.min(remainingForSales, sale.dueAmount);
-          remainingForSales -= alloc;
+          remainingForSales = Math.max(0, Number((remainingForSales - alloc).toFixed(3)));
+          if (sale.invoiceNumber && alloc > 0) {
+            const existingAlloc = invoiceAllocations.find((a) => a.invoiceNumber === sale.invoiceNumber);
+            if (existingAlloc) {
+              existingAlloc.amount = Number((existingAlloc.amount + alloc).toFixed(3));
+            } else {
+              invoiceAllocations.push({ invoiceNumber: sale.invoiceNumber, amount: Number(alloc.toFixed(3)) });
+            }
+          }
           const newPaidAmt = Number((sale.paidAmount + alloc).toFixed(3));
           const newDueAmt = Number(Math.max(0, sale.dueAmount - alloc).toFixed(3));
           return {
@@ -8682,7 +11652,10 @@ export class StorageRepository {
           (inv.customerName && inv.customerName.toLowerCase() === cust.name.toLowerCase());
         if (isCustInv && inv.dueAmount > 0 && remainingForInvoices > 0) {
           const alloc = Math.min(remainingForInvoices, inv.dueAmount);
-          remainingForInvoices -= alloc;
+          remainingForInvoices = Math.max(0, Number((remainingForInvoices - alloc).toFixed(3)));
+          if (inv.invoiceNumber && alloc > 0 && !invoiceAllocations.some((a) => a.invoiceNumber === inv.invoiceNumber)) {
+            invoiceAllocations.push({ invoiceNumber: inv.invoiceNumber, amount: Number(alloc.toFixed(3)) });
+          }
           const newPaidAmt = Number((inv.paidAmount + alloc).toFixed(3));
           const newDueAmt = Number(Math.max(0, inv.dueAmount - alloc).toFixed(3));
           return {
@@ -8709,11 +11682,13 @@ export class StorageRepository {
     const transaction = this.addPaymentTransaction({
       voucherNo: `CR-SETTLE-${cust.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(-8)}-${Date.now().toString(36).toUpperCase()}`,
       type: 'customer_receipt',
+      shopId: cust.shopId || this.getActiveShopId(),
       partyId: cust.id,
       partyName: cust.name,
       amount: paymentVal,
       paymentMethod: paymentMethod as any,
       referenceInvoice: refInvoice,
+      invoiceAllocations: invoiceAllocations.length > 0 ? invoiceAllocations : undefined,
       referenceType: 'account_settlement',
       date: new Date().toISOString().replace('T', ' ').slice(0, 16),
       previousBalance: prevBal,
@@ -8723,6 +11698,12 @@ export class StorageRepository {
     });
 
     this.persist();
+    invoiceAllocations.forEach((alloc) => {
+      const updatedSale = this.state.sales.find((s) => s.invoiceNumber === alloc.invoiceNumber);
+      if (updatedSale) {
+        this.publishSalePublicInvoice(updatedSale, true);
+      }
+    });
     return transaction;
   }
 
@@ -9093,6 +12074,18 @@ export class StorageRepository {
         vatNumber: shop.vatNumber || '',
         cashOpeningBalance: 0,
         bankOpeningBalance: 0,
+        currency: 'BHD',
+        vatEnabled: true,
+        enableVat: true,
+        vatQrEnabled: true,
+        taxRate: 10,
+        pricesIncludeTax: true,
+        cardFeeEnabled: false,
+        cardFeePercentage: 2.5,
+        appPasscodeEnabled: false,
+        whatsappAutoDownloadPdf: true,
+        whatsappCopyImageToClipboard: true,
+        whatsappInvoiceTextMessageEnabled: true,
         // Clean, professional default thermal print settings for newly created shops:
         thermalWidth: '80mm',
         thermalLogoSize: 'medium',
@@ -9421,6 +12414,9 @@ export class StorageRepository {
     this.state.consignment_sales = (this.state.consignment_sales || []).filter((cs) => cs.shopId !== id);
     this.state.consignment_settlements = (this.state.consignment_settlements || []).filter((cs) => cs.shopId !== id);
     this.state.consignment_logs = (this.state.consignment_logs || []).filter((cl) => cl.shopId !== id);
+    this.state.owner_handover_purchases = (this.state.owner_handover_purchases || []).filter((p) => p.shopId !== id);
+    this.state.owner_handover_expenses = (this.state.owner_handover_expenses || []).filter((e) => e.shopId !== id);
+    this.state.owner_handover_records = (this.state.owner_handover_records || []).filter((r) => r.shopId !== id);
     this.state.heldCarts = (this.state.heldCarts || []).filter((hc) => hc.shopId !== id);
     this.state.held_sales = (this.state.held_sales || []).filter((hc) => hc.shopId !== id);
     this.state.salesmen = (this.state.salesmen || []).filter((sm) => sm.shopId !== id);
@@ -9766,6 +12762,7 @@ export class StorageRepository {
     const directThermalPrint = bSettings.directThermalPrint ?? true;
     const directBarcodePrint = bSettings.directBarcodePrint ?? true;
     const whatsappBusinessPhone = bSettings.whatsappBusinessPhone !== undefined ? bSettings.whatsappBusinessPhone : (phone || '');
+    const whatsappCustomMessage1 = bSettings.whatsappCustomMessage1 !== undefined ? bSettings.whatsappCustomMessage1 : '';
     const whatsappCustomMessage = bSettings.whatsappCustomMessage !== undefined ? bSettings.whatsappCustomMessage : '';
     const whatsappApiEnabled = bSettings.whatsappApiEnabled ?? false;
     const whatsappPhoneNumberId = bSettings.whatsappPhoneNumberId || '';
@@ -9829,6 +12826,7 @@ export class StorageRepository {
       whatsappAccessToken,
       whatsappAutoDownloadPdf,
       whatsappCopyImageToClipboard,
+      whatsappCustomMessage1,
       whatsappCustomMessage,
       invoiceTheme,
       cardFeeEnabled: typeof bSettings.cardFeeEnabled === 'boolean' ? bSettings.cardFeeEnabled : false,
@@ -9836,6 +12834,10 @@ export class StorageRepository {
         typeof bSettings.cardFeePercentage === 'number' && !isNaN(bSettings.cardFeePercentage)
           ? bSettings.cardFeePercentage
           : 2.5,
+      appPasscodeEnabled: typeof bSettings.appPasscodeEnabled === 'boolean' ? bSettings.appPasscodeEnabled : false,
+      appPasscodeHash: bSettings.appPasscodeHash || '',
+      appPasscodeSalt: bSettings.appPasscodeSalt || '',
+      appPasscodeUpdatedAt: bSettings.appPasscodeUpdatedAt || '',
     };
   }
 
@@ -10033,36 +13035,50 @@ export class StorageRepository {
 
     // 9. Persist to localStorage
     try {
-      localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
-      localStorage.setItem(`quickline_shop_settings_${shopId}_v1`, JSON.stringify(updatedShopSettings));
+      const leanBranches = shops.map((s) => {
+        if (!s.settings) return s;
+        const { logoUrl, logo, qrCodeUrl, qrCode, ...restSettings } = s.settings;
+        return {
+          ...s,
+          settings: {
+            ...restSettings,
+            logoUrl: logoUrl && logoUrl.length < 500 ? logoUrl : '',
+            logo: logo && logo.length < 500 ? logo : '',
+            qrCodeUrl: qrCodeUrl && qrCodeUrl.length < 500 ? qrCodeUrl : '',
+            qrCode: qrCode && qrCode.length < 500 ? qrCode : '',
+          },
+        };
+      });
+      safeLocalStorageSet('quickline_shop_branches_v1', JSON.stringify(leanBranches));
+      safeLocalStorageSet(`quickline_shop_settings_${shopId}_v1`, JSON.stringify(updatedShopSettings));
 
       if (isMainShop) {
         this.state.settings = {
           ...this.state.settings,
           ...updatedShopSettings,
         };
-        localStorage.setItem('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
+        safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
         if (settings.whatsappBusinessPhone !== undefined) {
-          localStorage.setItem('quickline_whatsapp_test_phone_v1', updatedShopSettings.whatsappBusinessPhone || '');
+          safeLocalStorageSet('quickline_whatsapp_test_phone_v1', updatedShopSettings.whatsappBusinessPhone || '');
         }
         if (settings.invoiceFooter !== undefined || settings.receiptFooterText !== undefined) {
-          localStorage.setItem('quickline_invoice_footer_v1', cleanReceiptFooter);
+          safeLocalStorageSet('quickline_invoice_footer_v1', cleanReceiptFooter);
         }
         if (settings.invoiceTermsAndConditions !== undefined) {
-          localStorage.setItem('quickline_invoice_terms_v1', cleanTerms);
+          safeLocalStorageSet('quickline_invoice_terms_v1', cleanTerms);
         }
         if (settings.qrCodeUrl !== undefined || settings.qrCode !== undefined) {
-          localStorage.setItem('quickline_qr_code_url_v1', cleanQrCodeUrl);
+          safeLocalStorageSet('quickline_qr_code_url_v1', cleanQrCodeUrl);
         }
         if (settings.cardFeeEnabled !== undefined) {
-          localStorage.setItem('quickline_card_fee_enabled_v1', String(cleanCardFeeEnabled));
+          safeLocalStorageSet('quickline_card_fee_enabled_v1', String(cleanCardFeeEnabled));
         }
         if (settings.cardFeePercentage !== undefined) {
-          localStorage.setItem('quickline_card_fee_percentage_v1', String(cleanCardFeePercentage));
+          safeLocalStorageSet('quickline_card_fee_percentage_v1', String(cleanCardFeePercentage));
         }
       }
     } catch (err) {
-      console.error('Error saving shop-scoped settings', err);
+      console.warn('Managed shop-scoped settings storage notice', err);
     }
 
     this.persist();
@@ -10077,11 +13093,15 @@ export class StorageRepository {
   }
 
   public addAccessory(acc: Omit<AccessoryItem, 'id' | 'createdAt'>): AccessoryItem {
-    const cleanBarcode = (acc.barcode || '').trim() || this.generateUniqueBarcode();
-    const cleanWarranty = acc.warranty !== undefined ? acc.warranty.trim() || undefined : undefined;
     const assignedShopId = this.isSuperAdmin()
       ? (acc.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
+    const cleanInputBarcode = (acc.barcode || '').trim();
+    if (cleanInputBarcode && !this.isBarcodeUnique(cleanInputBarcode, undefined, assignedShopId)) {
+      throw new Error('This barcode already exists. Please enter a different barcode.');
+    }
+    const cleanBarcode = cleanInputBarcode || this.generateUniqueBarcode('200', [], assignedShopId);
+    const cleanWarranty = acc.warranty !== undefined ? acc.warranty.trim() || undefined : undefined;
     const nowIso = new Date().toISOString();
     const newAcc: AccessoryItem = {
       ...acc,
@@ -10092,14 +13112,14 @@ export class StorageRepository {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    this.state.accessories = [newAcc, ...this.state.accessories];
 
     // Mirror to general products table without creating duplicate products
     const existingProd = this.state.products.find(
       (p) =>
-        (p.barcode && p.barcode.trim().toLowerCase() === cleanBarcode.toLowerCase()) ||
-        (p.sku && p.sku.trim().toLowerCase() === cleanBarcode.toLowerCase()) ||
-        p.name.trim().toLowerCase() === acc.name.trim().toLowerCase()
+        (p.shopId || 'branch_1') === assignedShopId &&
+        ((p.barcode && p.barcode.trim().toLowerCase() === cleanBarcode.toLowerCase()) ||
+          (p.sku && p.sku.trim().toLowerCase() === cleanBarcode.toLowerCase()) ||
+          p.name.trim().toLowerCase() === acc.name.trim().toLowerCase())
     );
 
     if (existingProd) {
@@ -10135,10 +13155,12 @@ export class StorageRepository {
         hasImei: false,
         productType: 'accessory',
         location: acc.shelfLocation,
+        shopId: assignedShopId,
       });
       newAcc.productId = createdProd.id;
     }
 
+    this.state.accessories = [newAcc, ...this.state.accessories];
     this.persist();
     return newAcc;
   }
@@ -10147,6 +13169,24 @@ export class StorageRepository {
     const existing = this.state.accessories.find((a) => a.id === id);
     if (!existing || !this.isItemAccessible(existing.shopId)) return;
     if (!this.isSuperAdmin()) delete updates.shopId;
+
+    const targetShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    const linkedProdBefore = this.state.products.find(
+      (p) =>
+        (existing.productId && p.id === existing.productId) ||
+        (p.barcode && p.barcode.trim().toLowerCase() === existing.barcode.trim().toLowerCase()) ||
+        ((p.shopId || 'branch_1') === targetShopId &&
+          p.name.trim().toLowerCase() === existing.name.trim().toLowerCase())
+    );
+
+    if (updates.barcode !== undefined) {
+      const cleanBarcode = updates.barcode.trim();
+      const excludeIds = [id, existing.productId || '', linkedProdBefore?.id || ''].filter(Boolean);
+      if (cleanBarcode && !this.isBarcodeUnique(cleanBarcode, excludeIds, targetShopId)) {
+        throw new Error('This barcode already exists. Please enter a different barcode.');
+      }
+      updates = { ...updates, barcode: cleanBarcode };
+    }
 
     let targetAcc: AccessoryItem | undefined;
     this.state.accessories = this.state.accessories.map((a) => {
@@ -10161,32 +13201,24 @@ export class StorageRepository {
       return next;
     });
 
-    if (targetAcc) {
-      const linkedProd = this.state.products.find(
-        (p) =>
-          (targetAcc!.productId && p.id === targetAcc!.productId) ||
-          (p.barcode && p.barcode.trim().toLowerCase() === targetAcc!.barcode.trim().toLowerCase()) ||
-          p.name.trim().toLowerCase() === targetAcc!.name.trim().toLowerCase()
-      );
-      if (linkedProd) {
-        const prodUpdates: Partial<Product> = {};
-        if (updates.name !== undefined) prodUpdates.name = targetAcc.name;
-        if (updates.brand !== undefined) prodUpdates.brand = targetAcc.brand;
-        if (updates.barcode !== undefined) prodUpdates.barcode = targetAcc.barcode;
-        if (updates.costPrice !== undefined) {
-          prodUpdates.costPrice = targetAcc.costPrice;
-          prodUpdates.purchasePrice = targetAcc.costPrice;
-        }
-        if (updates.retailPrice !== undefined) prodUpdates.sellingPrice = targetAcc.retailPrice;
-        if (updates.stockQty !== undefined) {
-          prodUpdates.stock = targetAcc.stockQty;
-          prodUpdates.quantity = targetAcc.stockQty;
-        }
-        if (updates.shelfLocation !== undefined) prodUpdates.location = targetAcc.shelfLocation;
-        if (updates.warranty !== undefined) prodUpdates.warranty = targetAcc.warranty;
-        if (Object.keys(prodUpdates).length > 0) {
-          this.updateProduct(linkedProd.id, prodUpdates);
-        }
+    if (targetAcc && linkedProdBefore) {
+      const prodUpdates: Partial<Product> = {};
+      if (updates.name !== undefined) prodUpdates.name = targetAcc.name;
+      if (updates.brand !== undefined) prodUpdates.brand = targetAcc.brand;
+      if (updates.barcode !== undefined) prodUpdates.barcode = targetAcc.barcode;
+      if (updates.costPrice !== undefined) {
+        prodUpdates.costPrice = targetAcc.costPrice;
+        prodUpdates.purchasePrice = targetAcc.costPrice;
+      }
+      if (updates.retailPrice !== undefined) prodUpdates.sellingPrice = targetAcc.retailPrice;
+      if (updates.stockQty !== undefined) {
+        prodUpdates.stock = targetAcc.stockQty;
+        prodUpdates.quantity = targetAcc.stockQty;
+      }
+      if (updates.shelfLocation !== undefined) prodUpdates.location = targetAcc.shelfLocation;
+      if (updates.warranty !== undefined) prodUpdates.warranty = targetAcc.warranty;
+      if (Object.keys(prodUpdates).length > 0) {
+        this.updateProduct(linkedProdBefore.id, prodUpdates);
       }
     }
     this.persist();
@@ -10795,7 +13827,21 @@ export class StorageRepository {
     const totalRepairProfit = Number((totalRepairRevenue - totalRepairCost).toFixed(3));
 
     // 3. Combined Total Sales / Revenue, Total COGS / Cost, and Gross Profit for selected period
-    const todaySalesAmount = Number((todayProductSalesAmount + todayRepairRevenue).toFixed(3));
+    // Credit Notes issued in the selected period reduce the sales total:
+    const seenCreditNoteIds = new Set<string>();
+    const uniqueCreditNotes = (currentData.credit_notes || []).filter((cn) => {
+      if (!cn || !cn.id || seenCreditNoteIds.has(cn.id)) return false;
+      seenCreditNoteIds.add(cn.id);
+      return true;
+    });
+    const creditNotesInPeriod = uniqueCreditNotes.filter((cn) => matchesDateFilter(cn.date || cn.createdAt));
+    const todayCreditNotesAmount = Number(
+      creditNotesInPeriod.reduce((sum, cn) => sum + (cn.amount || 0), 0).toFixed(3)
+    );
+    const todayCreditNotesCount = creditNotesInPeriod.length;
+
+    const grossSalesBeforeCredits = Number((todayProductSalesAmount + todayRepairRevenue).toFixed(3));
+    const todaySalesAmount = Math.max(0, Number((grossSalesBeforeCredits - todayCreditNotesAmount).toFixed(3)));
     const todaySalesCount = todayProductSalesCount + todayRepairCompletedCount;
     const todayCostAmount = Number((todayProductCostAmount + todayRepairCost).toFixed(3));
     const grossProfit = Number((todaySalesAmount - todayCostAmount).toFixed(3));
@@ -11017,6 +14063,10 @@ export class StorageRepository {
       periodLabel,
       todaySalesAmount,
       todaySalesCount,
+      todayCreditNotesAmount,
+      todayCreditNotesCount,
+      grossSalesBeforeCredits,
+      creditNotesInPeriod,
       todayProductSalesAmount,
       todayProductSalesCount,
       todayProductCostAmount,
@@ -11093,24 +14143,34 @@ export class StorageRepository {
 
   public addSalesman(data: Omit<Salesman, 'id' | 'createdAt'>): Salesman {
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const nowIso = new Date().toISOString();
+    const rawShopId = data.shopId && data.shopId !== 'all' ? data.shopId : undefined;
     const assignedShopId = this.isSuperAdmin()
-      ? (data.shopId || this.resolveNewItemShopId())
-      : this.getActiveShopId();
+      ? (rawShopId || this.resolveNewItemShopId())
+      : (this.getActiveShopId() === 'all' ? this.resolveNewItemShopId() : this.getActiveShopId());
     const cleanPhone = (data.phone || '').replace(/\D/g, '');
     const cleanName = (data.name || '').toLowerCase().trim();
-    const existing = (this.state.salesmen || []).find((s) => (cleanPhone && (s.phone || '').replace(/\D/g, '') === cleanPhone) || (cleanName && s.name.toLowerCase().trim() === cleanName));
+    const existing = (this.state.salesmen || []).find((s) => {
+      const sShop = s.shopId || 'branch_1';
+      if (sShop !== assignedShopId) return false;
+      return (
+        (cleanPhone && (s.phone || '').replace(/\D/g, '') === cleanPhone) ||
+        (cleanName && s.name.toLowerCase().trim() === cleanName)
+      );
+    });
     if (existing) {
       return existing;
     }
     const newSalesman: Salesman = {
       ...data,
-      id: generateStableUniqueId('sm', cleanPhone || cleanName),
+      id: generateStableUniqueId('sm', `${assignedShopId}_${cleanPhone || cleanName}`),
       shopId: assignedShopId,
       active: data.active !== undefined ? data.active : true,
-      openingBalance: typeof data.openingBalance === 'number' ? data.openingBalance : 0,
+      openingBalance: typeof data.openingBalance === 'number' ? Math.max(0, Number(data.openingBalance.toFixed(3))) : 0,
       handovers: [],
       remittances: [],
       createdAt: nowStr,
+      updatedAt: nowIso,
     };
     this.state.salesmen = [...(this.state.salesmen || []), newSalesman];
     this.persist();
@@ -11126,13 +14186,13 @@ export class StorageRepository {
     if (!this.isItemAccessible(list[idx].shopId)) {
       throw new Error('Forbidden: Access denied to salesman from another shop');
     }
-    if (!this.isSuperAdmin()) {
+    if (!this.isSuperAdmin() || updates.shopId === 'all') {
       delete updates.shopId;
     }
     const updated: Salesman = {
       ...list[idx],
       ...updates,
-      updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
+      updatedAt: new Date().toISOString(),
     };
     this.state.salesmen = [...list.slice(0, idx), updated, ...list.slice(idx + 1)];
     this.persist();
@@ -11154,10 +14214,15 @@ export class StorageRepository {
       return { success: false, error: 'Forbidden: Access denied to salesman from another shop' };
     }
 
-    // Safety check: verify if historical sales exist with this salesman
-    const hasSales = this.state.sales.some(
-      (s) => s.salesmanId === id || (s.salesmanName && s.salesmanName.toLowerCase() === salesman.name.toLowerCase())
-    );
+    // Safety check: verify if historical sales exist with this salesman (respect shopId when falling back to name)
+    const smShopId = salesman.shopId || this.getActiveShopId() || 'branch_1';
+    const hasSales = this.state.sales.some((s) => {
+      if (s.salesmanId === id) return true;
+      if (!s.salesmanId && s.salesmanName && s.salesmanName.toLowerCase() === salesman.name.toLowerCase()) {
+        return (s.shopId || 'branch_1') === smShopId;
+      }
+      return false;
+    });
 
     if (hasSales) {
       return {
@@ -11166,7 +14231,6 @@ export class StorageRepository {
       };
     }
 
-    const smShopId = salesman.shopId || this.getActiveShopId() || 'branch_1';
     const cleanPhone = salesman.phone ? salesman.phone.replace(/\D/g, '') : undefined;
     this.recordDeletion({
       id: salesman.id,
@@ -11190,12 +14254,24 @@ export class StorageRepository {
       throw new Error('Forbidden: Access denied to salesman from another shop');
     }
 
+    const cleanAmount = Number(Number(data.amount).toFixed(3));
+    if (isNaN(cleanAmount) || cleanAmount <= 0) {
+      throw new Error('Handover amount must be greater than 0.000 BHD.');
+    }
+
+    const stats = this.getSalesmanStats(salesmanId);
+    if (cleanAmount > stats.currentHandCash + 0.0005) {
+      throw new Error(
+        `Handover amount (${formatBHD(cleanAmount)}) exceeds salesman's available hand cash (${formatBHD(stats.currentHandCash)}).`
+      );
+    }
+
     const nowStr = data.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
     const handover: CashHandover = {
-      id: `hand_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: generateStableUniqueId('hand'),
       salesmanId,
       salesmanName: salesman.name,
-      amount: Number(Number(data.amount).toFixed(3)),
+      amount: cleanAmount,
       date: nowStr,
       receivedBy: data.receivedBy || 'Shop Admin',
       notes: data.notes,
@@ -11220,6 +14296,9 @@ export class StorageRepository {
   ): CashHandover {
     const salesman = this.getSalesman(salesmanId);
     if (!salesman) throw new Error('Salesman not found');
+    if (!this.isItemAccessible(salesman.shopId)) {
+      throw new Error('Forbidden: Access denied to salesman from another shop');
+    }
 
     const currentHandovers = salesman.handovers || salesman.remittances || [];
     const idx = currentHandovers.findIndex((h) => h.id === handoverId);
@@ -11227,9 +14306,25 @@ export class StorageRepository {
 
     const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
     const existing = currentHandovers[idx];
+    let nextAmount = existing.amount;
+    if (updates.amount !== undefined) {
+      const cleanAmount = Number(Number(updates.amount).toFixed(3));
+      if (isNaN(cleanAmount) || cleanAmount <= 0) {
+        throw new Error('Handover amount must be greater than 0.000 BHD.');
+      }
+      const stats = this.getSalesmanStats(salesmanId);
+      const maxAllowed = Number((stats.currentHandCash + (existing.amount || 0)).toFixed(3));
+      if (cleanAmount > maxAllowed + 0.0005) {
+        throw new Error(
+          `Corrected handover amount (${formatBHD(cleanAmount)}) exceeds salesman's available hand cash (${formatBHD(maxAllowed)}).`
+        );
+      }
+      nextAmount = cleanAmount;
+    }
+
     const updated: CashHandover = {
       ...existing,
-      amount: updates.amount !== undefined ? Number(Number(updates.amount).toFixed(3)) : existing.amount,
+      amount: nextAmount,
       date: updates.date || existing.date,
       receivedBy: updates.receivedBy || existing.receivedBy,
       notes: updates.notes !== undefined ? updates.notes : existing.notes,
@@ -11248,6 +14343,9 @@ export class StorageRepository {
   public deleteCashHandover(salesmanId: string, handoverId: string): { success: boolean } {
     const salesman = this.getSalesman(salesmanId);
     if (!salesman) throw new Error('Salesman not found');
+    if (!this.isItemAccessible(salesman.shopId)) {
+      throw new Error('Forbidden: Access denied to salesman from another shop');
+    }
 
     const currentHandovers = salesman.handovers || salesman.remittances || [];
     const nextHandovers = currentHandovers.filter((h) => h.id !== handoverId);
@@ -11264,6 +14362,16 @@ export class StorageRepository {
     data: { amount: number; receivedBy?: string; notes?: string; date?: string }
   ): CashHandover {
     return this.addCashHandover(salesmanId, data);
+  }
+
+  public calculateStaffCommission(
+    salesman: Pick<
+      Salesman,
+      'commissionType' | 'commissionRate' | 'profitBlockSize' | 'commissionPerBlock' | 'monthlySalary'
+    >,
+    actualGrossProfit: number
+  ): StaffCommissionResult {
+    return calculateStaffProfitCommission(salesman, actualGrossProfit);
   }
 
   public getSalesmanStats(
@@ -11294,15 +14402,25 @@ export class StorageRepository {
         handovers: [] as CashHandover[],
         totalCost: 0,
         grossProfit: 0,
+        commissionInfo: {
+          commissionType: 'none' as StaffCommissionType,
+          actualGrossProfit: 0,
+          earnedCommission: 0,
+          monthlySalary: 0,
+          description: 'No staff record',
+        },
+        earnedCommission: 0,
+        monthlySalary: 0,
       };
     }
 
     const nameLower = salesman.name.trim().toLowerCase();
-    const allSalesmanSales = this.getState().sales.filter(
+    const scopedState = this.getState();
+    const allSalesmanSales = scopedState.sales.filter(
       (s) =>
         s.status !== 'refunded' &&
         (s.salesmanId === salesmanId ||
-          (s.salesmanName && s.salesmanName.trim().toLowerCase() === nameLower))
+          (!s.salesmanId && s.salesmanName && s.salesmanName.trim().toLowerCase() === nameLower))
     );
 
     const matchesPeriod = dateFilter
@@ -11312,6 +14430,40 @@ export class StorageRepository {
     const sales = dateFilter
       ? allSalesmanSales.filter((s) => matchesPeriod(s.date || s.createdAt))
       : allSalesmanSales;
+
+    // Track subsequent customer due settlements (collected at Shop Counter/Bank via settleCustomerDue)
+    // so they are NEVER double-counted into Salesman Hand Cash.
+    const subsequentSettlementsByInvoice = new Map<string, number>();
+    (scopedState.payments || []).forEach((p) => {
+      if (p.type === 'customer_receipt' && p.referenceType === 'account_settlement') {
+        const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+        if (Array.isArray(allocs) && allocs.length > 0) {
+          allocs.forEach((a) => {
+            if (a.invoiceNumber && a.amount > 0) {
+              const cur = subsequentSettlementsByInvoice.get(a.invoiceNumber) || 0;
+              subsequentSettlementsByInvoice.set(a.invoiceNumber, Number((cur + a.amount).toFixed(3)));
+            }
+          });
+        } else if (p.referenceInvoice) {
+          const cur = subsequentSettlementsByInvoice.get(p.referenceInvoice) || 0;
+          subsequentSettlementsByInvoice.set(p.referenceInvoice, Number((cur + (p.amount || 0)).toFixed(3)));
+        }
+      }
+    });
+
+    const getCheckoutCashCollectedForSale = (s: Sale): number => {
+      const subsequentPaid = subsequentSettlementsByInvoice.get(s.invoiceNumber) || 0;
+      const checkoutPaid = Math.max(0, Number(((s.paidAmount || 0) - subsequentPaid).toFixed(3)));
+      const directCheckoutPaid = Math.max(0, Number((checkoutPaid - (s.advanceAmountUsed || 0)).toFixed(3)));
+
+      if (s.paymentMethod === 'cash') {
+        return directCheckoutPaid;
+      }
+      if (s.paymentMethod === 'split' && s.splitDetails?.cash) {
+        return Math.max(0, Number(Math.min(directCheckoutPaid, s.splitDetails.cash || 0).toFixed(3)));
+      }
+      return 0;
+    };
 
     const totalInvoices = sales.length;
     const totalSales = Number(sales.reduce((sum, s) => sum + (s.grandTotal || 0), 0).toFixed(3));
@@ -11348,30 +14500,14 @@ export class StorageRepository {
       sales.reduce((sum, s) => sum + (s.dueAmount || 0), 0).toFixed(3)
     );
 
-    // Hand Cash increases ONLY from actual cash collected by that Salesman
+    // Hand Cash increases ONLY from actual cash collected at checkout by that Salesman
     const cashCollected = Number(
-      sales.reduce((sum, s) => {
-        if (s.paymentMethod === 'cash') {
-          return sum + (s.paidAmount || 0);
-        }
-        if (s.paymentMethod === 'split' && s.splitDetails?.cash) {
-          return sum + (s.splitDetails.cash || 0);
-        }
-        return sum;
-      }, 0).toFixed(3)
+      sales.reduce((sum, s) => sum + getCheckoutCashCollectedForSale(s), 0).toFixed(3)
     );
 
     // All-time cash collected & handovers for currentHandCash balance
     const allTimeCashCollected = Number(
-      allSalesmanSales.reduce((sum, s) => {
-        if (s.paymentMethod === 'cash') {
-          return sum + (s.paidAmount || 0);
-        }
-        if (s.paymentMethod === 'split' && s.splitDetails?.cash) {
-          return sum + (s.splitDetails.cash || 0);
-        }
-        return sum;
-      }, 0).toFixed(3)
+      allSalesmanSales.reduce((sum, s) => sum + getCheckoutCashCollectedForSale(s), 0).toFixed(3)
     );
 
     const openingHandCash = Number((salesman.openingBalance || 0).toFixed(3));
@@ -11400,6 +14536,9 @@ export class StorageRepository {
       sales.reduce((sum, s) => sum + getSaleProfit(s), 0).toFixed(3)
     );
 
+    // Calculate commission strictly from actual gross profit (never from total sales)
+    const commissionInfo = calculateStaffProfitCommission(salesman, grossProfit);
+
     return {
       salesman,
       sales,
@@ -11418,7 +14557,141 @@ export class StorageRepository {
       handovers: handoversList,
       totalCost,
       grossProfit,
+      commissionInfo,
+      earnedCommission: commissionInfo.earnedCommission,
+      monthlySalary: commissionInfo.monthlySalary,
     };
+  }
+
+  // ==========================================
+  // STAFF MONTHLY SALARY & COMMISSION REPORT
+  // ==========================================
+
+  public getStaffCommissionPayments(salesmanId?: string, month?: string): StaffCommissionPayment[] {
+    const activeShopId = this.getActiveShopId();
+    const isSuperAll = this.isSuperAdmin() && (!activeShopId || activeShopId === 'all');
+    return (this.state.staff_commission_payments || []).filter((p) => {
+      const matchShop = isSuperAll
+        ? true
+        : (p.shopId || 'branch_1') === (activeShopId || 'branch_1');
+      const matchSalesman = !salesmanId || p.salesmanId === salesmanId;
+      const matchMonth = !month || p.month === month;
+      return matchShop && matchSalesman && matchMonth;
+    });
+  }
+
+  public addStaffCommissionPayment(
+    data: Omit<StaffCommissionPayment, 'id' | 'createdAt' | 'updatedAt' | 'shopId'> & { id?: string; shopId?: string }
+  ): StaffCommissionPayment {
+    const linkedSalesman = (this.state.salesmen || []).find((s) => s.id === data.salesmanId);
+    const rawShopId = (data.shopId && data.shopId !== 'all' ? data.shopId : undefined) ||
+      (linkedSalesman?.shopId && linkedSalesman.shopId !== 'all' ? linkedSalesman.shopId : undefined);
+    const activeShop = this.getActiveShopId();
+    const assignedShopId = this.isSuperAdmin()
+      ? (rawShopId || this.resolveNewItemShopId())
+      : (activeShop && activeShop !== 'all' ? activeShop : this.resolveNewItemShopId());
+
+    const cleanAmount = Number(Number(data.amount || 0).toFixed(3));
+    if (isNaN(cleanAmount) || cleanAmount <= 0) {
+      throw new Error('Commission payment amount must be greater than 0.000 BHD.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const newPayment: StaffCommissionPayment = {
+      ...data,
+      id: data.id || generateStableUniqueId('scp'),
+      shopId: assignedShopId,
+      amount: cleanAmount,
+      paymentDate: data.paymentDate || nowIso.slice(0, 10),
+      paidById: data.paidById || this.getActiveUser()?.id,
+      paidByName: data.paidByName || this.getActiveUser()?.name,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.staff_commission_payments = [
+      newPayment,
+      ...(this.state.staff_commission_payments || []),
+    ];
+    this.persist();
+    return newPayment;
+  }
+
+  public deleteStaffCommissionPayment(id: string): { success: boolean; error?: string } {
+    const list = this.state.staff_commission_payments || [];
+    const item = list.find((p) => p.id === id);
+    if (!item) return { success: false, error: 'Payment not found' };
+    if (!this.isItemAccessible(item.shopId)) {
+      return { success: false, error: 'Forbidden: Access denied' };
+    }
+
+    this.recordDeletion({
+      id: item.id,
+      collection: 'staff_commission_payments',
+      shopId: item.shopId || this.getActiveShopId() || 'branch_1',
+    });
+
+    this.state.staff_commission_payments = list.filter((p) => p.id !== id);
+    this.persist();
+    return { success: true };
+  }
+
+  public getStaffMonthlyCommissionReport(month: string, filterSalesmanId?: string) {
+    const [yearStr, monthStr] = month.split('-');
+    const year = parseInt(yearStr, 10) || new Date().getFullYear();
+    const mon = parseInt(monthStr, 10) || (new Date().getMonth() + 1);
+
+    const startDate = `${year}-${String(mon).padStart(2, '0')}-01`;
+    const lastDay = new Date(year, mon, 0).getDate();
+    const endDate = `${year}-${String(mon).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+
+    const salesmen = this.getSalesmen().filter((sm) => {
+      if (!this.isItemAccessible(sm.shopId)) return false;
+      if (filterSalesmanId && filterSalesmanId !== 'all') {
+        return sm.id === filterSalesmanId;
+      }
+      return true;
+    });
+
+    const allPayments = this.getStaffCommissionPayments(undefined, month);
+
+    return salesmen.map((sm) => {
+      const stats = this.getSalesmanStats(sm.id, {
+        preset: 'custom',
+        startDate,
+        endDate,
+      });
+
+      const monthlySalary =
+        typeof sm.monthlySalary === 'number' && sm.monthlySalary > 0
+          ? Number(sm.monthlySalary.toFixed(3))
+          : 0;
+
+      const earnedCommission = stats.earnedCommission;
+
+      const smPayments = allPayments.filter((p) => p.salesmanId === sm.id);
+      const commissionPaid = Number(
+        smPayments.reduce((sum, p) => sum + (p.amount || 0), 0).toFixed(3)
+      );
+
+      const commissionUnpaid = Number(Math.max(0, earnedCommission - commissionPaid).toFixed(3));
+      const totalSalaryPlusEarnedCommission = Number((monthlySalary + earnedCommission).toFixed(3));
+
+      return {
+        salesman: sm,
+        month,
+        startDate,
+        endDate,
+        monthlySalary,
+        earnedCommission,
+        commissionPaid,
+        commissionUnpaid,
+        totalSalaryPlusEarnedCommission,
+        commissionInfo: stats.commissionInfo,
+        stats,
+        payments: smPayments,
+      };
+    });
   }
 
   // ==========================================
@@ -11602,9 +14875,19 @@ export class StorageRepository {
     // Map subsequent due settlements on sales to prevent counting settled dues twice
     const subsequentSettlementsByInvoice = new Map<string, number>();
     (scoped.payments || []).forEach((p) => {
-      if (p.type === 'customer_receipt' && p.referenceType === 'account_settlement' && p.referenceInvoice) {
-        const cur = subsequentSettlementsByInvoice.get(p.referenceInvoice) || 0;
-        subsequentSettlementsByInvoice.set(p.referenceInvoice, cur + (p.amount || 0));
+      if (p.type === 'customer_receipt' && p.referenceType === 'account_settlement') {
+        const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+        if (Array.isArray(allocs) && allocs.length > 0) {
+          allocs.forEach((a) => {
+            if (a.invoiceNumber && a.amount > 0) {
+              const cur = subsequentSettlementsByInvoice.get(a.invoiceNumber) || 0;
+              subsequentSettlementsByInvoice.set(a.invoiceNumber, cur + a.amount);
+            }
+          });
+        } else if (p.referenceInvoice) {
+          const cur = subsequentSettlementsByInvoice.get(p.referenceInvoice) || 0;
+          subsequentSettlementsByInvoice.set(p.referenceInvoice, cur + (p.amount || 0));
+        }
       }
     });
 
@@ -11678,49 +14961,54 @@ export class StorageRepository {
           });
         }
       } else if (checkoutPaid > 0) {
-        if (s.paymentMethod === 'cash') {
-          if (!isField) {
+        const advanceUsed = s.advanceAmountUsed || 0;
+        const directPaid = Math.max(0, Number((checkoutPaid - advanceUsed).toFixed(3)));
+
+        if (directPaid > 0) {
+          if (s.paymentMethod === 'cash') {
+            if (!isField) {
+              txs.push({
+                id: `sale_cash_${s.id}`,
+                date: dt.date,
+                time: dt.time,
+                dateTime: dt.dateTime,
+                timestamp: dt.timestamp,
+                type: 'cash_sale',
+                typeLabel: 'Cash Sale (Counter POS)',
+                direction: 'in',
+                amount: directPaid,
+                paymentMethod: 'cash',
+                source: 'cash',
+                reference: s.invoiceNumber,
+                sourceModule: 'sales',
+                partyName: s.customerName,
+                notes: `Cash collected at checkout for invoice ${s.invoiceNumber}${advanceUsed > 0 ? ` [Advance Applied: ${formatBHD(advanceUsed)}]` : ''}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
+              });
+            }
+          } else if (s.paymentMethod === 'benefit_pay' || s.paymentMethod === 'card') {
+            const isCard = s.paymentMethod === 'card';
+            const cardEffectiveDateStr = isCard && s.settlementDate ? s.settlementDate : dt.date;
+            const dtBank = isCard && s.settlementDate ? parseDateTime(cardEffectiveDateStr) : dt;
             txs.push({
-              id: `sale_cash_${s.id}`,
-              date: dt.date,
-              time: dt.time,
-              dateTime: dt.dateTime,
-              timestamp: dt.timestamp,
-              type: 'cash_sale',
-              typeLabel: 'Cash Sale (Counter POS)',
+              id: `sale_bank_${s.id}`,
+              date: dtBank.date,
+              time: dtBank.time,
+              dateTime: dtBank.dateTime,
+              timestamp: dtBank.timestamp,
+              type: 'bank_sale',
+              typeLabel: isField
+                ? `Field Sale (${isCard ? 'Card POS' : 'BenefitPay'})`
+                : `Bank Sale (${isCard ? 'Card POS' : 'BenefitPay'})`,
               direction: 'in',
-              amount: checkoutPaid,
-              paymentMethod: 'cash',
-              source: 'cash',
+              amount: isCard ? (s.expectedSettlementAmount ?? directPaid) : directPaid,
+              paymentMethod: s.paymentMethod,
+              source: 'bank',
               reference: s.invoiceNumber,
               sourceModule: 'sales',
               partyName: s.customerName,
-              notes: `Cash collected at checkout for invoice ${s.invoiceNumber}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
+              notes: `${isCard ? `Card settlement payout (Settlement Date: ${cardEffectiveDateStr})` : 'BenefitPay confirmation'} for invoice ${s.invoiceNumber}${advanceUsed > 0 ? ` [Advance Applied: ${formatBHD(advanceUsed)}]` : ''}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
             });
           }
-        } else if (s.paymentMethod === 'benefit_pay' || s.paymentMethod === 'card') {
-          const isCard = s.paymentMethod === 'card';
-          const cardEffectiveDateStr = isCard && s.settlementDate ? s.settlementDate : dt.date;
-          const dtBank = isCard && s.settlementDate ? parseDateTime(cardEffectiveDateStr) : dt;
-          txs.push({
-            id: `sale_bank_${s.id}`,
-            date: dtBank.date,
-            time: dtBank.time,
-            dateTime: dtBank.dateTime,
-            timestamp: dtBank.timestamp,
-            type: 'bank_sale',
-            typeLabel: isField
-              ? `Field Sale (${isCard ? 'Card POS' : 'BenefitPay'})`
-              : `Bank Sale (${isCard ? 'Card POS' : 'BenefitPay'})`,
-            direction: 'in',
-            amount: isCard ? (s.expectedSettlementAmount ?? checkoutPaid) : checkoutPaid,
-            paymentMethod: s.paymentMethod,
-            source: 'bank',
-            reference: s.invoiceNumber,
-            sourceModule: 'sales',
-            partyName: s.customerName,
-            notes: `${isCard ? `Card settlement payout (Settlement Date: ${cardEffectiveDateStr})` : 'BenefitPay confirmation'} for invoice ${s.invoiceNumber}${s.dueAmount > 0 ? ` (Partial: Due ${s.dueAmount.toFixed(3)} BD)` : ''}`,
-          });
         }
       }
     });
@@ -11731,11 +15019,10 @@ export class StorageRepository {
       const isRepairPayment =
         p.type === 'repair_payment' ||
         Boolean(p.referenceInvoice && p.referenceInvoice.startsWith('REP-'));
-
       const isCheckoutPayment =
         p.notes?.includes('POS checkout') ||
         p.notes?.includes('Split Payment') ||
-        (p.referenceType !== 'account_settlement' && p.referenceInvoice?.startsWith('QLP-INV-') && !p.voucherNo?.startsWith('CR-DUE-'));
+        (p.referenceType !== 'account_settlement' && (p.referenceInvoice?.startsWith('QLP-INV-') || Boolean(p.referenceInvoice)) && !p.voucherNo?.startsWith('CR-DUE-'));
 
       if (isRepairPayment) {
         const isCash = p.paymentMethod === 'cash';
@@ -11755,6 +15042,44 @@ export class StorageRepository {
           sourceModule: 'repairs',
           partyName: p.partyName,
           notes: p.notes || `Repair ticket service payment from ${p.partyName}`,
+        });
+      } else if (p.referenceType === 'advance_deposit') {
+        const isCash = p.paymentMethod === 'cash';
+        txs.push({
+          id: p.id,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp,
+          type: 'customer_advance_deposit',
+          typeLabel: isCash ? 'Customer Advance Deposit (Cash)' : `Customer Advance Deposit (${p.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Bank'})`,
+          direction: 'in',
+          amount: p.amount,
+          paymentMethod: p.paymentMethod,
+          source: isCash ? 'cash' : 'bank',
+          reference: p.voucherNo,
+          sourceModule: 'advance',
+          partyName: p.partyName,
+          notes: p.notes || `Advance deposit received from ${p.partyName}`,
+        });
+      } else if (p.referenceType === 'advance_refund') {
+        const isCash = p.paymentMethod === 'cash';
+        txs.push({
+          id: p.id,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp,
+          type: 'customer_advance_refund',
+          typeLabel: isCash ? 'Customer Advance Refund (Cash Payout)' : `Customer Advance Refund (${p.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Bank'})`,
+          direction: 'out',
+          amount: p.amount,
+          paymentMethod: p.paymentMethod,
+          source: isCash ? 'cash' : 'bank',
+          reference: p.voucherNo,
+          sourceModule: 'advance',
+          partyName: p.partyName,
+          notes: p.notes || `Advance deposit refund returned to ${p.partyName}`,
         });
       } else if (p.type === 'customer_receipt' && !isCheckoutPayment) {
         const isCash = p.paymentMethod === 'cash';
@@ -11880,6 +15205,39 @@ export class StorageRepository {
         sourceModule: 'expenses',
         partyName: e.category,
         notes: e.title + (e.notes ? ` - ${e.notes}` : ''),
+      });
+    });
+
+    // 8. Business Transactions: Payment In & Payment Out
+    const activeShop = this.getActiveShopId();
+    const isSuperUser = this.isSuperAdmin(this.getActiveUser());
+    const rawBizPayments = this.state.business_payments || [];
+    const scopedBizPayments = isSuperUser && (!activeShop || activeShop === 'all')
+      ? rawBizPayments
+      : rawBizPayments.filter((bp) => bp.shopId === activeShop || (!bp.shopId && activeShop === 'branch_1'));
+
+    scopedBizPayments.forEach((bp) => {
+      const dt = parseDateTime(bp.date || bp.createdAt);
+      const isCash = bp.destinationSource === 'cash';
+      const isPaymentIn = bp.direction === 'in';
+      txs.push({
+        id: `biz_pay_${bp.id}`,
+        date: dt.date,
+        time: dt.time,
+        dateTime: dt.dateTime,
+        timestamp: dt.timestamp,
+        type: isPaymentIn ? 'business_payment_in' : 'business_payment_out',
+        typeLabel: isPaymentIn
+          ? `Payment In (${isCash ? 'Shop Cash' : 'Bank'})`
+          : `Payment Out (${isCash ? 'Shop Cash' : 'Bank'})`,
+        direction: isPaymentIn ? 'in' : 'out',
+        amount: bp.amount,
+        paymentMethod: bp.paymentMethod || (isCash ? 'cash' : 'bank_transfer'),
+        source: isCash ? 'cash' : 'bank',
+        reference: bp.paymentNumber + (bp.reference ? ` [${bp.reference}]` : ''),
+        sourceModule: 'business_transactions',
+        partyName: bp.partyName || (bp.partyType ? `${bp.partyType.toUpperCase()}` : 'Business Transaction'),
+        notes: bp.notes || (isPaymentIn ? 'Business Payment In' : 'Business Payment Out'),
       });
     });
 
@@ -12164,9 +15522,32 @@ export class StorageRepository {
         secondaryKey: p.voucherNo ? `${payShopId}_${p.voucherNo}` : undefined,
       });
 
-      // If it's a customer due collection linked to an invoice
+      // If it's a customer due collection linked to an invoice (single or multi-invoice allocation)
       if (p.type === 'customer_receipt') {
-        if (p.referenceInvoice) {
+        const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+        if (Array.isArray(allocs) && allocs.length > 0) {
+          allocs.forEach((a) => {
+            if (!a.invoiceNumber || !(a.amount > 0)) return;
+            const inv = this.state.invoices.find((i) => i.invoiceNumber === a.invoiceNumber);
+            if (inv) {
+              const newPaid = Math.max(0, Number(((inv.paidAmount || 0) - a.amount).toFixed(3)));
+              const newDue = Math.max(0, Number(((inv.grandTotal || 0) - newPaid).toFixed(3)));
+              inv.paidAmount = newPaid;
+              inv.dueAmount = newDue;
+              inv.paymentStatus = newDue <= 0.0001 ? 'paid' : (newPaid > 0 ? 'partial' : 'unpaid');
+              inv.status = newDue <= 0.0001 ? 'paid' : 'partial';
+            }
+
+            const sale = this.state.sales.find((s) => s.invoiceNumber === a.invoiceNumber);
+            if (sale) {
+              const newPaid = Math.max(0, Number(((sale.paidAmount || 0) - a.amount).toFixed(3)));
+              const newDue = Math.max(0, Number(((sale.grandTotal || 0) - newPaid).toFixed(3)));
+              sale.paidAmount = newPaid;
+              sale.dueAmount = newDue;
+              sale.status = newDue <= 0.0001 ? 'completed' : 'partial_due';
+            }
+          });
+        } else if (p.referenceInvoice) {
           const inv = this.state.invoices.find((i) => i.invoiceNumber === p.referenceInvoice);
           if (inv) {
             const newPaid = Math.max(0, Number(((inv.paidAmount || 0) - pAmount).toFixed(3)));
@@ -12195,6 +15576,98 @@ export class StorageRepository {
         return {
           success: true,
           message: `Customer due collection of ${formatBHD(pAmount)} reversed: Customer Due balance increased by ${formatBHD(pAmount)}, and ${account === 'cash' ? 'Cash' : 'Bank'} balance reduced.`,
+          reversedAmount: pAmount,
+          affectedAccount: account,
+        };
+      }
+
+      // If it's a supplier consignment settlement payment, cleanly reverse the linked ConsignmentSettlement & restore payable
+      if (p.type === 'supplier_payment' && p.referenceType === 'consignment_settlement') {
+        const targetRef = p.referenceInvoice || p.voucherNo;
+        const settlement = (this.state.consignment_settlements || []).find(
+          (cs) =>
+            cs.settlementNumber === targetRef &&
+            (cs.shopId || 'branch_1') === payShopId
+        );
+        if (settlement) {
+          this.recordDeletion({
+            id: settlement.id,
+            collection: 'consignment_settlements',
+            shopId: settlement.shopId || payShopId,
+            secondaryKey: `${settlement.shopId || payShopId}_${settlement.settlementNumber}`,
+          });
+
+          const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 16);
+          const dateStr = nowIso.split(' ')[0];
+
+          (settlement.items || []).forEach((sItem) => {
+            const idx = (this.state.consignment_stocks || []).findIndex((cs) => cs.id === sItem.consignmentStockId);
+            if (idx !== -1) {
+              const target = this.state.consignment_stocks[idx];
+              const nextSettledAmt = Math.max(0, Number(((target.settledAmountTotal || 0) - (sItem.payableAmount || 0)).toFixed(3)));
+              const nextSettledQty = Math.max(0, Number(((target.settledQuantity || 0) - (sItem.quantitySettled || 0)).toFixed(2)));
+              const nextPayable = Math.max(0, Number(((target.soldCostTotal || 0) - nextSettledAmt).toFixed(3)));
+              this.state.consignment_stocks[idx] = {
+                ...target,
+                settledAmountTotal: nextSettledAmt,
+                settledQuantity: nextSettledQty,
+                supplierPayable: nextPayable,
+                updatedAt: nowIso,
+              };
+
+              let budgetToRevert = sItem.payableAmount || 0;
+              this.state.consignment_sales = (this.state.consignment_sales || []).map((link) => {
+                if (link.consignmentStockId !== target.id || budgetToRevert <= 0.0001) return link;
+                const hasThisSettlement = (link.settlementIds || []).includes(settlement.settlementNumber);
+                if (!hasThisSettlement && (link.settledAmount || 0) <= 0.0001) return link;
+                const revertAmt = Number(Math.min(link.settledAmount || 0, budgetToRevert).toFixed(3));
+                budgetToRevert = Number(Math.max(0, budgetToRevert - revertAmt).toFixed(3));
+                const nextLinkSettledAmt = Math.max(0, Number(((link.settledAmount || 0) - revertAmt).toFixed(3)));
+                const nextLinkSettledQty = link.supplierCost > 0
+                  ? Number((nextLinkSettledAmt / link.supplierCost).toFixed(2))
+                  : 0;
+                return {
+                  ...link,
+                  settledAmount: nextLinkSettledAmt,
+                  settledQuantity: Math.min(link.quantity, nextLinkSettledQty),
+                  isSettled: Math.abs(nextLinkSettledAmt - link.soldCostTotal) <= 0.001 && link.soldCostTotal > 0,
+                  settlementIds: (link.settlementIds || []).filter((id) => id !== settlement.settlementNumber),
+                };
+              });
+
+              const logEntry: ConsignmentStockLog = {
+                id: generateStableUniqueId('csl'),
+                consignmentStockId: target.id,
+                supplierId: target.supplierId,
+                supplierName: target.supplierName,
+                productId: target.productId,
+                productName: target.productName,
+                sku: target.sku,
+                type: 'adjusted',
+                quantity: 0,
+                supplierCost: target.supplierCost,
+                sellingPrice: target.sellingPrice,
+                referenceNo: settlement.settlementNumber,
+                date: dateStr,
+                periodMonth: dateStr.slice(0, 7),
+                shopId: target.shopId || payShopId,
+                notes: `Reversed settlement ${settlement.settlementNumber} (-${formatBHD(sItem.payableAmount)}). Supplier payable restored to ${formatBHD(nextPayable)}.`,
+                createdAt: nowIso,
+              };
+              this.state.consignment_logs = [logEntry, ...(this.state.consignment_logs || [])];
+            }
+          });
+
+          this.state.consignment_settlements = (this.state.consignment_settlements || []).filter(
+            (cs) => cs.id !== settlement.id
+          );
+        }
+
+        this.state.payments = this.state.payments.filter((_, idx) => idx !== paymentIdx);
+        this.persist();
+        return {
+          success: true,
+          message: `Consignment settlement ${targetRef || ''} (${formatBHD(pAmount)}) reversed: Supplier payable restored and ${account === 'cash' ? 'Cash' : 'Bank'} balance restored.`,
           reversedAmount: pAmount,
           affectedAccount: account,
         };
@@ -12300,6 +15773,28 @@ export class StorageRepository {
           affectedAccount: account,
         };
       }
+    }
+
+    // 6. Business Transactions: Payment In & Payment Out (biz_pay_*)
+    if (transactionId.startsWith('biz_pay_')) {
+      const bpId = transactionId.replace('biz_pay_', '');
+      const bp = (this.state.business_payments || []).find((b) => b.id === bpId);
+      if (!bp) {
+        return { success: false, message: 'Business payment record not found.', error: 'Not found' };
+      }
+      if (!this.isItemAccessible(bp.shopId)) {
+        return { success: false, message: 'Forbidden: Access denied to payment from another shop.', error: 'Forbidden' };
+      }
+      const res = this.deleteBusinessPayment(bp.id);
+      if (!res.success) {
+        return { success: false, message: res.error || 'Failed to delete payment transaction.', error: res.error };
+      }
+      return {
+        success: true,
+        message: `${bp.direction === 'in' ? 'Payment In' : 'Payment Out'} ${bp.paymentNumber} of ${formatBHD(bp.amount)} deleted and balance reversed cleanly.`,
+        reversedAmount: bp.amount,
+        affectedAccount: bp.destinationSource === 'cash' ? 'cash' : 'bank',
+      };
     }
 
     return {
@@ -12440,6 +15935,16 @@ export class StorageRepository {
         this.reconcileCustomerDues();
       }
 
+      // Prevent desyncing consignment settlement amount via Cash & Bank quick edit
+      if (payment.type === 'supplier_payment' && payment.referenceType === 'consignment_settlement' && Math.abs(diff) > 0.0001) {
+        payment.amount = oldAmount;
+        return {
+          success: false,
+          message: 'To change a consignment settlement amount, delete this settlement entry in Cash & Bank (to restore supplier payable) and record a new settlement in Consignment.',
+          error: 'Immutable settlement amount',
+        };
+      }
+
       // If supplier payment
       if (payment.type === 'supplier_payment' && payment.referenceType !== 'consignment_settlement') {
         const sup = this.state.suppliers.find(
@@ -12566,6 +16071,7 @@ export class StorageRepository {
     sellingPrice: number;
     supplierId?: string;
     supplierName?: string;
+    shopId?: string;
   }): { product: Product; isExisting: boolean } {
     const cleanName = (params.name || '').trim();
     const cleanSku = (params.sku || '').trim();
@@ -12574,8 +16080,18 @@ export class StorageRepository {
     const cleanModel = (params.model || params.description || '').trim();
     const cleanWarranty = params.warranty !== undefined ? params.warranty.trim() : undefined;
 
-    // Prevent duplicate Item records: reuse existing Inventory item if Name, SKU/Code, or Barcode matches
+    const linkedSupplier = params.supplierId
+      ? (this.state.suppliers || []).find((s) => s.id === params.supplierId)
+      : undefined;
+    const resolvedShopId =
+      params.shopId ||
+      linkedSupplier?.shopId ||
+      (this.isSuperAdmin() ? this.resolveNewItemShopId() : this.getActiveShopId()) ||
+      'branch_1';
+
+    // Prevent duplicate Item records within the same shop: reuse existing shop Inventory item if Name, SKU/Code, or Barcode matches
     const existing = (this.state.products || []).find((p) => {
+      if ((p.shopId || 'branch_1') !== resolvedShopId) return false;
       if (cleanName && p.name.trim().toLowerCase() === cleanName.toLowerCase()) return true;
       if (
         cleanSku &&
@@ -12595,7 +16111,7 @@ export class StorageRepository {
       if (cleanWarranty !== undefined && cleanWarranty !== '') {
         updates.warranty = cleanWarranty;
       }
-      if (!existing.barcode && cleanBarcode && this.isBarcodeUnique(cleanBarcode, existing.id)) {
+      if (!existing.barcode && cleanBarcode && this.isBarcodeUnique(cleanBarcode, existing.id, resolvedShopId)) {
         updates.barcode = cleanBarcode;
       }
       if (!existing.sku && cleanSku) {
@@ -12619,9 +16135,9 @@ export class StorageRepository {
     const generatedSku =
       cleanSku || `CONS-${Date.now().toString().slice(-6)}`;
     const generatedBarcode =
-      cleanBarcode && this.isBarcodeUnique(cleanBarcode)
+      cleanBarcode && this.isBarcodeUnique(cleanBarcode, undefined, resolvedShopId)
         ? cleanBarcode
-        : this.generateUniqueBarcode();
+        : this.generateUniqueBarcode('200', [], resolvedShopId);
     const cost = Number(Math.max(0, Number(params.supplierCost) || 0).toFixed(3));
     const price = Number(Math.max(0, Number(params.sellingPrice) || 0).toFixed(3));
 
@@ -12648,6 +16164,7 @@ export class StorageRepository {
       supplier: params.supplierName,
       unit: params.unit || 'pcs',
       hasImei: Boolean(params.hasImei),
+      shopId: resolvedShopId,
       productType:
         params.category === 'phones'
           ? 'phone'
@@ -12734,7 +16251,9 @@ export class StorageRepository {
     if (!Array.isArray(this.state.consignment_logs)) this.state.consignment_logs = [];
 
     validItems.forEach((entry, idx) => {
-      const product = this.state.products.find((p) => p.id === entry.productId);
+      const product =
+        this.state.products.find((p) => p.id === entry.productId && (p.shopId || 'branch_1') === targetShopId) ||
+        this.state.products.find((p) => p.id === entry.productId && this.isItemAccessible(p.shopId));
       if (!product) return;
 
       const qty = Math.max(1, Math.round(Number(entry.quantity) || 0));
@@ -12755,7 +16274,7 @@ export class StorageRepository {
       if (
         entry.barcode?.trim() &&
         !product.barcode &&
-        this.isBarcodeUnique(entry.barcode.trim(), product.id)
+        this.isBarcodeUnique(entry.barcode.trim(), product.id, targetShopId)
       ) {
         prodUpdates.barcode = entry.barcode.trim();
       }
@@ -12764,7 +16283,10 @@ export class StorageRepository {
       }
 
       const existingIdx = this.state.consignment_stocks.findIndex(
-        (cs) => cs.supplierId === supplier.id && cs.productId === product.id
+        (cs) =>
+          cs.supplierId === supplier.id &&
+          cs.productId === product.id &&
+          (cs.shopId || 'branch_1') === targetShopId
       );
 
       if (existingIdx >= 0) {
@@ -12935,6 +16457,18 @@ export class StorageRepository {
     const newWarranty =
       updates.warranty !== undefined ? updates.warranty.trim() || undefined : existing.warranty;
 
+    const targetShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    if (updates.barcode !== undefined) {
+      const cleanBarcode = updates.barcode.trim();
+      const excludeIds = [existing.id, existing.productId || ''].filter(Boolean);
+      if (cleanBarcode && !this.isBarcodeUnique(cleanBarcode, excludeIds, targetShopId)) {
+        return {
+          success: false,
+          message: 'This barcode already exists. Please enter a different barcode.',
+        };
+      }
+    }
+
     // Sync warranty/sku/barcode to linked Product if edited
     if (existing.productId) {
       const prod = this.state.products.find((p) => p.id === existing.productId);
@@ -12946,25 +16480,42 @@ export class StorageRepository {
           prod.sku = updates.sku.trim();
           prod.code = updates.sku.trim();
         }
-        if (
-          updates.barcode !== undefined &&
-          updates.barcode.trim() &&
-          this.isBarcodeUnique(updates.barcode.trim(), prod.id)
-        ) {
-          prod.barcode = updates.barcode.trim();
+        if (updates.barcode !== undefined) {
+          prod.barcode = updates.barcode.trim() || undefined;
         }
       }
     }
 
-    // If supplierCost was edited and there are unsettled sales, recalculate unsettled cost & payable accurately
+    // Update unsettled sale links first if supplierCost changed, then recompute soldCostTotal / profit / payable consistently
+    if (updates.supplierCost !== undefined) {
+      this.state.consignment_sales = (this.state.consignment_sales || []).map((link) => {
+        if (link.consignmentStockId !== id || link.isSettled) return link;
+        const linkCostTotal = Number((newSupplierCost * link.quantity).toFixed(3));
+        return {
+          ...link,
+          supplierCost: newSupplierCost,
+          soldCostTotal: linkCostTotal,
+          consignmentProfit: Number((link.salesTotal - linkCostTotal).toFixed(3)),
+        };
+      });
+    }
+
     let newSoldCostTotal = existing.soldCostTotal;
     if (updates.supplierCost !== undefined && existing.soldQuantity > existing.settledQuantity) {
-      const unsettledUnits = existing.soldQuantity - existing.settledQuantity;
-      newSoldCostTotal = Number((existing.settledAmountTotal + unsettledUnits * newSupplierCost).toFixed(3));
+      const stockLinks = (this.state.consignment_sales || []).filter((link) => link.consignmentStockId === id);
+      if (stockLinks.length > 0) {
+        newSoldCostTotal = Number(
+          stockLinks.reduce((sum, link) => sum + (link.soldCostTotal || 0), 0).toFixed(3)
+        );
+      } else {
+        const unsettledUnits = existing.soldQuantity - existing.settledQuantity;
+        newSoldCostTotal = Number((existing.settledAmountTotal + unsettledUnits * newSupplierCost).toFixed(3));
+      }
     }
     const newProfit = Number((existing.salesTotal - newSoldCostTotal).toFixed(3));
     const newPayable = Math.max(0, Number((newSoldCostTotal - existing.settledAmountTotal).toFixed(3)));
 
+    const resolvedItemShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
     const updatedItem: ConsignmentStockItem = {
       ...existing,
       receivedQuantity: newReceived,
@@ -12987,27 +16538,14 @@ export class StorageRepository {
           ? updates.description.trim() || existing.description
           : existing.description,
       notes: updates.notes !== undefined ? updates.notes : existing.notes,
+      shopId: resolvedItemShopId,
       updatedAt: nowIso,
     };
 
     this.state.consignment_stocks = [...list.slice(0, idx), updatedItem, ...list.slice(idx + 1)];
 
-    // Update unsettled sale links for this consignment stock if supplierCost changed
-    if (updates.supplierCost !== undefined) {
-      this.state.consignment_sales = (this.state.consignment_sales || []).map((link) => {
-        if (link.consignmentStockId !== id || link.isSettled) return link;
-        const linkCostTotal = Number((newSupplierCost * link.quantity).toFixed(3));
-        return {
-          ...link,
-          supplierCost: newSupplierCost,
-          soldCostTotal: linkCostTotal,
-          consignmentProfit: Number((link.salesTotal - linkCostTotal).toFixed(3)),
-        };
-      });
-    }
-
     const logEntry: ConsignmentStockLog = {
-      id: `csl_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: generateStableUniqueId('csl'),
       consignmentStockId: updatedItem.id,
       supplierId: updatedItem.supplierId,
       supplierName: updatedItem.supplierName,
@@ -13020,6 +16558,7 @@ export class StorageRepository {
       sellingPrice: newSellingPrice,
       date: newDate,
       periodMonth: newDate.slice(0, 7),
+      shopId: resolvedItemShopId,
       notes: `Updated consignment item (Received: ${newReceived}, Remaining: ${newRemaining}, Cost: ${formatBHD(newSupplierCost)})`,
       createdAt: nowIso,
     };
@@ -13086,35 +16625,53 @@ export class StorageRepository {
     };
   }
 
-  public recordConsignmentSaleFromInvoice(sale: Sale, item: SaleItem): void {
+  public recordConsignmentSaleFromInvoice(sale: Sale, item: SaleItem, lineIndex?: number): void {
     if (!Array.isArray(this.state.consignment_stocks)) this.state.consignment_stocks = [];
     if (!Array.isArray(this.state.consignment_sales)) this.state.consignment_sales = [];
     if (!Array.isArray(this.state.consignment_logs)) this.state.consignment_logs = [];
 
+    const saleShopId = sale.shopId || this.getActiveShopId() || 'branch_1';
     const targetIdx = this.state.consignment_stocks.findIndex(
       (cs) =>
-        cs.id === item.consignmentStockId ||
-        (item.consignmentSupplierId &&
+        (item.consignmentStockId && cs.id === item.consignmentStockId) ||
+        (!item.consignmentStockId &&
+          item.consignmentSupplierId &&
           cs.supplierId === item.consignmentSupplierId &&
-          cs.productId === item.productId)
+          cs.productId === item.productId &&
+          (cs.shopId || 'branch_1') === saleShopId)
     );
     if (targetIdx === -1) return;
 
     const target = this.state.consignment_stocks[targetIdx];
 
-    // Duplicate prevention: ensure same invoice + consignmentStockId never deducts stock or adds payable twice
-    const alreadyRecorded = this.state.consignment_sales.some(
-      (link) =>
-        (link.saleId === sale.id || link.invoiceNumber === sale.invoiceNumber) &&
-        link.consignmentStockId === target.id &&
-        link.productId === item.productId
-    );
+    // Duplicate prevention scoped by shop & cart line index (allows same consignment item on multiple lines of one invoice)
+    const alreadyRecorded = this.state.consignment_sales.some((link) => {
+      const sameSale =
+        link.saleId === sale.id ||
+        (sale.invoiceNumber &&
+          link.invoiceNumber === sale.invoiceNumber &&
+          (link.shopId || 'branch_1') === saleShopId);
+      if (!sameSale || link.consignmentStockId !== target.id || link.productId !== item.productId) {
+        return false;
+      }
+      if (lineIndex !== undefined && link.saleLineIndex !== undefined) {
+        return link.saleLineIndex === lineIndex;
+      }
+      return true;
+    });
     if (alreadyRecorded) return;
 
     const qty = Math.max(1, Number(item.quantity) || 1);
     const unitSupplierCost = Number((item.unitCost ?? target.supplierCost ?? 0).toFixed(3));
     const lineSoldCost = Number((unitSupplierCost * qty).toFixed(3));
-    const lineSalesTotal = Number((item.total ?? (item.unitPrice || target.sellingPrice) * qty).toFixed(3));
+    const rawLineSalesTotal = Number((item.total ?? (item.unitPrice || target.sellingPrice) * qty).toFixed(3));
+    const invoiceDiscount = Number(sale.discount || 0);
+    const invoiceSubtotal = Number(sale.subtotal || 0);
+    const proratedDiscount =
+      invoiceDiscount > 0 && invoiceSubtotal > 0
+        ? Number(((rawLineSalesTotal * invoiceDiscount) / invoiceSubtotal).toFixed(3))
+        : 0;
+    const lineSalesTotal = Number(Math.max(0, rawLineSalesTotal - proratedDiscount).toFixed(3));
     const lineProfit = Number((lineSalesTotal - lineSoldCost).toFixed(3));
 
     const newSoldQty = target.soldQuantity + qty;
@@ -13141,11 +16698,13 @@ export class StorageRepository {
 
     this.state.consignment_stocks[targetIdx] = updatedStock;
 
+    const lineKey = lineIndex !== undefined ? lineIndex : 0;
     const saleLink: ConsignmentSaleLink = {
-      id: `csale_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: generateStableUniqueId('csale', `${sale.id}_${target.id}_${lineKey}`),
       consignmentStockId: target.id,
       saleId: sale.id,
       invoiceNumber: sale.invoiceNumber,
+      saleLineIndex: lineIndex,
       supplierId: target.supplierId,
       supplierName: target.supplierName,
       productId: target.productId,
@@ -13162,13 +16721,14 @@ export class StorageRepository {
       isSettled: false,
       date: saleDateStr,
       periodMonth,
-      shopId: sale.shopId || target.shopId || this.getActiveShopId(),
+      shopId: sale.shopId || target.shopId || saleShopId,
       createdAt: nowIso,
     };
+    this.removeDeletion(saleLink.id, 'consignment_sales');
     this.state.consignment_sales = [saleLink, ...this.state.consignment_sales];
 
     const logEntry: ConsignmentStockLog = {
-      id: `csl_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      id: generateStableUniqueId('csl'),
       consignmentStockId: target.id,
       supplierId: target.supplierId,
       supplierName: target.supplierName,
@@ -13182,19 +16742,30 @@ export class StorageRepository {
       referenceNo: sale.invoiceNumber,
       date: saleDateStr,
       periodMonth,
-      shopId: sale.shopId || target.shopId || this.getActiveShopId(),
+      shopId: sale.shopId || target.shopId || saleShopId,
       notes: `Sold ${qty} pcs on Invoice ${sale.invoiceNumber} (Payable: +${formatBHD(lineSoldCost)}, Profit: +${formatBHD(lineProfit)})`,
       createdAt: nowIso,
     };
     this.state.consignment_logs = [logEntry, ...this.state.consignment_logs];
   }
 
-  public reverseConsignmentSalesForInvoice(saleId: string, invoiceNumber?: string): void {
+  public reverseConsignmentSalesForInvoice(
+    saleId: string,
+    invoiceNumber?: string,
+    saleShopId?: string,
+    options?: { skipDeletionMarkers?: boolean }
+  ): void {
     if (!Array.isArray(this.state.consignment_sales) || this.state.consignment_sales.length === 0) return;
 
-    const matchingLinks = this.state.consignment_sales.filter(
-      (link) => link.saleId === saleId || (invoiceNumber && link.invoiceNumber === invoiceNumber)
-    );
+    const matchesSaleLink = (link: ConsignmentSaleLink) => {
+      if (link.saleId === saleId) return true;
+      if (invoiceNumber && link.invoiceNumber === invoiceNumber) {
+        return !saleShopId || (link.shopId || 'branch_1') === saleShopId;
+      }
+      return false;
+    };
+
+    const matchingLinks = this.state.consignment_sales.filter(matchesSaleLink);
     if (matchingLinks.length === 0) return;
 
     const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 16);
@@ -13209,12 +16780,11 @@ export class StorageRepository {
         const newSoldCost = Math.max(0, Number((target.soldCostTotal - link.soldCostTotal).toFixed(3)));
         const newSalesTotal = Math.max(0, Number((target.salesTotal - link.salesTotal).toFixed(3)));
         const newProfit = Number((newSalesTotal - newSoldCost).toFixed(3));
-        const newSettledQty = Math.max(0, target.settledQuantity - (link.settledQuantity || 0));
-        const newSettledAmt = Math.max(
-          0,
-          Number((target.settledAmountTotal - (link.settledAmount || 0)).toFixed(3))
-        );
-        const newPayable = Math.max(0, Number((newSoldCost - newSettledAmt).toFixed(3)));
+        // Preserve actual settled cash paid to supplier (settledAmountTotal) so previously settled amounts still count
+        // unless the settlement itself is reversed via Cash & Bank.
+        const keptSettledAmt = target.settledAmountTotal || 0;
+        const newSettledQty = Math.min(newSoldQty, Math.max(0, target.settledQuantity || 0));
+        const newPayable = Math.max(0, Number((newSoldCost - keptSettledAmt).toFixed(3)));
 
         this.state.consignment_stocks[idx] = {
           ...target,
@@ -13224,13 +16794,13 @@ export class StorageRepository {
           salesTotal: newSalesTotal,
           consignmentProfit: newProfit,
           settledQuantity: newSettledQty,
-          settledAmountTotal: newSettledAmt,
+          settledAmountTotal: keptSettledAmt,
           supplierPayable: newPayable,
           updatedAt: nowIso,
         };
 
         const logEntry: ConsignmentStockLog = {
-          id: `csl_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          id: generateStableUniqueId('csl'),
           consignmentStockId: target.id,
           supplierId: target.supplierId,
           supplierName: target.supplierName,
@@ -13244,7 +16814,7 @@ export class StorageRepository {
           referenceNo: link.invoiceNumber,
           date: dateStr,
           periodMonth: dateStr.slice(0, 7),
-          shopId: target.shopId || link.shopId || this.getActiveShopId(),
+          shopId: target.shopId || link.shopId || saleShopId || this.getActiveShopId(),
           notes: `Reversed ${link.quantity} pcs from Invoice ${link.invoiceNumber}`,
           createdAt: nowIso,
         };
@@ -13252,17 +16822,21 @@ export class StorageRepository {
       }
     });
 
-    const markers: Array<{ id: string; collection: string; shopId?: string; secondaryKey?: string }> = matchingLinks.map((link) => ({
-      id: link.id,
-      collection: 'consignment_sales',
-      shopId: link.shopId || this.getActiveShopId() || 'branch_1',
-      secondaryKey: link.saleId && link.consignmentStockId ? `${link.shopId || 'branch_1'}_${link.saleId}_${link.consignmentStockId}` : undefined,
-    }));
-    this.recordDeletions(markers);
+    if (!options?.skipDeletionMarkers) {
+      const markers: Array<{ id: string; collection: string; shopId?: string; secondaryKey?: string }> = matchingLinks.map((link) => {
+        const linkShop = link.shopId || saleShopId || 'branch_1';
+        const lineSuffix = link.saleLineIndex !== undefined ? `_${link.saleLineIndex}` : '';
+        return {
+          id: link.id,
+          collection: 'consignment_sales',
+          shopId: linkShop,
+          secondaryKey: link.saleId && link.consignmentStockId ? `${linkShop}_${link.saleId}_${link.consignmentStockId}${lineSuffix}` : undefined,
+        };
+      });
+      this.recordDeletions(markers);
+    }
 
-    this.state.consignment_sales = this.state.consignment_sales.filter(
-      (link) => !(link.saleId === saleId || (invoiceNumber && link.invoiceNumber === invoiceNumber))
-    );
+    this.state.consignment_sales = this.state.consignment_sales.filter((link) => !matchesSaleLink(link));
   }
 
   public settleConsignmentSupplier(params: {
@@ -13327,8 +16901,18 @@ export class StorageRepository {
     const dateStr = (params.date || nowIso).split('T')[0].split(' ')[0];
     const periodMonth = params.periodMonth || dateStr.slice(0, 7);
     const year = new Date().getFullYear();
-    const seq = (this.state.consignment_settlements || []).length + 1;
-    const settlementNumber = `CS-${year}-${String(seq).padStart(4, '0')}`;
+    const prefix = `CS-${year}-`;
+    const maxExistingSeq = [
+      ...(this.state.consignment_settlements || []).map((cs) => cs.settlementNumber),
+      ...(this.state.payments || []).map((p) => p.voucherNo),
+    ].reduce((maxVal, numStr) => {
+      if (numStr && numStr.startsWith(prefix)) {
+        const parsedSeq = parseInt(numStr.slice(prefix.length), 10);
+        if (!isNaN(parsedSeq) && parsedSeq > maxVal) return parsedSeq;
+      }
+      return maxVal;
+    }, 0);
+    const settlementNumber = `${prefix}${String(maxExistingSeq + 1).padStart(4, '0')}`;
     const settlementShopId = this.isSuperAdmin()
       ? (supplier.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();

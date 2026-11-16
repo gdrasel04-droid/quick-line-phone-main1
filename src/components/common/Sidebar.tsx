@@ -27,6 +27,7 @@ import {
   Tag,
   Calculator,
   ClipboardCheck,
+  HandCoins,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -132,6 +133,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         },
         { id: 'invoices', label: 'Invoices', icon: FileText },
         { id: 'reports', label: 'Reports & P&L', icon: BarChart3 },
+        { id: 'owner_handover', label: 'Owner Handover', icon: HandCoins },
         ...(isVatEnabled
           ? [
               {
@@ -172,7 +174,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         </div>
         <div>
           <h1 className="font-extrabold text-white text-base tracking-tight leading-none">
-            Quick Line Phone
+            QUICK BILL
           </h1>
           <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1 font-medium">
             <span className="w-2 h-2 rounded-full bg-emerald-400"></span>

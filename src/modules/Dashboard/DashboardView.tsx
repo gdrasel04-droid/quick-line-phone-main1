@@ -52,6 +52,7 @@ import {
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getRepairFinancials, isRepairRevenueRecognized } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { BusinessTransactionsModal } from './components/BusinessTransactionsModal';
 
 interface DashboardViewProps {
   onNavigate: (module: ModuleId) => void;
@@ -103,6 +104,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [selectedProductDetail, setSelectedProductDetail] = useState<Product | null>(null);
 
   // Quick Action Modal States
+  const [businessTransactionsOpen, setBusinessTransactionsOpen] = useState(false);
   const [quickRepairOpen, setQuickRepairOpen] = useState(false);
   const [quickCustomerOpen, setQuickCustomerOpen] = useState(false);
   const [quickExpenseOpen, setQuickExpenseOpen] = useState(false);
@@ -426,6 +428,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
+            {/* Business Transactions Action Button */}
+            <button
+              type="button"
+              onClick={() => setBusinessTransactionsOpen(true)}
+              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-2 shadow-sm transition-all active:scale-95 cursor-pointer border border-blue-400/30"
+              title="Open Business Transactions (Credit Note, Payment In, Payment Out, Sale Order, Proforma Invoice)"
+            >
+              <Layers className="w-4 h-4 text-blue-200" />
+              <span>Business Transactions</span>
+            </button>
+
             <div className="bg-slate-800/80 backdrop-blur-xs border border-slate-700/80 rounded-xl px-3.5 py-2 text-right">
               <div className="text-[10px] text-slate-400 font-medium uppercase">Active Staff</div>
               <div className="text-xs font-bold text-slate-100 flex items-center justify-end gap-1.5 mt-0.5">
@@ -1102,7 +1115,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
                           <div className="flex items-center justify-between pt-1 border-t border-slate-100">
                             <span className="text-[11px] text-slate-500">
-                              Commission: <strong className="text-slate-800">{sm.commissionRate || 0}%</strong>
+                              Commission:{' '}
+                              <strong className="text-slate-800">
+                                {sm.commissionType === 'fixed_block'
+                                  ? `${sm.commissionPerBlock || 0.5} BD / ${sm.profitBlockSize || 5} BD profit`
+                                  : sm.commissionType === 'percentage' || sm.commissionRate
+                                  ? `${sm.commissionRate || 0}% of profit`
+                                  : 'None'}
+                              </strong>
                             </span>
                             <button
                               type="button"
@@ -1128,10 +1148,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <h2 className="text-xs font-bold text-slate-600 uppercase tracking-wider">
             Quick Actions
           </h2>
-          <span className="text-[11px] text-slate-400">Instant workflow shortcuts</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBusinessTransactionsOpen(true)}
+              className="px-2.5 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-violet-800 text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Business Transactions (5)</span>
+            </button>
+            <span className="text-[11px] text-slate-400 hidden sm:inline">Instant workflow shortcuts</span>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {/* 0. Business Transactions */}
+          <button
+            type="button"
+            onClick={() => setBusinessTransactionsOpen(true)}
+            className="flex items-center gap-2.5 p-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs shadow-xs transition-all active:scale-95 text-left group"
+          >
+            <div className="p-2 rounded-lg bg-violet-700/60 group-hover:bg-violet-700 transition-colors shrink-0">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-extrabold text-sm">Transactions</div>
+              <div className="text-[10px] text-violet-200 truncate">5 Suite Workflows</div>
+            </div>
+          </button>
           {/* 1. New Sale */}
           {permissions.canProcessPOS && (
             <button
@@ -1307,6 +1351,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div className="text-[10px] text-slate-500 font-mono truncate">
               {metrics.todayProductSalesCount} inv • {metrics.todayRepairCompletedCount} rep
+              {(metrics as any).todayCreditNotesAmount > 0 && (
+                <span className="text-rose-600 font-bold ml-1" title="Credit notes deducted">
+                  (-{formatBHD((metrics as any).todayCreditNotesAmount)})
+                </span>
+              )}
             </div>
           </div>
 
@@ -3048,11 +3097,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
                 <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
-                  Commission Rate
+                  Compensation & Commission
                 </span>
-                <span className="font-mono font-black text-violet-700 text-sm">
-                  {selectedSalesmanDetail.commissionRate || 0}%
+                <span className="font-mono font-black text-violet-700 text-xs block">
+                  {selectedSalesmanDetail.commissionType === 'fixed_block'
+                    ? `Every ${selectedSalesmanDetail.profitBlockSize || 5} BD Profit = ${selectedSalesmanDetail.commissionPerBlock || 0.5} BD`
+                    : selectedSalesmanDetail.commissionType === 'percentage' || selectedSalesmanDetail.commissionRate
+                    ? `${selectedSalesmanDetail.commissionRate || 0}% of Profit`
+                    : 'No Commission'}
                 </span>
+                {selectedSalesmanDetail.monthlySalary && selectedSalesmanDetail.monthlySalary > 0 && (
+                  <span className="text-[10px] text-slate-500 font-mono block mt-0.5">
+                    Salary: {selectedSalesmanDetail.monthlySalary.toFixed(3)} BHD/mo
+                  </span>
+                )}
               </div>
 
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
@@ -3449,6 +3507,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Business Transactions Suite Modal (Credit Note, Payment In, Payment Out, Sale Order, Proforma Invoice) */}
+      <BusinessTransactionsModal
+        isOpen={businessTransactionsOpen}
+        onClose={() => setBusinessTransactionsOpen(false)}
+      />
     </div>
   );
 };

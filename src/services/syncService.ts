@@ -2,6 +2,7 @@ import { doc, getDoc, setDoc, deleteDoc, onSnapshot, Unsubscribe } from 'firebas
 import { db, auth } from '../firebase';
 import { storage } from './storage';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
+import { flushPendingPublicInvoices } from './publicInvoiceService';
 
 export interface SyncStatusState {
   isOnline: boolean;
@@ -19,6 +20,7 @@ class SyncService {
   private lastSyncTime: Date | null = null;
   private hasPendingChanges: boolean = false;
   private hasPendingSyncRequest: boolean = false;
+  private activeSyncPromise: Promise<{ success: boolean; error?: string }> | null = null;
   private error: string | null = null;
   private listeners: Set<SyncListener> = new Set();
   private debounceTimer: any = null;
@@ -54,6 +56,7 @@ class SyncService {
         this.setupRealtimeListeners();
         // Automatically sync pending offline changes as soon as connection is restored
         this.triggerSync(300);
+        flushPendingPublicInvoices().catch(() => {});
       });
 
       window.addEventListener('offline', () => {
@@ -88,6 +91,7 @@ class SyncService {
           setTimeout(() => {
             this.setupRealtimeListeners();
             this.triggerSync(400);
+            flushPendingPublicInvoices().catch(() => {});
           }, 350);
         } else if (!user) {
           // Clean up real-time Firestore listeners on logout
@@ -189,8 +193,8 @@ class SyncService {
         }
       );
 
-      // If not 'all', also listen to global snapshot for shared branch catalog
-      if (cleanShopId !== 'all') {
+      // Only Super Admin is authorized to listen to global snapshot_all
+      if (storage.isSuperAdmin() && cleanShopId !== 'all') {
         const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
         this.unsubscribeGlobalSnapshot = onSnapshot(
           globalSnapRef,
@@ -293,9 +297,9 @@ class SyncService {
    * Eliminates duplicate records and duplicate invoices during sync.
    */
   public async syncWithFirebase(): Promise<{ success: boolean; error?: string }> {
-    if (this.isSyncing) {
+    if (this.isSyncing && this.activeSyncPromise) {
       this.hasPendingSyncRequest = true;
-      return { success: true };
+      return await this.activeSyncPromise;
     }
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -310,8 +314,9 @@ class SyncService {
 
     const hadPendingChanges = this.hasPendingChanges;
     let shopSnapExists = false;
+    let pullSuccessful = false;
 
-    try {
+    const syncWorker = async (): Promise<{ success: boolean; error?: string }> => {
       const activeShopId = storage.getActiveShopId() || 'branch_1';
       const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
       const isSuper = storage.isSuperAdmin();
@@ -324,6 +329,7 @@ class SyncService {
         // Pull active shop snapshot
         const shopSnapRef = doc(db, 'store_sync', `snapshot_${cleanShopId}`);
         const shopSnap = await getDoc(shopSnapRef);
+        pullSuccessful = true;
 
         if (shopSnap.exists()) {
           shopSnapExists = true;
@@ -344,51 +350,60 @@ class SyncService {
           }
         }
 
-        // Check global snapshot for catalog, users, and branch records
-        const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
-        const globalSnap = await getDoc(globalSnapRef);
-        if (globalSnap.exists()) {
-          const gData = globalSnap.data();
-          if (gData) {
-            existingGlobalOwnerId = gData.ownerId || null;
-            if (gData.payload && cleanShopId !== 'all') {
-              const senderClientId = gData.payload?._syncMeta?.clientId;
-              if (!senderClientId || senderClientId !== this.clientId) {
-                this.isMergingFromCloud = true;
-                try {
-                  // Merge global branches, catalog
-                  storage.mergeFromCloud({
-                    deleted_markers: gData.payload.deleted_markers,
-                    branches: gData.payload.branches,
-                    users: gData.payload.users,
-                    product_categories: gData.payload.product_categories,
-                    product_brands: gData.payload.product_brands,
-                  });
-                } finally {
-                  this.isMergingFromCloud = false;
+        // Only Super Admin is authorized to pull the consolidated global snapshot
+        if (isSuper) {
+          const globalSnapRef = doc(db, 'store_sync', 'snapshot_all');
+          const globalSnap = await getDoc(globalSnapRef);
+          if (globalSnap.exists()) {
+            const gData = globalSnap.data();
+            if (gData) {
+              existingGlobalOwnerId = gData.ownerId || null;
+              if (gData.payload && cleanShopId !== 'all') {
+                const senderClientId = gData.payload?._syncMeta?.clientId;
+                if (!senderClientId || senderClientId !== this.clientId) {
+                  this.isMergingFromCloud = true;
+                  try {
+                    // Merge global branches, catalog
+                    storage.mergeFromCloud({
+                      deleted_markers: gData.payload.deleted_markers,
+                      branches: gData.payload.branches,
+                      users: gData.payload.users,
+                      product_categories: gData.payload.product_categories,
+                      product_brands: gData.payload.product_brands,
+                    });
+                  } finally {
+                    this.isMergingFromCloud = false;
+                  }
                 }
               }
             }
           }
         }
       } catch (pullErr: any) {
-        // If pulling fails due to permission or offline, continue with push attempt or graceful catch
-        console.warn('Sync pull note:', pullErr?.message || pullErr);
+        pullSuccessful = false;
+        console.warn('Sync pull error:', pullErr?.message || pullErr);
+        // STRICT PROTECTION: A failed cloud read MUST NEVER cause local data to overwrite existing cloud data!
+        throw new Error(`Cloud read failed: ${pullErr?.message || 'Unable to verify cloud data'}`);
       }
 
-      // 2. PUSH TO FIRESTORE (Only if we have pending local changes or bootstrapping missing cloud document)
-      const shouldPush = hadPendingChanges || !shopSnapExists;
+      // 2. PUSH TO FIRESTORE (Only if cloud read succeeded AND (we have pending local changes OR verified missing cloud doc))
+      const shouldPush = pullSuccessful && (hadPendingChanges || !shopSnapExists);
 
       if (shouldPush) {
+        if (!auth.currentUser) {
+          // If unauthenticated in Firebase Auth, cannot write due to security rules; defer push
+          return { success: true };
+        }
+
         const shopData = storage.getShopDataForSync(activeShopId);
         shopData._syncMeta = {
           clientId: this.clientId,
           timestamp: Date.now(),
         };
 
-        const currentUid = auth.currentUser?.uid || `staff_${cleanShopId}`.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const currentUid = auth.currentUser.uid;
         const ownerId = existingOwnerId || currentUid;
-        const currentUserEmail = auth.currentUser?.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
+        const currentUserEmail = auth.currentUser.email || storage.getActiveUser()?.email || 'admin@quicklinephone.com';
 
         if (cleanShopId !== 'all') {
           const snapshotDoc = {
@@ -436,23 +451,38 @@ class SyncService {
       }
 
       return { success: true };
-    } catch (err: any) {
-      const errMsg = err?.message || 'Sync encountered a temporary cloud error.';
-      console.warn('Firebase sync deferred:', errMsg);
+    };
 
-      // Keep hasPendingChanges = true so when network reconnects, sync retries
-      this.hasPendingChanges = true;
-      this.error = errMsg;
-      return { success: false, error: errMsg };
-    } finally {
-      this.isSyncing = false;
-      if (this.hasPendingSyncRequest) {
-        this.hasPendingSyncRequest = false;
+    const timeoutLimit = new Promise<{ success: boolean; error?: string }>((_, reject) =>
+      setTimeout(() => reject(new Error('Cloud sync request timed out (>12000ms).')), 12000)
+    );
+
+    const executeSync = async (): Promise<{ success: boolean; error?: string }> => {
+      try {
+        return await Promise.race([syncWorker(), timeoutLimit]);
+      } catch (err: any) {
+        const errMsg = err?.message || 'Sync encountered a temporary cloud error.';
+        console.warn('Firebase sync deferred:', errMsg);
+
+        // Keep hasPendingChanges = true so when network reconnects, sync retries
         this.hasPendingChanges = true;
-        setTimeout(() => this.triggerSync(100), 50);
+        this.error = errMsg;
+        return { success: false, error: errMsg };
+      } finally {
+        this.isSyncing = false;
+        this.activeSyncPromise = null;
+        if (this.hasPendingSyncRequest) {
+          this.hasPendingSyncRequest = false;
+          this.hasPendingChanges = true;
+          // Avoid tight infinite loops; wait at least 5s before retrying
+          setTimeout(() => this.triggerSync(100), 5000);
+        }
+        this.notify();
       }
-      this.notify();
-    }
+    };
+
+    this.activeSyncPromise = executeSync();
+    return await this.activeSyncPromise;
   }
 
   /**
@@ -646,19 +676,26 @@ class SyncService {
     }
 
     try {
-      const activeShopId = storage.getActiveShopId() || 'branch_1';
-      const cleanShopId = activeShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
-      
-      // Ping Firestore by reading the active shop doc or current snapshot
-      const targetDocRef = auth.currentUser?.uid
-        ? doc(db, 'users', auth.currentUser.uid)
-        : doc(db, 'store_sync', `snapshot_${cleanShopId}`);
+      // Diagnostic probe doc that has allow read, write: if isValidId(docId) in firestore.rules
+      const targetDocRef = doc(db, 'test', 'connection');
 
       const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Cloud response timed out (>4000ms)')), 4000)
+        setTimeout(() => reject(new Error('Cloud response timed out (>8000ms)')), 8000)
       );
 
-      await Promise.race([getDoc(targetDocRef), timeoutPromise]);
+      // Perform real round-trip probe with automatic retry if initial offline handshake occurs
+      try {
+        await Promise.race([getDoc(targetDocRef), timeoutPromise]);
+      } catch (firstErr: any) {
+        if (firstErr?.message?.includes('offline') || firstErr?.message?.includes('timed out')) {
+          // Wait 300ms and try once more after socket establishes
+          await new Promise((r) => setTimeout(r, 300));
+          await Promise.race([getDoc(targetDocRef), timeoutPromise]);
+        } else {
+          throw firstErr;
+        }
+      }
+
       const latencyMs = Math.max(1, Date.now() - startTime);
 
       const info = {

@@ -152,3 +152,143 @@ export function sanitizeCustomerNotes(notes?: string | null): string {
     .replace(/\[Card POS Fee:[^\]]+\]/gi, '')
     .trim();
 }
+
+export const BAHRAIN_TIMEZONE = 'Asia/Bahrain';
+const BAHRAIN_UTC_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+function extractBahrainParts(date: Date): {
+  year: string;
+  month: string;
+  day: string;
+  hour: string;
+  minute: string;
+  second: string;
+} {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: BAHRAIN_TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    const parts = formatter.formatToParts(date);
+    const getPart = (type: string) => parts.find((p) => p.type === type)?.value || '';
+    const year = getPart('year');
+    const month = getPart('month');
+    const day = getPart('day');
+    let hour = getPart('hour');
+    if (hour === '24') hour = '00';
+    const minute = getPart('minute');
+    const second = getPart('second');
+    if (year && month && day && hour && minute && second) {
+      return { year, month, day, hour, minute, second };
+    }
+  } catch {
+    // Fall back to fixed UTC+3 arithmetic if Intl timezone data is unavailable
+  }
+
+  const shifted = new Date(date.getTime() + BAHRAIN_UTC_OFFSET_MS);
+  return {
+    year: String(shifted.getUTCFullYear()).padStart(4, '0'),
+    month: String(shifted.getUTCMonth() + 1).padStart(2, '0'),
+    day: String(shifted.getUTCDate()).padStart(2, '0'),
+    hour: String(shifted.getUTCHours()).padStart(2, '0'),
+    minute: String(shifted.getUTCMinutes()).padStart(2, '0'),
+    second: String(shifted.getUTCSeconds()).padStart(2, '0'),
+  };
+}
+
+/** Returns current date in Bahrain (Asia/Bahrain, UTC+3) as YYYY-MM-DD */
+export function getBahrainNowDate(date: Date = new Date()): string {
+  const { year, month, day } = extractBahrainParts(date);
+  return `${year}-${month}-${day}`;
+}
+
+/** Returns current time in Bahrain (Asia/Bahrain, UTC+3) as HH:mm or HH:mm:ss */
+export function getBahrainNowTime(includeSeconds: boolean = false, date: Date = new Date()): string {
+  const { hour, minute, second } = extractBahrainParts(date);
+  return includeSeconds ? `${hour}:${minute}:${second}` : `${hour}:${minute}`;
+}
+
+/** Returns current date & time in Bahrain (Asia/Bahrain, UTC+3) as YYYY-MM-DD HH:mm */
+export function getBahrainNowDateTime(date: Date = new Date()): string {
+  const { year, month, day, hour, minute } = extractBahrainParts(date);
+  return `${year}-${month}-${day} ${hour}:${minute}`;
+}
+
+/** Returns current date & time in Bahrain (Asia/Bahrain, UTC+3) as YYYY-MM-DD HH:mm:ss */
+export function getBahrainNowDateTimeFull(date: Date = new Date()): string {
+  const { year, month, day, hour, minute, second } = extractBahrainParts(date);
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+}
+
+/**
+ * Formats any stored timestamp into Bahrain local date-time (YYYY-MM-DD HH:mm).
+ * - ISO timestamps with explicit timezone (e.g. ending in "Z" or "+00:00") are converted to Asia/Bahrain (UTC+3).
+ * - Already-naive local timestamps ("YYYY-MM-DD HH:mm" or "YYYY-MM-DD") are preserved without double-shifting.
+ */
+export function formatBahrainDateTime(rawDateStr?: string | null): string {
+  if (!rawDateStr) return '';
+  const trimmed = String(rawDateStr).trim();
+  if (!trimmed || trimmed === 'N/A' || trimmed === '-') return trimmed;
+
+  const hasExplicitTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+  if (hasExplicitTz) {
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) {
+      return getBahrainNowDateTime(parsed);
+    }
+  }
+
+  // Already a naive YYYY-MM-DD HH:mm(:ss)? local datetime — normalize spacing to YYYY-MM-DD HH:mm
+  const localMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (localMatch) {
+    const datePart = localMatch[1];
+    if (localMatch[2] && localMatch[3]) {
+      return `${datePart} ${localMatch[2]}:${localMatch[3]}`;
+    }
+    return datePart;
+  }
+
+  const parsedFallback = new Date(trimmed);
+  if (!isNaN(parsedFallback.getTime())) {
+    return getBahrainNowDateTime(parsedFallback);
+  }
+  return trimmed;
+}
+
+/**
+ * Parses either an explicit-timezone ISO string or a Bahrain local datetime string ("YYYY-MM-DD HH:mm")
+ * into epoch milliseconds on a consistent UTC timeline.
+ */
+export function parseBahrainTimestampMs(rawDateStr?: string | null): number {
+  if (!rawDateStr) return 0;
+  const trimmed = String(rawDateStr).trim();
+  if (!trimmed) return 0;
+
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
+    const ms = new Date(trimmed).getTime();
+    return isNaN(ms) ? 0 : ms;
+  }
+
+  const localMatch = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?)?/
+  );
+  if (localMatch) {
+    const year = parseInt(localMatch[1], 10);
+    const month = parseInt(localMatch[2], 10) - 1;
+    const day = parseInt(localMatch[3], 10);
+    const hour = localMatch[4] ? parseInt(localMatch[4], 10) : 0;
+    const minute = localMatch[5] ? parseInt(localMatch[5], 10) : 0;
+    const second = localMatch[6] ? parseInt(localMatch[6], 10) : 0;
+    return Date.UTC(year, month, day, hour, minute, second) - BAHRAIN_UTC_OFFSET_MS;
+  }
+
+  const fallbackMs = new Date(trimmed).getTime();
+  return isNaN(fallbackMs) ? 0 : fallbackMs;
+}
+

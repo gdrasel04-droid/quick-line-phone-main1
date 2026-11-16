@@ -26,6 +26,7 @@ import {
   Tag,
   Calculator,
   ClipboardCheck,
+  HandCoins,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -71,6 +72,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
     { id: 'payments', label: '11. Payments & Due', icon: Wallet, group: 'Finance & Ledger' },
     { id: 'invoices', label: '12. Invoices & Receipts', icon: FileText, group: 'Finance & Ledger' },
     { id: 'reports', label: '13. Reports & P&L', icon: BarChart3, group: 'Finance & Ledger' },
+    { id: 'owner_handover', label: 'Owner Handover', icon: HandCoins, group: 'Finance & Ledger' },
     ...(isVatEnabled
       ? [{ id: 'vat_report' as ModuleId, label: 'VAT Report & Return', icon: Calculator, group: 'Finance & Ledger' }]
       : []),
@@ -194,7 +196,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             <div className="p-4 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <div className="font-extrabold text-base tracking-tight text-white">
-                  Quick Line Phone
+                  QUICK BILL
                 </div>
                 <div className="text-xs text-slate-400">
                   {state.settings.storeName} • {permissions.roleLabel}

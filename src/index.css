@@ -216,6 +216,13 @@
     image-rendering: pixelated !important;
   }
 
+  #printable-receipt.thermal-format img.thermal-vat-qr {
+    opacity: 1 !important;
+    background-color: #ffffff !important;
+    border: none !important;
+    image-rendering: pixelated !important;
+  }
+
   #printable-receipt.thermal-format.roll-80mm {
     width: 80mm !important;
     max-width: 80mm !important;
@@ -347,5 +354,12 @@
 #printable-receipt.thermal-format img.thermal-shop-qr {
   opacity: 1 !important;
   filter: var(--thermal-qr-filter, grayscale(1) contrast(3) brightness(0.82)) !important;
+  image-rendering: pixelated !important;
+}
+
+#printable-receipt.thermal-format img.thermal-vat-qr {
+  opacity: 1 !important;
+  background-color: #ffffff !important;
+  border: none !important;
   image-rendering: pixelated !important;
 }
