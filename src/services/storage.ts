@@ -6393,6 +6393,19 @@ export class StorageRepository {
       const resolvedWarranty = (rawResolvedWarranty || '').trim() || undefined;
       item.warranty = resolvedWarranty;
 
+      const itemGross = Number((item.unitPrice * item.quantity).toFixed(3));
+      const itemDisc = Number(Math.min(itemGross, Math.max(0, Number(item.discount) || 0)).toFixed(3));
+      const itemDiscPct =
+        typeof item.discountPercent === 'number' && !Number.isNaN(item.discountPercent)
+          ? item.discountPercent
+          : itemGross > 0 && itemDisc > 0
+          ? Number(((itemDisc / itemGross) * 100).toFixed(2))
+          : 0;
+      item.discount = itemDisc;
+      if (itemDisc > 0 && !item.discountPercent) {
+        item.discountPercent = itemDiscPct;
+      }
+
       const saleItemRecord: SaleItemRecord = {
         id: generateStableUniqueId('sli', `${saleId}_${itemIdx}_${item.productId || 'item'}`),
         saleId,
@@ -6404,8 +6417,11 @@ export class StorageRepository {
         unitCost,
         unitPrice: item.unitPrice,
         quantity: item.quantity,
-        subtotal: item.unitPrice * item.quantity,
-        discount: 0,
+        subtotal: itemGross,
+        discount: itemDisc,
+        discountType: item.discountType,
+        discountValue: item.discountValue,
+        discountPercent: itemDisc > 0 ? itemDiscPct : 0,
         total: item.total,
         totalCost: lineCost,
         profit: lineProfit,
@@ -6464,6 +6480,23 @@ export class StorageRepository {
 
     const finalNotes = saleData.notes ? saleData.notes.trim() : undefined;
 
+    const matchedCustForBal = saleData.customerId
+      ? this.state.customers.find((c) => c.id === saleData.customerId)
+      : undefined;
+    const isWalkInSale =
+      !matchedCustForBal &&
+      (!saleData.customerId || saleData.customerId === 'cust_walkin');
+    const previousCustomerBalance =
+      typeof saleData.previousCustomerBalance === 'number' && !Number.isNaN(saleData.previousCustomerBalance)
+        ? Number(Math.max(0, saleData.previousCustomerBalance).toFixed(3))
+        : isWalkInSale
+        ? 0
+        : Number(Math.max(0, matchedCustForBal?.dueBalance ?? matchedCustForBal?.balanceDue ?? 0).toFixed(3));
+    const currentCustomerBalance =
+      typeof saleData.currentCustomerBalance === 'number' && !Number.isNaN(saleData.currentCustomerBalance)
+        ? Number(Math.max(0, saleData.currentCustomerBalance).toFixed(3))
+        : Number(Math.max(0, previousCustomerBalance + (saleData.dueAmount || 0)).toFixed(3));
+
     const nowIso = new Date().toISOString();
     const publicQrCreds = createRandomPublicQrCredentials(resolvedSaleShopId, saleId, invoiceNumber);
     const newSale: Sale = {
@@ -6475,6 +6508,8 @@ export class StorageRepository {
       date: nowStr,
       createdAt: nowIso,
       updatedAt: nowIso,
+      previousCustomerBalance,
+      currentCustomerBalance,
       publicQrId: saleData.publicQrId || publicQrCreds.publicQrId,
       publicQrToken: saleData.publicQrToken || publicQrCreds.publicQrToken,
       salesmanId: saleData.salesmanId || undefined,
@@ -6590,6 +6625,8 @@ export class StorageRepository {
       grandTotal: newSale.grandTotal,
       paidAmount: newSale.paidAmount,
       dueAmount: newSale.dueAmount,
+      previousCustomerBalance: newSale.previousCustomerBalance,
+      currentCustomerBalance: newSale.currentCustomerBalance,
       cardFeePercentage: newSale.cardFeePercentage,
       cardFeeAmount: newSale.cardFeeAmount,
       grossSaleAmount: newSale.grossSaleAmount,
@@ -7568,7 +7605,17 @@ export class StorageRepository {
         it.imeiNumbers && it.imeiNumbers.length > 0 ? this.findIMEI(it.imeiNumbers[0]) : undefined;
       const qty = Math.max(1, Number(it.quantity) || 1);
       const price = Math.max(0, Number(it.unitPrice) || 0);
-      const disc = Number(it.discount) || 0;
+      const grossAmt = Number((qty * price).toFixed(3));
+      const disc =
+        it.discountType === 'percent' && typeof it.discountValue === 'number' && !Number.isNaN(it.discountValue)
+          ? Number(Math.min(grossAmt, Math.max(0, (grossAmt * Math.min(100, Math.max(0, it.discountValue))) / 100)).toFixed(3))
+          : Number(Math.min(grossAmt, Math.max(0, Number(it.discount) || 0)).toFixed(3));
+      const discPct =
+        it.discountType === 'percent' && typeof it.discountValue === 'number'
+          ? Number(Math.min(100, Math.max(0, it.discountValue)).toFixed(2))
+          : grossAmt > 0 && disc > 0
+          ? Number(((disc / grossAmt) * 100).toFixed(2))
+          : 0;
       const resolvedCost = reconciledBatchInfo
         ? reconciledBatchInfo.unitCost
         : Number(
@@ -7578,7 +7625,7 @@ export class StorageRepository {
               ? matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost
               : prod?.costPrice) || 0
           );
-      const lineTotal = Number(Math.max(0, qty * price - disc).toFixed(3));
+      const lineTotal = Number(Math.max(0, grossAmt - disc).toFixed(3));
       const lineCost = reconciledBatchInfo
         ? reconciledBatchInfo.totalCost
         : Number((resolvedCost * qty).toFixed(3));
@@ -7589,7 +7636,11 @@ export class StorageRepository {
         quantity: qty,
         unitPrice: price,
         unitCost: resolvedCost,
+        subtotal: grossAmt,
         discount: disc,
+        discountType: it.discountType,
+        discountValue: it.discountValue,
+        discountPercent: disc > 0 ? discPct : 0,
         total: lineTotal,
         totalCost: lineCost,
         profit: Number((lineTotal - lineCost).toFixed(3)),
@@ -7709,6 +7760,12 @@ export class StorageRepository {
       grandTotal: newGrandTotal,
       paidAmount: newPaidAmount,
       dueAmount: newDueAmount,
+      ...(typeof sale.previousCustomerBalance === 'number'
+        ? {
+            previousCustomerBalance: sale.previousCustomerBalance,
+            currentCustomerBalance: Number(Math.max(0, sale.previousCustomerBalance + newDueAmount).toFixed(3)),
+          }
+        : {}),
       totalCost: newTotalCost,
       grossProfit: newGrossProfit,
       netProfit: newGrossProfit,
@@ -7834,6 +7891,12 @@ export class StorageRepository {
             grandTotal: newGrandTotal,
             paidAmount: newPaidAmount,
             dueAmount: newDueAmount,
+            ...(typeof sale.previousCustomerBalance === 'number'
+              ? {
+                  previousCustomerBalance: sale.previousCustomerBalance,
+                  currentCustomerBalance: Number(Math.max(0, sale.previousCustomerBalance + newDueAmount).toFixed(3)),
+                }
+              : {}),
             cardFeePercentage,
             cardFeeAmount,
             grossSaleAmount,
@@ -7872,7 +7935,11 @@ export class StorageRepository {
       quantity: it.quantity,
       unitPrice: it.unitPrice,
       unitCost: it.unitCost || 0,
+      subtotal: Number(((it.unitPrice || 0) * (it.quantity || 1)).toFixed(3)),
       discount: it.discount || 0,
+      discountType: it.discountType,
+      discountValue: it.discountValue,
+      discountPercent: it.discountPercent,
       taxAmount: 0,
       total: it.total,
       profit: (it.total || 0) - (it.unitCost || 0) * (it.quantity || 1),

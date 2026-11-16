@@ -69,6 +69,11 @@ import {
   generateVatInvoiceQrResult,
   isVatQrOptionEnabledForShop,
 } from '../../utils/vatInvoiceQr';
+import {
+  getSaleItemDiscountDisplay,
+  getInvoiceSummaryMetrics,
+  recalculateSaleItemWithDiscount,
+} from '../../utils/invoiceDiscountSummary';
 import { publishPublicInvoiceForSale } from '../../services/publicInvoiceService';
 
 interface PrintInvoiceModalProps {
@@ -376,6 +381,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     return null;
   }, [sale, customerName, customerPhone, state.customers]);
 
+  const invoiceSummary = useMemo(
+    () => getInvoiceSummaryMetrics(sale, customerInfo, state.customers, state.sales),
+    [sale, customerInfo, state.customers, state.sales]
+  );
+
   // Resolved Customer WhatsApp Phone from Invoice or Customer Profile (Requirement 1 & 17)
   const resolvedCustomerPhone = useMemo(
     () => resolveCustomerWhatsAppPhone(sale, repairTicket, customerInfo, state.customers),
@@ -666,11 +676,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     const updatedItems = sale.items.map((it, i) => {
       if (i !== idx) return it;
       const price = Number(it.unitPrice) || 0;
-      const disc = Number(it.discount) || 0;
+      const updated = recalculateSaleItemWithDiscount(it, clampedQty, price);
       return {
         ...it,
         quantity: clampedQty,
-        total: Number(Math.max(0, clampedQty * price - disc).toFixed(3)),
+        ...updated,
       };
     });
     const res = storage.updateSaleItems(sale.id, updatedItems);
@@ -870,6 +880,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         repairTicket,
         settings: invoiceSettings,
         customerInfo,
+        customers: state.customers,
+        sales: state.sales,
         salesmen: state.salesmen,
         format,
         thermalRollWidth,
@@ -1051,6 +1063,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         settings: invoiceSettings,
         customerInfo,
         customersList: state.customers,
+        salesList: state.sales,
         salesmenList: state.salesmen,
         format,
         thermalRollWidth,
@@ -1186,6 +1199,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         repairTicket,
         settings: invoiceSettings,
         customerInfo,
+        customers: state.customers,
+        sales: state.sales,
         salesmen: state.salesmen,
         format,
         thermalRollWidth,
@@ -1395,22 +1410,6 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                 <span>Linked: {invoiceSettings.whatsappConnectedPhone || invoiceSettings.whatsappBusinessPhone}</span>
               </span>
-            )}
-
-            {/* Test Send to Shop's Saved WhatsApp Test Number Button (Requirements 6 & 7) */}
-            {savedShopTestPhone && (
-              <button
-                type="button"
-                id="btn-test-whatsapp-shop"
-                onClick={handleTestWhatsAppToShop}
-                disabled={isSendingWhatsApp}
-                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-teal-100 hover:text-white font-semibold text-[11px] transition-colors border border-teal-500/40 shadow-xs cursor-pointer"
-                title={`Send test invoice strictly to shop's saved WhatsApp test number (${savedShopTestPhone})`}
-              >
-                <Send className="w-3 h-3" />
-                <span className="hidden xl:inline">Test WhatsApp ({savedShopTestPhone})</span>
-                <span className="xl:hidden">Test ({savedShopTestPhone})</span>
-              </button>
             )}
 
             {/* Prominent Share Button */}
@@ -2413,56 +2412,80 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                               <th className="py-1 pl-0.5 w-[19%] text-right text-black font-black">Total Incld VAT</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-black">
+                          <tbody>
                             {sale.items.map((item, idx) => {
                               const qty = Number(item.quantity) || 1;
                               const unitRate = Number(item.unitPrice) || 0;
                               const taxFraction = (displayTaxRate || 0) / 100;
                               const unitVat = Number((unitRate * taxFraction).toFixed(3));
                               const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-                              const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
-                              const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+                              const disp = getSaleItemDiscountDisplay(item, displayTaxRate);
+                              const isLastItem = idx === sale.items.length - 1;
+                              const rowBorderCls = isLastItem ? '' : 'border-b border-black';
 
                               return (
-                                <tr key={idx} className="text-[8.5px]">
-                                  <td className="py-0.5 pr-1 align-top break-words [overflow-wrap:anywhere] min-w-0 leading-[1.1]">
-                                    <div className="font-black text-black leading-[1.1] break-words [overflow-wrap:anywhere]">
-                                      {item.productName}
-                                    </div>
-                                    {item.warranty && (
-                                      <div className="leading-[1.1] break-words [overflow-wrap:anywhere]">
-                                        <span className="inline-flex items-center gap-0.5 text-[8px] font-black text-black">
-                                          <span>Warranty: {item.warranty} ✓</span>
-                                        </span>
+                                <React.Fragment key={idx}>
+                                  <tr className={`text-[8.5px] ${!disp.hasDiscount ? rowBorderCls : ''}`}>
+                                    <td className="py-0.5 pr-1 align-top break-words [overflow-wrap:anywhere] min-w-0 leading-[1.1]">
+                                      <div className="font-black text-black leading-[1.1] break-words [overflow-wrap:anywhere]">
+                                        {item.productName}
                                       </div>
-                                    )}
-                                    {item.imeiNumbers && item.imeiNumbers.length > 0 && (
-                                      <div className="text-[8px] font-mono text-black break-all [overflow-wrap:anywhere] font-black leading-[1.1]">
-                                        IMEI: {item.imeiNumbers.join(', ')}
-                                      </div>
-                                    )}
-                                    {item.discount && item.discount > 0 ? (
-                                      <div className="text-[8px] text-black font-black font-mono leading-[1.1]">
-                                        Disc: -{Number(item.discount).toFixed(3)}
-                                      </div>
-                                    ) : null}
-                                  </td>
-                                  <td className="py-0.5 px-0.5 text-center font-mono font-black align-top text-black">
-                                    {item.quantity}
-                                  </td>
-                                  <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
-                                    {unitRate.toFixed(3)}
-                                  </td>
-                                  <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
-                                    {unitVat.toFixed(3)}
-                                  </td>
-                                  <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
-                                    {includeVatUnitRate.toFixed(3)}
-                                  </td>
-                                  <td className="py-0.5 pl-0.5 text-right font-mono font-black text-black align-top">
-                                    {totalRateIncludeVat.toFixed(3)}
-                                  </td>
-                                </tr>
+                                      {item.warranty && (
+                                        <div className="leading-[1.1] break-words [overflow-wrap:anywhere]">
+                                          <span className="inline-flex items-center gap-0.5 text-[8px] font-black text-black">
+                                            <span>Warranty: {item.warranty} ✓</span>
+                                          </span>
+                                        </div>
+                                      )}
+                                      {item.imeiNumbers && item.imeiNumbers.length > 0 && (
+                                        <div className="text-[8px] font-mono text-black break-all [overflow-wrap:anywhere] font-black leading-[1.1]">
+                                          IMEI: {item.imeiNumbers.join(', ')}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-0.5 px-0.5 text-center font-mono font-black align-top text-black">
+                                      {item.quantity}
+                                    </td>
+                                    <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
+                                      {unitRate.toFixed(3)}
+                                    </td>
+                                    <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
+                                      {unitVat.toFixed(3)}
+                                    </td>
+                                    <td className="py-0.5 px-0.5 text-right font-mono font-black align-top text-black">
+                                      {includeVatUnitRate.toFixed(3)}
+                                    </td>
+                                    <td className="py-0.5 pl-0.5 text-right font-mono font-black text-black align-top">
+                                      {(disp.hasDiscount ? disp.grossIncVat : disp.netIncVat).toFixed(3)}
+                                    </td>
+                                  </tr>
+                                  {disp.hasDiscount && (
+                                    <>
+                                      <tr className="text-[8px]">
+                                        <td colSpan={4} className="pl-2.5 pr-1 py-0 text-black font-black leading-[1.15]">
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span>{disp.discountLabel}</span>
+                                            <span>:</span>
+                                          </div>
+                                        </td>
+                                        <td colSpan={2} className="py-0 pl-0.5 text-right font-mono font-black text-black leading-[1.15]">
+                                          -{disp.discountIncVat.toFixed(3)}
+                                        </td>
+                                      </tr>
+                                      <tr className={`text-[8px] ${rowBorderCls}`}>
+                                        <td colSpan={4} className="pl-2.5 pr-1 pb-0.5 pt-0 text-black font-black leading-[1.15]">
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span>Final amount</span>
+                                            <span>:</span>
+                                          </div>
+                                        </td>
+                                        <td colSpan={2} className="pb-0.5 pt-0 pl-0.5 text-right font-mono font-black text-black leading-[1.15]">
+                                          {disp.netIncVat.toFixed(3)}
+                                        </td>
+                                      </tr>
+                                    </>
+                                  )}
+                                </React.Fragment>
                               );
                             })}
                           </tbody>
@@ -2477,49 +2500,82 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                               <th className="py-0.5 w-[22%] text-right text-black font-black">Total BHD</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-black">
-                            {sale.items.map((item, idx) => (
-                              <tr key={idx} className="text-[9.5px]">
-                                <td className="py-0.5 pr-1 align-top break-words [overflow-wrap:anywhere] min-w-0 leading-[1.1]">
-                                  <div className="font-black text-black leading-[1.1] break-words [overflow-wrap:anywhere]">
-                                    {item.productName}
-                                  </div>
-                                  {item.warranty && (
-                                    <div className="leading-[1.1] break-words [overflow-wrap:anywhere]">
-                                      <span className="inline-flex items-center gap-0.5 text-[8.5px] font-black text-black">
-                                        <span>Warranty: {item.warranty} ✓</span>
-                                      </span>
-                                    </div>
+                          <tbody>
+                            {sale.items.map((item, idx) => {
+                              const disp = getSaleItemDiscountDisplay(item, 0);
+                              const isLastItem = idx === sale.items.length - 1;
+                              const rowBorderCls = isLastItem ? '' : 'border-b border-black';
+
+                              return (
+                                <React.Fragment key={idx}>
+                                  <tr className={`text-[9.5px] ${!disp.hasDiscount ? rowBorderCls : ''}`}>
+                                    <td className="py-0.5 pr-1 align-top break-words [overflow-wrap:anywhere] min-w-0 leading-[1.1]">
+                                      <div className="font-black text-black leading-[1.1] break-words [overflow-wrap:anywhere]">
+                                        {item.productName}
+                                      </div>
+                                      {item.warranty && (
+                                        <div className="leading-[1.1] break-words [overflow-wrap:anywhere]">
+                                          <span className="inline-flex items-center gap-0.5 text-[8.5px] font-black text-black">
+                                            <span>Warranty: {item.warranty} ✓</span>
+                                          </span>
+                                        </div>
+                                      )}
+                                      {item.imeiNumbers && item.imeiNumbers.length > 0 && (
+                                        <div className="text-[8.5px] font-mono text-black break-all [overflow-wrap:anywhere] font-black leading-[1.1]">
+                                          IMEI: {item.imeiNumbers.join(', ')}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-0.5 text-center font-mono font-black align-top text-black text-[9.5px]">
+                                      {item.quantity}
+                                    </td>
+                                    <td className="py-0.5 text-right font-mono font-black align-top text-black text-[9.5px] break-words [overflow-wrap:anywhere]">
+                                      {disp.unitPrice.toFixed(3)}
+                                    </td>
+                                    <td className="py-0.5 text-right font-mono font-black text-black align-top text-[9.5px] break-words [overflow-wrap:anywhere]">
+                                      {(disp.hasDiscount ? disp.grossAmount : disp.netAmount).toFixed(3)}
+                                    </td>
+                                  </tr>
+                                  {disp.hasDiscount && (
+                                    <>
+                                      <tr className="text-[8.5px]">
+                                        <td colSpan={3} className="pl-3 pr-1 py-0 text-black font-black leading-[1.15]">
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span>{disp.discountLabel}</span>
+                                            <span>:</span>
+                                          </div>
+                                        </td>
+                                        <td className="py-0 text-right font-mono font-black text-black leading-[1.15]">
+                                          -{disp.discountAmount.toFixed(3)}
+                                        </td>
+                                      </tr>
+                                      <tr className={`text-[8.5px] ${rowBorderCls}`}>
+                                        <td colSpan={3} className="pl-3 pr-1 pb-0.5 pt-0 text-black font-black leading-[1.15]">
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span>Final amount</span>
+                                            <span>:</span>
+                                          </div>
+                                        </td>
+                                        <td className="pb-0.5 pt-0 text-right font-mono font-black text-black leading-[1.15]">
+                                          {disp.netAmount.toFixed(3)}
+                                        </td>
+                                      </tr>
+                                    </>
                                   )}
-                                  {item.imeiNumbers && item.imeiNumbers.length > 0 && (
-                                    <div className="text-[8.5px] font-mono text-black break-all [overflow-wrap:anywhere] font-black leading-[1.1]">
-                                      IMEI: {item.imeiNumbers.join(', ')}
-                                    </div>
-                                  )}
-                                  {item.discount && item.discount > 0 ? (
-                                    <div className="text-[8.5px] text-black font-black font-mono leading-[1.1]">
-                                      Disc: -{Number(item.discount).toFixed(3)}
-                                    </div>
-                                  ) : null}
-                                </td>
-                                <td className="py-0.5 text-center font-mono font-black align-top text-black text-[9.5px]">
-                                  {item.quantity}
-                                </td>
-                                <td className="py-0.5 text-right font-mono font-black align-top text-black text-[9.5px] break-words [overflow-wrap:anywhere]">
-                                  {Number(item.unitPrice || 0).toFixed(3)}
-                                </td>
-                                <td className="py-0.5 text-right font-mono font-black text-black align-top text-[9.5px] break-words [overflow-wrap:anywhere]">
-                                  {Number(item.total || 0).toFixed(3)}
-                                </td>
-                              </tr>
-                            ))}
+                                </React.Fragment>
+                              );
+                            })}
                           </tbody>
                         </>
                       )}
                     </table>
 
                     {/* Totals Breakdown (Compact) */}
-                    <div className="mt-0.5 pt-0.5 border-t border-black border-dashed text-[9.5px] space-y-0 leading-[1.2] print-avoid-break">
+                    <div className="mt-0.5 pt-0.5 border-t border-black border-dashed text-[9.5px] space-y-0.5 leading-[1.2] print-avoid-break">
+                      <div className="flex justify-between text-black font-black">
+                        <span>Qty: {invoiceSummary.totalQty}</span>
+                        <span className="font-mono font-black">{formatBHD(sale.subtotal)}</span>
+                      </div>
                       <div className="flex justify-between text-black font-black">
                         <span>Subtotal:</span>
                         <span className="font-mono font-black">{formatBHD(sale.subtotal)}</span>
@@ -2552,8 +2608,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         </span>
                       </div>
                       <div className="flex justify-between text-black font-black">
-                        <span>Paid Amount:</span>
-                        <span className="font-mono font-black text-black">{formatBHD(sale.paidAmount)}</span>
+                        <span>Received:</span>
+                        <span className="font-mono font-black text-black">{formatBHD(invoiceSummary.received)}</span>
                       </div>
                       {Boolean(sale.advanceAmountUsed && sale.advanceAmountUsed > 0) && (
                         <div className="flex justify-between text-black font-black">
@@ -2561,17 +2617,26 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           <span className="font-mono font-black text-black">{formatBHD(sale.advanceAmountUsed!)}</span>
                         </div>
                       )}
-                      {sale.dueAmount > 0 ? (
-                        <div className="flex justify-between text-black font-black bg-white px-1 py-0 rounded border border-black text-[9.5px]">
-                          <span>Due Amount / المتبقي:</span>
-                          <span className="font-mono font-black">{formatBHD(sale.dueAmount)}</span>
-                        </div>
-                      ) : (
-                        <div className="flex justify-between text-black text-[9px] font-black">
-                          <span>Due Amount:</span>
-                          <span className="font-mono font-black">0.000 BD (Settled)</span>
-                        </div>
-                      )}
+                      <div
+                        className={`flex justify-between text-black font-black ${
+                          invoiceSummary.balance > 0 ? 'bg-white px-1 py-0 rounded border border-black' : ''
+                        }`}
+                      >
+                        <span>Balance:</span>
+                        <span className="font-mono font-black">{formatBHD(invoiceSummary.balance)}</span>
+                      </div>
+                      <div className="flex justify-between text-black font-black">
+                        <span>Previous Bal.:</span>
+                        <span className="font-mono font-black">{formatBHD(invoiceSummary.previousBalance)}</span>
+                      </div>
+                      <div className="flex justify-between text-black font-black">
+                        <span>Current Bal.:</span>
+                        <span className="font-mono font-black">{formatBHD(invoiceSummary.currentBalance)}</span>
+                      </div>
+                      <div className="flex justify-between text-black font-black pt-0.5 border-t border-black border-dashed">
+                        <span>You Saved:</span>
+                        <span className="font-mono font-black">{formatBHD(invoiceSummary.youSaved)}</span>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -3064,13 +3129,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           </thead>
                           <tbody className="divide-y divide-slate-200 text-xs">
                             {sale.items.map((item, idx) => {
-                              const qty = Number(item.quantity) || 1;
                               const unitRate = Number(item.unitPrice) || 0;
                               const taxFraction = (displayTaxRate || 0) / 100;
                               const unitVat = Number((unitRate * taxFraction).toFixed(3));
                               const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-                              const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
-                              const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+                              const disp = getSaleItemDiscountDisplay(item, displayTaxRate);
 
                               return (
                                 <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
@@ -3100,6 +3163,18 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                                         SKU: {item.sku}
                                       </div>
                                     )}
+                                    {disp.hasDiscount && (
+                                      <div className="mt-1.5 pl-3 border-l-2 border-rose-300 text-[10.5px] font-mono space-y-0.5 max-w-[230px]">
+                                        <div className="flex items-center justify-between gap-2 text-rose-600 font-semibold">
+                                          <span>{disp.discountLabel}</span>
+                                          <span>: -{disp.discountIncVat.toFixed(3)}</span>
+                                        </div>
+                                        <div className="flex items-center justify-between gap-2 font-bold text-slate-900">
+                                          <span>Final amount</span>
+                                          <span>: {disp.netIncVat.toFixed(3)}</span>
+                                        </div>
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="py-2.5 px-2 text-center font-mono align-top font-semibold text-slate-800 whitespace-nowrap">
                                     {item.quantity}
@@ -3114,7 +3189,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                                     {formatBHD(includeVatUnitRate)}
                                   </td>
                                   <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900 align-top whitespace-nowrap">
-                                    {formatBHD(totalRateIncludeVat)}
+                                    {formatBHD(disp.netIncVat)}
                                   </td>
                                 </tr>
                               );
@@ -3156,56 +3231,71 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200 text-xs">
-                            {sale.items.map((item, idx) => (
-                              <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
-                                <td className="py-2 px-2.5 text-center text-slate-400 font-mono align-top font-medium">
-                                  {idx + 1}
-                                </td>
-                                <td className="py-2 px-2.5 align-top break-words [overflow-wrap:anywhere] min-w-0">
-                                  <div className="font-bold text-slate-900 leading-snug break-words [overflow-wrap:anywhere]">
-                                    {item.productName}
-                                  </div>
-                                  {item.warranty && (
-                                    <div className="mt-1 flex items-center gap-1.5 flex-wrap break-words [overflow-wrap:anywhere]">
-                                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded leading-tight">
-                                        <span>
-                                          Warranty: <strong className="font-bold text-emerald-800">{item.warranty}</strong>
+                            {sale.items.map((item, idx) => {
+                              const disp = getSaleItemDiscountDisplay(item, 0);
+                              return (
+                                <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
+                                  <td className="py-2 px-2.5 text-center text-slate-400 font-mono align-top font-medium">
+                                    {idx + 1}
+                                  </td>
+                                  <td className="py-2 px-2.5 align-top break-words [overflow-wrap:anywhere] min-w-0">
+                                    <div className="font-bold text-slate-900 leading-snug break-words [overflow-wrap:anywhere]">
+                                      {item.productName}
+                                    </div>
+                                    {item.warranty && (
+                                      <div className="mt-1 flex items-center gap-1.5 flex-wrap break-words [overflow-wrap:anywhere]">
+                                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded leading-tight">
+                                          <span>
+                                            Warranty: <strong className="font-bold text-emerald-800">{item.warranty}</strong>
+                                          </span>
+                                          <span className="font-extrabold text-emerald-700">• Verified ✓</span>
                                         </span>
-                                        <span className="font-extrabold text-emerald-700">• Verified ✓</span>
-                                      </span>
-                                    </div>
-                                  )}
-                                  {item.imeiNumbers && item.imeiNumbers.length > 0 && (
-                                    <div className="mt-1 flex flex-wrap items-center gap-1">
-                                      <span className="text-[9.5px] font-bold bg-blue-50 text-blue-700 border border-blue-200 px-1.5 py-0.5 rounded font-mono break-all [overflow-wrap:anywhere]">
-                                        IMEI / SN: {item.imeiNumbers.join(', ')}
-                                      </span>
-                                    </div>
-                                  )}
-                                  {item.sku && (
-                                    <div className="text-[9.5px] text-slate-400 font-mono mt-0.5 break-all [overflow-wrap:anywhere]">
-                                      SKU: {item.sku}
-                                    </div>
-                                  )}
-                                </td>
-                                <td className="py-2 px-2.5 text-center font-mono align-top font-semibold text-slate-800 break-words">
-                                  {item.quantity}
-                                </td>
-                                <td className="py-2 px-2.5 text-right font-mono text-slate-700 align-top break-words [overflow-wrap:anywhere]">
-                                  {formatBHD(item.unitPrice)}
-                                </td>
-                                <td className="py-2 px-2.5 text-right font-mono align-top text-slate-600 break-words [overflow-wrap:anywhere]">
-                                  {item.discount && item.discount > 0 ? (
-                                    <span className="text-rose-600 font-semibold">-{formatBHD(item.discount)}</span>
-                                  ) : (
-                                    <span className="text-slate-400">0.000</span>
-                                  )}
-                                </td>
-                                <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900 align-top break-words [overflow-wrap:anywhere]">
-                                  {formatBHD(item.total)}
-                                </td>
-                              </tr>
-                            ))}
+                                      </div>
+                                    )}
+                                    {item.imeiNumbers && item.imeiNumbers.length > 0 && (
+                                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                                        <span className="text-[9.5px] font-bold bg-blue-50 text-blue-700 border border-blue-200 px-1.5 py-0.5 rounded font-mono break-all [overflow-wrap:anywhere]">
+                                          IMEI / SN: {item.imeiNumbers.join(', ')}
+                                        </span>
+                                      </div>
+                                    )}
+                                    {item.sku && (
+                                      <div className="text-[9.5px] text-slate-400 font-mono mt-0.5 break-all [overflow-wrap:anywhere]">
+                                        SKU: {item.sku}
+                                      </div>
+                                    )}
+                                    {disp.hasDiscount && (
+                                      <div className="mt-1.5 pl-3 border-l-2 border-rose-300 text-[10.5px] font-mono space-y-0.5 max-w-[230px]">
+                                        <div className="flex items-center justify-between gap-2 text-rose-600 font-semibold">
+                                          <span>{disp.discountLabel}</span>
+                                          <span>: -{disp.discountAmount.toFixed(3)}</span>
+                                        </div>
+                                        <div className="flex items-center justify-between gap-2 font-bold text-slate-900">
+                                          <span>Final amount</span>
+                                          <span>: {disp.netAmount.toFixed(3)}</span>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2.5 text-center font-mono align-top font-semibold text-slate-800 break-words">
+                                    {item.quantity}
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right font-mono text-slate-700 align-top break-words [overflow-wrap:anywhere]">
+                                    {formatBHD(disp.unitPrice)}
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right font-mono align-top text-slate-600 break-words [overflow-wrap:anywhere]">
+                                    {disp.hasDiscount ? (
+                                      <span className="text-rose-600 font-semibold">-{formatBHD(disp.discountAmount)}</span>
+                                    ) : (
+                                      <span className="text-slate-400">0.000</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-2.5 text-right font-mono font-bold text-slate-900 align-top break-words [overflow-wrap:anywhere]">
+                                    {formatBHD(disp.netAmount)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </>
                       )}
@@ -3321,8 +3411,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         </span>
                       </div>
                       <div className="flex justify-between text-slate-700">
-                        <span>Amount Paid:</span>
-                        <span className="font-mono font-bold text-slate-900">{formatBHD(sale.paidAmount)}</span>
+                        <span>Received:</span>
+                        <span className="font-mono font-bold text-slate-900">{formatBHD(invoiceSummary.received)}</span>
                       </div>
                       {Boolean(sale.advanceAmountUsed && sale.advanceAmountUsed > 0) && (
                         <div className="flex justify-between text-slate-700">
@@ -3330,23 +3420,35 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           <span className="font-mono font-bold text-emerald-700">{formatBHD(sale.advanceAmountUsed!)}</span>
                         </div>
                       )}
-                      {sale.dueAmount > 0 ? (
+                      {invoiceSummary.balance > 0 ? (
                         <div className="flex justify-between items-center text-amber-900 font-bold bg-amber-50 border border-amber-200 p-2 rounded-lg">
                           <div>
-                            <span>Outstanding Balance Due</span>
+                            <span>Balance</span>
                             <span className="text-[10px] font-normal text-amber-700 block font-arabic">الرصيد المتبقي</span>
                           </div>
-                          <span className="font-mono text-base text-amber-700">{formatBHD(sale.dueAmount)}</span>
+                          <span className="font-mono text-base text-amber-700">{formatBHD(invoiceSummary.balance)}</span>
                         </div>
                       ) : (
                         <div className="flex justify-between items-center text-emerald-800 font-semibold bg-emerald-50 border border-emerald-200 p-2 rounded-lg">
                           <div>
-                            <span>Balance Due</span>
+                            <span>Balance</span>
                             <span className="text-[10px] font-normal text-emerald-600 block font-arabic">الرصيد المتبقي</span>
                           </div>
                           <span className="font-mono font-bold">0.000 BHD (Settled / مدفوع بالكامل)</span>
                         </div>
                       )}
+                      <div className="flex justify-between text-slate-700 pt-0.5">
+                        <span>Previous Balance:</span>
+                        <span className="font-mono font-bold text-slate-900">{formatBHD(invoiceSummary.previousBalance)}</span>
+                      </div>
+                      <div className="flex justify-between text-slate-700">
+                        <span>Current Balance:</span>
+                        <span className="font-mono font-bold text-slate-900">{formatBHD(invoiceSummary.currentBalance)}</span>
+                      </div>
+                      <div className="flex justify-between items-center text-emerald-800 font-bold pt-1 border-t border-slate-200">
+                        <span>You Saved:</span>
+                        <span className="font-mono font-black">{formatBHD(invoiceSummary.youSaved)}</span>
+                      </div>
                     </div>
                   </div>
 

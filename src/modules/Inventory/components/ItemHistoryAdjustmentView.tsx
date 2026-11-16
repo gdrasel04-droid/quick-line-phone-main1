@@ -787,6 +787,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
         const blob = await generateInvoicePdfBlob({
           sale,
           settings: state.settings,
+          customers: state.customers,
+          sales: state.sales,
+          salesmen: state.salesmen,
           format: 'a4',
         });
         const filename = `${sale.invoiceNumber || 'Invoice'}_A4.pdf`;

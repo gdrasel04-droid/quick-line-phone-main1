@@ -3,6 +3,10 @@ import { Product, ProductIMEI, Customer, Sale, SaleItem, PaymentMethod, HeldCart
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import { formatTime12h } from '../../../utils/dateUtils';
+import {
+  calculateSaleItemAmounts,
+  recalculateSaleItemWithDiscount,
+} from '../../../utils/invoiceDiscountSummary';
 import { POSImeiModal } from './POSImeiModal';
 import { POSNewCustomerModal } from './POSNewCustomerModal';
 import { POSQuickCustomerModal } from './POSQuickCustomerModal';
@@ -415,14 +419,18 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
   // Financial Calculations
   const subtotal = useMemo(() => {
-    return cart.reduce((acc, it) => acc + (it.total || 0), 0);
+    return Number(cart.reduce((acc, it) => acc + (it.total || 0), 0).toFixed(3));
+  }, [cart]);
+
+  const totalItemDiscounts = useMemo(() => {
+    return Number(cart.reduce((acc, it) => acc + Math.max(0, Number(it.discount) || 0), 0).toFixed(3));
   }, [cart]);
 
   const discountValue = useMemo(() => {
     if (discountType === 'percent') {
-      return (subtotal * discountAmount) / 100;
+      return Number(((subtotal * discountAmount) / 100).toFixed(3));
     }
-    return Math.min(subtotal, discountAmount);
+    return Number(Math.min(subtotal, discountAmount).toFixed(3));
   }, [subtotal, discountAmount, discountType]);
 
   const taxableAmount = Math.max(0, subtotal - discountValue);
@@ -662,10 +670,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
             return prev;
           }
           const newQty = current.quantity + 1;
+          const nextPricing = recalculateSaleItemWithDiscount(current, newQty, current.unitPrice);
           updated[existingIdx] = {
             ...current,
             quantity: newQty,
-            total: Number((newQty * current.unitPrice).toFixed(3)),
+            ...nextPricing,
           };
           return updated;
         }
@@ -789,12 +798,13 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         const current = updated[existingIdx];
         const newQty = current.quantity + 1;
         const fifo = storage.previewFifoCost(product.id, newQty);
+        const nextPricing = recalculateSaleItemWithDiscount(current, newQty, current.unitPrice);
         updated[existingIdx] = {
           ...current,
           quantity: newQty,
           unitCost: fifo.allocations.length > 0 ? fifo.averageUnitCost : current.unitCost,
           totalCost: fifo.allocations.length > 0 ? fifo.totalCost : undefined,
-          total: Number((newQty * current.unitPrice).toFixed(3)),
+          ...nextPricing,
         };
         return updated;
       }
@@ -968,12 +978,13 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         }
       }
 
+      const nextPricing = recalculateSaleItemWithDiscount(item, newQty, item.unitPrice);
       updated[index] = {
         ...item,
         quantity: newQty,
         unitCost: nextUnitCost,
         totalCost: nextTotalCost,
-        total: Number((newQty * item.unitPrice).toFixed(3)),
+        ...nextPricing,
       };
       return updated;
     });
@@ -992,6 +1003,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         const unitPrice = prod.sellingPrice;
         const fifo = storage.previewFifoCost(prod.id, item.quantity);
         const unitCost = fifo.allocations.length > 0 ? fifo.averageUnitCost : (prod.costPrice || 0);
+        const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, unitPrice);
         updated[index] = {
           ...item,
           stockType: 'shop_owned',
@@ -1002,12 +1014,13 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           unitPrice,
           unitCost,
           totalCost: fifo.allocations.length > 0 ? fifo.totalCost : undefined,
-          total: Number((item.quantity * unitPrice).toFixed(3)),
+          ...nextPricing,
         };
       } else {
         const cons = (state.consignment_stocks || []).find((cs) => cs.id === targetSourceId);
         if (!cons) return prev;
         const clampedQty = Math.min(item.quantity, Math.max(1, cons.remainingQuantity));
+        const nextPricing = recalculateSaleItemWithDiscount(item, clampedQty, cons.sellingPrice);
         updated[index] = {
           ...item,
           quantity: clampedQty,
@@ -1018,7 +1031,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           warranty: (cons.warranty ?? prod?.warranty)?.trim() || undefined,
           unitPrice: cons.sellingPrice,
           unitCost: cons.supplierCost,
-          total: Number((clampedQty * cons.sellingPrice).toFixed(3)),
+          ...nextPricing,
         };
       }
       return updated;
@@ -1033,10 +1046,44 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       if (!item) return prev;
 
       const price = Math.max(0, Number(newPrice.toFixed(3)));
+      const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, price);
       updated[index] = {
         ...item,
         unitPrice: price,
-        total: Number((item.quantity * price).toFixed(3)),
+        ...nextPricing,
+      };
+      return updated;
+    });
+  };
+
+  // Per-item independent discount handler (supports Fixed BHD or Percent %)
+  const handleUpdateItemDiscount = (
+    index: number,
+    newValue: number,
+    nextType?: 'fixed' | 'percent'
+  ) => {
+    setCart((prev) => {
+      const updated = [...prev];
+      const item = updated[index];
+      if (!item) return prev;
+
+      const mode: 'fixed' | 'percent' =
+        nextType || (item.discountType === 'percent' ? 'percent' : 'fixed');
+      const gross = Number((item.quantity * item.unitPrice).toFixed(3));
+      const cleanVal = Math.max(
+        0,
+        mode === 'percent' ? Math.min(100, Number(newValue) || 0) : Math.min(gross, Number(newValue) || 0)
+      );
+      const calc = calculateSaleItemAmounts(item.quantity, item.unitPrice, cleanVal, mode);
+
+      updated[index] = {
+        ...item,
+        subtotal: calc.grossAmount,
+        discount: calc.discount,
+        discountType: mode,
+        discountValue: cleanVal,
+        discountPercent: calc.discountPercent,
+        total: calc.total,
       };
       return updated;
     });
@@ -1740,6 +1787,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                     <th className="py-2.5 px-2 text-center w-16">Stock</th>
                     <th className="py-2.5 px-2 text-center w-28">Qty</th>
                     <th className="py-2.5 px-3 text-right w-32">Rate (BHD)</th>
+                    <th className="py-2.5 px-2 text-right w-36">Discount</th>
                     <th className="py-2.5 px-2 text-center w-14">VAT</th>
                     <th className="py-2.5 px-3 text-right w-28">Amount</th>
                     <th className="py-2.5 px-2 text-center w-10">✕</th>
@@ -1983,19 +2031,108 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                           </div>
                         </td>
 
-                        {/* 7. VAT Rate */}
+                        {/* 7. Per-Item Discount (Independent Fixed BHD or %) */}
+                        <td className="py-2 px-2 text-right" onClick={(e) => e.stopPropagation()}>
+                          {(() => {
+                            const discMode: 'fixed' | 'percent' =
+                              item.discountType === 'percent' ? 'percent' : 'fixed';
+                            const grossLine = Number((item.quantity * item.unitPrice).toFixed(3));
+                            const inputVal =
+                              typeof item.discountValue === 'number' && !Number.isNaN(item.discountValue)
+                                ? item.discountValue
+                                : discMode === 'percent'
+                                ? Number(item.discountPercent || 0)
+                                : Number(item.discount || 0);
+                            const actualDisc = Math.max(0, Number(item.discount) || 0);
+                            const pctShown =
+                              typeof item.discountPercent === 'number' && item.discountPercent > 0
+                                ? item.discountPercent
+                                : grossLine > 0 && actualDisc > 0
+                                ? Number(((actualDisc / grossLine) * 100).toFixed(1))
+                                : 0;
+
+                            return (
+                              <div className="inline-flex flex-col items-end gap-0.5">
+                                <div className="inline-flex items-center gap-1 bg-slate-50 hover:bg-white focus-within:bg-white border border-slate-200 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 rounded-md px-1 py-0.5">
+                                  <div className="inline-flex rounded border border-slate-200 bg-white p-0.2 text-[9px]">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateItemDiscount(index, 0, 'fixed')}
+                                      className={`px-1 rounded-xs cursor-pointer ${
+                                        discMode === 'fixed'
+                                          ? 'bg-blue-600 text-white font-bold'
+                                          : 'text-slate-500 hover:text-slate-800'
+                                      }`}
+                                      title="Fixed BHD discount"
+                                    >
+                                      BD
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUpdateItemDiscount(index, 0, 'percent')}
+                                      className={`px-1 rounded-xs cursor-pointer ${
+                                        discMode === 'percent'
+                                          ? 'bg-blue-600 text-white font-bold'
+                                          : 'text-slate-500 hover:text-slate-800'
+                                      }`}
+                                      title="Percentage discount (%)"
+                                    >
+                                      %
+                                    </button>
+                                  </div>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={discMode === 'percent' ? 100 : grossLine}
+                                    step={discMode === 'percent' ? '1' : '0.050'}
+                                    value={inputVal || ''}
+                                    placeholder="0"
+                                    onFocus={() => setSelectedCartIndex(index)}
+                                    onChange={(e) =>
+                                      handleUpdateItemDiscount(
+                                        index,
+                                        parseFloat(e.target.value) || 0,
+                                        discMode
+                                      )
+                                    }
+                                    className="w-14 text-right font-mono font-bold text-xs bg-transparent focus:outline-hidden text-rose-700"
+                                    title="Per-item discount amount"
+                                  />
+                                </div>
+                                {actualDisc > 0 && (
+                                  <span className="text-[9.5px] font-mono font-bold text-rose-600 leading-none">
+                                    -{formatBHD(actualDisc)} ({Math.abs(pctShown - Math.round(pctShown)) < 0.05 ? Math.round(pctShown) : Number(pctShown.toFixed(1))}%)
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
+                        </td>
+
+                        {/* 8. VAT Rate */}
                         <td className="py-2 px-2 text-center">
                           <span className="text-[10px] font-bold px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
-                            10%
+                            {vatEnabled ? `${taxRatePercent}%` : '0%'}
                           </span>
                         </td>
 
-                        {/* 8. Total Amount (BHD) */}
+                        {/* 9. Total Amount (BHD) */}
                         <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 text-xs">
-                          {formatBHD(item.total)}
+                          {item.discount && item.discount > 0 ? (
+                            <div className="flex flex-col items-end leading-tight">
+                              <span className="text-[10px] text-slate-400 line-through font-normal">
+                                {formatBHD(item.quantity * item.unitPrice)}
+                              </span>
+                              <span className="font-bold text-slate-900">
+                                {formatBHD(item.total)}
+                              </span>
+                            </div>
+                          ) : (
+                            formatBHD(item.total)
+                          )}
                         </td>
 
-                        {/* 9. Action (Remove row) */}
+                        {/* 10. Action (Remove row) */}
                         <td className="py-2 px-2 text-center">
                           <button
                             type="button"
@@ -2013,7 +2150,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   {/* Empty Invoice State */}
                   {cart.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="py-16 text-center text-slate-400">
+                      <td colSpan={10} className="py-16 text-center text-slate-400">
                         <div className="max-w-xs mx-auto space-y-2">
                           <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                             <ShoppingCart className="w-6 h-6" />
@@ -2035,9 +2172,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
               <div className="flex items-center gap-4">
                 <span>Total Items: <strong className="text-slate-900">{cart.length}</strong></span>
                 <span>Total Quantity: <strong className="text-slate-900">{totalQuantity}</strong> pcs</span>
+                {totalItemDiscounts > 0 && (
+                  <span className="text-emerald-700">
+                    Item Savings: <strong className="font-mono">-{formatBHD(totalItemDiscounts)}</strong>
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
-                <span>Gross Subtotal:</span>
+                <span>Net Subtotal:</span>
                 <strong className="text-slate-900 font-mono text-sm">{formatBHD(subtotal)}</strong>
               </div>
             </div>
@@ -2899,6 +3041,12 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
             {/* 4. Financial Calculations Summary (Vyapar-Style Bottom Breakdown) */}
             <div className="p-4 bg-slate-50/70 space-y-2 text-xs mt-auto">
+              {totalItemDiscounts > 0 && (
+                <div className="flex items-center justify-between text-emerald-700">
+                  <span className="font-semibold">Item Discounts Saved (You Saved):</span>
+                  <span className="font-mono font-bold">-{formatBHD(totalItemDiscounts)}</span>
+                </div>
+              )}
               <div className="flex items-center justify-between text-slate-600">
                 <span>Subtotal (Excl. VAT):</span>
                 <span className="font-mono font-bold text-slate-800">{formatBHD(subtotal)}</span>

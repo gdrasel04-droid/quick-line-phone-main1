@@ -40,6 +40,7 @@ import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
+import { recalculateSaleItemWithDiscount } from '../../utils/invoiceDiscountSummary';
 
 interface InvoicesViewProps {
   onPrintInvoice: (sale: Sale, options?: { autoSendWhatsApp?: boolean }) => void;
@@ -175,11 +176,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     const updatedItems = liveSelectedInvoice.items.map((it, i) => {
       if (i !== idx) return it;
       const price = Number(it.unitPrice) || 0;
-      const disc = Number(it.discount) || 0;
+      const updated = recalculateSaleItemWithDiscount(it, clampedQty, price);
       return {
         ...it,
         quantity: clampedQty,
-        total: Number(Math.max(0, clampedQty * price - disc).toFixed(3)),
+        ...updated,
       };
     });
     const res = storage.updateSaleItems(liveSelectedInvoice.id, updatedItems);
@@ -477,6 +478,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
       const blob = await generateInvoicePdfBlob({
         sale,
         settings: state.settings,
+        customers: state.customers,
+        sales: state.sales,
+        salesmen: state.salesmen,
         format: 'a4',
       });
       const filename = `${sale.invoiceNumber || 'Invoice'}_A4.pdf`;

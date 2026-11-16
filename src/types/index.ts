@@ -281,6 +281,8 @@ export interface Sale {
   grandTotal: number;
   paidAmount: number;
   dueAmount: number;
+  previousCustomerBalance?: number;
+  currentCustomerBalance?: number;
   advanceAmountUsed?: number; // Advance deposit amount applied towards this invoice
   totalCost?: number; // auto-calculated sum of items cost
   grossProfit?: number; // auto-calculated gross profit (revenue - tax - cost)
@@ -386,7 +388,10 @@ export interface SaleItem {
   quantity: number;
   subtotal?: number;
   discount?: number;
-  total: number; // unitPrice * quantity
+  discountType?: 'fixed' | 'percent';
+  discountValue?: number;
+  discountPercent?: number;
+  total: number; // (unitPrice * quantity) - discount
   totalCost?: number; // unitCost * quantity
   totalRevenue?: number; // unitPrice * quantity
   profit?: number; // totalRevenue - totalCost
@@ -797,6 +802,8 @@ export interface InvoiceRecord {
   grandTotal: number;
   paidAmount: number;
   dueAmount: number;
+  previousCustomerBalance?: number;
+  currentCustomerBalance?: number;
   cardFeePercentage?: number;
   cardFeeAmount?: number;
   grossSaleAmount?: number;

@@ -18,6 +18,10 @@ import {
   generateVatInvoiceQrResult,
   isVatQrOptionEnabledForShop,
 } from './vatInvoiceQr';
+import {
+  getSaleItemDiscountDisplay,
+  getInvoiceSummaryMetrics,
+} from './invoiceDiscountSummary';
 
 export type InvoiceThemeOption = 'green' | 'blue' | 'white' | 'slate' | 'classic';
 export type ThermalLogoSizeOption = 'small' | 'medium' | 'large' | 'custom';
@@ -688,6 +692,8 @@ export interface InvoicePdfOptions {
   repairTicket?: RepairTicket | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
+  customers?: Customer[];
+  sales?: Sale[];
   salesmen?: Salesman[];
   format: 'a4' | 'thermal';
   thermalRollWidth?: '80mm' | '58mm';
@@ -816,6 +822,8 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     repairTicket,
     settings,
     customerInfo,
+    customers,
+    sales,
     format,
     thermalRollWidth = '80mm',
     invoiceDateTime: rawDateTime,
@@ -823,6 +831,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
   } = options;
 
   const isSale = !!sale;
+  const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customers, sales);
   const rawDateStr = (isSale ? sale?.date || sale?.createdAt : repairTicket?.receivedDate || repairTicket?.createdAt) || new Date().toISOString();
   const parsedRawDateTime = splitDateTime12h(String(rawDateStr), '12:00 PM');
   const invoiceDateTime = rawDateTime
@@ -1151,12 +1160,10 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           const taxFraction = (taxRate || 0) / 100;
 
           sale.items.forEach((item) => {
-            const qty = Number(item.quantity) || 1;
             const unitRate = Number(item.unitPrice) || 0;
             const unitVat = Number((unitRate * taxFraction).toFixed(3));
             const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-            const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
-            const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+            const disp = getSaleItemDiscountDisplay(item, taxRate);
 
             const itemFontSize = thermalRollWidth === '58mm' ? 5.2 : 6.0;
             doc.setFont('helvetica', 'bold');
@@ -1183,9 +1190,8 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
               doc.setFontSize(itemFontSize - 0.6);
               subLines.push(...doc.splitTextToSize(imeiText, colItemW - 1));
             }
-            if (item.discount && item.discount > 0) {
-              subLines.push(`Disc: -${Number(item.discount).toFixed(3)}`);
-            }
+
+            const discSubBlockH = disp.hasDiscount ? 4.8 : 0;
 
             if (!dryRun) {
               doc.setFont('helvetica', 'bold');
@@ -1199,7 +1205,12 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
               doc.text(unitVat.toFixed(3), xVat, y + 2.4, { align: 'right' });
               doc.setFont('helvetica', 'bold');
               doc.text(includeVatUnitRate.toFixed(3), xIncRate, y + 2.4, { align: 'right' });
-              doc.text(totalRateIncludeVat.toFixed(3), xTot, y + 2.4, { align: 'right' });
+              doc.text(
+                (disp.hasDiscount ? disp.grossIncVat : disp.netIncVat).toFixed(3),
+                xTot,
+                y + 2.4,
+                { align: 'right' }
+              );
 
               let subOffsetY = y + 2.4 + nameLines.length * 2.5;
               if (warrantyLines.length > 0) {
@@ -1215,12 +1226,30 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
                 doc.setFontSize(itemFontSize - 0.6);
                 doc.setTextColor(71, 85, 105);
                 doc.text(subLines, xItem, subOffsetY);
+                subOffsetY += subLines.length * 2.2;
+              }
+
+              if (disp.hasDiscount) {
+                const indentX = xItem + (thermalRollWidth === '58mm' ? 3.5 : 5);
+                const colonX = xIncRate - 1;
+                doc.setFont('helvetica', 'bold');
+                doc.setFontSize(itemFontSize - 0.5);
+                doc.setTextColor(15, 23, 42);
+                doc.text(disp.discountLabel, indentX, subOffsetY);
+                doc.text(':', colonX, subOffsetY);
+                doc.text(`-${disp.discountIncVat.toFixed(3)}`, xTot, subOffsetY, { align: 'right' });
+
+                subOffsetY += 2.3;
+                doc.text('Final amount', indentX, subOffsetY);
+                doc.text(':', colonX, subOffsetY);
+                doc.text(disp.netIncVat.toFixed(3), xTot, subOffsetY, { align: 'right' });
               }
             }
 
             const rowH =
               nameLines.length * 2.5 +
               (warrantyLines.length + subLines.length) * 2.2 +
+              discSubBlockH +
               1.5;
             y += rowH;
           });
@@ -1252,6 +1281,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           y += 1.5;
 
           sale.items.forEach((item) => {
+            const disp = getSaleItemDiscountDisplay(item, 0);
             const itemFontSize = thermalRollWidth === '58mm' ? 6 : 6.8;
             doc.setFont('helvetica', 'bold');
             doc.setFontSize(itemFontSize);
@@ -1277,9 +1307,8 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
               doc.setFontSize(itemFontSize - 0.8);
               subLines.push(...doc.splitTextToSize(imeiText, colItemW - 1));
             }
-            if (item.discount && item.discount > 0) {
-              subLines.push(`Disc: -${Number(item.discount).toFixed(3)}`);
-            }
+
+            const discSubBlockH = disp.hasDiscount ? 5.2 : 0;
 
             if (!dryRun) {
               doc.setFont('helvetica', 'bold');
@@ -1289,9 +1318,14 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
               doc.setFont('helvetica', 'normal');
               doc.text(String(item.quantity), xQty, y + 2.4, { align: 'center' });
-              doc.text(Number(item.unitPrice || 0).toFixed(3), xRate, y + 2.4, { align: 'right' });
+              doc.text(disp.unitPrice.toFixed(3), xRate, y + 2.4, { align: 'right' });
               doc.setFont('helvetica', 'bold');
-              doc.text(Number(item.total || 0).toFixed(3), xTot, y + 2.4, { align: 'right' });
+              doc.text(
+                (disp.hasDiscount ? disp.grossAmount : disp.netAmount).toFixed(3),
+                xTot,
+                y + 2.4,
+                { align: 'right' }
+              );
 
               let subOffsetY = y + 2.4 + nameLines.length * 2.7;
               if (warrantyLines.length > 0) {
@@ -1316,12 +1350,30 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
                 doc.setFontSize(itemFontSize - 0.8);
                 doc.setTextColor(71, 85, 105);
                 doc.text(subLines, xItem, subOffsetY);
+                subOffsetY += subLines.length * 2.4;
+              }
+
+              if (disp.hasDiscount) {
+                const indentX = xItem + (thermalRollWidth === '58mm' ? 4 : 6);
+                const colonX = xRate - 1;
+                doc.setFont('helvetica', 'bold');
+                doc.setFontSize(itemFontSize - 0.7);
+                doc.setTextColor(15, 23, 42);
+                doc.text(disp.discountLabel, indentX, subOffsetY);
+                doc.text(':', colonX, subOffsetY);
+                doc.text(`-${disp.discountAmount.toFixed(3)}`, xTot, subOffsetY, { align: 'right' });
+
+                subOffsetY += 2.5;
+                doc.text('Final amount', indentX, subOffsetY);
+                doc.text(':', colonX, subOffsetY);
+                doc.text(disp.netAmount.toFixed(3), xTot, subOffsetY, { align: 'right' });
               }
             }
 
             const rowH =
               nameLines.length * 2.7 +
               (warrantyLines.length + subLines.length) * 2.4 +
+              discSubBlockH +
               1.5;
             y += rowH;
           });
@@ -1335,6 +1387,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
         y += 2;
 
         // Totals
+        drawMetaRow(`Qty: ${invoiceSummary.totalQty}`, formatBHD(sale.subtotal), true);
         drawMetaRow('Subtotal:', formatBHD(sale.subtotal));
         if (sale.discount > 0) {
           drawMetaRow('Discount:', `-${formatBHD(sale.discount)}`);
@@ -1373,12 +1426,11 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
         y += saleWordsLines.length * 2.5 + 1.2;
 
         drawMetaRow('Payment:', safePdfText(paymentInfo.short), true);
-        drawMetaRow('Paid Amount:', formatBHD(sale.paidAmount), true);
-        drawMetaRow(
-          'Due Amount:',
-          sale.dueAmount > 0 ? formatBHD(sale.dueAmount) : '0.000 BHD (Settled)',
-          sale.dueAmount > 0
-        );
+        drawMetaRow('Received:', formatBHD(invoiceSummary.received), true);
+        drawMetaRow('Balance:', formatBHD(invoiceSummary.balance), invoiceSummary.balance > 0);
+        drawMetaRow('Previous Bal.:', formatBHD(invoiceSummary.previousBalance));
+        drawMetaRow('Current Bal.:', formatBHD(invoiceSummary.currentBalance), true);
+        drawMetaRow('You Saved:', formatBHD(invoiceSummary.youSaved), true);
 
         const cleanNotes = sanitizeCustomerNotes(sale.notes);
         if (cleanNotes) {
@@ -2003,12 +2055,10 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       const taxFraction = (taxRate || 0) / 100;
 
       sale.items.forEach((item) => {
-        const qty = Number(item.quantity) || 1;
         const unitRate = Number(item.unitPrice) || 0;
         const unitVat = Number((unitRate * taxFraction).toFixed(3));
         const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-        const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
-        const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+        const disp = getSaleItemDiscountDisplay(item, taxRate);
 
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8);
@@ -2040,9 +2090,10 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
         const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 3.4 + 1.4 : 0;
         const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 3.2 + 1.4 : 0;
+        const discBlockH = disp.hasDiscount ? 7.6 : 0;
         const rowH = Math.max(
           7.5,
-          titleLines.length * 3.8 + warrantyBlockH + imeiBlockH + skuLines.length * 3.2 + 3.2
+          titleLines.length * 3.8 + warrantyBlockH + imeiBlockH + skuLines.length * 3.2 + discBlockH + 3.2
         );
 
         if (y + rowH > bottomLimit) {
@@ -2114,6 +2165,26 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.setFontSize(6.8);
           doc.setTextColor(148, 163, 184);
           doc.text(skuLines, xDesc + 2, currentSubY);
+          currentSubY += skuLines.length * 3.2;
+        }
+
+        if (disp.hasDiscount) {
+          const dLeft = xDesc + 4.5;
+          const dRight = xDesc + Math.min(cDesc - 3, 52);
+          doc.setDrawColor(253, 164, 175);
+          doc.setLineWidth(0.45);
+          doc.line(xDesc + 2.5, currentSubY - 2.0, xDesc + 2.5, currentSubY + 4.0);
+          doc.setLineWidth(0.2);
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          doc.setTextColor(225, 29, 72);
+          doc.text(disp.discountLabel, dLeft, currentSubY);
+          doc.text(`: -${disp.discountIncVat.toFixed(3)}`, dRight, currentSubY, { align: 'right' });
+
+          doc.setTextColor(15, 23, 42);
+          doc.text('Final amount', dLeft, currentSubY + 3.4);
+          doc.text(`: ${disp.netIncVat.toFixed(3)}`, dRight, currentSubY + 3.4, { align: 'right' });
         }
 
         doc.setFont('helvetica', 'bold');
@@ -2137,7 +2208,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
         doc.setFont('helvetica', 'bold');
         doc.setTextColor(15, 23, 42);
-        doc.text(formatBHD(totalRateIncludeVat), xTot + cTot - 3, textBaseY, { align: 'right' });
+        doc.text(formatBHD(disp.netIncVat), xTot + cTot - 3, textBaseY, { align: 'right' });
 
         y += rowH;
       });
@@ -2193,6 +2264,8 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       y = drawTableHeader(y);
 
       sale.items.forEach((item, idx) => {
+        const disp = getSaleItemDiscountDisplay(item, 0);
+
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8);
         const prodTitle = safePdfText(item.productName) || 'Item';
@@ -2223,9 +2296,10 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
         const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 3.4 + 1.4 : 0;
         const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 3.2 + 1.4 : 0;
+        const discBlockH = disp.hasDiscount ? 7.6 : 0;
         const rowH = Math.max(
           7.5,
-          titleLines.length * 3.8 + warrantyBlockH + imeiBlockH + skuLines.length * 3.2 + 3.2
+          titleLines.length * 3.8 + warrantyBlockH + imeiBlockH + skuLines.length * 3.2 + discBlockH + 3.2
         );
 
         // Automatic Page 2, Page 3 creation if row exceeds page boundary
@@ -2305,6 +2379,26 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.setFontSize(6.8);
           doc.setTextColor(148, 163, 184);
           doc.text(skuLines, xDesc + 2, currentSubY);
+          currentSubY += skuLines.length * 3.2;
+        }
+
+        if (disp.hasDiscount) {
+          const dLeft = xDesc + 4.5;
+          const dRight = xDesc + Math.min(cDesc - 3, 52);
+          doc.setDrawColor(253, 164, 175);
+          doc.setLineWidth(0.45);
+          doc.line(xDesc + 2.5, currentSubY - 2.0, xDesc + 2.5, currentSubY + 4.0);
+          doc.setLineWidth(0.2);
+
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(6.8);
+          doc.setTextColor(225, 29, 72);
+          doc.text(disp.discountLabel, dLeft, currentSubY);
+          doc.text(`: -${disp.discountAmount.toFixed(3)}`, dRight, currentSubY, { align: 'right' });
+
+          doc.setTextColor(15, 23, 42);
+          doc.text('Final amount', dLeft, currentSubY + 3.4);
+          doc.text(`: ${disp.netAmount.toFixed(3)}`, dRight, currentSubY + 3.4, { align: 'right' });
         }
 
         doc.setFont('helvetica', 'bold');
@@ -2314,12 +2408,12 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(51, 65, 85);
-        doc.text(formatBHD(item.unitPrice), xRate + cRate - 2, textBaseY, { align: 'right' });
+        doc.text(formatBHD(disp.unitPrice), xRate + cRate - 2, textBaseY, { align: 'right' });
 
-        if (item.discount && item.discount > 0) {
+        if (disp.hasDiscount) {
           doc.setFont('helvetica', 'bold');
           doc.setTextColor(225, 29, 72);
-          doc.text(`-${formatBHD(item.discount)}`, xDisc + cDisc - 2, textBaseY, { align: 'right' });
+          doc.text(`-${formatBHD(disp.discountAmount)}`, xDisc + cDisc - 2, textBaseY, { align: 'right' });
         } else {
           doc.setFont('helvetica', 'normal');
           doc.setTextColor(148, 163, 184);
@@ -2328,7 +2422,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
         doc.setFont('helvetica', 'bold');
         doc.setTextColor(15, 23, 42);
-        doc.text(formatBHD(item.total), xTot + cTot - 2, textBaseY, { align: 'right' });
+        doc.text(formatBHD(disp.netAmount), xTot + cTot - 2, textBaseY, { align: 'right' });
 
         y += rowH;
       });
@@ -2366,7 +2460,8 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     );
     const a4WordsLines: string[] = doc.splitTextToSize(a4WordsStr, cardW - 10);
     const wordsBoxH = a4WordsLines.length * 3.2 + 6.2;
-    const summaryH = (isVatEnabled ? 44 : 40) + wordsBoxH;
+    const summaryH =
+      (isVatEnabled ? 57 : 53) + (sale.discount > 0 ? 4.2 : 0) + wordsBoxH;
     if (y + summaryH > bottomLimit) {
       doc.addPage();
       y = 12;
@@ -2487,31 +2582,39 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     doc.line(rightCardX + 3, wordsBoxY + wordsBoxH + 1.2, rightCardX + cardW - 3, wordsBoxY + wordsBoxH + 1.2);
 
     drawTotRow('Payment Method:', safePdfText(paymentInfo.label));
-    drawTotRow('Amount Paid:', formatBHD(sale.paidAmount));
+    drawTotRow('Received:', formatBHD(invoiceSummary.received));
 
-    // Balance Due Box
-    const dueBoxY = y + summaryH - 8.5;
-    if (sale.dueAmount > 0) {
+    // Balance Box
+    const dueBoxY = ty - 2.5;
+    if (invoiceSummary.balance > 0) {
       doc.setFillColor(254, 243, 199);
       doc.setDrawColor(253, 230, 138);
-      doc.roundedRect(rightCardX + 3, dueBoxY, cardW - 6, 6.5, 1, 1, 'FD');
+      doc.roundedRect(rightCardX + 3, dueBoxY, cardW - 6, 6.2, 1, 1, 'FD');
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       doc.setTextColor(146, 64, 14);
-      doc.text('Outstanding Balance Due', rightCardX + 5, dueBoxY + 4.4);
-      doc.text(formatBHD(sale.dueAmount), rightCardX + cardW - 5, dueBoxY + 4.4, {
+      doc.text('Balance', rightCardX + 5, dueBoxY + 4.2);
+      doc.text(formatBHD(invoiceSummary.balance), rightCardX + cardW - 5, dueBoxY + 4.2, {
         align: 'right',
       });
     } else {
       doc.setFillColor(236, 253, 245);
       doc.setDrawColor(167, 243, 208);
-      doc.roundedRect(rightCardX + 3, dueBoxY, cardW - 6, 6.5, 1, 1, 'FD');
+      doc.roundedRect(rightCardX + 3, dueBoxY, cardW - 6, 6.2, 1, 1, 'FD');
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       doc.setTextColor(6, 95, 70);
-      doc.text('Balance Due', rightCardX + 5, dueBoxY + 4.4);
-      doc.text('0.000 BHD (Settled)', rightCardX + cardW - 5, dueBoxY + 4.4, { align: 'right' });
+      doc.text('Balance', rightCardX + 5, dueBoxY + 4.2);
+      doc.text('0.000 BHD (Settled)', rightCardX + cardW - 5, dueBoxY + 4.2, { align: 'right' });
     }
+    ty = dueBoxY + 9.2;
+
+    drawTotRow('Previous Balance:', formatBHD(invoiceSummary.previousBalance));
+    drawTotRow('Current Balance:', formatBHD(invoiceSummary.currentBalance));
+    doc.setDrawColor(226, 232, 240);
+    doc.line(rightCardX + 3, ty - 2.8, rightCardX + cardW - 3, ty - 2.8);
+    ty += 0.6;
+    drawTotRow('You Saved:', formatBHD(invoiceSummary.youSaved), false, [6, 95, 70]);
 
     y += summaryH + 4;
   } else if (repairTicket) {

@@ -13,6 +13,10 @@ import {
   generateVatInvoiceQrResult,
   isVatQrOptionEnabledForShop,
 } from './vatInvoiceQr';
+import {
+  getSaleItemDiscountDisplay,
+  getInvoiceSummaryMetrics,
+} from './invoiceDiscountSummary';
 
 /**
  * Official Shop Test WhatsApp Number (Requirements 14 & 15):
@@ -804,6 +808,8 @@ export async function generateInvoiceImageBlob(params: {
   repairTicket?: RepairTicket | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
+  customersList?: Customer[];
+  salesList?: Sale[];
   salesmenList?: Salesman[];
   invoiceDateTime: { date: string; time: string; full: string };
   paymentInfo: { label: string; short: string; arabic: string };
@@ -811,9 +817,19 @@ export async function generateInvoiceImageBlob(params: {
   if (typeof document === 'undefined') return null;
 
   try {
-    const { sale, repairTicket, settings, customerInfo, salesmenList, invoiceDateTime, paymentInfo } =
-      params;
+    const {
+      sale,
+      repairTicket,
+      settings,
+      customerInfo,
+      customersList,
+      salesList,
+      salesmenList,
+      invoiceDateTime,
+      paymentInfo,
+    } = params;
     const isSale = !!sale;
+    const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customersList, salesList);
     const isRepairSale = Boolean(isSale && sale && sale.invoiceType === 'repair');
     const staffName = isSale ? resolveInvoiceStaffName(sale, salesmenList) : '';
     const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
@@ -1400,12 +1416,10 @@ export async function generateInvoiceImageBlob(params: {
           const taxFraction = (configuredTaxRate || 0) / 100;
 
           sale.items.forEach((item) => {
-            const qty = Number(item.quantity) || 1;
             const unitRate = Number(item.unitPrice) || 0;
             const unitVat = Number((unitRate * taxFraction).toFixed(3));
             const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-            const netLineTotal = Number(item.total ?? unitRate * qty) || 0;
-            const totalRateIncludeVat = Number((netLineTotal * (1 + taxFraction)).toFixed(3));
+            const disp = getSaleItemDiscountDisplay(item, configuredTaxRate);
 
             ctx.font = '700 12.5px Inter, system-ui, sans-serif';
             const prodLines = wrapCanvasMultilineText(
@@ -1436,10 +1450,11 @@ export async function generateInvoiceImageBlob(params: {
             const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 15 + 8 : 0;
             const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 14 + 8 : 0;
             const skuBlockH = skuLines.length * 14;
+            const discBlockH = disp.hasDiscount ? 34 : 0;
 
             const rowH = Math.max(
               38,
-              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH
+              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH + discBlockH
             );
 
             if (!dryRun) {
@@ -1496,6 +1511,26 @@ export async function generateInvoiceImageBlob(params: {
                 ctx.font = '400 10px monospace';
                 ctx.fillStyle = '#94a3b8';
                 ctx.fillText(skuLines[0], xDesc + 10, itemCurY);
+                itemCurY += skuBlockH;
+              }
+
+              if (disp.hasDiscount) {
+                ctx.fillStyle = '#fda4af';
+                ctx.fillRect(xDesc + 10, itemCurY - 10, 2.5, 26);
+                const dRight = xDesc + Math.min(colDescW - 14, 215);
+                ctx.font = '700 10.5px monospace';
+                ctx.fillStyle = '#e11d48';
+                ctx.textAlign = 'left';
+                ctx.fillText(disp.discountLabel, xDesc + 18, itemCurY);
+                ctx.textAlign = 'right';
+                ctx.fillText(`: -${disp.discountIncVat.toFixed(3)}`, dRight, itemCurY);
+
+                ctx.fillStyle = '#0f172a';
+                ctx.textAlign = 'left';
+                ctx.fillText('Final amount', xDesc + 18, itemCurY + 14);
+                ctx.textAlign = 'right';
+                ctx.fillText(`: ${disp.netIncVat.toFixed(3)}`, dRight, itemCurY + 14);
+                ctx.textAlign = 'left';
               }
 
               ctx.font = '600 12px monospace';
@@ -1518,7 +1553,7 @@ export async function generateInvoiceImageBlob(params: {
 
               ctx.font = '700 12.5px monospace';
               ctx.fillStyle = '#0f172a';
-              ctx.fillText(formatBHD(totalRateIncludeVat), xTot + colTotW - 12, y + 22);
+              ctx.fillText(formatBHD(disp.netIncVat), xTot + colTotW - 12, y + 22);
               ctx.textAlign = 'left';
             }
 
@@ -1568,6 +1603,8 @@ export async function generateInvoiceImageBlob(params: {
           y += thH;
 
           sale.items.forEach((item, idx) => {
+            const disp = getSaleItemDiscountDisplay(item, 0);
+
             ctx.font = '700 12.5px Inter, system-ui, sans-serif';
             const prodLines = wrapCanvasMultilineText(
               ctx,
@@ -1597,10 +1634,11 @@ export async function generateInvoiceImageBlob(params: {
             const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 15 + 8 : 0;
             const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 14 + 8 : 0;
             const skuBlockH = skuLines.length * 14;
+            const discBlockH = disp.hasDiscount ? 34 : 0;
 
             const rowH = Math.max(
               38,
-              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH
+              16 + prodLines.length * 17 + warrantyBlockH + imeiBlockH + skuBlockH + discBlockH
             );
 
             if (!dryRun) {
@@ -1662,6 +1700,26 @@ export async function generateInvoiceImageBlob(params: {
                 ctx.font = '400 10px monospace';
                 ctx.fillStyle = '#94a3b8';
                 ctx.fillText(skuLines[0], xDesc + 10, itemCurY);
+                itemCurY += skuBlockH;
+              }
+
+              if (disp.hasDiscount) {
+                ctx.fillStyle = '#fda4af';
+                ctx.fillRect(xDesc + 10, itemCurY - 10, 2.5, 26);
+                const dRight = xDesc + Math.min(colDescW - 14, 215);
+                ctx.font = '700 10.5px monospace';
+                ctx.fillStyle = '#e11d48';
+                ctx.textAlign = 'left';
+                ctx.fillText(disp.discountLabel, xDesc + 18, itemCurY);
+                ctx.textAlign = 'right';
+                ctx.fillText(`: -${disp.discountAmount.toFixed(3)}`, dRight, itemCurY);
+
+                ctx.fillStyle = '#0f172a';
+                ctx.textAlign = 'left';
+                ctx.fillText('Final amount', xDesc + 18, itemCurY + 14);
+                ctx.textAlign = 'right';
+                ctx.fillText(`: ${disp.netAmount.toFixed(3)}`, dRight, itemCurY + 14);
+                ctx.textAlign = 'left';
               }
 
               ctx.font = '600 12px monospace';
@@ -1672,12 +1730,12 @@ export async function generateInvoiceImageBlob(params: {
               ctx.textAlign = 'right';
               ctx.font = '400 12px monospace';
               ctx.fillStyle = '#334155';
-              ctx.fillText(formatBHD(item.unitPrice), xRate + colRateW - 10, y + 22);
+              ctx.fillText(formatBHD(disp.unitPrice), xRate + colRateW - 10, y + 22);
 
-              if (item.discount && item.discount > 0) {
+              if (disp.hasDiscount) {
                 ctx.font = '600 12px monospace';
                 ctx.fillStyle = '#e11d48';
-                ctx.fillText(`-${formatBHD(item.discount)}`, xDisc + colDiscW - 10, y + 22);
+                ctx.fillText(`-${formatBHD(disp.discountAmount)}`, xDisc + colDiscW - 10, y + 22);
               } else {
                 ctx.font = '400 12px monospace';
                 ctx.fillStyle = '#94a3b8';
@@ -1686,7 +1744,7 @@ export async function generateInvoiceImageBlob(params: {
 
               ctx.font = '700 12.5px monospace';
               ctx.fillStyle = '#0f172a';
-              ctx.fillText(formatBHD(item.total), xTot + colTotW - 10, y + 22);
+              ctx.fillText(formatBHD(disp.netAmount), xTot + colTotW - 10, y + 22);
               ctx.textAlign = 'left';
             }
 
@@ -1726,7 +1784,7 @@ export async function generateInvoiceImageBlob(params: {
         const wordsLines = wrapCanvasMultilineText(ctx, wordsStr, cardW - 44);
         const wordsBoxH = 26 + wordsLines.length * 15;
         const totalsCardH =
-          (sale.discount > 0 ? 210 : 188) - (isVatEnabled ? 0 : 22) + wordsBoxH;
+          (sale.discount > 0 ? 284 : 262) - (isVatEnabled ? 0 : 22) + wordsBoxH;
 
         // Left: VAT Verification QR Card on Canvas
         if (vatQrImg && !dryRun) {
@@ -1882,10 +1940,10 @@ export async function generateInvoiceImageBlob(params: {
           ctx.stroke();
 
           drawRightTotRow('Payment Method:', paymentInfo.label, '#334155', '#0f172a');
-          drawRightTotRow('Amount Paid:', formatBHD(sale.paidAmount), '#334155', '#0f172a');
+          drawRightTotRow('Received:', formatBHD(invoiceSummary.received), '#334155', '#0f172a');
 
-          const dueBoxY = y + totalsCardH - 42;
-          if (sale.dueAmount > 0) {
+          const dueBoxY = rty - 10;
+          if (invoiceSummary.balance > 0) {
             ctx.fillStyle = '#fffbeb';
             ctx.strokeStyle = '#fde68a';
             drawRoundedRectPath(ctx, rightCardX + 14, dueBoxY, cardW - 28, 30, 8);
@@ -1893,11 +1951,11 @@ export async function generateInvoiceImageBlob(params: {
             ctx.stroke();
             ctx.fillStyle = '#78350f';
             ctx.font = '700 12px Inter, system-ui, sans-serif';
-            ctx.fillText('Outstanding Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.fillText('Balance', rightCardX + 22, dueBoxY + 19);
             ctx.fillStyle = '#b45309';
             ctx.font = '700 14px monospace';
             ctx.textAlign = 'right';
-            ctx.fillText(formatBHD(sale.dueAmount), rightCardX + cardW - 22, dueBoxY + 20);
+            ctx.fillText(formatBHD(invoiceSummary.balance), rightCardX + cardW - 22, dueBoxY + 20);
             ctx.textAlign = 'left';
           } else {
             ctx.fillStyle = '#ecfdf5';
@@ -1907,12 +1965,30 @@ export async function generateInvoiceImageBlob(params: {
             ctx.stroke();
             ctx.fillStyle = '#065f46';
             ctx.font = '600 12px Inter, system-ui, sans-serif';
-            ctx.fillText('Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.fillText('Balance', rightCardX + 22, dueBoxY + 19);
             ctx.font = '700 12px monospace';
             ctx.textAlign = 'right';
             ctx.fillText('0.000 BHD (Settled)', rightCardX + cardW - 22, dueBoxY + 19);
             ctx.textAlign = 'left';
           }
+
+          rty = dueBoxY + 30 + 22;
+          drawRightTotRow('Previous Balance:', formatBHD(invoiceSummary.previousBalance), '#334155', '#0f172a');
+          drawRightTotRow('Current Balance:', formatBHD(invoiceSummary.currentBalance), '#334155', '#0f172a');
+
+          ctx.strokeStyle = '#e2e8f0';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, rty - 12);
+          ctx.lineTo(rightCardX + cardW - 14, rty - 12);
+          ctx.stroke();
+
+          ctx.fillStyle = '#065f46';
+          ctx.font = '700 12px Inter, system-ui, sans-serif';
+          ctx.fillText('You Saved:', rightCardX + 14, rty + 4);
+          ctx.font = '800 12.5px monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(formatBHD(invoiceSummary.youSaved), rightCardX + cardW - 14, rty + 4);
+          ctx.textAlign = 'left';
         }
 
         y += totalsCardH + 16;
@@ -2304,6 +2380,7 @@ export async function executeOneClickWhatsAppSend(params: {
   settings: StoreSettings;
   customerInfo?: Customer | null;
   customersList?: Customer[];
+  salesList?: Sale[];
   salesmenList?: Salesman[];
   format?: 'a4' | 'thermal';
   thermalRollWidth?: '80mm' | '58mm';
@@ -2325,6 +2402,7 @@ export async function executeOneClickWhatsAppSend(params: {
     settings,
     customerInfo,
     customersList,
+    salesList,
     salesmenList,
     format = 'a4',
     thermalRollWidth = '80mm',
@@ -2392,6 +2470,8 @@ export async function executeOneClickWhatsAppSend(params: {
       repairTicket,
       settings,
       customerInfo,
+      customers: customersList,
+      sales: salesList,
       salesmen: salesmenList,
       format: 'a4',
       thermalRollWidth,
@@ -2408,6 +2488,8 @@ export async function executeOneClickWhatsAppSend(params: {
     repairTicket,
     settings,
     customerInfo,
+    customersList,
+    salesList,
     salesmenList,
     invoiceDateTime,
     paymentInfo,
