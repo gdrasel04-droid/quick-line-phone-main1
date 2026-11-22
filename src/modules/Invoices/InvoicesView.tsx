@@ -54,11 +54,17 @@ import { buildOriginalInvoiceWarrantyRemarks } from '../../utils/warrantyReplace
 
 interface InvoicesViewProps {
   onPrintInvoice: (sale: Sale, options?: { autoSendWhatsApp?: boolean }) => void;
+  initialSelectedSaleId?: string | null;
+  onClearInitialSelectedSale?: () => void;
 }
 
 export type InvoiceDateFilter = 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom' | 'all';
 
-export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) => {
+export const InvoicesView: React.FC<InvoicesViewProps> = ({
+  onPrintInvoice,
+  initialSelectedSaleId,
+  onClearInitialSelectedSale,
+}) => {
   const { state, storage, activeUser } = useStorage();
 
   const [dateFilter, setDateFilter] = useState<InvoiceDateFilter>('today');
@@ -178,6 +184,24 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     );
   }, [liveSelectedInvoice, state.salesmen, state.activeShopId]);
 
+  const invoiceShopStaffOptions = useMemo(() => {
+    if (!liveSelectedInvoice) return [];
+    const invShopId = liveSelectedInvoice.shopId || state.activeShopId || 'branch_1';
+    return storage.getEligibleShopStaff(invShopId);
+  }, [liveSelectedInvoice, state.users, state.activeShopId, storage]);
+
+  useEffect(() => {
+    if (!initialSelectedSaleId) return;
+    const found = allSalesAndRepairInvoices.find(
+      (s) => s.id === initialSelectedSaleId || s.invoiceNumber === initialSelectedSaleId
+    );
+    if (found) {
+      setSelectedInvoice(found);
+      setIsInvoiceEditMode(false);
+    }
+    onClearInitialSelectedSale?.();
+  }, [initialSelectedSaleId, allSalesAndRepairInvoices, onClearInitialSelectedSale]);
+
   const liveInvoiceStaffHistory = useMemo(() => {
     if (!liveSelectedInvoice) return [];
     return storage.getStaffAssignmentHistory(
@@ -200,15 +224,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     setIsSavingStaffReassign(true);
     setStaffReassignError('');
     try {
-      const targetType =
-        selectedReassignStaffValue === '__owner_admin__'
-          ? 'owner_admin'
-          : selectedReassignStaffValue === '__not_assigned__'
-          ? 'unassigned'
-          : 'salesman';
+      const isStaffTarget = selectedReassignStaffValue.startsWith('staff:');
+      const targetType = isStaffTarget
+        ? 'staff'
+        : selectedReassignStaffValue === '__owner_admin__'
+        ? 'owner_admin'
+        : selectedReassignStaffValue === '__not_assigned__'
+        ? 'unassigned'
+        : 'salesman';
 
       const res = storage.reassignSaleStaff(liveSelectedInvoice.id, {
         targetType,
+        staffId: isStaffTarget ? selectedReassignStaffValue.slice('staff:'.length) : undefined,
         salesmanId: targetType === 'salesman' ? selectedReassignStaffValue : undefined,
         reason: staffReassignReason.trim() || undefined,
       });
@@ -1768,8 +1795,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     >
                       <option value="__not_assigned__">No Assigned Staff (Not Assigned)</option>
                       <option value="__owner_admin__">Owner / Admin (Shop Counter)</option>
+                      {invoiceShopStaffOptions.length > 0 && (
+                        <optgroup label="Shop Staff Members (Main Cash Drawer — No Hand Cash)">
+                          {invoiceShopStaffOptions.map((u) => (
+                            <option key={`staff:${u.id}`} value={`staff:${u.id}`}>
+                              {u.name} • {u.customRoleName || u.role}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                       {invoiceStaffOptions.length > 0 && (
-                        <optgroup label="Registered Agents / Salesmen">
+                        <optgroup label="Registered Field Agents / Salesmen (Hand Cash)">
                           {invoiceStaffOptions.map((sm) => (
                             <option key={sm.id} value={sm.id}>
                               {sm.name}

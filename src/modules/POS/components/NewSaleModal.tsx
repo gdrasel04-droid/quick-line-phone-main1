@@ -292,7 +292,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       }
       setDiscountAmount(initialHeldCart.discountAmount || 0);
       setDiscountType(initialHeldCart.discountType || 'fixed');
-      setSelectedSalesmanId(initialHeldCart.salesmanId || '');
+      if (initialHeldCart.assignmentMode === 'staff' && initialHeldCart.assignedStaffId) {
+        setSelectedSalesmanId(`staff:${initialHeldCart.assignedStaffId}`);
+      } else {
+        setSelectedSalesmanId(initialHeldCart.salesmanId || '');
+      }
       onHeldCartRestored?.();
     }
   }, [initialHeldCart, state.customers]);
@@ -414,6 +418,16 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const currentShopId = storage.isSuperAdmin()
     ? storage.resolveNewItemShopId()
     : storage.getActiveShopId();
+
+  const eligibleShopStaff = useMemo(() => {
+    return storage.getEligibleShopStaff(currentShopId);
+  }, [state.users, currentShopId, storage]);
+
+  const shopFieldAgents = useMemo(() => {
+    return (state.salesmen || []).filter(
+      (sm) => currentShopId === 'all' || (sm.shopId || 'branch_1') === currentShopId
+    );
+  }, [state.salesmen, currentShopId]);
 
   // Next Invoice sequence preview (strictly read-only, non-consuming)
   const nextInvoiceNumber = useMemo(() => {
@@ -1275,16 +1289,36 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     const note = prompt('Enter reference note for this held invoice (e.g. Customer Name or Counter #):', selectedCustomer?.name || 'Walk-in Customer');
     if (note === null) return;
 
-    const heldSalesman = state.salesmen?.find((s) => s.id === selectedSalesmanId);
+    const isHeldStaff = selectedSalesmanId.startsWith('staff:');
+    const heldStaffId = isHeldStaff ? selectedSalesmanId.slice('staff:'.length) : undefined;
+    const heldStaffUser = heldStaffId
+      ? eligibleShopStaff.find((u) => u.id === heldStaffId) ||
+        (state.users || []).find((u) => u.id === heldStaffId)
+      : undefined;
+    const heldSalesman = !isHeldStaff
+      ? state.salesmen?.find((s) => s.id === selectedSalesmanId)
+      : undefined;
+
     storage.holdSale({
       customerName: selectedCustomer?.name || 'Walk-in Customer',
       customerId: selectedCustomer?.id,
-      salesmanId: selectedSalesmanId || undefined,
-      salesmanName: heldSalesman
+      salesmanId: isHeldStaff ? undefined : selectedSalesmanId || undefined,
+      salesmanName: heldStaffUser
+        ? heldStaffUser.name
+        : heldSalesman
         ? heldSalesman.name
         : selectedSalesmanId === '__owner_admin__'
         ? 'Owner / Admin'
         : undefined,
+      assignedStaffId: heldStaffUser?.id,
+      assignedStaffName: heldStaffUser?.name,
+      assignmentMode: heldStaffUser
+        ? 'staff'
+        : selectedSalesmanId === '__owner_admin__'
+        ? 'owner_admin'
+        : heldSalesman
+        ? 'field_agent'
+        : 'unassigned',
       items: cart,
       discountAmount,
       discountType,
@@ -1309,7 +1343,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     } else {
       setSelectedCustomer(null);
     }
-    setSelectedSalesmanId(held.salesmanId || '');
+    if (held.assignmentMode === 'staff' && held.assignedStaffId) {
+      setSelectedSalesmanId(`staff:${held.assignedStaffId}`);
+    } else {
+      setSelectedSalesmanId(held.salesmanId || '');
+    }
     setDiscountAmount(held.discountAmount || 0);
     setDiscountType(held.discountType || 'fixed');
     setHoldModalOpen(false);
@@ -1410,16 +1448,49 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         notes += ` [Card Auth: ${cardAuthRef}]`;
       }
 
-      const selectedSalesman = state.salesmen?.find((s) => s.id === selectedSalesmanId);
+      const isStaffSelected = selectedSalesmanId.startsWith('staff:');
+      const selectedStaffId = isStaffSelected ? selectedSalesmanId.slice('staff:'.length) : undefined;
+      const selectedStaffUser = selectedStaffId
+        ? eligibleShopStaff.find((u) => u.id === selectedStaffId) ||
+          (state.users || []).find((u) => u.id === selectedStaffId)
+        : undefined;
+      const selectedSalesman = !isStaffSelected
+        ? state.salesmen?.find((s) => s.id === selectedSalesmanId)
+        : undefined;
       const isOwnerAdminSelected = selectedSalesmanId === '__owner_admin__';
+
+      const assignmentMode: 'staff' | 'field_agent' | 'owner_admin' | 'unassigned' =
+        selectedStaffUser
+          ? 'staff'
+          : selectedSalesman
+          ? 'field_agent'
+          : isOwnerAdminSelected
+          ? 'owner_admin'
+          : 'unassigned';
+
       const salesmanId = selectedSalesman ? selectedSalesman.id : undefined;
-      const salesmanName = selectedSalesman
+      const salesmanName = selectedStaffUser
+        ? selectedStaffUser.name
+        : selectedSalesman
         ? selectedSalesman.name
         : isOwnerAdminSelected
         ? 'Owner / Admin'
         : 'Not Assigned';
-      const isFieldSale = !!selectedSalesman;
-      const resolvedCashierId = selectedSalesman
+      const assignedStaffId = selectedStaffUser
+        ? selectedStaffUser.id
+        : selectedSalesman?.linkedUserId || undefined;
+      const assignedStaffName = selectedStaffUser
+        ? selectedStaffUser.name
+        : selectedSalesman
+        ? selectedSalesman.name
+        : isOwnerAdminSelected
+        ? 'Owner / Admin'
+        : undefined;
+      // Strict separation: Staff sales are NEVER field sales and NEVER enter Field Agent Hand Cash
+      const isFieldSale = Boolean(selectedSalesman && !selectedStaffUser);
+      const resolvedCashierId = selectedStaffUser
+        ? selectedStaffUser.id
+        : selectedSalesman
         ? selectedSalesman.id
         : isOwnerAdminSelected
         ? '__owner_admin__'
@@ -1458,6 +1529,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         cashierName: resolvedCashierName,
         salesmanId,
         salesmanName,
+        assignedStaffId,
+        assignedStaffName,
+        assignmentMode,
         isFieldSale,
         status: dueAmount > 0 ? 'partial_due' : 'completed',
         notes: notes || undefined,
@@ -2677,17 +2751,31 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                 </div>
               )}
 
-              {/* Salesman / Field Sales Agent Assignment */}
+              {/* Staff / Field Sales Agent Assignment */}
               <div className="pt-2 border-t border-slate-200">
                 <div className="flex items-center justify-between text-xs mb-1.5">
                   <span className="font-bold text-slate-700 flex items-center gap-1.5">
                     <Briefcase className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Staff / Salesman:</span>
+                    <span>Staff / Field Agent:</span>
                   </span>
                   {selectedSalesmanId && selectedSalesmanId !== '__not_assigned__' ? (
-                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse"></span>
-                      {selectedSalesmanId === '__owner_admin__' ? 'Owner / Admin' : 'Field Sale Assigned'}
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+                        selectedSalesmanId.startsWith('staff:')
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse ${
+                          selectedSalesmanId.startsWith('staff:') ? 'bg-emerald-500' : 'bg-indigo-500'
+                        }`}
+                      ></span>
+                      {selectedSalesmanId === '__owner_admin__'
+                        ? 'Owner / Admin'
+                        : selectedSalesmanId.startsWith('staff:')
+                        ? 'Staff (Main Cash Drawer)'
+                        : 'Field Agent (Hand Cash)'}
                     </span>
                   ) : (
                     <span className="text-[10px] text-slate-400 font-medium">Not Assigned</span>
@@ -2707,32 +2795,65 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   >
                     <option value="">Not Assigned (No Staff / Salesman)</option>
                     <option value="__owner_admin__">Owner / Admin</option>
-                    {(state.salesmen || []).map((sm) => {
-                      const stats = storage.getSalesmanStats(sm.id);
-                      return (
-                        <option key={sm.id} value={sm.id}>
-                          {sm.name} (Hand Cash: {formatBHD(stats.currentHandCash)}) {sm.phone ? `• ${sm.phone}` : ''} {!sm.active ? '• Inactive' : ''}
-                        </option>
-                      );
-                    })}
+                    {eligibleShopStaff.length > 0 && (
+                      <optgroup label="Shop Staff (Main Shop Cash Drawer — No Hand Cash)">
+                        {eligibleShopStaff.map((u) => (
+                          <option key={`staff:${u.id}`} value={`staff:${u.id}`}>
+                            {u.name} • {u.customRoleName || u.role} (Main Cash Drawer)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {shopFieldAgents.length > 0 && (
+                      <optgroup label="Field Sales Agents (Hand Cash Ledger)">
+                        {shopFieldAgents.map((sm) => {
+                          const stats = storage.getSalesmanStats(sm.id);
+                          return (
+                            <option key={sm.id} value={sm.id}>
+                              {sm.name} (Hand Cash: {formatBHD(stats.currentHandCash)}) {sm.phone ? `• ${sm.phone}` : ''} {!sm.active ? '• Inactive' : ''}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
                   </select>
                   <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2.5 text-slate-400">
                     <ChevronDown className="w-4 h-4" />
                   </div>
                 </div>
                 {selectedSalesmanId && selectedSalesmanId !== '__not_assigned__' && (
-                  <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-50 border border-indigo-200 flex items-center justify-between text-[11px]">
-                    <span className="text-indigo-800 font-semibold flex items-center gap-1">
-                      <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+                  <div
+                    className={`mt-1.5 px-2.5 py-1.5 rounded-lg border flex items-center justify-between text-[11px] ${
+                      selectedSalesmanId.startsWith('staff:')
+                        ? 'bg-emerald-50 border-emerald-200'
+                        : 'bg-indigo-50 border-indigo-200'
+                    }`}
+                  >
+                    <span
+                      className={`font-semibold flex items-center gap-1 ${
+                        selectedSalesmanId.startsWith('staff:') ? 'text-emerald-900' : 'text-indigo-800'
+                      }`}
+                    >
+                      <UserCheck
+                        className={`w-3.5 h-3.5 ${
+                          selectedSalesmanId.startsWith('staff:') ? 'text-emerald-600' : 'text-indigo-600'
+                        }`}
+                      />
                       {selectedSalesmanId === '__owner_admin__'
                         ? 'Owner / Admin'
+                        : selectedSalesmanId.startsWith('staff:')
+                        ? eligibleShopStaff.find((u) => `staff:${u.id}` === selectedSalesmanId)?.name || 'Staff'
                         : state.salesmen?.find((s) => s.id === selectedSalesmanId)?.name}
                     </span>
-                    {selectedSalesmanId !== '__owner_admin__' && (
+                    {selectedSalesmanId.startsWith('staff:') ? (
+                      <span className="font-bold text-emerald-900 bg-emerald-100 px-2 py-0.5 rounded">
+                        Main Shop Cash Drawer
+                      </span>
+                    ) : selectedSalesmanId !== '__owner_admin__' ? (
                       <span className="font-mono font-bold text-indigo-950 bg-indigo-100/70 px-2 py-0.5 rounded">
                         Hand Cash: {formatBHD(storage.getSalesmanStats(selectedSalesmanId).currentHandCash)}
                       </span>
-                    )}
+                    ) : null}
                   </div>
                 )}
               </div>

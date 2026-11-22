@@ -652,22 +652,38 @@ export function resolveInvoiceStaffName(
 
   const rawSalesmanName = (sale.salesmanName || '').trim();
   const rawSalesmanId = (sale.salesmanId || '').trim();
+  const rawAssignedStaffName = (sale.assignedStaffName || '').trim();
 
-  if (rawSalesmanId === '__not_assigned__' || rawSalesmanName.toLowerCase() === 'not assigned') {
+  if (
+    sale.assignmentMode === 'unassigned' ||
+    rawSalesmanId === '__not_assigned__' ||
+    rawSalesmanName.toLowerCase() === 'not assigned' ||
+    rawAssignedStaffName.toLowerCase() === 'not assigned'
+  ) {
     return 'Not Assigned';
   }
 
   if (
+    sale.assignmentMode === 'owner_admin' ||
     rawSalesmanId === '__owner_admin__' ||
     rawSalesmanName.toLowerCase() === 'owner / admin' ||
     rawSalesmanName.toLowerCase() === 'owner' ||
-    rawSalesmanName.toLowerCase() === 'admin'
+    rawSalesmanName.toLowerCase() === 'admin' ||
+    rawAssignedStaffName.toLowerCase() === 'owner / admin'
   ) {
-    return rawSalesmanName || 'Owner / Admin';
+    return rawSalesmanName || rawAssignedStaffName || 'Owner / Admin';
+  }
+
+  if (sale.assignmentMode === 'staff' && (rawAssignedStaffName || rawSalesmanName)) {
+    return rawAssignedStaffName || rawSalesmanName;
   }
 
   if (rawSalesmanName) {
     return rawSalesmanName;
+  }
+
+  if (rawAssignedStaffName) {
+    return rawAssignedStaffName;
   }
 
   if (rawSalesmanId && Array.isArray(salesmen)) {

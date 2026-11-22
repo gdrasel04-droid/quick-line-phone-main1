@@ -158,6 +158,7 @@ export const UsersView: React.FC = () => {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [addActiveStatus, setAddActiveStatus] = useState(true);
+  const [addAlsoFieldAgent, setAddAlsoFieldAgent] = useState(false);
   const [provisionWithFirebase, setProvisionWithFirebase] = useState(true);
   const [isSubmittingAdd, setIsSubmittingAdd] = useState(false);
   const [formError, setFormError] = useState('');
@@ -171,6 +172,7 @@ export const UsersView: React.FC = () => {
   const [editPassword, setEditPassword] = useState('');
   const [showEditPassword, setShowEditPassword] = useState(false);
   const [editActiveStatus, setEditActiveStatus] = useState(true);
+  const [editAlsoFieldAgent, setEditAlsoFieldAgent] = useState(false);
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
   const [editFormError, setEditFormError] = useState('');
 
@@ -383,6 +385,7 @@ export const UsersView: React.FC = () => {
     setPassword('');
     setShowPassword(false);
     setAddActiveStatus(true);
+    setAddAlsoFieldAgent(false);
     setProvisionWithFirebase(true);
     setIsSubmittingAdd(false);
     setAddModalOpen(true);
@@ -398,6 +401,7 @@ export const UsersView: React.FC = () => {
     setEditPassword('');
     setShowEditPassword(false);
     setEditActiveStatus(u.active !== false);
+    setEditAlsoFieldAgent(Boolean(u.alsoEnableAsFieldAgent));
     setIsSubmittingEdit(false);
     setEditFormError('');
   };
@@ -496,10 +500,19 @@ export const UsersView: React.FC = () => {
           active: addActiveStatus,
           avatarColor: avatarByRole[decodedRole.role] || 'bg-blue-600',
           shopId: targetShopId,
+          alsoEnableAsFieldAgent: decodedRole.role !== 'admin' ? addAlsoFieldAgent : false,
           createdAt: new Date().toISOString().split('T')[0],
         },
         { reservationToken: reservation.token }
       );
+
+      if (addAlsoFieldAgent && decodedRole.role !== 'admin') {
+        try {
+          storage.linkStaffToFieldAgent(added.id, true);
+        } catch (linkErr) {
+          console.warn('linkStaffToFieldAgent add note:', linkErr);
+        }
+      }
 
       const uidToSave = createdUid || added.id;
       if (uidToSave) {
@@ -617,6 +630,13 @@ export const UsersView: React.FC = () => {
       };
 
       storage.updateStaff(editingUser.id, updates);
+      if (!isProtectedSuperAdmin && updates.role !== 'admin') {
+        try {
+          storage.linkStaffToFieldAgent(editingUser.id, editAlsoFieldAgent);
+        } catch (linkErr) {
+          console.warn('linkStaffToFieldAgent edit note:', linkErr);
+        }
+      }
 
       if (editingUser.id) {
         saveUserToCloud(
@@ -3194,6 +3214,26 @@ export const UsersView: React.FC = () => {
                 </button>
               </div>
 
+              {/* Optional Field Sales Agent Dual-Role Opt-in (Default OFF) */}
+              {addRoleChoice !== 'admin' && (
+                <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/80">
+                  <label className="flex items-start gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={addAlsoFieldAgent}
+                      onChange={(e) => setAddAlsoFieldAgent(e.target.checked)}
+                      className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                    />
+                    <div>
+                      <span className="font-bold text-slate-800">Also Enable as Field Sales Agent</span>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        Keep unchecked for normal counter staff (cash goes directly to Main Shop Drawer). Enable only if this staff member also conducts outside field sales with Hand Cash tracking.
+                      </p>
+                    </div>
+                  </label>
+                </div>
+              )}
+
               {/* Firebase Authentication Integration */}
               <div className="p-3 rounded-xl bg-orange-50/60 border border-orange-200/80">
                 <label className="flex items-start gap-2 cursor-pointer">
@@ -3423,6 +3463,27 @@ export const UsersView: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {/* Optional Field Sales Agent Dual-Role Opt-in */}
+              {editRoleChoice !== 'admin' &&
+                (editingUser.email || '').trim().toLowerCase() !== 'gdrasel04@gmail.com' && (
+                  <div className="p-3 rounded-xl bg-indigo-50/60 border border-indigo-200/80">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editAlsoFieldAgent}
+                        onChange={(e) => setEditAlsoFieldAgent(e.target.checked)}
+                        className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      />
+                      <div>
+                        <span className="font-bold text-slate-800">Also Enable as Field Sales Agent</span>
+                        <p className="text-[11px] text-slate-600 mt-0.5">
+                          Default OFF. Keep unchecked for normal shop staff (no Hand Cash ledger). Enable only if this employee also tracks Field Agent Hand Cash routes.
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                )}
 
               {/* Firebase Password Reset Action */}
               {editingUser.email && (

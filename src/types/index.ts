@@ -341,7 +341,11 @@ export interface Sale {
   cashierName: string;
   salesmanId?: string;
   salesmanName?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  assignmentMode?: 'staff' | 'field_agent' | 'owner_admin' | 'unassigned';
   isFieldSale?: boolean;
+  commissionSnapshot?: SaleCommissionSnapshot;
   date: string;
   originalDate?: string;
   originalTransactionDate?: string;
@@ -473,6 +477,9 @@ export interface HeldCart {
   customerId?: string;
   salesmanId?: string;
   salesmanName?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  assignmentMode?: 'staff' | 'field_agent' | 'owner_admin' | 'unassigned';
   items: SaleItem[];
   discountAmount: number;
   discountType: 'fixed' | 'percent';
@@ -864,7 +871,11 @@ export interface InvoiceRecord {
   cashierName?: string;
   salesmanId?: string;
   salesmanName?: string;
+  assignedStaffId?: string;
+  assignedStaffName?: string;
+  assignmentMode?: 'staff' | 'field_agent' | 'owner_admin' | 'unassigned';
   isFieldSale?: boolean;
+  commissionSnapshot?: SaleCommissionSnapshot;
   createdById?: string;
   createdByName?: string;
   status?: 'paid' | 'partial' | 'unpaid' | 'refunded' | 'void';
@@ -1004,6 +1015,18 @@ export interface UserStaff {
   passcodeHash?: string; // Salted SHA-256 hash (never plain text)
   passcodeSalt?: string; // Cryptographic salt
   passcodeUpdatedAt?: string;
+  // Staff Compensation, Commission & Field Agent Link (Additive)
+  monthlySalary?: number;
+  commissionType?: StaffCommissionType;
+  commissionRate?: number; // % of profit OR % of sales depending on commissionType
+  profitBlockSize?: number;
+  commissionPerBlock?: number;
+  fixedAmountPerItem?: number;
+  eligibleCategories?: string[]; // empty/undefined = all categories eligible
+  excludedProductIds?: string[];
+  itemRates?: Record<string, StaffItemCommissionRate>; // key: 'product:<id>' or 'category:<name>'
+  alsoEnableAsFieldAgent?: boolean;
+  linkedSalesmanId?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1026,7 +1049,60 @@ export interface CashHandover {
 
 export type SalesmanRemittance = CashHandover;
 
-export type StaffCommissionType = 'none' | 'percentage' | 'fixed_block';
+export type StaffCommissionType =
+  | 'none'
+  | 'percentage'
+  | 'sales_percentage'
+  | 'fixed_per_item'
+  | 'fixed_block';
+
+export interface StaffItemCommissionRate {
+  commissionType: StaffCommissionType;
+  rate: number; // % for percentage/sales_percentage, BHD per item for fixed_per_item, or BHD per block for fixed_block
+  blockSize?: number;
+  commissionPerBlock?: number;
+}
+
+export interface StaffCommissionRule {
+  commissionType: StaffCommissionType;
+  commissionRate: number;
+  profitBlockSize: number;
+  commissionPerBlock: number;
+  fixedAmountPerItem: number;
+  eligibleCategories?: string[];
+  excludedProductIds?: string[];
+  itemRates?: Record<string, StaffItemCommissionRate>;
+}
+
+export interface SaleItemCommissionSnapshot {
+  productId: string;
+  productName: string;
+  category: string;
+  quantity: number;
+  netRevenue: number;
+  cost: number;
+  profit: number;
+  eligible: boolean;
+  ruleApplied: StaffCommissionType;
+  rateApplied: number;
+  earnedCommission: number;
+  source?: 'override_product' | 'override_category' | 'default_rule' | 'excluded' | 'none';
+}
+
+export interface SaleCommissionSnapshot {
+  assigneeType: 'staff' | 'field_agent' | 'owner_admin' | 'none';
+  assigneeId: string;
+  assigneeName: string;
+  status: 'active' | 'refunded' | 'unassigned';
+  ruleSnapshot: StaffCommissionRule;
+  grossProfitUsed: number;
+  netSalesUsed: number;
+  earnedCommission: number;
+  blocksCount?: number;
+  description?: string;
+  itemBreakdown: SaleItemCommissionSnapshot[];
+  snapshotAt: string;
+}
 
 export interface StaffCommissionResult {
   commissionType: StaffCommissionType;
@@ -1044,10 +1120,15 @@ export interface Salesman {
   email?: string;
   nationalId?: string; // CPR
   monthlySalary?: number; // Optional Monthly Base Salary in BHD (not required)
-  commissionType?: StaffCommissionType; // 'none' | 'percentage' | 'fixed_block' (optional)
-  commissionRate?: number; // % of actual profit (used when commissionType === 'percentage')
+  commissionType?: StaffCommissionType; // 'none' | 'percentage' | 'sales_percentage' | 'fixed_per_item' | 'fixed_block' (optional)
+  commissionRate?: number; // % of actual profit or sales
   profitBlockSize?: number; // e.g. every 5 BHD profit (used when commissionType === 'fixed_block')
   commissionPerBlock?: number; // e.g. 0.500 BHD earned per block (used when commissionType === 'fixed_block')
+  fixedAmountPerItem?: number;
+  eligibleCategories?: string[];
+  excludedProductIds?: string[];
+  itemRates?: Record<string, StaffItemCommissionRate>;
+  linkedUserId?: string;
   notes?: string;
   active: boolean;
   openingBalance?: number;
@@ -1063,12 +1144,38 @@ export interface StaffCommissionPayment {
   shopId: string;
   salesmanId: string;
   salesmanName: string;
+  staffUserId?: string;
+  employeeType?: 'staff' | 'field_agent';
+  paymentCategory?: 'commission' | 'salary'; // Defaults to 'commission' for legacy records
+  paymentMethod?: string;
+  referenceNo?: string;
   month: string; // YYYY-MM
   amount: number;
   paymentDate: string; // YYYY-MM-DD
   notes?: string;
   paidById?: string;
   paidByName?: string;
+  createdAt: string;
+  updatedAt?: string;
+  isDeleted?: boolean;
+}
+
+export interface StaffCommissionAdjustment {
+  id: string;
+  shopId: string;
+  employeeKey: string;
+  employeeType: 'staff' | 'field_agent';
+  employeeId: string;
+  employeeName: string;
+  linkedSalesmanId?: string;
+  linkedUserId?: string;
+  month: string; // YYYY-MM
+  adjustmentType: 'bonus' | 'deduction';
+  amount: number; // Always positive in BHD; sign derived from adjustmentType
+  reason: string;
+  date: string; // YYYY-MM-DD
+  createdById?: string;
+  createdByName?: string;
   createdAt: string;
   updatedAt?: string;
   isDeleted?: boolean;
@@ -1790,7 +1897,7 @@ export interface WarrantyReplacementRecord {
 
 // --- POST-SALE STAFF / SALESMAN REASSIGNMENT HISTORY ---
 
-export type StaffAssignmentType = 'salesman' | 'owner_admin' | 'unassigned' | 'legacy';
+export type StaffAssignmentType = 'staff' | 'salesman' | 'owner_admin' | 'unassigned' | 'legacy';
 
 export interface StaffAssignmentHistoryEntry {
   id: string;

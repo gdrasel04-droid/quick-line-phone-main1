@@ -75,6 +75,11 @@ import {
   DefectiveUnitDisposition,
   StaffAssignmentType,
   StaffAssignmentHistoryEntry,
+  StaffItemCommissionRate,
+  StaffCommissionRule,
+  SaleItemCommissionSnapshot,
+  SaleCommissionSnapshot,
+  StaffCommissionAdjustment,
 } from '../types';
 import {
   calculateOriginalWarrantySchedule,
@@ -259,8 +264,9 @@ export interface DatabaseState {
   owner_handover_expenses?: OwnerHandoverExpense[];
   owner_handover_records?: OwnerHandoverRecord[];
 
-  // Staff Profit Commission Settlements
+  // Staff Profit Commission Settlements & Adjustments
   staff_commission_payments?: StaffCommissionPayment[];
+  staff_commission_adjustments?: StaffCommissionAdjustment[];
 
   // Warranty Replacement Tracking & History
   warranty_replacements?: WarrantyReplacementRecord[];
@@ -1684,29 +1690,80 @@ export function generateStableUniqueId(prefix: string, seed?: string): string {
   return `${prefix}_${timestamp}_${perfPart}_${randomPart}`;
 }
 
+export function extractEmployeeCommissionRule(
+  entity?: Partial<Pick<
+    Salesman,
+    | 'commissionType'
+    | 'commissionRate'
+    | 'profitBlockSize'
+    | 'commissionPerBlock'
+    | 'fixedAmountPerItem'
+    | 'eligibleCategories'
+    | 'excludedProductIds'
+    | 'itemRates'
+  >> | null
+): StaffCommissionRule {
+  if (!entity) {
+    return {
+      commissionType: 'none',
+      commissionRate: 0,
+      profitBlockSize: 0,
+      commissionPerBlock: 0,
+      fixedAmountPerItem: 0,
+    };
+  }
+  const type: StaffCommissionType =
+    entity.commissionType ||
+    (entity.commissionRate && entity.commissionRate > 0 ? 'percentage' : 'none');
+
+  return {
+    commissionType: type,
+    commissionRate: typeof entity.commissionRate === 'number' && !isNaN(entity.commissionRate) ? entity.commissionRate : 0,
+    profitBlockSize: typeof entity.profitBlockSize === 'number' && !isNaN(entity.profitBlockSize) ? entity.profitBlockSize : 0,
+    commissionPerBlock: typeof entity.commissionPerBlock === 'number' && !isNaN(entity.commissionPerBlock) ? entity.commissionPerBlock : 0,
+    fixedAmountPerItem: typeof entity.fixedAmountPerItem === 'number' && !isNaN(entity.fixedAmountPerItem) ? entity.fixedAmountPerItem : 0,
+    eligibleCategories: Array.isArray(entity.eligibleCategories) && entity.eligibleCategories.length > 0
+      ? [...entity.eligibleCategories]
+      : undefined,
+    excludedProductIds: Array.isArray(entity.excludedProductIds) && entity.excludedProductIds.length > 0
+      ? [...entity.excludedProductIds]
+      : undefined,
+    itemRates: entity.itemRates && Object.keys(entity.itemRates).length > 0
+      ? { ...entity.itemRates }
+      : undefined,
+  };
+}
+
 /**
- * Calculates staff profit commission strictly based on actual gross profit.
- * Never calculates commission from total sales.
- * Supports:
- * 1. Percentage of actual gross profit.
- * 2. Fixed commission per profit block (e.g. every 5 BHD profit = 0.500 BHD).
- * 3. None / No commission.
+ * Calculates staff commission across all 5 supported models:
+ * 1. Percentage of actual gross profit ('percentage')
+ * 2. Percentage of net sales ('sales_percentage')
+ * 3. Fixed amount per sold item ('fixed_per_item')
+ * 4. Fixed commission per profit block ('fixed_block', e.g. every 5 BHD profit = 0.500 BHD)
+ * 5. None ('none')
  */
 export function calculateStaffProfitCommission(
   salesman: Pick<
     Salesman,
-    'commissionType' | 'commissionRate' | 'profitBlockSize' | 'commissionPerBlock' | 'monthlySalary'
+    | 'commissionType'
+    | 'commissionRate'
+    | 'profitBlockSize'
+    | 'commissionPerBlock'
+    | 'fixedAmountPerItem'
+    | 'monthlySalary'
   >,
-  actualGrossProfit: number
+  actualGrossProfit: number,
+  totalSalesRevenue: number = 0,
+  totalItemQty: number = 0
 ): StaffCommissionResult {
   const profit = Math.max(0, Number(actualGrossProfit || 0));
+  const netSales = Math.max(0, Number(totalSalesRevenue || 0));
   const salary =
     typeof salesman.monthlySalary === 'number' && salesman.monthlySalary > 0
       ? Number(salesman.monthlySalary.toFixed(3))
       : 0;
 
-  // Resolve commission type (preserve legacy commissionRate as percentage if commissionType not set)
-  let type: StaffCommissionType =
+  const type: StaffCommissionType =
     salesman.commissionType || (salesman.commissionRate && salesman.commissionRate > 0 ? 'percentage' : 'none');
 
   if (type === 'percentage') {
@@ -1730,6 +1787,53 @@ export function calculateStaffProfitCommission(
     };
   }
 
+  if (type === 'sales_percentage') {
+    const rate = typeof salesman.commissionRate === 'number' ? salesman.commissionRate : 0;
+    if (rate > 0 && netSales > 0) {
+      const earned = Number(((netSales * rate) / 100).toFixed(3));
+      return {
+        commissionType: 'sales_percentage',
+        actualGrossProfit: profit,
+        earnedCommission: earned,
+        monthlySalary: salary,
+        description: `${rate}% of sales (${netSales.toFixed(3)} BHD)`,
+      };
+    }
+    return {
+      commissionType: 'sales_percentage',
+      actualGrossProfit: profit,
+      earnedCommission: 0,
+      monthlySalary: salary,
+      description: rate > 0 ? `${rate}% of sales (0.000 BHD earned)` : 'No sales % set',
+    };
+  }
+
+  if (type === 'fixed_per_item') {
+    const perItem =
+      typeof salesman.fixedAmountPerItem === 'number' && salesman.fixedAmountPerItem > 0
+        ? salesman.fixedAmountPerItem
+        : typeof salesman.commissionRate === 'number' && salesman.commissionRate > 0
+        ? salesman.commissionRate
+        : 0;
+    if (perItem > 0 && totalItemQty > 0) {
+      const earned = Number((totalItemQty * perItem).toFixed(3));
+      return {
+        commissionType: 'fixed_per_item',
+        actualGrossProfit: profit,
+        earnedCommission: earned,
+        monthlySalary: salary,
+        description: `${perItem.toFixed(3)} BHD/item × ${totalItemQty} = ${earned.toFixed(3)} BHD`,
+      };
+    }
+    return {
+      commissionType: 'fixed_per_item',
+      actualGrossProfit: profit,
+      earnedCommission: 0,
+      monthlySalary: salary,
+      description: perItem > 0 ? `${perItem.toFixed(3)} BHD per item` : 'Per-item rate not set',
+    };
+  }
+
   if (type === 'fixed_block') {
     const blockSize =
       typeof salesman.profitBlockSize === 'number' && salesman.profitBlockSize > 0
@@ -1741,7 +1845,6 @@ export function calculateStaffProfitCommission(
         : 0;
 
     if (blockSize > 0 && perBlock > 0 && profit > 0) {
-      // Proportional calculation using exact saved values including partial profit blocks
       const earned = Number(((profit / blockSize) * perBlock).toFixed(3));
       const blocksCount = Number((profit / blockSize).toFixed(3));
       return {
@@ -1772,6 +1875,404 @@ export function calculateStaffProfitCommission(
     earnedCommission: 0,
     monthlySalary: salary,
     description: 'No commission configured',
+  };
+}
+
+/**
+ * Computes and freezes a deterministic per-item & invoice commission snapshot
+ * supporting category/product eligibility filters and per-item/category overrides.
+ */
+export function computeSaleCommissionSnapshot(
+  sale: Sale,
+  assignee: {
+    type: 'staff' | 'field_agent' | 'owner_admin' | 'none';
+    id: string;
+    name: string;
+    rule: StaffCommissionRule;
+    statusOverride?: 'active' | 'refunded' | 'unassigned';
+  }
+): SaleCommissionSnapshot {
+  const nowIso = new Date().toISOString();
+  const saleNetTotal = Number(Math.max(0, sale.grandTotal || 0).toFixed(3));
+  const saleTotalCost = Number(Math.max(0, getSaleCost(sale)).toFixed(3));
+  const saleGrossProfit = Number(Math.max(0, getSaleProfit(sale)).toFixed(3));
+
+  const resolvedStatus: 'active' | 'refunded' | 'unassigned' =
+    assignee.statusOverride ||
+    (sale.status === 'refunded'
+      ? 'refunded'
+      : assignee.type === 'none' || assignee.type === 'owner_admin'
+      ? 'unassigned'
+      : 'active');
+
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  const rawWeights = items.map((it) => {
+    const lineGross = Number(
+      Math.max(0, it.total ?? (it.unitPrice || 0) * (it.quantity || 1) - (it.discount || 0)).toFixed(3)
+    );
+    return lineGross;
+  });
+  const totalRawWeight = rawWeights.reduce((sum, w) => sum + w, 0);
+
+  // Compute actual per-item net revenue & true per-item profit (netRevenue - cost),
+  // scaled cleanly to saleGrossProfit when invoice-level adjustments (e.g. card fees) apply.
+  const preliminaryItems = items.map((it, idx) => {
+    const qty = Math.max(0, Number(it.quantity || 0));
+    const cost = Number(
+      (typeof it.totalCost === 'number' && !isNaN(it.totalCost)
+        ? it.totalCost
+        : (it.unitCost ?? it.purchasePrice ?? 0) * qty
+      ).toFixed(3)
+    );
+    const weight = rawWeights[idx] || 0;
+    const share =
+      totalRawWeight > 0
+        ? weight / totalRawWeight
+        : items.length > 0
+        ? 1 / items.length
+        : 0;
+    const netRevenue = Number((saleNetTotal * share).toFixed(3));
+    const rawProfit = Math.max(0, netRevenue - cost);
+    return { item: it, qty, cost, netRevenue, share, rawProfit };
+  });
+
+  const totalRawProfit = preliminaryItems.reduce((sum, x) => sum + x.rawProfit, 0);
+  const itemFinancials = preliminaryItems.map((x) => {
+    const profit =
+      totalRawProfit > 0
+        ? Number(Math.max(0, saleGrossProfit * (x.rawProfit / totalRawProfit)).toFixed(3))
+        : Number(Math.max(0, saleGrossProfit * x.share).toFixed(3));
+    return { item: x.item, qty: x.qty, cost: x.cost, netRevenue: x.netRevenue, profit };
+  });
+
+  if (resolvedStatus !== 'active') {
+    return {
+      assigneeType: assignee.type,
+      assigneeId: assignee.id,
+      assigneeName: assignee.name,
+      status: resolvedStatus,
+      ruleSnapshot: assignee.rule,
+      grossProfitUsed: resolvedStatus === 'refunded' ? 0 : saleGrossProfit,
+      netSalesUsed: resolvedStatus === 'refunded' ? 0 : saleNetTotal,
+      earnedCommission: 0,
+      blocksCount: 0,
+      description: resolvedStatus === 'refunded' ? 'Refunded (0.000 BHD)' : 'Unassigned / Owner',
+      itemBreakdown: itemFinancials.map(({ item, qty, netRevenue, cost, profit }) => ({
+        productId: item.productId || '',
+        productName: item.productName || 'Item',
+        category: String(item.category || 'General'),
+        quantity: qty,
+        netRevenue: resolvedStatus === 'refunded' ? 0 : netRevenue,
+        cost: resolvedStatus === 'refunded' ? 0 : cost,
+        profit: resolvedStatus === 'refunded' ? 0 : profit,
+        eligible: false,
+        ruleApplied: 'none',
+        rateApplied: 0,
+        earnedCommission: 0,
+        source: 'none',
+      })),
+      snapshotAt: nowIso,
+    };
+  }
+
+  const rule = assignee.rule;
+  const eligibleCats = (rule.eligibleCategories || []).map((c) => c.trim().toLowerCase()).filter(Boolean);
+  const excludedIds = new Set((rule.excludedProductIds || []).filter(Boolean));
+  const itemRates = rule.itemRates || {};
+
+  const hasOverridesOrFilters =
+    eligibleCats.length > 0 || excludedIds.size > 0 || Object.keys(itemRates).length > 0;
+
+  // Fast exact parity path when default invoice-level rule applies uniformly to all items
+  if (!hasOverridesOrFilters && items.length > 0) {
+    const totalQty = itemFinancials.reduce((sum, x) => sum + x.qty, 0);
+    const calc = calculateStaffProfitCommission(rule, saleGrossProfit, saleNetTotal, totalQty);
+    const baseCommission = Number(Math.max(0, calc.earnedCommission).toFixed(3));
+
+    const itemBreakdown: SaleItemCommissionSnapshot[] = itemFinancials.map(({ item, qty, netRevenue, cost, profit }) => {
+      let itemShare = 0;
+      if (rule.commissionType === 'fixed_per_item') {
+        itemShare = totalQty > 0 ? qty / totalQty : 0;
+      } else if (rule.commissionType === 'sales_percentage') {
+        itemShare = saleNetTotal > 0 ? netRevenue / saleNetTotal : itemFinancials.length > 0 ? 1 / itemFinancials.length : 0;
+      } else {
+        itemShare = saleGrossProfit > 0 ? profit / saleGrossProfit : itemFinancials.length > 0 ? 1 / itemFinancials.length : 0;
+      }
+      const itemComm = Number((baseCommission * itemShare).toFixed(3));
+      return {
+        productId: item.productId || '',
+        productName: item.productName || 'Item',
+        category: String(item.category || 'General'),
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: rule.commissionType !== 'none',
+        ruleApplied: rule.commissionType,
+        rateApplied:
+          rule.commissionType === 'fixed_per_item'
+            ? rule.fixedAmountPerItem
+            : rule.commissionType === 'fixed_block'
+            ? rule.commissionPerBlock
+            : rule.commissionRate,
+        earnedCommission: itemComm,
+        source: 'default_rule',
+      };
+    });
+
+    // Reconcile 0.001 rounding diff onto last eligible item so sum(itemBreakdown) === baseCommission
+    if (itemBreakdown.length > 0 && baseCommission > 0) {
+      const summed = Number(itemBreakdown.reduce((s, r) => s + r.earnedCommission, 0).toFixed(3));
+      const diff = Number((baseCommission - summed).toFixed(3));
+      if (Math.abs(diff) > 0 && Math.abs(diff) <= 0.05) {
+        const lastIdx = itemBreakdown.length - 1;
+        itemBreakdown[lastIdx].earnedCommission = Number(
+          Math.max(0, itemBreakdown[lastIdx].earnedCommission + diff).toFixed(3)
+        );
+      }
+    }
+
+    return {
+      assigneeType: assignee.type,
+      assigneeId: assignee.id,
+      assigneeName: assignee.name,
+      status: 'active',
+      ruleSnapshot: rule,
+      grossProfitUsed: saleGrossProfit,
+      netSalesUsed: saleNetTotal,
+      earnedCommission: baseCommission,
+      blocksCount: calc.blocksCount,
+      description: calc.description,
+      itemBreakdown,
+      snapshotAt: nowIso,
+    };
+  }
+
+  // Per-item resolution with category/product eligibility and overrides
+  const itemBreakdown: SaleItemCommissionSnapshot[] = [];
+  let fixedBlockPoolProfit = 0;
+  const fixedBlockIndices: number[] = [];
+
+  itemFinancials.forEach(({ item, qty, netRevenue, cost, profit }) => {
+    const pid = item.productId || '';
+    const rawCat = String(item.category || 'General');
+    const normCat = rawCat.trim().toLowerCase();
+
+    if (pid && excludedIds.has(pid)) {
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: false,
+        ruleApplied: 'none',
+        rateApplied: 0,
+        earnedCommission: 0,
+        source: 'excluded',
+      });
+      return;
+    }
+
+    const productOverride = pid ? itemRates[`product:${pid}`] : undefined;
+    const categoryOverride =
+      itemRates[`category:${rawCat}`] ||
+      itemRates[`category:${normCat}`] ||
+      Object.entries(itemRates).find(([k]) => k.toLowerCase() === `category:${normCat}`)?.[1];
+
+    const categoryAllowed =
+      eligibleCats.length === 0 ||
+      eligibleCats.includes(normCat) ||
+      Boolean(productOverride) ||
+      Boolean(categoryOverride);
+
+    if (!categoryAllowed) {
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: false,
+        ruleApplied: 'none',
+        rateApplied: 0,
+        earnedCommission: 0,
+        source: 'excluded',
+      });
+      return;
+    }
+
+    const appliedSource: SaleItemCommissionSnapshot['source'] = productOverride
+      ? 'override_product'
+      : categoryOverride
+      ? 'override_category'
+      : 'default_rule';
+
+    const effType: StaffCommissionType = productOverride
+      ? productOverride.commissionType
+      : categoryOverride
+      ? categoryOverride.commissionType
+      : rule.commissionType;
+
+    const effRate = productOverride
+      ? productOverride.rate
+      : categoryOverride
+      ? categoryOverride.rate
+      : effType === 'fixed_per_item'
+      ? rule.fixedAmountPerItem
+      : effType === 'fixed_block'
+      ? rule.commissionPerBlock
+      : rule.commissionRate;
+
+    if (effType === 'none') {
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: false,
+        ruleApplied: 'none',
+        rateApplied: 0,
+        earnedCommission: 0,
+        source: appliedSource,
+      });
+      return;
+    }
+
+    if (effType === 'percentage') {
+      const earned = effRate > 0 && profit > 0 ? Number(((profit * effRate) / 100).toFixed(3)) : 0;
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: true,
+        ruleApplied: 'percentage',
+        rateApplied: effRate,
+        earnedCommission: earned,
+        source: appliedSource,
+      });
+      return;
+    }
+
+    if (effType === 'sales_percentage') {
+      const earned = effRate > 0 && netRevenue > 0 ? Number(((netRevenue * effRate) / 100).toFixed(3)) : 0;
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: true,
+        ruleApplied: 'sales_percentage',
+        rateApplied: effRate,
+        earnedCommission: earned,
+        source: appliedSource,
+      });
+      return;
+    }
+
+    if (effType === 'fixed_per_item') {
+      const earned = effRate > 0 && qty > 0 ? Number((effRate * qty).toFixed(3)) : 0;
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: true,
+        ruleApplied: 'fixed_per_item',
+        rateApplied: effRate,
+        earnedCommission: earned,
+        source: appliedSource,
+      });
+      return;
+    }
+
+    // fixed_block pools eligible items across the invoice
+    const bSize = productOverride?.blockSize ?? categoryOverride?.blockSize ?? rule.profitBlockSize;
+    const perBlk = productOverride?.commissionPerBlock ?? categoryOverride?.commissionPerBlock ?? effRate ?? rule.commissionPerBlock;
+    if (appliedSource === 'default_rule') {
+      fixedBlockIndices.push(itemBreakdown.length);
+      fixedBlockPoolProfit += profit;
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: true,
+        ruleApplied: 'fixed_block',
+        rateApplied: perBlk,
+        earnedCommission: 0,
+        source: appliedSource,
+      });
+    } else {
+      const earned = bSize > 0 && perBlk > 0 && profit > 0 ? Number(((profit / bSize) * perBlk).toFixed(3)) : 0;
+      itemBreakdown.push({
+        productId: pid,
+        productName: item.productName || 'Item',
+        category: rawCat,
+        quantity: qty,
+        netRevenue,
+        cost,
+        profit,
+        eligible: true,
+        ruleApplied: 'fixed_block',
+        rateApplied: perBlk,
+        earnedCommission: earned,
+        source: appliedSource,
+      });
+    }
+  });
+
+  let blocksCountTotal = 0;
+  if (fixedBlockIndices.length > 0 && rule.profitBlockSize > 0 && rule.commissionPerBlock > 0 && fixedBlockPoolProfit > 0) {
+    const poolComm = Number(((fixedBlockPoolProfit / rule.profitBlockSize) * rule.commissionPerBlock).toFixed(3));
+    blocksCountTotal = Number((fixedBlockPoolProfit / rule.profitBlockSize).toFixed(3));
+    fixedBlockIndices.forEach((idx, pos) => {
+      const share = fixedBlockPoolProfit > 0 ? itemBreakdown[idx].profit / fixedBlockPoolProfit : 0;
+      itemBreakdown[idx].earnedCommission = Number((poolComm * share).toFixed(3));
+      if (pos === fixedBlockIndices.length - 1) {
+        const sub = fixedBlockIndices.reduce((s, i) => s + itemBreakdown[i].earnedCommission, 0);
+        const d = Number((poolComm - sub).toFixed(3));
+        if (Math.abs(d) > 0 && Math.abs(d) <= 0.05) {
+          itemBreakdown[idx].earnedCommission = Number(Math.max(0, itemBreakdown[idx].earnedCommission + d).toFixed(3));
+        }
+      }
+    });
+  }
+
+  const totalEarned = Number(itemBreakdown.reduce((sum, row) => sum + row.earnedCommission, 0).toFixed(3));
+  return {
+    assigneeType: assignee.type,
+    assigneeId: assignee.id,
+    assigneeName: assignee.name,
+    status: 'active',
+    ruleSnapshot: rule,
+    grossProfitUsed: saleGrossProfit,
+    netSalesUsed: saleNetTotal,
+    earnedCommission: totalEarned,
+    blocksCount: blocksCountTotal || undefined,
+    description: `${rule.commissionType} (Item-evaluated)`,
+    itemBreakdown,
+    snapshotAt: nowIso,
   };
 }
 
@@ -2626,6 +3127,12 @@ export class StorageRepository {
           )
             .filter((cp: any) => !isDeleted(cp.id, 'staff_commission_payments', undefined, cp.shopId))
             .map((cp: any) => ({ ...cp, shopId: cp.shopId || defaultShopId })),
+          staff_commission_adjustments: (Array.isArray(parsed.staff_commission_adjustments)
+            ? parsed.staff_commission_adjustments
+            : []
+          )
+            .filter((ca: any) => !isDeleted(ca.id, 'staff_commission_adjustments', undefined, ca.shopId))
+            .map((ca: any) => ({ ...ca, shopId: ca.shopId || defaultShopId })),
           credit_notes: (Array.isArray(parsed.credit_notes)
             ? parsed.credit_notes
             : []
@@ -2925,6 +3432,7 @@ export class StorageRepository {
       owner_handover_expenses: [],
       owner_handover_records: [],
       staff_commission_payments: [],
+      staff_commission_adjustments: [],
       credit_notes: [],
       business_payments: [],
       business_orders: [],
@@ -3345,6 +3853,7 @@ export class StorageRepository {
       owner_handover_expenses: filterByShop(raw.owner_handover_expenses || []),
       owner_handover_records: filterByShop(raw.owner_handover_records || []),
       staff_commission_payments: filterByShop(raw.staff_commission_payments || []),
+      staff_commission_adjustments: filterByShop(raw.staff_commission_adjustments || []),
       credit_notes: filterByShop(raw.credit_notes || []),
       business_payments: filterByShop(raw.business_payments || []),
       business_orders: filterByShop(raw.business_orders || []),
@@ -4044,6 +4553,14 @@ export class StorageRepository {
         (scp) => `${shopPrefix(scp)}_${scp.id}`
       );
     }
+    if (cloudData.staff_commission_adjustments) {
+      this.state.staff_commission_adjustments = mergeRecords(
+        'staff_commission_adjustments',
+        this.state.staff_commission_adjustments || [],
+        cloudData.staff_commission_adjustments,
+        (sca) => `${shopPrefix(sca)}_${sca.id}`
+      );
+    }
     if (cloudData.credit_notes) {
       this.state.credit_notes = mergeRecords(
         'credit_notes',
@@ -4363,6 +4880,9 @@ export class StorageRepository {
       owner_handover_records: filteredOwnerHandoverRecords,
       staff_commission_payments: (this.state.staff_commission_payments || []).filter((cp) =>
         matchesShop(cp.shopId)
+      ),
+      staff_commission_adjustments: (this.state.staff_commission_adjustments || []).filter((ca) =>
+        matchesShop(ca.shopId)
       ),
       heldCarts: filteredHeldCarts,
       held_sales: filteredHeldCarts,
@@ -7859,7 +8379,18 @@ export class StorageRepository {
       publicQrToken: saleData.publicQrToken || publicQrCreds.publicQrToken,
       salesmanId: saleData.salesmanId || undefined,
       salesmanName: saleData.salesmanName || undefined,
-      isFieldSale: !!saleData.isFieldSale,
+      assignedStaffId: saleData.assignedStaffId || undefined,
+      assignedStaffName: saleData.assignedStaffName || undefined,
+      assignmentMode:
+        saleData.assignmentMode ||
+        (saleData.isFieldSale || saleData.salesmanId
+          ? 'field_agent'
+          : saleData.cashierId === '__owner_admin__'
+          ? 'owner_admin'
+          : saleData.cashierId === '__not_assigned__'
+          ? 'unassigned'
+          : undefined),
+      isFieldSale: saleData.assignmentMode === 'staff' ? false : !!saleData.isFieldSale,
       totalCost: totalSaleCost,
       grossProfit,
       netProfit,
@@ -7986,6 +8517,9 @@ export class StorageRepository {
         updatedShopRec > 0 ? (updatedGrossProfit / updatedShopRec) * 100 : 0;
     }
 
+    // Freeze historical commission snapshot based on active assignee rule at sale completion
+    newSale.commissionSnapshot = this.buildSaleCommissionSnapshotForSale(newSale);
+
     // 5. STORE SALE ITEMS (Table 8)
     this.state.sale_items = [...processedSaleItems, ...this.state.sale_items];
 
@@ -8019,7 +8553,11 @@ export class StorageRepository {
       cashierName: newSale.cashierName,
       salesmanId: newSale.salesmanId,
       salesmanName: newSale.salesmanName,
+      assignedStaffId: newSale.assignedStaffId,
+      assignedStaffName: newSale.assignedStaffName,
+      assignmentMode: newSale.assignmentMode,
       isFieldSale: newSale.isFieldSale,
+      commissionSnapshot: newSale.commissionSnapshot,
       createdById: newSale.cashierId || this.getActiveUser().id,
       createdByName: newSale.cashierName || this.getActiveUser().name,
       vatRegistered: true,
@@ -8364,11 +8902,24 @@ export class StorageRepository {
     let refundedSale: Sale | undefined;
     this.state.sales = this.state.sales.map((s) => {
       if (s.id === saleId) {
-        refundedSale = { ...s, status: 'refunded' as const, updatedAt: nowIso };
+        const draftRefunded: Sale = { ...s, status: 'refunded' as const, updatedAt: nowIso };
+        draftRefunded.commissionSnapshot = this.buildSaleCommissionSnapshotForSale(draftRefunded, {
+          ruleOverride: s.commissionSnapshot?.ruleSnapshot,
+          statusOverride: 'refunded',
+        });
+        refundedSale = draftRefunded;
         return refundedSale;
       }
       return s;
     });
+    if (refundedSale?.commissionSnapshot) {
+      const refundedSnap = refundedSale.commissionSnapshot;
+      this.state.invoices = (this.state.invoices || []).map((inv) =>
+        inv.invoiceNumber === sale.invoiceNumber
+          ? { ...inv, commissionSnapshot: refundedSnap }
+          : inv
+      );
+    }
     this.reconcileCustomerDues();
     this.persist();
     if (refundedSale) {
@@ -9309,6 +9860,11 @@ export class StorageRepository {
       }
     }
 
+    // Recompute commission snapshot on qty/item change or partial return using the sale's frozen rule
+    updatedSaleRecord.commissionSnapshot = this.buildSaleCommissionSnapshotForSale(updatedSaleRecord, {
+      ruleOverride: sale.commissionSnapshot?.ruleSnapshot,
+    });
+
     this.state.sales = this.state.sales.map((s) =>
       s.id === saleId ? updatedSaleRecord : s
     );
@@ -9341,6 +9897,7 @@ export class StorageRepository {
             expectedSettlementAmount,
             paymentStatus: newDueAmount === 0 ? 'paid' : newPaidAmount > 0 ? 'partial' : 'unpaid',
             status: newDueAmount === 0 ? 'paid' : 'partial',
+            commissionSnapshot: updatedSaleRecord.commissionSnapshot,
           }
         : inv
     );
@@ -14072,6 +14629,27 @@ export class StorageRepository {
       }
     }
 
+    const ruleFieldsChanged =
+      updates.commissionType !== undefined ||
+      updates.commissionRate !== undefined ||
+      updates.profitBlockSize !== undefined ||
+      updates.commissionPerBlock !== undefined ||
+      updates.fixedAmountPerItem !== undefined ||
+      updates.eligibleCategories !== undefined ||
+      updates.excludedProductIds !== undefined ||
+      updates.itemRates !== undefined;
+
+    if (ruleFieldsChanged) {
+      const prevRule = extractEmployeeCommissionRule(existingTarget);
+      this.freezeLegacyCommissionSnapshotsForEmployee(
+        'staff',
+        id,
+        prevRule,
+        existingTarget.name,
+        existingTarget.linkedSalesmanId
+      );
+    }
+
     this.state.users = this.state.users.map((u) => {
       if (u.id !== id) return u;
       const uEmail = (u.email || '').trim().toLowerCase();
@@ -14125,6 +14703,34 @@ export class StorageRepository {
       return nextUser;
     });
     this.state.staff = this.state.users;
+
+    // Keep linked Field Sales Agent's compensation rule synced when compensation fields change
+    const updatedUser = this.state.users.find((u) => u.id === id);
+    if (
+      updatedUser?.linkedSalesmanId &&
+      (ruleFieldsChanged || updates.monthlySalary !== undefined)
+    ) {
+      const smIdx = (this.state.salesmen || []).findIndex(
+        (m) => m.id === updatedUser.linkedSalesmanId
+      );
+      if (smIdx !== -1) {
+        const sm = this.state.salesmen[smIdx];
+        this.state.salesmen[smIdx] = {
+          ...sm,
+          monthlySalary: updatedUser.monthlySalary,
+          commissionType: updatedUser.commissionType,
+          commissionRate: updatedUser.commissionRate,
+          profitBlockSize: updatedUser.profitBlockSize,
+          commissionPerBlock: updatedUser.commissionPerBlock,
+          fixedAmountPerItem: updatedUser.fixedAmountPerItem,
+          eligibleCategories: updatedUser.eligibleCategories,
+          excludedProductIds: updatedUser.excludedProductIds,
+          itemRates: updatedUser.itemRates,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }
+
     this.persist();
   }
 
@@ -17183,6 +17789,137 @@ export class StorageRepository {
     return newSalesman;
   }
 
+  public buildSaleCommissionSnapshotForSale(
+    sale: Sale,
+    opts?: {
+      ruleOverride?: StaffCommissionRule;
+      statusOverride?: 'active' | 'refunded' | 'unassigned';
+    }
+  ): SaleCommissionSnapshot {
+    const mode = sale.assignmentMode;
+    const rawSmId = (sale.salesmanId || '').trim();
+    const rawStaffId = (sale.assignedStaffId || '').trim();
+    const rawSmName = (sale.salesmanName || '').trim().toLowerCase();
+    const rawStaffName = (sale.assignedStaffName || '').trim().toLowerCase();
+
+    if (
+      mode === 'owner_admin' ||
+      rawSmId === '__owner_admin__' ||
+      sale.cashierId === '__owner_admin__' ||
+      rawSmName === 'owner / admin'
+    ) {
+      return computeSaleCommissionSnapshot(sale, {
+        type: 'owner_admin',
+        id: '__owner_admin__',
+        name: 'Owner / Admin',
+        rule: opts?.ruleOverride || extractEmployeeCommissionRule(null),
+        statusOverride: opts?.statusOverride,
+      });
+    }
+
+    if (
+      mode === 'unassigned' ||
+      rawSmId === '__not_assigned__' ||
+      rawSmName === 'not assigned' ||
+      rawStaffName === 'not assigned'
+    ) {
+      return computeSaleCommissionSnapshot(sale, {
+        type: 'none',
+        id: '__not_assigned__',
+        name: 'Not Assigned',
+        rule: opts?.ruleOverride || extractEmployeeCommissionRule(null),
+        statusOverride: opts?.statusOverride,
+      });
+    }
+
+    if (mode === 'staff' || (rawStaffId && !rawSmId)) {
+      const user = (this.state.users || []).find((u) => u.id === rawStaffId);
+      const linkedSm = user?.linkedSalesmanId
+        ? (this.state.salesmen || []).find((m) => m.id === user.linkedSalesmanId)
+        : undefined;
+      const rule =
+        opts?.ruleOverride ||
+        extractEmployeeCommissionRule(
+          user && (user.commissionType || user.commissionRate || user.fixedAmountPerItem || user.commissionPerBlock)
+            ? user
+            : linkedSm || user
+        );
+      return computeSaleCommissionSnapshot(sale, {
+        type: 'staff',
+        id: rawStaffId,
+        name: user?.name || sale.assignedStaffName || sale.salesmanName || 'Staff',
+        rule,
+        statusOverride: opts?.statusOverride,
+      });
+    }
+
+    if (rawSmId) {
+      const sm = (this.state.salesmen || []).find((m) => m.id === rawSmId);
+      const linkedUsr = sm?.linkedUserId
+        ? (this.state.users || []).find((u) => u.id === sm.linkedUserId)
+        : undefined;
+      const rule =
+        opts?.ruleOverride ||
+        extractEmployeeCommissionRule(sm || linkedUsr);
+      return computeSaleCommissionSnapshot(sale, {
+        type: 'field_agent',
+        id: rawSmId,
+        name: sm?.name || sale.salesmanName || 'Field Agent',
+        rule,
+        statusOverride: opts?.statusOverride,
+      });
+    }
+
+    return computeSaleCommissionSnapshot(sale, {
+      type: 'none',
+      id: '__not_assigned__',
+      name: 'Not Assigned',
+      rule: opts?.ruleOverride || extractEmployeeCommissionRule(null),
+      statusOverride: opts?.statusOverride || 'unassigned',
+    });
+  }
+
+  public freezeLegacyCommissionSnapshotsForEmployee(
+    entityType: 'staff' | 'field_agent',
+    entityId: string,
+    prevRule: StaffCommissionRule,
+    employeeName: string,
+    linkedOtherId?: string
+  ): void {
+    let changed = false;
+    const invoiceSnapshots = new Map<string, SaleCommissionSnapshot>();
+
+    this.state.sales = (this.state.sales || []).map((s) => {
+      if (s.commissionSnapshot) return s;
+      const matchesPrimary =
+        s.salesmanId === entityId || s.assignedStaffId === entityId;
+      const matchesLinked =
+        Boolean(linkedOtherId) &&
+        (s.salesmanId === linkedOtherId || s.assignedStaffId === linkedOtherId);
+      if (!matchesPrimary && !matchesLinked) return s;
+
+      const snap = computeSaleCommissionSnapshot(s, {
+        type:
+          s.assignmentMode === 'staff' || (s.assignedStaffId && !s.salesmanId)
+            ? 'staff'
+            : entityType,
+        id: s.salesmanId || s.assignedStaffId || entityId,
+        name: s.assignedStaffName || s.salesmanName || employeeName,
+        rule: prevRule,
+      });
+      changed = true;
+      invoiceSnapshots.set(s.invoiceNumber, snap);
+      return { ...s, commissionSnapshot: snap };
+    });
+
+    if (changed && invoiceSnapshots.size > 0) {
+      this.state.invoices = (this.state.invoices || []).map((inv) => {
+        const snap = invoiceSnapshots.get(inv.invoiceNumber);
+        return snap ? { ...inv, commissionSnapshot: snap } : inv;
+      });
+    }
+  }
+
   public updateSalesman(id: string, updates: Partial<Salesman>): Salesman {
     const list = this.state.salesmen || [];
     const idx = list.findIndex((s) => s.id === id);
@@ -17195,12 +17932,57 @@ export class StorageRepository {
     if (!this.isSuperAdmin() || updates.shopId === 'all') {
       delete updates.shopId;
     }
+
+    const ruleFieldsChanged =
+      updates.commissionType !== undefined ||
+      updates.commissionRate !== undefined ||
+      updates.profitBlockSize !== undefined ||
+      updates.commissionPerBlock !== undefined ||
+      updates.fixedAmountPerItem !== undefined ||
+      updates.eligibleCategories !== undefined ||
+      updates.excludedProductIds !== undefined ||
+      updates.itemRates !== undefined;
+
+    if (ruleFieldsChanged) {
+      const prevRule = extractEmployeeCommissionRule(list[idx]);
+      this.freezeLegacyCommissionSnapshotsForEmployee(
+        'field_agent',
+        id,
+        prevRule,
+        list[idx].name,
+        list[idx].linkedUserId
+      );
+    }
+
     const updated: Salesman = {
       ...list[idx],
       ...updates,
       updatedAt: new Date().toISOString(),
     };
     this.state.salesmen = [...list.slice(0, idx), updated, ...list.slice(idx + 1)];
+
+    // Mirror compensation changes back to linked UserStaff if linked
+    if (updated.linkedUserId && (ruleFieldsChanged || updates.monthlySalary !== undefined)) {
+      this.state.users = (this.state.users || []).map((u) =>
+        u.id === updated.linkedUserId
+          ? {
+              ...u,
+              monthlySalary: updated.monthlySalary,
+              commissionType: updated.commissionType,
+              commissionRate: updated.commissionRate,
+              profitBlockSize: updated.profitBlockSize,
+              commissionPerBlock: updated.commissionPerBlock,
+              fixedAmountPerItem: updated.fixedAmountPerItem,
+              eligibleCategories: updated.eligibleCategories,
+              excludedProductIds: updated.excludedProductIds,
+              itemRates: updated.itemRates,
+              updatedAt: new Date().toISOString(),
+            }
+          : u
+      );
+      this.state.staff = this.state.users;
+    }
+
     this.persist();
     return updated;
   }
@@ -17439,8 +18221,13 @@ export class StorageRepository {
     const allSalesmanSales = scopedState.sales.filter(
       (s) =>
         s.status !== 'refunded' &&
+        s.assignmentMode !== 'staff' &&
         (s.salesmanId === salesmanId ||
+          (salesman.linkedUserId &&
+            s.assignedStaffId === salesman.linkedUserId &&
+            s.assignmentMode === 'field_agent') ||
           (!s.salesmanId &&
+            !s.assignedStaffId &&
             (s.shopId || 'branch_1') === smShopId &&
             s.salesmanName &&
             !isSentinelStaffLabel(s.salesmanName) &&
@@ -17476,6 +18263,10 @@ export class StorageRepository {
     });
 
     const getCheckoutCashCollectedForSale = (s: Sale): number => {
+      // Staff-workflow sales ALWAYS route cash to Main Shop Cash Drawer, never Field Agent Hand Cash
+      if (s.assignmentMode === 'staff' || s.isFieldSale === false) {
+        return 0;
+      }
       const subsequentPaid = subsequentSettlementsByInvoice.get(s.invoiceNumber) || 0;
       const checkoutPaid = Math.max(0, Number(((s.paidAmount || 0) - subsequentPaid).toFixed(3)));
       const directCheckoutPaid = Math.max(0, Number((checkoutPaid - (s.advanceAmountUsed || 0)).toFixed(3)));
@@ -17492,7 +18283,6 @@ export class StorageRepository {
     const totalInvoices = sales.length;
     const totalSales = Number(sales.reduce((sum, s) => sum + (s.grandTotal || 0), 0).toFixed(3));
 
-    // Cash sales (fully settled in cash without remaining dues)
     const cashSales = Number(
       sales
         .filter((s) => s.paymentMethod === 'cash' && (!s.dueAmount || s.dueAmount === 0))
@@ -17500,7 +18290,6 @@ export class StorageRepository {
         .toFixed(3)
     );
 
-    // Due sales (credit sales or fully unpaid)
     const dueSales = Number(
       sales
         .filter((s) => s.paymentMethod === 'customer_credit' || (s.dueAmount > 0 && s.paidAmount === 0))
@@ -17508,7 +18297,6 @@ export class StorageRepository {
         .toFixed(3)
     );
 
-    // Partial sales (sales with both paid and due amounts)
     const partialSales = Number(
       sales
         .filter((s) => s.dueAmount > 0 && s.paidAmount > 0)
@@ -17516,7 +18304,6 @@ export class StorageRepository {
         .toFixed(3)
     );
 
-    // Total paid amount and due balance on salesman's sales in period
     const paidCollected = Number(
       sales.reduce((sum, s) => sum + (s.paidAmount || 0), 0).toFixed(3)
     );
@@ -17524,12 +18311,10 @@ export class StorageRepository {
       sales.reduce((sum, s) => sum + (s.dueAmount || 0), 0).toFixed(3)
     );
 
-    // Hand Cash increases ONLY from actual cash collected at checkout by that Salesman
     const cashCollected = Number(
       sales.reduce((sum, s) => sum + getCheckoutCashCollectedForSale(s), 0).toFixed(3)
     );
 
-    // All-time cash collected & handovers for currentHandCash balance
     const allTimeCashCollected = Number(
       allSalesmanSales.reduce((sum, s) => sum + getCheckoutCashCollectedForSale(s), 0).toFixed(3)
     );
@@ -17547,7 +18332,6 @@ export class StorageRepository {
       allHandoversList.reduce((sum, r) => sum + (r.amount || 0), 0).toFixed(3)
     );
 
-    // Current Hand Cash = Opening + All-Time Cash Collected - All-Time Handovers
     const currentHandCash = Number(
       Math.max(0, openingHandCash + allTimeCashCollected - allTimeHandovers).toFixed(3)
     );
@@ -17560,8 +18344,68 @@ export class StorageRepository {
       sales.reduce((sum, s) => sum + getSaleProfit(s), 0).toFixed(3)
     );
 
-    // Calculate commission strictly from actual gross profit (never from total sales)
-    const commissionInfo = calculateStaffProfitCommission(salesman, grossProfit);
+    // Combine frozen historical snapshots + legacy un-snapshotted sales without altering legacy behavior
+    const snapSales = sales.filter(
+      (s) =>
+        s.commissionSnapshot &&
+        s.commissionSnapshot.assigneeType !== 'owner_admin' &&
+        s.commissionSnapshot.assigneeType !== 'none'
+    );
+    const legacySales = sales.filter((s) => !s.commissionSnapshot);
+
+    const snapCommission = Number(
+      snapSales.reduce((sum, s) => sum + (s.commissionSnapshot?.earnedCommission || 0), 0).toFixed(3)
+    );
+    const legacyProfit = Number(
+      legacySales.reduce((sum, s) => sum + getSaleProfit(s), 0).toFixed(3)
+    );
+    const legacyRev = Number(
+      legacySales.reduce((sum, s) => sum + (s.grandTotal || 0), 0).toFixed(3)
+    );
+    const legacyQty = legacySales.reduce(
+      (sum, s) =>
+        sum + (s.items || []).reduce((q, it) => q + (Number(it.quantity) || 0), 0),
+      0
+    );
+    const hasFilterRules =
+      (salesman.eligibleCategories && salesman.eligibleCategories.length > 0) ||
+      (salesman.excludedProductIds && salesman.excludedProductIds.length > 0) ||
+      (salesman.itemRates && Object.keys(salesman.itemRates).length > 0);
+    let legacyEarned = 0;
+    if (legacySales.length > 0) {
+      if (hasFilterRules) {
+        const rule = extractEmployeeCommissionRule(salesman);
+        legacyEarned = Number(
+          legacySales
+            .reduce(
+              (sum, s) =>
+                sum +
+                computeSaleCommissionSnapshot(s, {
+                  type: 'field_agent',
+                  id: salesman.id,
+                  name: salesman.name,
+                  rule,
+                }).earnedCommission,
+              0
+            )
+            .toFixed(3)
+        );
+      } else {
+        legacyEarned = calculateStaffProfitCommission(salesman, legacyProfit, legacyRev, legacyQty).earnedCommission;
+      }
+    }
+
+    const combinedEarned = Number((snapCommission + legacyEarned).toFixed(3));
+    const baseCommissionInfo = calculateStaffProfitCommission(
+      salesman,
+      grossProfit,
+      totalSales,
+      sales.reduce((sum, s) => sum + (s.items || []).reduce((q, it) => q + (Number(it.quantity) || 0), 0), 0)
+    );
+    const commissionInfo: StaffCommissionResult = {
+      ...baseCommissionInfo,
+      earnedCommission: combinedEarned,
+    };
 
     return {
       salesman,
@@ -17582,9 +18426,415 @@ export class StorageRepository {
       totalCost,
       grossProfit,
       commissionInfo,
-      earnedCommission: commissionInfo.earnedCommission,
+      earnedCommission: combinedEarned,
       monthlySalary: commissionInfo.monthlySalary,
     };
+  }
+
+  // ==========================================
+  // STAFF DIRECTORY, SALES HISTORY & COMMISSION ENGINE
+  // ==========================================
+
+  public getEligibleShopStaff(shopId?: string): UserStaff[] {
+    const activeShop = shopId || this.getActiveShopId();
+    const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
+    const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
+    return (this.state.users || []).filter((u) => {
+      if (!u || u.active === false) return false;
+      const role = normalizeUserRole(u.role);
+      const email = (u.email || '').trim().toLowerCase();
+      if (role === 'super_admin' || isSuperAdminIdentityEmail(email)) return false;
+      if (role === 'admin') return false;
+      if (!isSuperAll && (u.shopId || 'branch_1') !== targetShop) return false;
+      return true;
+    });
+  }
+
+  public getAllShopStaffForManagement(shopId?: string): UserStaff[] {
+    const activeShop = shopId || this.getActiveShopId();
+    const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
+    const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
+    return (this.state.users || []).filter((u) => {
+      if (!u) return false;
+      const role = normalizeUserRole(u.role);
+      const email = (u.email || '').trim().toLowerCase();
+      if (role === 'super_admin' || isSuperAdminIdentityEmail(email)) return false;
+      if (role === 'admin') return false;
+      if (!isSuperAll && (u.shopId || 'branch_1') !== targetShop) return false;
+      return true;
+    });
+  }
+
+  public linkStaffToFieldAgent(
+    staffUserId: string,
+    enable: boolean,
+    existingSalesmanId?: string
+  ): { user: UserStaff; salesman?: Salesman } {
+    const user = (this.state.users || []).find((u) => u.id === staffUserId);
+    if (!user) throw new Error('Staff user not found');
+    if (!this.isItemAccessible(user.shopId)) {
+      throw new Error('Forbidden: Access denied to staff from another shop');
+    }
+
+    const userShop = user.shopId || 'branch_1';
+    const nowIso = new Date().toISOString();
+
+    if (!enable) {
+      this.updateStaff(staffUserId, {
+        alsoEnableAsFieldAgent: false,
+      });
+      const updatedUser = (this.state.users || []).find((u) => u.id === staffUserId) || user;
+      const linkedSm = updatedUser.linkedSalesmanId
+        ? (this.state.salesmen || []).find((m) => m.id === updatedUser.linkedSalesmanId)
+        : undefined;
+      return { user: updatedUser, salesman: linkedSm };
+    }
+
+    let targetSm: Salesman | undefined;
+    const candidateId = existingSalesmanId || user.linkedSalesmanId;
+    if (candidateId) {
+      targetSm = (this.state.salesmen || []).find(
+        (m) => m.id === candidateId && (m.shopId || 'branch_1') === userShop
+      );
+    }
+    if (!targetSm) {
+      const cleanPhone = (user.phone || '').replace(/\D/g, '');
+      const cleanName = (user.name || '').trim().toLowerCase();
+      targetSm = (this.state.salesmen || []).find((m) => {
+        if ((m.shopId || 'branch_1') !== userShop) return false;
+        if (m.linkedUserId && m.linkedUserId !== staffUserId) return false;
+        return (
+          (cleanPhone && (m.phone || '').replace(/\D/g, '') === cleanPhone) ||
+          (cleanName && m.name.trim().toLowerCase() === cleanName)
+        );
+      });
+    }
+
+    if (targetSm) {
+      targetSm = this.updateSalesman(targetSm.id, {
+        active: true,
+        linkedUserId: staffUserId,
+        phone: targetSm.phone || user.phone || '',
+        email: targetSm.email || user.email,
+      });
+    } else {
+      targetSm = this.addSalesman({
+        name: user.name,
+        phone: user.phone || '',
+        email: user.email,
+        monthlySalary: user.monthlySalary || 0,
+        commissionType: user.commissionType || 'none',
+        commissionRate: user.commissionRate || 0,
+        profitBlockSize: user.profitBlockSize || 5,
+        commissionPerBlock: user.commissionPerBlock || 0,
+        fixedAmountPerItem: user.fixedAmountPerItem || 0,
+        eligibleCategories: user.eligibleCategories,
+        excludedProductIds: user.excludedProductIds,
+        itemRates: user.itemRates,
+        linkedUserId: staffUserId,
+        active: true,
+        openingBalance: 0,
+        shopId: userShop,
+      });
+    }
+
+    this.state.users = (this.state.users || []).map((u) =>
+      u.id === staffUserId
+        ? {
+            ...u,
+            alsoEnableAsFieldAgent: true,
+            linkedSalesmanId: targetSm!.id,
+            updatedAt: nowIso,
+          }
+        : u
+    );
+    this.state.staff = this.state.users;
+    this.persist();
+
+    const updatedUser = (this.state.users || []).find((u) => u.id === staffUserId) || user;
+    return { user: updatedUser, salesman: targetSm };
+  }
+
+  public getStaffSalesStats(
+    staffUserId: string,
+    dateFilter?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    }
+  ) {
+    const user = (this.state.users || []).find((u) => u.id === staffUserId);
+    if (!user) {
+      return {
+        user: null,
+        sales: [] as Sale[],
+        refundedSales: [] as Sale[],
+        totalInvoices: 0,
+        grossSales: 0,
+        totalDiscounts: 0,
+        netSales: 0,
+        totalSales: 0,
+        cashSales: 0,
+        cardSales: 0,
+        benefitPaySales: 0,
+        dueSales: 0,
+        partialSales: 0,
+        paidCollected: 0,
+        dueBalance: 0,
+        totalCost: 0,
+        grossProfit: 0,
+        earnedCommission: 0,
+        monthlySalary: 0,
+        commissionInfo: extractEmployeeCommissionRule(null),
+        itemBreakdown: [] as Array<SaleItemCommissionSnapshot & { invoiceNumber: string; saleDate: string; customerName: string; paymentMethod: string }>,
+        staffWorkflowSalesCount: 0,
+        fieldWorkflowSalesCount: 0,
+      };
+    }
+
+    const userShopId = user.shopId || 'branch_1';
+    const linkedSmId = user.linkedSalesmanId;
+    const scopedState = this.getState();
+
+    // Deduplicated across both Staff workflow sales and linked Field Agent sales for this employee
+    const seenIds = new Set<string>();
+    const allAssignedSales: Sale[] = [];
+    (scopedState.sales || []).forEach((s) => {
+      if ((s.shopId || 'branch_1') !== userShopId) return;
+      const matchesStaff = s.assignedStaffId === staffUserId;
+      const matchesLinkedAgent = Boolean(linkedSmId && s.salesmanId === linkedSmId);
+      if (!matchesStaff && !matchesLinkedAgent) return;
+      const key = s.id || s.invoiceNumber;
+      if (seenIds.has(key)) return;
+      seenIds.add(key);
+      allAssignedSales.push(s);
+    });
+
+    const matchesPeriod = dateFilter
+      ? this.getPeriodBounds(dateFilter).matchesDateFilter
+      : () => true;
+
+    const periodAllSales = dateFilter
+      ? allAssignedSales.filter((s) => matchesPeriod(s.date || s.createdAt))
+      : allAssignedSales;
+
+    const sales = periodAllSales.filter((s) => s.status !== 'refunded');
+    const refundedSales = periodAllSales.filter((s) => s.status === 'refunded');
+
+    const totalInvoices = sales.length;
+    const netSales = Number(sales.reduce((sum, s) => sum + (s.grandTotal || 0), 0).toFixed(3));
+    const totalDiscounts = Number(sales.reduce((sum, s) => sum + (s.discount || 0), 0).toFixed(3));
+    const grossSales = Number((netSales + totalDiscounts).toFixed(3));
+    const paidCollected = Number(sales.reduce((sum, s) => sum + (s.paidAmount || 0), 0).toFixed(3));
+    const dueBalance = Number(sales.reduce((sum, s) => sum + (s.dueAmount || 0), 0).toFixed(3));
+
+    const cashSales = Number(
+      sales
+        .filter((s) => s.paymentMethod === 'cash')
+        .reduce((sum, s) => sum + (s.paidAmount || 0), 0)
+        .toFixed(3)
+    );
+    const cardSales = Number(
+      sales
+        .filter((s) => s.paymentMethod === 'card')
+        .reduce((sum, s) => sum + (s.paidAmount || 0), 0)
+        .toFixed(3)
+    );
+    const benefitPaySales = Number(
+      sales
+        .filter((s) => s.paymentMethod === 'benefit_pay')
+        .reduce((sum, s) => sum + (s.paidAmount || 0), 0)
+        .toFixed(3)
+    );
+    const dueSales = Number(
+      sales
+        .filter((s) => s.paymentMethod === 'customer_credit' || (s.dueAmount > 0 && s.paidAmount === 0))
+        .reduce((sum, s) => sum + (s.grandTotal || 0), 0)
+        .toFixed(3)
+    );
+    const partialSales = Number(
+      sales
+        .filter((s) => s.dueAmount > 0 && s.paidAmount > 0)
+        .reduce((sum, s) => sum + (s.grandTotal || 0), 0)
+        .toFixed(3)
+    );
+
+    const totalCost = Number(sales.reduce((sum, s) => sum + getSaleCost(s), 0).toFixed(3));
+    const grossProfit = Number(sales.reduce((sum, s) => sum + getSaleProfit(s), 0).toFixed(3));
+
+    const linkedSm = linkedSmId ? (this.state.salesmen || []).find((m) => m.id === linkedSmId) : undefined;
+    const rule = extractEmployeeCommissionRule(
+      user.commissionType || user.commissionRate || user.fixedAmountPerItem || user.commissionPerBlock
+        ? user
+        : linkedSm || user
+    );
+
+    const itemBreakdown: Array<
+      SaleItemCommissionSnapshot & {
+        invoiceNumber: string;
+        saleDate: string;
+        customerName: string;
+        paymentMethod: string;
+      }
+    > = [];
+    let earnedCommission = 0;
+
+    sales.forEach((s) => {
+      const snap =
+        s.commissionSnapshot && s.commissionSnapshot.status !== 'unassigned'
+          ? s.commissionSnapshot
+          : computeSaleCommissionSnapshot(s, {
+              type: 'staff',
+              id: user.id,
+              name: user.name,
+              rule,
+            });
+      earnedCommission += snap.earnedCommission || 0;
+      const saleDate = String(s.date || s.createdAt || '').split(' ')[0].split('T')[0];
+      (snap.itemBreakdown || []).forEach((it) => {
+        itemBreakdown.push({
+          ...it,
+          invoiceNumber: s.invoiceNumber,
+          saleDate,
+          customerName: s.customerName || 'Walk-in Customer',
+          paymentMethod: s.paymentMethod || 'cash',
+        });
+      });
+    });
+
+    earnedCommission = Number(earnedCommission.toFixed(3));
+    const monthlySalary =
+      typeof user.monthlySalary === 'number' && user.monthlySalary > 0
+        ? Number(user.monthlySalary.toFixed(3))
+        : 0;
+
+    const staffWorkflowSalesCount = sales.filter((s) => s.assignmentMode !== 'field_agent' && !s.isFieldSale).length;
+    const fieldWorkflowSalesCount = sales.length - staffWorkflowSalesCount;
+
+    return {
+      user,
+      sales,
+      refundedSales,
+      totalInvoices,
+      grossSales,
+      totalDiscounts,
+      netSales,
+      totalSales: netSales,
+      cashSales,
+      cardSales,
+      benefitPaySales,
+      dueSales,
+      partialSales,
+      paidCollected,
+      dueBalance,
+      totalCost,
+      grossProfit,
+      earnedCommission,
+      monthlySalary,
+      commissionInfo: rule,
+      itemBreakdown,
+      staffWorkflowSalesCount,
+      fieldWorkflowSalesCount,
+    };
+  }
+
+  public getStaffCommissionAdjustments(
+    employeeKeyOrId?: string,
+    month?: string
+  ): StaffCommissionAdjustment[] {
+    const activeShopId = this.getActiveShopId();
+    const isSuperAll = this.isSuperAdmin() && (!activeShopId || activeShopId === 'all');
+    return (this.state.staff_commission_adjustments || [])
+      .filter((a) => {
+        if (a.isDeleted) return false;
+        const matchShop = isSuperAll
+          ? true
+          : (a.shopId || 'branch_1') === (activeShopId || 'branch_1');
+        const matchEmp =
+          !employeeKeyOrId ||
+          a.employeeKey === employeeKeyOrId ||
+          a.employeeId === employeeKeyOrId ||
+          a.linkedSalesmanId === employeeKeyOrId ||
+          a.linkedUserId === employeeKeyOrId;
+        const matchMonth = !month || a.month === month;
+        return matchShop && matchEmp && matchMonth;
+      })
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }
+
+  public addStaffCommissionAdjustment(data: {
+    employeeKey: string;
+    employeeType: 'staff' | 'field_agent';
+    employeeId: string;
+    employeeName: string;
+    linkedSalesmanId?: string;
+    linkedUserId?: string;
+    month: string;
+    adjustmentType: 'bonus' | 'deduction';
+    amount: number;
+    reason: string;
+    date?: string;
+    shopId?: string;
+  }): StaffCommissionAdjustment {
+    const cleanAmount = Number(Number(data.amount || 0).toFixed(3));
+    if (isNaN(cleanAmount) || cleanAmount <= 0) {
+      throw new Error('Adjustment amount must be greater than 0.000 BHD.');
+    }
+    const cleanReason = (data.reason || '').trim();
+    if (!cleanReason) {
+      throw new Error('Adjustment reason is required for the audit log.');
+    }
+    const activeShop = this.getActiveShopId();
+    const rawShop = data.shopId && data.shopId !== 'all' ? data.shopId : undefined;
+    const assignedShopId = this.isSuperAdmin()
+      ? (rawShop || this.resolveNewItemShopId())
+      : (activeShop && activeShop !== 'all' ? activeShop : this.resolveNewItemShopId());
+
+    const nowIso = new Date().toISOString();
+    const actor = this.getActiveUser();
+    const entry: StaffCommissionAdjustment = {
+      id: generateStableUniqueId('sca'),
+      shopId: assignedShopId,
+      employeeKey: data.employeeKey,
+      employeeType: data.employeeType,
+      employeeId: data.employeeId,
+      employeeName: data.employeeName,
+      linkedSalesmanId: data.linkedSalesmanId,
+      linkedUserId: data.linkedUserId,
+      month: data.month,
+      adjustmentType: data.adjustmentType,
+      amount: cleanAmount,
+      reason: cleanReason,
+      date: data.date || nowIso.slice(0, 10),
+      createdById: actor?.id,
+      createdByName: actor?.name,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.staff_commission_adjustments = [
+      entry,
+      ...(this.state.staff_commission_adjustments || []),
+    ];
+    this.persist();
+    return entry;
+  }
+
+  public deleteStaffCommissionAdjustment(id: string): { success: boolean; error?: string } {
+    const list = this.state.staff_commission_adjustments || [];
+    const item = list.find((a) => a.id === id);
+    if (!item) return { success: false, error: 'Adjustment not found' };
+    if (!this.isItemAccessible(item.shopId)) {
+      return { success: false, error: 'Forbidden: Access denied' };
+    }
+    this.recordDeletion({
+      id: item.id,
+      collection: 'staff_commission_adjustments',
+      shopId: item.shopId || this.getActiveShopId() || 'branch_1',
+    });
+    this.state.staff_commission_adjustments = list.filter((a) => a.id !== id);
+    this.persist();
+    return { success: true };
   }
 
   // ==========================================
@@ -17598,9 +18848,10 @@ export class StorageRepository {
       const matchShop = isSuperAll
         ? true
         : (p.shopId || 'branch_1') === (activeShopId || 'branch_1');
-      const matchSalesman = !salesmanId || p.salesmanId === salesmanId;
+      const matchEmployee =
+        !salesmanId || p.salesmanId === salesmanId || p.staffUserId === salesmanId;
       const matchMonth = !month || p.month === month;
-      return matchShop && matchSalesman && matchMonth;
+      return matchShop && matchEmployee && matchMonth;
     });
   }
 
@@ -17608,8 +18859,13 @@ export class StorageRepository {
     data: Omit<StaffCommissionPayment, 'id' | 'createdAt' | 'updatedAt' | 'shopId'> & { id?: string; shopId?: string }
   ): StaffCommissionPayment {
     const linkedSalesman = (this.state.salesmen || []).find((s) => s.id === data.salesmanId);
-    const rawShopId = (data.shopId && data.shopId !== 'all' ? data.shopId : undefined) ||
-      (linkedSalesman?.shopId && linkedSalesman.shopId !== 'all' ? linkedSalesman.shopId : undefined);
+    const linkedStaff = data.staffUserId
+      ? (this.state.users || []).find((u) => u.id === data.staffUserId)
+      : undefined;
+    const rawShopId =
+      (data.shopId && data.shopId !== 'all' ? data.shopId : undefined) ||
+      (linkedSalesman?.shopId && linkedSalesman.shopId !== 'all' ? linkedSalesman.shopId : undefined) ||
+      (linkedStaff?.shopId && linkedStaff.shopId !== 'all' ? linkedStaff.shopId : undefined);
     const activeShop = this.getActiveShopId();
     const assignedShopId = this.isSuperAdmin()
       ? (rawShopId || this.resolveNewItemShopId())
@@ -17617,12 +18873,13 @@ export class StorageRepository {
 
     const cleanAmount = Number(Number(data.amount || 0).toFixed(3));
     if (isNaN(cleanAmount) || cleanAmount <= 0) {
-      throw new Error('Commission payment amount must be greater than 0.000 BHD.');
+      throw new Error('Payment amount must be greater than 0.000 BHD.');
     }
 
     const nowIso = new Date().toISOString();
     const newPayment: StaffCommissionPayment = {
       ...data,
+      paymentCategory: data.paymentCategory || 'commission',
       id: data.id || generateStableUniqueId('scp'),
       shopId: assignedShopId,
       amount: cleanAmount,
@@ -17693,7 +18950,11 @@ export class StorageRepository {
 
       const earnedCommission = stats.earnedCommission;
 
-      const smPayments = allPayments.filter((p) => p.salesmanId === sm.id);
+      const smPayments = allPayments.filter(
+        (p) =>
+          (p.salesmanId === sm.id || (sm.linkedUserId && p.staffUserId === sm.linkedUserId)) &&
+          p.paymentCategory !== 'salary'
+      );
       const commissionPaid = Number(
         smPayments.reduce((sum, p) => sum + (p.amount || 0), 0).toFixed(3)
       );
@@ -17716,6 +18977,243 @@ export class StorageRepository {
         payments: smPayments,
       };
     });
+  }
+
+  public getUnifiedMonthlyPayrollReport(month: string, filterEmployeeKey?: string) {
+    const [yearStr, monthStr] = month.split('-');
+    const year = parseInt(yearStr, 10) || new Date().getFullYear();
+    const mon = parseInt(monthStr, 10) || (new Date().getMonth() + 1);
+
+    const startDate = `${year}-${String(mon).padStart(2, '0')}-01`;
+    const lastDay = new Date(year, mon, 0).getDate();
+    const endDate = `${year}-${String(mon).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+    const period = { preset: 'custom' as const, startDate, endDate };
+
+    const staffList = this.getAllShopStaffForManagement();
+    const salesmenList = (this.state.salesmen || []).filter((sm) => this.isItemAccessible(sm.shopId));
+    const allPayments = this.getStaffCommissionPayments(undefined, month);
+    const allAdjustments = this.getStaffCommissionAdjustments(undefined, month);
+
+    const claimedSalesmanIds = new Set<string>();
+    const rows: Array<{
+      employeeKey: string;
+      employeeType: 'staff' | 'field_agent' | 'linked';
+      user?: UserStaff;
+      salesman?: Salesman;
+      name: string;
+      roleLabel: string;
+      phone: string;
+      active: boolean;
+      shopId: string;
+      month: string;
+      startDate: string;
+      endDate: string;
+      monthlySalary: number;
+      earnedCommission: number;
+      netAdjustments: number;
+      adjustedCommission: number;
+      commissionPaid: number;
+      salaryPaid: number;
+      remainingCommission: number;
+      remainingSalary: number;
+      totalMonthlyPayable: number;
+      totalPaid: number;
+      totalRemaining: number;
+      totalInvoices: number;
+      totalSales: number;
+      grossProfit: number;
+      rule: StaffCommissionRule;
+      sales: Sale[];
+      payments: StaffCommissionPayment[];
+      adjustments: StaffCommissionAdjustment[];
+    }> = [];
+
+    // 1. Add all Staff (merging any linked Field Sales Agent into one deduplicated row)
+    staffList.forEach((user) => {
+      const linkedSm = user.linkedSalesmanId
+        ? salesmenList.find((m) => m.id === user.linkedSalesmanId)
+        : undefined;
+      if (linkedSm) claimedSalesmanIds.add(linkedSm.id);
+
+      const employeeKey = `staff:${user.id}`;
+      const stats = this.getStaffSalesStats(user.id, period);
+      const monthlySalary =
+        typeof user.monthlySalary === 'number' && user.monthlySalary > 0
+          ? Number(user.monthlySalary.toFixed(3))
+          : typeof linkedSm?.monthlySalary === 'number' && linkedSm.monthlySalary > 0
+          ? Number(linkedSm.monthlySalary.toFixed(3))
+          : 0;
+
+      const adjustments = allAdjustments.filter(
+        (a) =>
+          a.employeeKey === employeeKey ||
+          a.employeeId === user.id ||
+          a.linkedUserId === user.id ||
+          (linkedSm && (a.employeeId === linkedSm.id || a.linkedSalesmanId === linkedSm.id))
+      );
+      const netAdjustments = Number(
+        adjustments
+          .reduce(
+            (sum, a) => sum + (a.adjustmentType === 'deduction' ? -(a.amount || 0) : (a.amount || 0)),
+            0
+          )
+          .toFixed(3)
+      );
+      const adjustedCommission = Number(Math.max(0, stats.earnedCommission + netAdjustments).toFixed(3));
+
+      const payments = allPayments.filter(
+        (p) =>
+          p.staffUserId === user.id ||
+          p.salesmanId === employeeKey ||
+          p.salesmanId === user.id ||
+          (linkedSm && p.salesmanId === linkedSm.id)
+      );
+      const salaryPaid = Number(
+        payments
+          .filter((p) => p.paymentCategory === 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const commissionPaid = Number(
+        payments
+          .filter((p) => p.paymentCategory !== 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const remainingSalary = Number(Math.max(0, monthlySalary - salaryPaid).toFixed(3));
+      const remainingCommission = Number(Math.max(0, adjustedCommission - commissionPaid).toFixed(3));
+      const totalMonthlyPayable = Number((monthlySalary + adjustedCommission).toFixed(3));
+      const totalPaid = Number((salaryPaid + commissionPaid).toFixed(3));
+      const totalRemaining = Number((remainingSalary + remainingCommission).toFixed(3));
+
+      rows.push({
+        employeeKey,
+        employeeType: linkedSm ? 'linked' : 'staff',
+        user,
+        salesman: linkedSm,
+        name: user.name,
+        roleLabel: linkedSm
+          ? `${user.customRoleName || user.role} + Field Agent`
+          : user.customRoleName || user.role,
+        phone: user.phone || linkedSm?.phone || '-',
+        active: user.active !== false,
+        shopId: user.shopId || 'branch_1',
+        month,
+        startDate,
+        endDate,
+        monthlySalary,
+        earnedCommission: stats.earnedCommission,
+        netAdjustments,
+        adjustedCommission,
+        commissionPaid,
+        salaryPaid,
+        remainingCommission,
+        remainingSalary,
+        totalMonthlyPayable,
+        totalPaid,
+        totalRemaining,
+        totalInvoices: stats.totalInvoices,
+        totalSales: stats.totalSales,
+        grossProfit: stats.grossProfit,
+        rule: stats.commissionInfo,
+        sales: stats.sales,
+        payments,
+        adjustments,
+      });
+    });
+
+    // 2. Add standalone Field Agents not linked to a Staff user above
+    salesmenList.forEach((sm) => {
+      if (claimedSalesmanIds.has(sm.id)) return;
+      if (sm.linkedUserId && staffList.some((u) => u.id === sm.linkedUserId)) return;
+
+      const employeeKey = `agent:${sm.id}`;
+      const stats = this.getSalesmanStats(sm.id, period);
+      const monthlySalary =
+        typeof sm.monthlySalary === 'number' && sm.monthlySalary > 0
+          ? Number(sm.monthlySalary.toFixed(3))
+          : 0;
+
+      const adjustments = allAdjustments.filter(
+        (a) =>
+          a.employeeKey === employeeKey ||
+          a.employeeId === sm.id ||
+          a.linkedSalesmanId === sm.id
+      );
+      const netAdjustments = Number(
+        adjustments
+          .reduce(
+            (sum, a) => sum + (a.adjustmentType === 'deduction' ? -(a.amount || 0) : (a.amount || 0)),
+            0
+          )
+          .toFixed(3)
+      );
+      const adjustedCommission = Number(Math.max(0, stats.earnedCommission + netAdjustments).toFixed(3));
+
+      const payments = allPayments.filter(
+        (p) => p.salesmanId === sm.id || p.salesmanId === employeeKey
+      );
+      const salaryPaid = Number(
+        payments
+          .filter((p) => p.paymentCategory === 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const commissionPaid = Number(
+        payments
+          .filter((p) => p.paymentCategory !== 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const remainingSalary = Number(Math.max(0, monthlySalary - salaryPaid).toFixed(3));
+      const remainingCommission = Number(Math.max(0, adjustedCommission - commissionPaid).toFixed(3));
+      const totalMonthlyPayable = Number((monthlySalary + adjustedCommission).toFixed(3));
+      const totalPaid = Number((salaryPaid + commissionPaid).toFixed(3));
+      const totalRemaining = Number((remainingSalary + remainingCommission).toFixed(3));
+
+      rows.push({
+        employeeKey,
+        employeeType: 'field_agent',
+        salesman: sm,
+        name: sm.name,
+        roleLabel: 'Field Agent',
+        phone: sm.phone || '-',
+        active: sm.active !== false,
+        shopId: sm.shopId || 'branch_1',
+        month,
+        startDate,
+        endDate,
+        monthlySalary,
+        earnedCommission: stats.earnedCommission,
+        netAdjustments,
+        adjustedCommission,
+        commissionPaid,
+        salaryPaid,
+        remainingCommission,
+        remainingSalary,
+        totalMonthlyPayable,
+        totalPaid,
+        totalRemaining,
+        totalInvoices: stats.totalInvoices,
+        totalSales: stats.totalSales,
+        grossProfit: stats.grossProfit,
+        rule: extractEmployeeCommissionRule(sm),
+        sales: stats.sales,
+        payments,
+        adjustments,
+      });
+    });
+
+    if (filterEmployeeKey && filterEmployeeKey !== 'all') {
+      return rows.filter(
+        (r) =>
+          r.employeeKey === filterEmployeeKey ||
+          r.user?.id === filterEmployeeKey ||
+          r.salesman?.id === filterEmployeeKey
+      );
+    }
+
+    return rows;
   }
 
   // ==========================================
@@ -17918,7 +19416,19 @@ export class StorageRepository {
     // 2. Sales Transactions
     (scoped.sales || []).forEach((s) => {
       const dt = parseDateTime(s.date || s.createdAt);
-      const isField = Boolean(s.isFieldSale || s.salesmanId);
+      // Strict cash separation rule: Staff-workflow cash sales go to Main Shop Cash Drawer;
+      // ONLY Field Agent workflow cash sales stay in Field Agent Hand Cash.
+      const isField =
+        s.assignmentMode === 'field_agent' ||
+        (s.assignmentMode !== 'staff' &&
+          s.assignmentMode !== 'owner_admin' &&
+          s.assignmentMode !== 'unassigned' &&
+          Boolean(
+            s.isFieldSale ||
+              (s.salesmanId &&
+                s.salesmanId !== '__not_assigned__' &&
+                s.salesmanId !== '__owner_admin__')
+          ));
       const subsequentPaid = subsequentSettlementsByInvoice.get(s.invoiceNumber) || 0;
       const checkoutPaid = Math.max(0, Number(((s.paidAmount || 0) - subsequentPaid).toFixed(3)));
 
@@ -21313,14 +22823,24 @@ export class StorageRepository {
     const list = (salesmenList || this.state.salesmen || []).filter(
       (sm) => (sm.shopId || 'branch_1') === saleShop
     );
+    const staffUsers = (this.state.users || []).filter(
+      (u) => (u.shopId || 'branch_1') === saleShop
+    );
+
     const rawSmId = (sale.salesmanId || '').trim();
     const rawSmName = (sale.salesmanName || '').trim();
     const rawSmNameLower = rawSmName.toLowerCase();
+    const rawAssignedStaffId = (sale.assignedStaffId || '').trim();
+    const rawAssignedStaffName = (sale.assignedStaffName || '').trim();
     const rawCashierId = (sale.cashierId || '').trim();
     const rawCashierName = (sale.cashierName || '').trim();
     const rawCashierNameLower = rawCashierName.toLowerCase();
 
-    if (rawSmId === '__not_assigned__' || rawSmNameLower === 'not assigned') {
+    if (
+      sale.assignmentMode === 'unassigned' ||
+      rawSmId === '__not_assigned__' ||
+      rawSmNameLower === 'not assigned'
+    ) {
       return {
         selectionValue: '__not_assigned__',
         staffType: 'unassigned',
@@ -21330,6 +22850,7 @@ export class StorageRepository {
     }
 
     if (
+      sale.assignmentMode === 'owner_admin' ||
       rawSmId === '__owner_admin__' ||
       rawSmNameLower === 'owner / admin' ||
       rawSmNameLower === 'owner' ||
@@ -21343,6 +22864,17 @@ export class StorageRepository {
       };
     }
 
+    // Staff-workflow sale attribution (uses assignedStaffId & staff:<id> selectionValue)
+    if (sale.assignmentMode === 'staff' || (rawAssignedStaffId && !rawSmId)) {
+      const matchedUser = staffUsers.find((u) => u.id === rawAssignedStaffId);
+      return {
+        selectionValue: `staff:${rawAssignedStaffId}`,
+        staffType: 'staff',
+        staffId: rawAssignedStaffId,
+        staffName: matchedUser?.name || rawAssignedStaffName || rawSmName || rawAssignedStaffId,
+      };
+    }
+
     if (rawSmId) {
       const matched = list.find((sm) => sm.id === rawSmId);
       return {
@@ -21353,7 +22885,6 @@ export class StorageRepository {
       };
     }
 
-    // Legacy completed sales that only saved salesmanName without salesmanId
     if (rawSmName) {
       const matchedByName = list.find(
         (sm) => sm.name.trim().toLowerCase() === rawSmNameLower
@@ -21364,6 +22895,17 @@ export class StorageRepository {
           staffType: 'legacy',
           staffId: matchedByName.id,
           staffName: matchedByName.name,
+        };
+      }
+      const matchedUserByName = staffUsers.find(
+        (u) => u.name.trim().toLowerCase() === rawSmNameLower && normalizeUserRole(u.role) !== 'admin'
+      );
+      if (matchedUserByName) {
+        return {
+          selectionValue: `staff:${matchedUserByName.id}`,
+          staffType: 'staff',
+          staffId: matchedUserByName.id,
+          staffName: matchedUserByName.name,
         };
       }
       return {
@@ -21428,13 +22970,14 @@ export class StorageRepository {
   /**
    * Reassigns the Agent / Salesman / Staff on an already completed sale without altering
    * any financial amounts, item quantities, discounts, VAT, payments, customer dues, profits, or stock.
-   * Dynamically updates salesman sales history, hand-cash attribution, and item-wise profit commission.
+   * Dynamically transfers commission snapshot & attribution from old assignee to new assignee without duplicates.
    */
   public reassignSaleStaff(
     saleIdOrInvoiceNumber: string,
     params: {
-      targetType: 'salesman' | 'owner_admin' | 'unassigned';
+      targetType: 'staff' | 'salesman' | 'owner_admin' | 'unassigned';
       salesmanId?: string;
+      staffId?: string;
       reason?: string;
       clientRequestId?: string;
     }
@@ -21469,13 +23012,87 @@ export class StorageRepository {
       }
     }
 
+    const resolveAssignmentFields = (shopId: string) => {
+      if (params.targetType === 'staff') {
+        const targetUid = params.staffId || params.salesmanId || '';
+        const usr = (this.state.users || []).find((u) => u.id === targetUid);
+        if (!usr) {
+          return { error: 'Selected staff member was not found.' } as const;
+        }
+        if ((usr.shopId || 'branch_1') !== shopId) {
+          return { error: 'Forbidden: Cannot assign a staff member from a different shop.' } as const;
+        }
+        return {
+          nextSmId: '',
+          nextSmName: usr.name,
+          nextAssignedStaffId: usr.id,
+          nextAssignedStaffName: usr.name,
+          nextAssignmentMode: 'staff' as const,
+          nextCashierId: usr.id,
+          nextCashierName: usr.name,
+          nextIsFieldSale: false,
+          nextStaffType: 'staff' as const,
+          nextTargetId: usr.id,
+        };
+      }
+
+      if (params.targetType === 'salesman') {
+        const sm = (this.state.salesmen || []).find((m) => m.id === params.salesmanId);
+        if (!sm) {
+          return { error: 'Selected field agent / salesman was not found.' } as const;
+        }
+        if ((sm.shopId || 'branch_1') !== shopId) {
+          return { error: 'Forbidden: Cannot assign a field agent from a different shop.' } as const;
+        }
+        return {
+          nextSmId: sm.id,
+          nextSmName: sm.name,
+          nextAssignedStaffId: sm.linkedUserId || '',
+          nextAssignedStaffName: sm.name,
+          nextAssignmentMode: 'field_agent' as const,
+          nextCashierId: sm.id,
+          nextCashierName: sm.name,
+          nextIsFieldSale: true,
+          nextStaffType: 'salesman' as const,
+          nextTargetId: sm.id,
+        };
+      }
+
+      if (params.targetType === 'owner_admin') {
+        return {
+          nextSmId: '',
+          nextSmName: 'Owner / Admin',
+          nextAssignedStaffId: '',
+          nextAssignedStaffName: 'Owner / Admin',
+          nextAssignmentMode: 'owner_admin' as const,
+          nextCashierId: '__owner_admin__',
+          nextCashierName: 'Owner / Admin',
+          nextIsFieldSale: false,
+          nextStaffType: 'owner_admin' as const,
+          nextTargetId: '__owner_admin__',
+        };
+      }
+
+      return {
+        nextSmId: '',
+        nextSmName: 'Not Assigned',
+        nextAssignedStaffId: '',
+        nextAssignedStaffName: 'Not Assigned',
+        nextAssignmentMode: 'unassigned' as const,
+        nextCashierId: '__not_assigned__',
+        nextCashierName: 'Not Assigned',
+        nextIsFieldSale: false,
+        nextStaffType: 'unassigned' as const,
+        nextTargetId: '__not_assigned__',
+      };
+    };
+
     const saleIdx = this.state.sales.findIndex(
       (s) => s.id === saleIdOrInvoiceNumber || s.invoiceNumber === saleIdOrInvoiceNumber
     );
     const targetSale = saleIdx !== -1 ? this.state.sales[saleIdx] : undefined;
 
     if (!targetSale) {
-      // Check if it is a virtual repair invoice built from RepairTicket / InvoiceRecord
       const unifiedMatch = getUnifiedSalesAndRepairInvoices(
         [],
         this.state.repairs || [],
@@ -21501,43 +23118,16 @@ export class StorageRepository {
         };
       }
 
-      let nextSmId = '';
-      let nextSmName = 'Not Assigned';
-      let nextCashierId = '__not_assigned__';
-      let nextCashierName = 'Not Assigned';
-      let nextIsFieldSale = false;
-      let nextStaffType: 'salesman' | 'owner_admin' | 'unassigned' = 'unassigned';
-
-      if (params.targetType === 'salesman') {
-        const sm = (this.state.salesmen || []).find((m) => m.id === params.salesmanId);
-        if (!sm) {
-          return { success: false, error: 'Selected salesman/staff member was not found.' };
-        }
-        if ((sm.shopId || 'branch_1') !== virtualShopId) {
-          return {
-            success: false,
-            error: 'Forbidden: Cannot assign a staff member from a different shop.',
-          };
-        }
-        nextSmId = sm.id;
-        nextSmName = sm.name;
-        nextCashierId = sm.id;
-        nextCashierName = sm.name;
-        nextIsFieldSale = true;
-        nextStaffType = 'salesman';
-      } else if (params.targetType === 'owner_admin') {
-        nextSmId = '';
-        nextSmName = 'Owner / Admin';
-        nextCashierId = '__owner_admin__';
-        nextCashierName = 'Owner / Admin';
-        nextIsFieldSale = false;
-        nextStaffType = 'owner_admin';
+      const resolved = resolveAssignmentFields(virtualShopId);
+      if ('error' in resolved) {
+        return { success: false, error: resolved.error };
       }
 
       const prevInfo = this.resolveSaleStaffSelection(unifiedMatch, this.state.salesmen);
       const isSame =
-        prevInfo.staffType === nextStaffType &&
-        (nextStaffType !== 'salesman' || prevInfo.staffId === nextSmId);
+        prevInfo.staffType === resolved.nextStaffType &&
+        ((resolved.nextStaffType !== 'salesman' && resolved.nextStaffType !== 'staff') ||
+          prevInfo.staffId === resolved.nextTargetId);
       if (isSame) {
         return { success: true, noOp: true, updatedSale: unifiedMatch };
       }
@@ -21555,12 +23145,15 @@ export class StorageRepository {
         const existingInv = this.state.invoices[invIdx];
         this.state.invoices[invIdx] = {
           ...existingInv,
-          salesmanId: nextSmId,
-          salesmanName: nextSmName,
-          isFieldSale: nextIsFieldSale,
-          cashierName: nextCashierName,
-          createdById: nextCashierId,
-          createdByName: nextCashierName,
+          salesmanId: resolved.nextSmId,
+          salesmanName: resolved.nextSmName,
+          assignedStaffId: resolved.nextAssignedStaffId,
+          assignedStaffName: resolved.nextAssignedStaffName,
+          assignmentMode: resolved.nextAssignmentMode,
+          isFieldSale: resolved.nextIsFieldSale,
+          cashierName: resolved.nextCashierName,
+          createdById: resolved.nextCashierId,
+          createdByName: resolved.nextCashierName,
           updatedAt: nowIso,
         };
       }
@@ -21573,9 +23166,9 @@ export class StorageRepository {
         previousStaffId: prevInfo.staffId,
         previousStaffName: prevInfo.staffName,
         previousStaffType: prevInfo.staffType,
-        newStaffId: nextStaffType === 'salesman' ? nextSmId : nextCashierId,
-        newStaffName: nextSmName,
-        newStaffType: nextStaffType,
+        newStaffId: resolved.nextTargetId,
+        newStaffName: resolved.nextSmName,
+        newStaffType: resolved.nextStaffType,
         changedAt: nowIso,
         changedAtDisplay: formatDateTime12h(nowIso),
         changedByUserId: actor.id,
@@ -21597,11 +23190,14 @@ export class StorageRepository {
         success: true,
         updatedSale: {
           ...unifiedMatch,
-          salesmanId: nextSmId,
-          salesmanName: nextSmName,
-          isFieldSale: nextIsFieldSale,
-          cashierId: nextCashierId,
-          cashierName: nextCashierName,
+          salesmanId: resolved.nextSmId,
+          salesmanName: resolved.nextSmName,
+          assignedStaffId: resolved.nextAssignedStaffId,
+          assignedStaffName: resolved.nextAssignedStaffName,
+          assignmentMode: resolved.nextAssignmentMode,
+          isFieldSale: resolved.nextIsFieldSale,
+          cashierId: resolved.nextCashierId,
+          cashierName: resolved.nextCashierName,
           staffAssignmentUpdatedAt: nowIso,
           staffAssignmentUpdatedBy: actor.name,
           updatedAt: nowIso,
@@ -21625,54 +23221,28 @@ export class StorageRepository {
       };
     }
 
-    let nextSmId = '';
-    let nextSmName = 'Not Assigned';
-    let nextCashierId = '__not_assigned__';
-    let nextCashierName = 'Not Assigned';
-    let nextIsFieldSale = false;
-    let nextStaffType: 'salesman' | 'owner_admin' | 'unassigned' = 'unassigned';
-
-    if (params.targetType === 'salesman') {
-      const sm = (this.state.salesmen || []).find((m) => m.id === params.salesmanId);
-      if (!sm) {
-        return { success: false, error: 'Selected salesman/staff member was not found.' };
-      }
-      if ((sm.shopId || 'branch_1') !== saleShopId) {
-        return {
-          success: false,
-          error: 'Forbidden: Cannot assign a staff member from a different shop.',
-        };
-      }
-      nextSmId = sm.id;
-      nextSmName = sm.name;
-      nextCashierId = sm.id;
-      nextCashierName = sm.name;
-      nextIsFieldSale = true;
-      nextStaffType = 'salesman';
-    } else if (params.targetType === 'owner_admin') {
-      nextSmId = '';
-      nextSmName = 'Owner / Admin';
-      nextCashierId = '__owner_admin__';
-      nextCashierName = 'Owner / Admin';
-      nextIsFieldSale = false;
-      nextStaffType = 'owner_admin';
-    } else {
-      nextSmId = '';
-      nextSmName = 'Not Assigned';
-      nextCashierId = '__not_assigned__';
-      nextCashierName = 'Not Assigned';
-      nextIsFieldSale = false;
-      nextStaffType = 'unassigned';
+    const resolved = resolveAssignmentFields(saleShopId);
+    if ('error' in resolved) {
+      return { success: false, error: resolved.error };
     }
 
     const prevInfo = this.resolveSaleStaffSelection(targetSale, this.state.salesmen);
 
-    // Prevent redundant no-op duplicate writes when target already matches exact saved staff assignment
     const alreadyExactMatch =
-      prevInfo.staffType === nextStaffType &&
-      ((nextStaffType === 'salesman' && targetSale.salesmanId === nextSmId && targetSale.isFieldSale === true) ||
-        (nextStaffType === 'owner_admin' && targetSale.salesmanId === '' && targetSale.cashierId === '__owner_admin__') ||
-        (nextStaffType === 'unassigned' && targetSale.salesmanId === '' && targetSale.cashierId === '__not_assigned__'));
+      prevInfo.staffType === resolved.nextStaffType &&
+      ((resolved.nextStaffType === 'staff' &&
+        targetSale.assignedStaffId === resolved.nextAssignedStaffId &&
+        targetSale.assignmentMode === 'staff' &&
+        targetSale.isFieldSale === false) ||
+        (resolved.nextStaffType === 'salesman' &&
+          targetSale.salesmanId === resolved.nextSmId &&
+          targetSale.isFieldSale === true) ||
+        (resolved.nextStaffType === 'owner_admin' &&
+          targetSale.salesmanId === '' &&
+          targetSale.cashierId === '__owner_admin__') ||
+        (resolved.nextStaffType === 'unassigned' &&
+          targetSale.salesmanId === '' &&
+          targetSale.cashierId === '__not_assigned__'));
 
     if (alreadyExactMatch) {
       return {
@@ -21685,24 +23255,31 @@ export class StorageRepository {
     const nowIso = new Date().toISOString();
     const actorRole = normalizeUserRole(actor.role);
 
-    // Strictly preserve ALL financial, tax, item, payment, customer due, profit, and date fields unchanged
-    const updatedSale: Sale = {
+    const draftSale: Sale = {
       ...targetSale,
-      salesmanId: nextSmId,
-      salesmanName: nextSmName,
-      isFieldSale: nextIsFieldSale,
-      cashierId: nextCashierId,
-      cashierName: nextCashierName,
+      salesmanId: resolved.nextSmId,
+      salesmanName: resolved.nextSmName,
+      assignedStaffId: resolved.nextAssignedStaffId,
+      assignedStaffName: resolved.nextAssignedStaffName,
+      assignmentMode: resolved.nextAssignmentMode,
+      isFieldSale: resolved.nextIsFieldSale,
+      cashierId: resolved.nextCashierId,
+      cashierName: resolved.nextCashierName,
       staffAssignmentUpdatedAt: nowIso,
       staffAssignmentUpdatedBy: actor.name,
       updatedAt: nowIso,
+    };
+
+    // Recompute commission snapshot cleanly for the newly assigned staff/field agent (never duplicated)
+    const updatedSale: Sale = {
+      ...draftSale,
+      commissionSnapshot: this.buildSaleCommissionSnapshotForSale(draftSale),
     };
 
     const nextSales = [...this.state.sales];
     nextSales[saleIdx] = updatedSale;
     this.state.sales = nextSales;
 
-    // Mirror attribution metadata to linked InvoiceRecord(s) without modifying totals/dates/payments
     this.state.invoices = (this.state.invoices || []).map((inv) => {
       const isMatch =
         inv.referenceId === targetSale.id ||
@@ -21710,10 +23287,14 @@ export class StorageRepository {
       if (!isMatch || (inv.shopId || 'branch_1') !== saleShopId) return inv;
       return {
         ...inv,
-        salesmanId: nextSmId,
-        salesmanName: nextSmName,
-        isFieldSale: nextIsFieldSale,
-        cashierName: nextCashierName,
+        salesmanId: resolved.nextSmId,
+        salesmanName: resolved.nextSmName,
+        assignedStaffId: resolved.nextAssignedStaffId,
+        assignedStaffName: resolved.nextAssignedStaffName,
+        assignmentMode: resolved.nextAssignmentMode,
+        isFieldSale: resolved.nextIsFieldSale,
+        cashierName: resolved.nextCashierName,
+        commissionSnapshot: updatedSale.commissionSnapshot,
         updatedAt: nowIso,
       };
     });
@@ -21726,9 +23307,9 @@ export class StorageRepository {
       previousStaffId: prevInfo.staffId,
       previousStaffName: prevInfo.staffName,
       previousStaffType: prevInfo.staffType,
-      newStaffId: nextStaffType === 'salesman' ? nextSmId : nextCashierId,
-      newStaffName: nextSmName,
-      newStaffType: nextStaffType,
+      newStaffId: resolved.nextTargetId,
+      newStaffName: resolved.nextSmName,
+      newStaffType: resolved.nextStaffType,
       changedAt: nowIso,
       changedAtDisplay: formatDateTime12h(nowIso),
       changedByUserId: actor.id,
@@ -21747,7 +23328,6 @@ export class StorageRepository {
 
     this.persist();
 
-    // Update public QR receipt staff name if invoice was already published
     if (updatedSale.publicQrId && updatedSale.publicQrToken) {
       const shopSettings = this.getShopSettings(saleShopId);
       const branch = (this.state.branches || []).find((b) => b.id === saleShopId);

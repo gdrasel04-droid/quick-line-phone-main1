@@ -235,6 +235,7 @@ const LOGICAL_SHARD_GROUPS: Array<{ group: string; keys: string[] }> = [
       'owner_handover_expenses',
       'owner_handover_records',
       'staff_commission_payments',
+      'staff_commission_adjustments',
       'credit_notes',
       'business_payments',
       'business_orders',

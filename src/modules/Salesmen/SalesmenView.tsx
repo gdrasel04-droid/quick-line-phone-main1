@@ -36,8 +36,16 @@ import {
   Receipt,
   CalendarDays,
   Check,
+  Users,
 } from 'lucide-react';
-import { Salesman, Sale, CashHandover, StaffCommissionType, StaffCommissionPayment } from '../../types';
+import {
+  Salesman,
+  Sale,
+  CashHandover,
+  StaffCommissionType,
+  StaffCommissionPayment,
+  UserStaff,
+} from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import {
   calculateStaffProfitCommission,
@@ -51,13 +59,22 @@ import {
   downloadStaffSalesHistoryPdf,
 } from '../../utils/staffCommissionPdfGenerator';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { StaffSection } from './components/StaffSection';
+import { StaffProfileModal } from './components/StaffProfileModal';
+import { StaffCommissionConfigModal } from './components/StaffCommissionConfigModal';
+import { UnifiedPayrollReportTab } from './components/UnifiedPayrollReportTab';
 
 interface SalesmenViewProps {
   onPrintSale?: (sale: Sale) => void;
   onOpenNewSale?: () => void;
+  onViewInvoiceDetails?: (sale: Sale) => void;
 }
 
-export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenNewSale }) => {
+export const SalesmenView: React.FC<SalesmenViewProps> = ({
+  onPrintSale,
+  onOpenNewSale,
+  onViewInvoiceDetails,
+}) => {
   const { state, storage, activeUser } = useStorage();
 
   // Search & Filter
@@ -117,10 +134,17 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
   const [formNotes, setFormNotes] = useState('');
   const [formActive, setFormActive] = useState(true);
 
-  // Main Top-level View Mode: Field Sales Ledger vs Monthly Salary & Commission Report
+  // Main Top-level View Mode: Field Agents vs Staff vs Monthly Salary & Commission Report
   const canSalesmenCommissions = storage.hasFeatureAccess('special.salesmen_commissions');
-  const [activeMainTab, setActiveMainTab] = useState<'field_sales' | 'salary_commission'>('field_sales');
-  const effectiveMainTab = canSalesmenCommissions ? activeMainTab : 'field_sales';
+  const [activeMainTab, setActiveMainTab] = useState<'field_sales' | 'staff' | 'salary_commission'>('field_sales');
+  const effectiveMainTab =
+    activeMainTab === 'salary_commission' && !canSalesmenCommissions
+      ? 'field_sales'
+      : activeMainTab;
+
+  // Staff Directory & Commission Modals
+  const [selectedStaffProfile, setSelectedStaffProfile] = useState<UserStaff | null>(null);
+  const [editingStaffCommission, setEditingStaffCommission] = useState<UserStaff | null>(null);
 
   // Monthly Salary + Commission Report States
   const currentMonthStr = useMemo(() => {
@@ -943,11 +967,11 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
               <Briefcase className="w-5 h-5" />
             </div>
             <h1 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
-              Field Sales &amp; Cash Handover Ledger
+              Field Agents, Staff &amp; Commission Ledger
             </h1>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            Real-time tracking of Field Salesmen Hand Cash, Collections, and Main Shop Cash Handovers
+            Separate workflows: Field Agents (Hand Cash &amp; Handovers) vs Shop Staff (Main Cash Drawer, Sales History, Commissions &amp; Salary)
           </p>
         </div>
 
@@ -964,21 +988,23 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
             </button>
           )}
 
-          <button
-            type="button"
-            id="btn-add-salesman-trigger"
-            onClick={openAddModal}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Salesman</span>
-          </button>
+          {effectiveMainTab === 'field_sales' && (
+            <button
+              type="button"
+              id="btn-add-salesman-trigger"
+              onClick={openAddModal}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-sm cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Field Agent</span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Mode Switcher Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             id="tab-field-sales-ledger"
@@ -990,7 +1016,21 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
             }`}
           >
             <Briefcase className="w-4 h-4" />
-            <span>Field Sales &amp; Hand Cash Ledger</span>
+            <span>Field Agents ({salesmenList.length})</span>
+          </button>
+
+          <button
+            type="button"
+            id="tab-staff-management"
+            onClick={() => setActiveMainTab('staff')}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              effectiveMainTab === 'staff'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>Staff ({storage.getAllShopStaffForManagement().length})</span>
           </button>
 
           {canSalesmenCommissions && (
@@ -1000,7 +1040,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
               onClick={() => setActiveMainTab('salary_commission')}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
                 effectiveMainTab === 'salary_commission'
-                  ? 'bg-indigo-600 text-white shadow-xs'
+                  ? 'bg-slate-900 text-white shadow-xs'
                   : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
               }`}
             >
@@ -1009,32 +1049,6 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
             </button>
           )}
         </div>
-
-        {effectiveMainTab === 'salary_commission' && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              id="btn-download-staff-report-pdf"
-              onClick={handleDownloadReportPdf}
-              disabled={isGeneratingPdf}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition-colors shadow-2xs cursor-pointer disabled:opacity-50"
-              title="Download professional A4 PDF statement"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download PDF'}</span>
-            </button>
-
-            <button
-              type="button"
-              id="btn-export-staff-report-csv"
-              onClick={handleExportReportCsv}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-white text-slate-700 border border-slate-300 hover:bg-slate-50 transition-colors shadow-2xs cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Export CSV</span>
-            </button>
-          </div>
-        )}
       </div>
 
       {effectiveMainTab === 'field_sales' ? (
@@ -1496,396 +1510,17 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
         </div>
       )}
         </>
+      ) : effectiveMainTab === 'staff' ? (
+        <StaffSection
+          onOpenStaffProfile={(staff) => setSelectedStaffProfile(staff)}
+          onOpenCommissionSettings={(staff) => setEditingStaffCommission(staff)}
+          onNotify={showFeedback}
+        />
       ) : (
-        <div className="space-y-6">
-          {/* Month Selection & Filters */}
-          <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              {/* Month Selector */}
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  <CalendarDays className="w-4 h-4 text-indigo-600" />
-                  Reporting Month:
-                </span>
-                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={handlePrevMonth}
-                    title="Previous Month"
-                    className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <input
-                    type="month"
-                    id="staff-report-month-input"
-                    value={selectedMonth}
-                    onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
-                    className="px-2.5 py-1 text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleNextMonth}
-                    title="Next Month"
-                    className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-lg transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </div>
-                {selectedMonth === currentMonthStr && (
-                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                    Current Month
-                  </span>
-                )}
-              </div>
-
-              {/* Filters: Staff & Search */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                <div className="relative min-w-[200px]">
-                  <Filter className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <select
-                    id="staff-report-member-filter"
-                    value={reportStaffFilter}
-                    onChange={(e) => setReportStaffFilter(e.target.value)}
-                    className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-slate-700 cursor-pointer"
-                  >
-                    <option value="all">All Staff Members ({salesmenList.length})</option>
-                    {salesmenList.map((sm) => (
-                      <option key={sm.id} value={sm.id}>
-                        {sm.name} {sm.phone ? `(${sm.phone})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="relative min-w-[220px]">
-                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="text"
-                    id="staff-report-search-input"
-                    value={reportSearchTerm}
-                    onChange={(e) => setReportSearchTerm(e.target.value)}
-                    placeholder="Search staff name, phone or CPR..."
-                    className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 text-slate-800"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Formula & Policy banner */}
-            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2.5 text-xs text-slate-600">
-              <Award className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
-              <div className="leading-relaxed">
-                <span className="font-bold text-slate-800">Formula &amp; Ledger Rules:</span>{' '}
-                <span className="font-semibold text-indigo-700">Total Payable = Monthly Salary + Earned Commission</span>.{' '}
-                Commission is strictly calculated from the staff member&apos;s actual monthly gross profit (Sales − Cost), never total sales.{' '}
-                Unconfigured salary or commission defaults to 0.000 BHD. Commission settlements are maintained separately without altering shop sales, profit, cash, bank, or inventory accounts.
-              </div>
-            </div>
-          </div>
-
-          {/* 5 Executive Summary Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
-            {/* Total Monthly Salary */}
-            <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  1. Monthly Salary
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                  <Wallet className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2">
-                <div className="text-xl sm:text-2xl font-black text-indigo-700 font-mono">
-                  {formatBHD(monthlyReportTotals.totalSalary)}
-                </div>
-                <div className="text-[11px] text-slate-500 font-medium mt-0.5">
-                  Fixed base salary
-                </div>
-              </div>
-            </div>
-
-            {/* Total Earned Commission */}
-            <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  2. Earned Commission
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
-                  <Coins className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2">
-                <div className="text-xl sm:text-2xl font-black text-amber-700 font-mono">
-                  {formatBHD(monthlyReportTotals.totalEarnedCommission)}
-                </div>
-                <div className="text-[11px] text-amber-600 font-medium mt-0.5">
-                  From actual profit
-                </div>
-              </div>
-            </div>
-
-            {/* Total Commission Paid */}
-            <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  3. Commission Paid
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
-                  <CheckCircle2 className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2">
-                <div className="text-xl sm:text-2xl font-black text-emerald-700 font-mono">
-                  {formatBHD(monthlyReportTotals.totalCommissionPaid)}
-                </div>
-                <div className="text-[11px] text-emerald-600 font-medium mt-0.5">
-                  Settled this month
-                </div>
-              </div>
-            </div>
-
-            {/* Total Commission Unpaid */}
-            <div className="p-4 bg-white rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  4. Commission Unpaid
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
-                  <AlertCircle className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2">
-                <div className="text-xl sm:text-2xl font-black text-rose-700 font-mono">
-                  {formatBHD(monthlyReportTotals.totalCommissionUnpaid)}
-                </div>
-                <div className="text-[11px] text-rose-600 font-medium mt-0.5">
-                  Pending settlement
-                </div>
-              </div>
-            </div>
-
-            {/* Total Salary + Earned Commission */}
-            <div className="p-4 bg-gradient-to-br from-indigo-900 via-slate-900 to-indigo-950 text-white rounded-2xl shadow-md border border-indigo-950 flex flex-col justify-between col-span-2 md:col-span-1">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
-                  5. Total (Salary + Comm)
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-white/10 text-emerald-400 flex items-center justify-center">
-                  <TrendingUp className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2">
-                <div className="text-xl sm:text-2xl font-black text-emerald-300 font-mono">
-                  {formatBHD(monthlyReportTotals.totalCombined)}
-                </div>
-                <div className="text-[10px] text-indigo-200 font-medium mt-0.5">
-                  Salary + Earned Commission
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Detailed Table */}
-          <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-black text-slate-900 tracking-tight flex items-center gap-2">
-                  <Receipt className="w-4 h-4 text-indigo-600" />
-                  Staff Monthly Salary &amp; Commission Breakdown ({selectedMonth})
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Transparent itemization of monthly salary, profit-based commission, settled payments, and outstanding balances
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  id="btn-download-staff-report-pdf-table"
-                  onClick={handleDownloadReportPdf}
-                  disabled={isGeneratingPdf}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
-                  title="Download professional A4 PDF statement"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>{isGeneratingPdf ? 'Generating PDF...' : 'Download A4 PDF'}</span>
-                </button>
-                <div className="text-xs text-slate-500 font-mono">
-                  Showing {filteredMonthlyReportData.length} staff member(s)
-                </div>
-              </div>
-            </div>
-
-            {filteredMonthlyReportData.length === 0 ? (
-              <div className="p-12 text-center">
-                <Coins className="w-12 h-12 text-slate-300 mx-auto mb-3" />
-                <h3 className="text-sm font-bold text-slate-800">No Staff Records Match Filter</h3>
-                <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                  {salesmenList.length === 0
-                    ? 'No staff members have been added to this shop yet.'
-                    : 'Try clearing your search query or selecting All Staff Members.'}
-                </p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-700 font-bold uppercase tracking-wider text-[10px]">
-                    <tr>
-                      <th className="py-3 px-4">Staff Member</th>
-                      <th className="py-3 px-4 text-right">Monthly Salary</th>
-                      <th className="py-3 px-4">Commission Model</th>
-                      <th className="py-3 px-4 text-right">Month Sales &amp; Profit</th>
-                      <th className="py-3 px-4 text-right">Earned Commission</th>
-                      <th className="py-3 px-4 text-right">Paid</th>
-                      <th className="py-3 px-4 text-right">Unpaid</th>
-                      <th className="py-3 px-4 text-right bg-indigo-50/50">Total (Salary + Comm)</th>
-                      <th className="py-3 px-4 text-center">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {filteredMonthlyReportData.map((row) => (
-                      <tr key={row.salesman.id} className="hover:bg-slate-50/80 transition-colors">
-                        {/* Staff Member */}
-                        <td className="py-3.5 px-4">
-                          <div className="font-extrabold text-slate-900 text-sm">
-                            {row.salesman.name}
-                          </div>
-                          <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5 font-mono">
-                            {row.salesman.phone && <span>{row.salesman.phone}</span>}
-                            {row.salesman.nationalId && <span>• CPR: {row.salesman.nationalId}</span>}
-                          </div>
-                        </td>
-
-                        {/* Monthly Salary */}
-                        <td className="py-3.5 px-4 text-right">
-                          {row.monthlySalary > 0 ? (
-                            <span className="font-mono font-bold text-indigo-700 text-sm">
-                              {formatBHD(row.monthlySalary)}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-slate-400 text-xs">0.000 BD</span>
-                          )}
-                        </td>
-
-                        {/* Commission Model */}
-                        <td className="py-3.5 px-4">
-                          {row.salesman.commissionType === 'fixed_block' ? (
-                            <span className="inline-flex items-center gap-1 font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md text-[11px]">
-                              <Coins className="w-3 h-3 text-amber-600" />
-                              Every {formatBHD(row.salesman.profitBlockSize || 5)} Profit = {formatBHD(row.salesman.commissionPerBlock || 0.5)}
-                            </span>
-                          ) : row.salesman.commissionType === 'percentage' || (row.salesman.commissionRate && row.salesman.commissionRate > 0) ? (
-                            <span className="inline-flex items-center gap-1 font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md text-[11px]">
-                              <Percent className="w-3 h-3 text-emerald-600" />
-                              {row.salesman.commissionRate}% of Profit
-                            </span>
-                          ) : (
-                            <span className="text-slate-400 text-xs italic">Unconfigured (0.000 BD)</span>
-                          )}
-                        </td>
-
-                        {/* Month Sales & Profit */}
-                        <td className="py-3.5 px-4 text-right font-mono">
-                          <div className="text-slate-800 font-semibold">
-                            Sales: {formatBHD(row.stats.totalSales)}
-                          </div>
-                          {canViewProfitAndCost && (
-                            <div className="text-emerald-700 font-bold text-[11px]">
-                              Profit: {formatBHD(row.stats.grossProfit)}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Earned Commission */}
-                        <td className="py-3.5 px-4 text-right">
-                          {row.earnedCommission > 0 ? (
-                            <span className="font-mono font-black text-amber-800 text-sm">
-                              {formatBHD(row.earnedCommission)}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-slate-400 text-xs">0.000 BD</span>
-                          )}
-                        </td>
-
-                        {/* Commission Paid */}
-                        <td className="py-3.5 px-4 text-right">
-                          {row.commissionPaid > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenPaymentHistory(row)}
-                              className="font-mono font-bold text-emerald-700 hover:text-emerald-900 underline cursor-pointer text-xs"
-                              title="Click to view payment history"
-                            >
-                              {formatBHD(row.commissionPaid)}
-                            </button>
-                          ) : (
-                            <span className="font-mono text-slate-400 text-xs">0.000 BD</span>
-                          )}
-                        </td>
-
-                        {/* Commission Unpaid */}
-                        <td className="py-3.5 px-4 text-right">
-                          {row.commissionUnpaid > 0 ? (
-                            <span className="inline-flex items-center gap-1 font-mono font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-lg text-xs">
-                              {formatBHD(row.commissionUnpaid)}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-slate-400 text-xs">0.000 BD</span>
-                          )}
-                        </td>
-
-                        {/* Total (Salary + Earned Commission) */}
-                        <td className="py-3.5 px-4 text-right bg-indigo-50/50">
-                          <div className="font-mono font-black text-indigo-950 text-sm">
-                            {formatBHD(row.totalSalaryPlusEarnedCommission)}
-                          </div>
-                          <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                            {formatBHD(row.monthlySalary)} + {formatBHD(row.earnedCommission)}
-                          </div>
-                        </td>
-
-                        {/* Actions */}
-                        <td className="py-3.5 px-4 text-center">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenSettleModal(row)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition-colors cursor-pointer"
-                            >
-                              <Coins className="w-3.5 h-3.5" />
-                              <span>Settle / Pay</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadSingleStaffReportPdf(row)}
-                              disabled={isGeneratingPdf}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 transition-colors cursor-pointer disabled:opacity-50"
-                              title={`Download ${row.salesman.name}'s Monthly Salary & Item-Wise Commission PDF`}
-                            >
-                              <Printer className="w-3.5 h-3.5" />
-                              <span>PDF</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleOpenPaymentHistory(row)}
-                              className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors cursor-pointer"
-                              title="Payment History"
-                            >
-                              <Receipt className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
+        <UnifiedPayrollReportTab
+          onOpenStaffProfile={(staff) => setSelectedStaffProfile(staff)}
+          onNotify={showFeedback}
+        />
       )}
 
       {/* DETAILED SALESMAN HISTORY MODAL (Requirements 10 & 11) */}
@@ -3291,6 +2926,34 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
         onCancel={() => setPendingDeleteAction(null)}
         onConfirm={handleConfirmPendingDeleteAction}
       />
+
+      {selectedStaffProfile && (
+        <StaffProfileModal
+          staff={selectedStaffProfile}
+          onClose={() => setSelectedStaffProfile(null)}
+          onPrintSale={onPrintSale}
+          onViewInvoiceDetails={(sale) => {
+            setSelectedStaffProfile(null);
+            onViewInvoiceDetails?.(sale);
+          }}
+          onOpenCommissionSettings={(staff) => setEditingStaffCommission(staff)}
+          onNotify={showFeedback}
+        />
+      )}
+
+      {editingStaffCommission && (
+        <StaffCommissionConfigModal
+          staff={editingStaffCommission}
+          onClose={() => setEditingStaffCommission(null)}
+          onSaved={(updated, msg) => {
+            setEditingStaffCommission(null);
+            if (selectedStaffProfile?.id === updated.id) {
+              setSelectedStaffProfile(updated);
+            }
+            showFeedback('success', msg);
+          }}
+        />
+      )}
     </div>
   );
 };

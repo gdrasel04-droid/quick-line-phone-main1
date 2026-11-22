@@ -62,6 +62,7 @@ export default function AuthenticatedApp() {
   const [barcodeInitialProductId, setBarcodeInitialProductId] = useState<string | undefined>(undefined);
   const [barcodeSessionKey, setBarcodeSessionKey] = useState<number>(0);
   const [itemHistoryInitialProductId, setItemHistoryInitialProductId] = useState<string | undefined>(undefined);
+  const [pendingOpenInvoiceId, setPendingOpenInvoiceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [globalNewSaleOpen, setGlobalNewSaleOpen] = useState(false);
@@ -413,6 +414,8 @@ export default function AuthenticatedApp() {
       case 'invoices':
         return (
           <InvoicesView
+            initialSelectedSaleId={pendingOpenInvoiceId}
+            onClearInitialSelectedSale={() => setPendingOpenInvoiceId(null)}
             onPrintInvoice={(sale, options) =>
               setPrintModalData({
                 sale,
@@ -450,6 +453,10 @@ export default function AuthenticatedApp() {
           <SalesmenView
             onPrintSale={(sale) => setPrintModalData({ sale })}
             onOpenNewSale={handleOpenNewSale}
+            onViewInvoiceDetails={(sale) => {
+              setPendingOpenInvoiceId(sale.id);
+              navigateToModule('invoices');
+            }}
           />
         );
       case 'cash_bank':

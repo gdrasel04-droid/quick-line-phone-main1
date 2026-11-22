@@ -1,5 +1,12 @@
 import { jsPDF } from 'jspdf';
-import { Sale, Salesman, StaffCommissionPayment } from '../types';
+import {
+  Sale,
+  Salesman,
+  StaffCommissionPayment,
+  StaffCommissionAdjustment,
+  StaffCommissionRule,
+  UserStaff,
+} from '../types';
 import {
   calculateStaffProfitCommission,
   formatBHD,
@@ -252,40 +259,61 @@ export function buildStaffItemWiseSalesRows(
   });
 
   const roundedTotalProfit = Number(sumTotalProfit.toFixed(3));
-  const computedCommission =
-    authoritativeEarnedCommission !== undefined
-      ? Number(authoritativeEarnedCommission.toFixed(3))
-      : calculateStaffProfitCommission(salesman, roundedTotalProfit).earnedCommission;
-
-  // Allocate total earned commission proportionally across positive-profit items
-  // so item commissions reconcile exactly to total earned commission.
-  if (computedCommission > 0 && rows.length > 0) {
-    const positiveIndices: number[] = [];
-    let positiveProfitSum = 0;
-    rows.forEach((r, idx) => {
-      if (r.profitAmount > 0) {
-        positiveIndices.push(idx);
-        positiveProfitSum += r.profitAmount;
+  // If any sales carry frozen commissionSnapshot itemBreakdowns, apply exact snapshot values per sale
+  let hasAnySnapshot = false;
+  let rowCursor = 0;
+  validSales.forEach((sale) => {
+    const rawItemsCount =
+      Array.isArray(sale.items) && sale.items.length > 0 ? sale.items.length : 1;
+    const snap = sale.commissionSnapshot;
+    if (snap && Array.isArray(snap.itemBreakdown) && snap.itemBreakdown.length > 0) {
+      hasAnySnapshot = true;
+      for (let i = 0; i < rawItemsCount; i++) {
+        const targetRow = rows[rowCursor + i];
+        const snapRow = snap.itemBreakdown[i];
+        if (targetRow && snapRow) {
+          targetRow.commissionAmount = Number((snapRow.earnedCommission || 0).toFixed(3));
+        }
       }
-    });
+    }
+    rowCursor += rawItemsCount;
+  });
 
-    if (positiveProfitSum > 0 && positiveIndices.length > 0) {
-      let runningComm = 0;
-      positiveIndices.forEach((rowIdx, posIdx) => {
-        const isLastPositive = posIdx === positiveIndices.length - 1;
-        if (isLastPositive) {
-          rows[rowIdx].commissionAmount = Math.max(
-            0,
-            Number((computedCommission - runningComm).toFixed(3))
-          );
-        } else {
-          const share = Number(
-            ((rows[rowIdx].profitAmount / positiveProfitSum) * computedCommission).toFixed(3)
-          );
-          rows[rowIdx].commissionAmount = share;
-          runningComm = Number((runningComm + share).toFixed(3));
+  if (!hasAnySnapshot) {
+    const computedCommission =
+      authoritativeEarnedCommission !== undefined
+        ? Number(authoritativeEarnedCommission.toFixed(3))
+        : calculateStaffProfitCommission(salesman, roundedTotalProfit).earnedCommission;
+
+    // Allocate total earned commission proportionally across positive-profit items
+    if (computedCommission > 0 && rows.length > 0) {
+      const positiveIndices: number[] = [];
+      let positiveProfitSum = 0;
+      rows.forEach((r, idx) => {
+        if (r.profitAmount > 0) {
+          positiveIndices.push(idx);
+          positiveProfitSum += r.profitAmount;
         }
       });
+
+      if (positiveProfitSum > 0 && positiveIndices.length > 0) {
+        let runningComm = 0;
+        positiveIndices.forEach((rowIdx, posIdx) => {
+          const isLastPositive = posIdx === positiveIndices.length - 1;
+          if (isLastPositive) {
+            rows[rowIdx].commissionAmount = Math.max(
+              0,
+              Number((computedCommission - runningComm).toFixed(3))
+            );
+          } else {
+            const share = Number(
+              ((rows[rowIdx].profitAmount / positiveProfitSum) * computedCommission).toFixed(3)
+            );
+            rows[rowIdx].commissionAmount = share;
+            runningComm = Number((runningComm + share).toFixed(3));
+          }
+        });
+      }
     }
   }
 
@@ -1738,4 +1766,812 @@ export async function downloadStaffSalesHistoryPdf(
     filename ||
     `Staff_Sales_History_${safeStaff}_${new Date().toISOString().slice(0, 10)}.pdf`;
   doc.save(safeName);
+}
+
+// ==========================================
+// PART 6: COMPREHENSIVE STAFF REPORTS (7 PDF TYPES + CSV)
+// ==========================================
+
+export type StaffDocumentReportType =
+  | 'complete_sales'
+  | 'invoice_wise'
+  | 'item_wise_sales'
+  | 'monthly_sales'
+  | 'item_wise_commission'
+  | 'monthly_salary_commission'
+  | 'date_range_sales';
+
+export interface StaffProfileDocumentParams {
+  reportType: StaffDocumentReportType;
+  shopName: string;
+  shopLocation?: string;
+  shopPhone?: string;
+  shopCr?: string;
+  shopVatNumber?: string;
+  logoUrl?: string;
+  staff: UserStaff;
+  roleLabel?: string;
+  dateRangeLabel: string;
+  monthLabel?: string;
+  sales: Sale[];
+  refundedSales?: Sale[];
+  earnedCommission: number;
+  monthlySalary: number;
+  salaryPaid?: number;
+  commissionPaid?: number;
+  netAdjustments?: number;
+  adjustments?: StaffCommissionAdjustment[];
+  payments?: StaffCommissionPayment[];
+  rule?: StaffCommissionRule;
+  generatedByName?: string;
+}
+
+const REPORT_TYPE_TITLES: Record<StaffDocumentReportType, { title: string; subtitle: string; code: string }> = {
+  complete_sales: {
+    title: 'COMPLETE STAFF SALES HISTORY',
+    subtitle: 'Full Invoice & Sales Attribution Record (Main Shop Drawer Workflow)',
+    code: 'Complete Sales',
+  },
+  invoice_wise: {
+    title: 'INVOICE-WISE SALES HISTORY',
+    subtitle: 'Detailed Invoice Breakdown, Payments, Due & Profit Contribution',
+    code: 'Invoice-Wise',
+  },
+  item_wise_sales: {
+    title: 'ITEM-WISE SALES REPORT',
+    subtitle: 'Line-by-Line Product Sales, Quantities, Cost & Realized Profit',
+    code: 'Item-Wise Sales',
+  },
+  monthly_sales: {
+    title: 'MONTHLY STAFF SALES REPORT',
+    subtitle: 'Monthly Sales Volume, Discounts, Payments & Profit Summary',
+    code: 'Monthly Sales',
+  },
+  item_wise_commission: {
+    title: 'ITEM-WISE COMMISSION HISTORY',
+    subtitle: 'Snapshot-Verified Item Commission Breakdown & Rule Attribution',
+    code: 'Item Commission',
+  },
+  monthly_salary_commission: {
+    title: 'MONTHLY SALARY & COMMISSION STATEMENT',
+    subtitle: 'Salary, Commission, Manual Adjustments, Payments & Remaining Balances',
+    code: 'Salary & Commission',
+  },
+  date_range_sales: {
+    title: 'CUSTOM DATE-RANGE SALES REPORT',
+    subtitle: 'Period-Scoped Staff Sales, Profit & Commission Summary',
+    code: 'Date-Range Sales',
+  },
+};
+
+function resolveStaffSaleCommission(sale: Sale, staff: UserStaff): number {
+  if (sale.status === 'refunded') return 0;
+  if (sale.commissionSnapshot && sale.commissionSnapshot.status !== 'unassigned') {
+    return Number((sale.commissionSnapshot.earnedCommission || 0).toFixed(3));
+  }
+  const profit = getSaleProfit(sale);
+  const qty = (sale.items || []).reduce((s, it) => s + (Number(it.quantity) || 0), 0);
+  return calculateStaffProfitCommission(staff as any, profit, sale.grandTotal || 0, qty).earnedCommission;
+}
+
+export async function generateStaffDocumentPdf(params: StaffProfileDocumentParams): Promise<jsPDF> {
+  const {
+    reportType,
+    shopName,
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
+    logoUrl,
+    staff,
+    roleLabel = staff.customRoleName || staff.role || 'Staff',
+    dateRangeLabel,
+    sales,
+    refundedSales = [],
+    earnedCommission,
+    monthlySalary,
+    salaryPaid = 0,
+    commissionPaid = 0,
+    netAdjustments = 0,
+    adjustments = [],
+    payments = [],
+    generatedByName = 'Shop Administrator',
+  } = params;
+
+  const meta = REPORT_TYPE_TITLES[reportType] || REPORT_TYPE_TITLES.complete_sales;
+  const logoData = await loadLogoAsPng(logoUrl);
+
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4',
+  });
+
+  const pageW = 210;
+  const pageH = 297;
+  const marginX = 14;
+  const contentW = pageW - marginX * 2;
+  let y = 14;
+
+  const checkPageBreak = (neededH: number) => {
+    if (y + neededH > pageH - 18) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  // Header Banner
+  const headerH = 34;
+  doc.setFillColor(15, 23, 42);
+  doc.roundedRect(marginX, y, contentW, headerH, 2.5, 2.5, 'F');
+
+  let shopInfoX = marginX + 6;
+  if (logoData) {
+    try {
+      const maxH = 19;
+      const maxW = 26;
+      const ratio = logoData.width / (logoData.height || 1);
+      let drawW = maxH * ratio;
+      let drawH = maxH;
+      if (drawW > maxW) {
+        drawW = maxW;
+        drawH = maxW / (ratio || 1);
+      }
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(marginX + 5, y + 7, drawW + 3, drawH + 3, 1.5, 1.5, 'F');
+      doc.addImage(logoData.dataUrl, 'PNG', marginX + 6.5, y + 8.5, drawW, drawH);
+      shopInfoX = marginX + drawW + 12;
+    } catch {
+      shopInfoX = marginX + 6;
+    }
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text((shopName || 'QUICK BILL POS').toUpperCase(), shopInfoX, y + 8.5);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(203, 213, 225);
+  if (shopLocation) doc.text(shopLocation.slice(0, 58), shopInfoX, y + 14);
+  const subParts = [shopPhone ? `Tel: ${shopPhone}` : '', shopCr ? `CR: ${shopCr}` : '', shopVatNumber ? `TRN: ${shopVatNumber}` : ''].filter(Boolean);
+  if (subParts.length > 0) {
+    doc.text(subParts.join('  |  '), shopInfoX, y + (shopLocation ? 19 : 14));
+  }
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(6.8);
+  doc.setTextColor(148, 163, 184);
+  doc.text(meta.subtitle.slice(0, 72), shopInfoX, y + 25);
+
+  const badgeW = 54;
+  const badgeH = 22;
+  const badgeX = marginX + contentW - badgeW - 5;
+  const badgeY = y + 6;
+  doc.setFillColor(30, 41, 59);
+  doc.roundedRect(badgeX, badgeY, badgeW, badgeH, 1.5, 1.5, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7);
+  doc.setTextColor(56, 189, 248);
+  doc.text(meta.code.toUpperCase(), badgeX + badgeW / 2, badgeY + 6.5, { align: 'center' });
+  doc.setFontSize(8);
+  doc.setTextColor(255, 255, 255);
+  doc.text((staff.name || 'Staff').slice(0, 20), badgeX + badgeW / 2, badgeY + 12.5, { align: 'center' });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.4);
+  doc.setTextColor(148, 163, 184);
+  doc.text(dateRangeLabel.slice(0, 26), badgeX + badgeW / 2, badgeY + 18, { align: 'center' });
+
+  y += headerH + 4;
+
+  // Staff Meta Strip (Explicitly notes Cash goes to Main Drawer, zero Hand Cash)
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.3);
+  doc.roundedRect(marginX, y, contentW, 11, 1.5, 1.5, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(`STAFF: ${staff.name} (${roleLabel})`, marginX + 4, y + 4.8);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(71, 85, 105);
+  doc.text(`Phone: ${staff.phone || '-'}   |   Period: ${dateRangeLabel}`, marginX + 4, y + 9);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.5);
+  doc.setTextColor(3, 105, 161);
+  doc.text('Main Cash Drawer Mode (No Staff Hand Cash)', pageW - marginX - 4, y + 6.8, { align: 'right' });
+  y += 15;
+
+  const activeSales = (sales || []).filter((s) => s.status !== 'refunded');
+  const netSales = Number(activeSales.reduce((s, x) => s + (x.grandTotal || 0), 0).toFixed(3));
+  const totalProfit = Number(activeSales.reduce((s, x) => s + getSaleProfit(x), 0).toFixed(3));
+  const paidTotal = Number(activeSales.reduce((s, x) => s + (x.paidAmount || 0), 0).toFixed(3));
+  const dueTotal = Number(activeSales.reduce((s, x) => s + (x.dueAmount || 0), 0).toFixed(3));
+
+  // KPI Strip (4 cards)
+  const kpiGap = 3;
+  const kpiW = (contentW - kpiGap * 3) / 4;
+  const kpiH = 16;
+  const drawKpi = (idx: number, title: string, value: string, sub: string, bg: [number, number, number], fg: [number, number, number]) => {
+    const x = marginX + (kpiW + kpiGap) * idx;
+    doc.setFillColor(bg[0], bg[1], bg[2]);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.2);
+    doc.roundedRect(x, y, kpiW, kpiH, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.2);
+    doc.setTextColor(fg[0], fg[1], fg[2]);
+    doc.text(title, x + 2.5, y + 4.8);
+    doc.setFontSize(9.2);
+    doc.text(value, x + 2.5, y + 10.4);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(5.8);
+    doc.text(sub.slice(0, 26), x + 2.5, y + 14.2);
+  };
+
+  drawKpi(0, 'NET SALES', formatBHD(netSales), `${activeSales.length} active invoice(s)`, [239, 246, 255], [29, 78, 216]);
+  drawKpi(1, 'PAID / DUE', `${formatBHD(paidTotal)}`, `Due: ${formatBHD(dueTotal)}`, [240, 253, 244], [21, 128, 61]);
+  drawKpi(2, 'EARNED COMMISSION', formatBHD(earnedCommission), `Profit: ${formatBHD(totalProfit)}`, [254, 243, 199], [180, 83, 9]);
+  const adjustedComm = Number(Math.max(0, earnedCommission + netAdjustments).toFixed(3));
+  drawKpi(
+    3,
+    'MONTHLY SALARY',
+    formatBHD(monthlySalary),
+    `Combined: ${formatBHD(monthlySalary + adjustedComm)}`,
+    [241, 245, 249],
+    [15, 23, 42]
+  );
+  y += kpiH + 6;
+
+  // Report Body by Type
+  if (reportType === 'monthly_salary_commission') {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(15, 23, 42);
+    doc.text('SALARY & COMMISSION STATEMENT SUMMARY', marginX, y);
+    y += 5;
+
+    const remSalary = Number(Math.max(0, monthlySalary - salaryPaid).toFixed(3));
+    const remComm = Number(Math.max(0, adjustedComm - commissionPaid).toFixed(3));
+    const summaryRows: Array<[string, string]> = [
+      ['Monthly Fixed Salary', formatBHD(monthlySalary)],
+      ['Salary Paid', formatBHD(salaryPaid)],
+      ['Remaining Salary Payable', formatBHD(remSalary)],
+      ['Earned Sales Commission (from snapshots)', formatBHD(earnedCommission)],
+      ['Manual Adjustments (Bonus / Deduction)', `${netAdjustments >= 0 ? '+' : ''}${formatBHD(netAdjustments)}`],
+      ['Net Adjusted Commission', formatBHD(adjustedComm)],
+      ['Commission Paid', formatBHD(commissionPaid)],
+      ['Remaining Commission Payable', formatBHD(remComm)],
+      ['TOTAL REMAINING PAYABLE', formatBHD(remSalary + remComm)],
+    ];
+
+    summaryRows.forEach(([label, val], i) => {
+      checkPageBreak(7.5);
+      const isTotal = i === summaryRows.length - 1;
+      doc.setFillColor(isTotal ? 15 : i % 2 === 0 ? 255 : 248, isTotal ? 23 : i % 2 === 0 ? 255 : 250, isTotal ? 42 : i % 2 === 0 ? 255 : 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.rect(marginX, y, contentW, 7, 'FD');
+      doc.setFont('helvetica', isTotal ? 'bold' : 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(isTotal ? 255 : 51, isTotal ? 255 : 65, isTotal ? 255 : 85);
+      doc.text(label, marginX + 3, y + 4.7);
+      doc.setFont('helvetica', 'bold');
+      doc.text(val, pageW - marginX - 3, y + 4.7, { align: 'right' });
+      y += 7;
+    });
+    y += 6;
+
+    if (adjustments.length > 0) {
+      checkPageBreak(18);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('COMMISSION ADJUSTMENT LOG', marginX, y);
+      y += 4.5;
+      adjustments.forEach((adj, idx) => {
+        checkPageBreak(7);
+        doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.rect(marginX, y, contentW, 6.5, 'FD');
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.6);
+        doc.setTextColor(51, 65, 85);
+        doc.text(`${adj.date}  |  ${adj.adjustmentType.toUpperCase()}  |  ${adj.reason}`.slice(0, 75), marginX + 2.5, y + 4.3);
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(adj.adjustmentType === 'deduction' ? 190 : 5, adj.adjustmentType === 'deduction' ? 18 : 150, adj.adjustmentType === 'deduction' ? 60 : 105);
+        doc.text(`${adj.adjustmentType === 'deduction' ? '-' : '+'}${formatBHD(adj.amount)}`, pageW - marginX - 2.5, y + 4.3, { align: 'right' });
+        y += 6.5;
+      });
+      y += 5;
+    }
+
+    if (payments.length > 0) {
+      checkPageBreak(18);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text('SALARY & COMMISSION PAYMENTS RECORDED', marginX, y);
+      y += 4.5;
+      payments.forEach((p, idx) => {
+        checkPageBreak(7);
+        doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.rect(marginX, y, contentW, 6.5, 'FD');
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.6);
+        doc.setTextColor(51, 65, 85);
+        const cat = p.paymentCategory === 'salary' ? 'SALARY' : 'COMMISSION';
+        doc.text(`${p.paymentDate}  |  ${cat}  |  ${p.paymentMethod || 'Cash'}  |  ${p.notes || '-'}`.slice(0, 75), marginX + 2.5, y + 4.3);
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(15, 23, 42);
+        doc.text(formatBHD(p.amount), pageW - marginX - 2.5, y + 4.3, { align: 'right' });
+        y += 6.5;
+      });
+    }
+  } else if (reportType === 'item_wise_sales' || reportType === 'item_wise_commission') {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(15, 23, 42);
+    doc.text(meta.title, marginX, y);
+    y += 5;
+
+    const syntheticSm: Salesman = {
+      id: staff.id,
+      name: staff.name,
+      phone: staff.phone || '',
+      active: staff.active,
+      createdAt: staff.createdAt || '',
+      commissionType: staff.commissionType,
+      commissionRate: staff.commissionRate,
+      profitBlockSize: staff.profitBlockSize,
+      commissionPerBlock: staff.commissionPerBlock,
+      fixedAmountPerItem: staff.fixedAmountPerItem,
+      eligibleCategories: staff.eligibleCategories,
+      excludedProductIds: staff.excludedProductIds,
+      itemRates: staff.itemRates,
+    };
+    const breakdown = buildStaffItemWiseSalesRows(syntheticSm, activeSales, earnedCommission);
+    const cols = { date: 20, inv: 22, customer: 26, item: 46, qty: 10, sales: 20, profit: 19, comm: 19 };
+
+    const drawHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(marginX, y, contentW, 6.8, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.2);
+      doc.setTextColor(51, 65, 85);
+      let x = marginX;
+      doc.text('DATE', x + 1.2, y + 4.5); x += cols.date;
+      doc.text('INVOICE', x + 1.2, y + 4.5); x += cols.inv;
+      doc.text('CUSTOMER', x + 1.2, y + 4.5); x += cols.customer;
+      doc.text('ITEM', x + 1.2, y + 4.5); x += cols.item;
+      doc.text('QTY', x + cols.qty - 1, y + 4.5, { align: 'right' }); x += cols.qty;
+      doc.text('SALES', x + cols.sales - 1, y + 4.5, { align: 'right' }); x += cols.sales;
+      doc.text('PROFIT', x + cols.profit - 1, y + 4.5, { align: 'right' }); x += cols.profit;
+      doc.text('COMM.', x + cols.comm - 1, y + 4.5, { align: 'right' });
+      y += 6.8;
+    };
+    drawHeader();
+
+    breakdown.items.forEach((it, idx) => {
+      if (y + 6.5 > pageH - 18) {
+        doc.addPage();
+        y = 16;
+        drawHeader();
+      }
+      doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.rect(marginX, y, contentW, 6.4, 'FD');
+      let x = marginX;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.2);
+      doc.setTextColor(71, 85, 105);
+      doc.text(it.saleDate, x + 1.2, y + 4.2); x += cols.date;
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(37, 99, 235);
+      doc.text((it.invoiceNumber || '-').slice(0, 14), x + 1.2, y + 4.2); x += cols.inv;
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(51, 65, 85);
+      doc.text((it.customerName || '-').slice(0, 16), x + 1.2, y + 4.2); x += cols.customer;
+      doc.setTextColor(15, 23, 42);
+      doc.text((it.itemName || 'Item').slice(0, 29), x + 1.2, y + 4.2); x += cols.item;
+      doc.text(String(it.quantity), x + cols.qty - 1, y + 4.2, { align: 'right' }); x += cols.qty;
+      doc.text(formatBHD(it.salesAmount), x + cols.sales - 1, y + 4.2, { align: 'right' }); x += cols.sales;
+      doc.setTextColor(5, 150, 105);
+      doc.text(formatBHD(it.profitAmount), x + cols.profit - 1, y + 4.2, { align: 'right' }); x += cols.profit;
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(180, 83, 9);
+      doc.text(formatBHD(it.commissionAmount), x + cols.comm - 1, y + 4.2, { align: 'right' });
+      y += 6.4;
+    });
+  } else {
+    // Invoice-level tables for complete_sales, invoice_wise, monthly_sales, date_range_sales
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${meta.title} (${activeSales.length} INVOICES)`, marginX, y);
+    y += 5;
+
+    const cols = { date: 21, inv: 26, customer: 36, mode: 22, total: 20, paid: 19, due: 18, comm: 20 };
+    const drawHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(marginX, y, contentW, 6.8, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.2);
+      doc.setTextColor(51, 65, 85);
+      let x = marginX;
+      doc.text('DATE', x + 1.2, y + 4.5); x += cols.date;
+      doc.text('INVOICE #', x + 1.2, y + 4.5); x += cols.inv;
+      doc.text('CUSTOMER', x + 1.2, y + 4.5); x += cols.customer;
+      doc.text('PAYMENT', x + 1.2, y + 4.5); x += cols.mode;
+      doc.text('TOTAL', x + cols.total - 1, y + 4.5, { align: 'right' }); x += cols.total;
+      doc.text('PAID', x + cols.paid - 1, y + 4.5, { align: 'right' }); x += cols.paid;
+      doc.text('DUE', x + cols.due - 1, y + 4.5, { align: 'right' }); x += cols.due;
+      doc.text('COMM.', x + cols.comm - 1, y + 4.5, { align: 'right' });
+      y += 6.8;
+    };
+    drawHeader();
+
+    activeSales.forEach((s, idx) => {
+      if (y + 6.5 > pageH - 18) {
+        doc.addPage();
+        y = 16;
+        drawHeader();
+      }
+      const comm = resolveStaffSaleCommission(s, staff);
+      doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.rect(marginX, y, contentW, 6.5, 'FD');
+      let x = marginX;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.2);
+      doc.setTextColor(71, 85, 105);
+      doc.text(formatShortSaleDate(s.date || s.createdAt), x + 1.2, y + 4.3); x += cols.date;
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(37, 99, 235);
+      doc.text((s.invoiceNumber || s.id).slice(0, 17), x + 1.2, y + 4.3); x += cols.inv;
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(15, 23, 42);
+      doc.text((s.customerName || 'Walk-in').slice(0, 22), x + 1.2, y + 4.3); x += cols.customer;
+      doc.text(String(s.paymentMethod || 'cash').replace(/_/g, ' ').toUpperCase().slice(0, 13), x + 1.2, y + 4.3); x += cols.mode;
+      doc.setFont('helvetica', 'bold');
+      doc.text(formatBHD(s.grandTotal || 0), x + cols.total - 1, y + 4.3, { align: 'right' }); x += cols.total;
+      doc.setTextColor(21, 128, 61);
+      doc.text(formatBHD(s.paidAmount || 0), x + cols.paid - 1, y + 4.3, { align: 'right' }); x += cols.paid;
+      doc.setTextColor((s.dueAmount || 0) > 0 ? 180 : 100, (s.dueAmount || 0) > 0 ? 83 : 116, (s.dueAmount || 0) > 0 ? 9 : 139);
+      doc.text(formatBHD(s.dueAmount || 0), x + cols.due - 1, y + 4.3, { align: 'right' }); x += cols.due;
+      doc.setTextColor(180, 83, 9);
+      doc.text(formatBHD(comm), x + cols.comm - 1, y + 4.3, { align: 'right' });
+      y += 6.5;
+    });
+
+    if (refundedSales.length > 0) {
+      y += 5;
+      checkPageBreak(16);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(190, 18, 60);
+      doc.text(`EXCLUDED REFUNDED / CANCELLED INVOICES (${refundedSales.length}) - 0.000 BHD COMMISSION`, marginX, y);
+      y += 4.5;
+      refundedSales.forEach((s) => {
+        checkPageBreak(6.5);
+        doc.setFillColor(255, 241, 242);
+        doc.setDrawColor(254, 205, 211);
+        doc.rect(marginX, y, contentW, 6.2, 'FD');
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.2);
+        doc.setTextColor(159, 18, 57);
+        doc.text(
+          `${formatShortSaleDate(s.date || s.createdAt)}  |  ${s.invoiceNumber}  |  ${s.customerName || 'Walk-in'}  |  REFUNDED`,
+          marginX + 2,
+          y + 4.1
+        );
+        doc.text(formatBHD(s.grandTotal || 0), pageW - marginX - 2, y + 4.1, { align: 'right' });
+        y += 6.2;
+      });
+    }
+  }
+
+  const totalPages = doc.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(148, 163, 184);
+    doc.text(
+      `QUICK BILL POS - ${meta.title} (${staff.name})  |  Page ${i} of ${totalPages}`,
+      marginX,
+      pageH - 7
+    );
+    doc.text(
+      `Prepared by: ${generatedByName}  |  ${new Date().toLocaleString()}`,
+      pageW - marginX,
+      pageH - 7,
+      { align: 'right' }
+    );
+  }
+
+  return doc;
+}
+
+export async function downloadStaffDocumentPdf(
+  params: StaffProfileDocumentParams,
+  filename?: string
+): Promise<void> {
+  const doc = await generateStaffDocumentPdf(params);
+  const safeStaff = (params.staff.name || 'Staff').replace(/[\s/\\:]+/g, '_');
+  const safeName =
+    filename ||
+    `Staff_${params.reportType}_${safeStaff}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  doc.save(safeName);
+}
+
+export function exportStaffSalesCsv(
+  staff: UserStaff,
+  sales: Sale[],
+  filename?: string
+): void {
+  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const headers = [
+    'Date',
+    'Invoice Number',
+    'Customer',
+    'Workflow Mode',
+    'Payment Method',
+    'Status',
+    'Gross Sales (BHD)',
+    'Discount (BHD)',
+    'Net Sales (BHD)',
+    'Paid (BHD)',
+    'Due (BHD)',
+    'Cost (BHD)',
+    'Profit (BHD)',
+    'Earned Commission (BHD)',
+  ];
+  const lines = [headers.map(esc).join(',')];
+  (sales || []).forEach((s) => {
+    const net = Number((s.grandTotal || 0).toFixed(3));
+    const disc = Number((s.discount || 0).toFixed(3));
+    const comm = resolveStaffSaleCommission(s, staff);
+    lines.push(
+      [
+        formatShortSaleDate(s.date || s.createdAt),
+        s.invoiceNumber,
+        s.customerName || 'Walk-in',
+        s.assignmentMode === 'field_agent' || s.isFieldSale ? 'Field Agent' : 'Staff (Main Drawer)',
+        s.paymentMethod || 'cash',
+        s.status || 'completed',
+        (net + disc).toFixed(3),
+        disc.toFixed(3),
+        net.toFixed(3),
+        (s.paidAmount || 0).toFixed(3),
+        (s.dueAmount || 0).toFixed(3),
+        getSaleCost(s).toFixed(3),
+        getSaleProfit(s).toFixed(3),
+        comm.toFixed(3),
+      ]
+        .map(esc)
+        .join(',')
+    );
+  });
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download =
+    filename ||
+    `Staff_Sales_${(staff.name || 'Staff').replace(/[\s/\\:]+/g, '_')}_${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export interface UnifiedPayrollRowPdf {
+  employeeKey: string;
+  employeeType: 'staff' | 'field_agent' | 'linked';
+  name: string;
+  roleLabel: string;
+  phone: string;
+  monthlySalary: number;
+  earnedCommission: number;
+  netAdjustments: number;
+  adjustedCommission: number;
+  commissionPaid: number;
+  salaryPaid: number;
+  remainingCommission: number;
+  remainingSalary: number;
+  totalMonthlyPayable: number;
+  totalPaid: number;
+  totalRemaining: number;
+  totalInvoices: number;
+  totalSales: number;
+  grossProfit: number;
+}
+
+export async function downloadUnifiedMonthlyPayrollPdf(params: {
+  shopName: string;
+  shopLocation?: string;
+  shopPhone?: string;
+  shopCr?: string;
+  shopVatNumber?: string;
+  logoUrl?: string;
+  month: string;
+  generatedByName?: string;
+  rows: UnifiedPayrollRowPdf[];
+}): Promise<void> {
+  const { shopName, shopLocation = '', logoUrl, month, generatedByName = 'Admin', rows } = params;
+  const logoData = await loadLogoAsPng(logoUrl);
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageW = 297;
+  const pageH = 210;
+  const marginX = 12;
+  const contentW = pageW - marginX * 2;
+  let y = 12;
+
+  doc.setFillColor(15, 23, 42);
+  doc.roundedRect(marginX, y, contentW, 24, 2, 2, 'F');
+  let tx = marginX + 5;
+  if (logoData) {
+    try {
+      doc.setFillColor(255, 255, 255);
+      doc.roundedRect(marginX + 4, y + 4, 16, 16, 1, 1, 'F');
+      doc.addImage(logoData.dataUrl, 'PNG', marginX + 5, y + 5, 14, 14);
+      tx = marginX + 24;
+    } catch {
+      tx = marginX + 5;
+    }
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.setTextColor(255, 255, 255);
+  doc.text(`${(shopName || 'QUICK BILL POS').toUpperCase()} — MONTHLY STAFF & FIELD AGENT PAYROLL STATEMENT`, tx, y + 9.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  doc.setTextColor(203, 213, 225);
+  doc.text(`Month: ${formatMonthDisplay(month)}   |   ${shopLocation || 'Bahrain'}   |   Deduplicated Staff + Field Agents`, tx, y + 16);
+  y += 28;
+
+  const cols = {
+    name: 38,
+    role: 28,
+    inv: 12,
+    sales: 24,
+    salary: 22,
+    salPaid: 21,
+    salRem: 21,
+    comm: 22,
+    adj: 18,
+    commPaid: 22,
+    commRem: 22,
+    totRem: 23,
+  };
+
+  const drawHeader = () => {
+    doc.setFillColor(241, 245, 249);
+    doc.setDrawColor(203, 213, 225);
+    doc.rect(marginX, y, contentW, 7, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6);
+    doc.setTextColor(51, 65, 85);
+    let x = marginX;
+    doc.text('EMPLOYEE', x + 1.2, y + 4.7); x += cols.name;
+    doc.text('ROLE / TYPE', x + 1.2, y + 4.7); x += cols.role;
+    doc.text('INV', x + cols.inv - 1, y + 4.7, { align: 'right' }); x += cols.inv;
+    doc.text('SALES', x + cols.sales - 1, y + 4.7, { align: 'right' }); x += cols.sales;
+    doc.text('SALARY', x + cols.salary - 1, y + 4.7, { align: 'right' }); x += cols.salary;
+    doc.text('SAL. PAID', x + cols.salPaid - 1, y + 4.7, { align: 'right' }); x += cols.salPaid;
+    doc.text('SAL. REM', x + cols.salRem - 1, y + 4.7, { align: 'right' }); x += cols.salRem;
+    doc.text('COMM.', x + cols.comm - 1, y + 4.7, { align: 'right' }); x += cols.comm;
+    doc.text('ADJ.', x + cols.adj - 1, y + 4.7, { align: 'right' }); x += cols.adj;
+    doc.text('CM PAID', x + cols.commPaid - 1, y + 4.7, { align: 'right' }); x += cols.commPaid;
+    doc.text('CM REM', x + cols.commRem - 1, y + 4.7, { align: 'right' }); x += cols.commRem;
+    doc.text('TOTAL DUE', x + cols.totRem - 1, y + 4.7, { align: 'right' });
+    y += 7;
+  };
+  drawHeader();
+
+  rows.forEach((r, idx) => {
+    if (y + 7 > pageH - 16) {
+      doc.addPage();
+      y = 14;
+      drawHeader();
+    }
+    doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.rect(marginX, y, contentW, 6.8, 'FD');
+    let x = marginX;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.3);
+    doc.setTextColor(15, 23, 42);
+    doc.text(r.name.slice(0, 24), x + 1.2, y + 4.6); x += cols.name;
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(71, 85, 105);
+    doc.text(r.roleLabel.slice(0, 18), x + 1.2, y + 4.6); x += cols.role;
+    doc.text(String(r.totalInvoices), x + cols.inv - 1, y + 4.6, { align: 'right' }); x += cols.inv;
+    doc.text(r.totalSales.toFixed(3), x + cols.sales - 1, y + 4.6, { align: 'right' }); x += cols.sales;
+    doc.text(r.monthlySalary.toFixed(3), x + cols.salary - 1, y + 4.6, { align: 'right' }); x += cols.salary;
+    doc.setTextColor(21, 128, 61);
+    doc.text(r.salaryPaid.toFixed(3), x + cols.salPaid - 1, y + 4.6, { align: 'right' }); x += cols.salPaid;
+    doc.setTextColor(180, 83, 9);
+    doc.text(r.remainingSalary.toFixed(3), x + cols.salRem - 1, y + 4.6, { align: 'right' }); x += cols.salRem;
+    doc.setTextColor(15, 23, 42);
+    doc.text(r.earnedCommission.toFixed(3), x + cols.comm - 1, y + 4.6, { align: 'right' }); x += cols.comm;
+    doc.text(`${r.netAdjustments >= 0 ? '+' : ''}${r.netAdjustments.toFixed(3)}`, x + cols.adj - 1, y + 4.6, { align: 'right' }); x += cols.adj;
+    doc.setTextColor(21, 128, 61);
+    doc.text(r.commissionPaid.toFixed(3), x + cols.commPaid - 1, y + 4.6, { align: 'right' }); x += cols.commPaid;
+    doc.setTextColor(180, 83, 9);
+    doc.text(r.remainingCommission.toFixed(3), x + cols.commRem - 1, y + 4.6, { align: 'right' }); x += cols.commRem;
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(15, 23, 42);
+    doc.text(r.totalRemaining.toFixed(3), x + cols.totRem - 1, y + 4.6, { align: 'right' });
+    y += 6.8;
+  });
+
+  const totalPages = doc.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(148, 163, 184);
+    doc.text(`QUICK BILL POS — Monthly Payroll (${month}) | Prepared by: ${generatedByName}`, marginX, pageH - 6);
+    doc.text(`Page ${i} of ${totalPages}`, pageW - marginX, pageH - 6, { align: 'right' });
+  }
+
+  doc.save(`Payroll_Statement_${month}.pdf`);
+}
+
+export function exportUnifiedPayrollCsv(month: string, rows: UnifiedPayrollRowPdf[]): void {
+  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const headers = [
+    'Employee',
+    'Category',
+    'Role',
+    'Invoices',
+    'Net Sales (BHD)',
+    'Gross Profit (BHD)',
+    'Monthly Salary (BHD)',
+    'Salary Paid (BHD)',
+    'Remaining Salary (BHD)',
+    'Earned Commission (BHD)',
+    'Manual Adjustments (BHD)',
+    'Commission Paid (BHD)',
+    'Remaining Commission (BHD)',
+    'Total Remaining Payable (BHD)',
+  ];
+  const lines = [headers.map(esc).join(',')];
+  rows.forEach((r) => {
+    lines.push(
+      [
+        r.name,
+        r.employeeType,
+        r.roleLabel,
+        r.totalInvoices,
+        r.totalSales.toFixed(3),
+        r.grossProfit.toFixed(3),
+        r.monthlySalary.toFixed(3),
+        r.salaryPaid.toFixed(3),
+        r.remainingSalary.toFixed(3),
+        r.earnedCommission.toFixed(3),
+        r.netAdjustments.toFixed(3),
+        r.commissionPaid.toFixed(3),
+        r.remainingCommission.toFixed(3),
+        r.totalRemaining.toFixed(3),
+      ]
+        .map(esc)
+        .join(',')
+    );
+  });
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `Monthly_Salary_Commission_${month}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
