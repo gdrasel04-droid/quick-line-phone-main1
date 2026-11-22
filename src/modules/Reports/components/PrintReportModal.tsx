@@ -63,7 +63,8 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
   products,
   imeiRecords = [],
 }) => {
-  const { state } = useStorage();
+  const { state, storage } = useStorage();
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
 
   // Print customization options
   const [includeTables, setIncludeTables] = useState<boolean>(true);
@@ -75,12 +76,11 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
   if (!isOpen) return null;
 
   // Metadata & Shop Information
-  const isMainShop = state.activeShopId === 'branch_1' || !state.activeShopId;
-  const storeName = state.settings.shopName || state.settings.storeName || (isMainShop ? 'Quick Line Phone' : '');
-  const crNumber = state.settings.crNumber || (isMainShop ? '89421-3' : '');
-  const vatNumber = state.settings.vatEnabled !== false ? (state.settings.vatNumber || (isMainShop ? '200089421000002' : '')) : 'Exempt / Non-VAT';
-  const address = state.settings.address || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const phone = state.settings.phone || (isMainShop ? '+973 3998 7412' : '');
+  const storeName = state.settings.shopName || state.settings.storeName || '';
+  const crNumber = state.settings.crNumber || '';
+  const vatNumber = state.settings.vatEnabled !== false ? (state.settings.vatNumber || '') : 'Exempt / Non-VAT';
+  const address = state.settings.address || state.settings.location || '';
+  const phone = state.settings.phone || '';
   const email = state.settings.email || '';
 
   const now = new Date();
@@ -92,16 +92,17 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
 
   const reportDocNumber = `REP-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
 
-  // 1. Sales Calculations
-  const totalRevenue = sales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
-  const totalCost = sales.reduce((acc, s) => acc + getSaleCost(s), 0);
+  // 1. Sales Calculations (excluding refunded/voided invoices)
+  const activeSales = sales.filter((s) => s.status !== 'refunded');
+  const totalRevenue = activeSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  const totalCost = activeSales.reduce((acc, s) => acc + getSaleCost(s), 0);
   const grossProfit = totalRevenue - totalCost;
   const grossMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
-  const salesPaid = sales.reduce((acc, s) => acc + (s.paidAmount || 0), 0);
-  const salesDue = sales.reduce((acc, s) => acc + (s.dueAmount || 0), 0);
-  const totalDiscount = sales.reduce((acc, s) => acc + (s.discount || 0), 0);
-  const totalItemsSold = sales.reduce((acc, s) => {
-    return acc + (s.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0);
+  const salesPaid = activeSales.reduce((acc, s) => acc + (s.paidAmount || 0), 0);
+  const salesDue = activeSales.reduce((acc, s) => acc + (s.dueAmount || 0), 0);
+  const totalDiscount = activeSales.reduce((acc, s) => acc + (s.discount || 0), 0);
+  const totalItemsSold = activeSales.reduce((acc, s) => {
+    return acc + (s.items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
   }, 0);
 
   // 2. Purchase Calculations
@@ -474,7 +475,7 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
                 <span className="text-[10px] text-slate-500 font-mono">Figures for Selected Period</span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className={`grid grid-cols-2 ${canViewCostAndProfit ? 'sm:grid-cols-4' : 'sm:grid-cols-2'} gap-2.5`}>
                 {/* Gross Revenue */}
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
                   <div className="text-[10px] uppercase font-bold text-slate-500">Gross Sales Revenue</div>
@@ -487,37 +488,43 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
                 </div>
 
                 {/* Total COGS */}
-                <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div className="text-[10px] uppercase font-bold text-slate-500">Cost of Goods (COGS)</div>
-                  <div className="text-base font-black font-mono text-slate-700 mt-1">
-                    {formatBHD(totalCost)}
+                {canViewCostAndProfit && (
+                  <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                    <div className="text-[10px] uppercase font-bold text-slate-500">Cost of Goods (COGS)</div>
+                    <div className="text-base font-black font-mono text-slate-700 mt-1">
+                      {formatBHD(totalCost)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">Direct item costs</div>
                   </div>
-                  <div className="text-[10px] text-slate-500 mt-0.5">Direct item costs</div>
-                </div>
+                )}
 
                 {/* Gross Profit */}
-                <div className="p-3 bg-emerald-50/50 rounded-xl border border-emerald-200">
-                  <div className="text-[10px] uppercase font-bold text-emerald-800">Gross Profit (Margin)</div>
-                  <div className="text-base font-black font-mono text-emerald-700 mt-1">
-                    {formatBHD(grossProfit)}
+                {canViewCostAndProfit && (
+                  <div className="p-3 bg-emerald-50/50 rounded-xl border border-emerald-200">
+                    <div className="text-[10px] uppercase font-bold text-emerald-800">Gross Profit (Margin)</div>
+                    <div className="text-base font-black font-mono text-emerald-700 mt-1">
+                      {formatBHD(grossProfit)}
+                    </div>
+                    <div className="text-[10px] font-bold text-emerald-700 mt-0.5 font-mono">
+                      Margin: {grossMargin.toFixed(1)}%
+                    </div>
                   </div>
-                  <div className="text-[10px] font-bold text-emerald-700 mt-0.5 font-mono">
-                    Margin: {grossMargin.toFixed(1)}%
-                  </div>
-                </div>
+                )}
 
                 {/* Net Profit */}
-                <div className={`p-3 rounded-xl border ${netProfit >= 0 ? 'bg-blue-50/50 border-blue-200' : 'bg-rose-50/50 border-rose-200'}`}>
-                  <div className={`text-[10px] uppercase font-bold ${netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'}`}>
-                    Net Profit (After Expenses)
+                {canViewCostAndProfit && (
+                  <div className={`p-3 rounded-xl border ${netProfit >= 0 ? 'bg-blue-50/50 border-blue-200' : 'bg-rose-50/50 border-rose-200'}`}>
+                    <div className={`text-[10px] uppercase font-bold ${netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'}`}>
+                      Net Profit (After Expenses)
+                    </div>
+                    <div className={`text-base font-black font-mono mt-1 ${netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'}`}>
+                      {formatBHD(netProfit)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
+                      Net Margin: {netMargin.toFixed(1)}%
+                    </div>
                   </div>
-                  <div className={`text-base font-black font-mono mt-1 ${netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'}`}>
-                    {formatBHD(netProfit)}
-                  </div>
-                  <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
-                    Net Margin: {netMargin.toFixed(1)}%
-                  </div>
-                </div>
+                )}
               </div>
             </div>
 
@@ -624,13 +631,13 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
               <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200">
                 <div className="text-[10px] uppercase font-bold text-indigo-700 flex items-center gap-1">
                   <Layers className="w-3 h-3 text-indigo-600" />
-                  <span>Stock Valuation</span>
+                  <span>{canViewCostAndProfit ? 'Stock Valuation' : 'Stock Retail Value'}</span>
                 </div>
                 <div className="text-sm font-black font-mono text-slate-900 mt-1">
-                  {formatBHD(inventoryCostValuation)}
+                  {formatBHD(canViewCostAndProfit ? inventoryCostValuation : inventoryRetailValuation)}
                 </div>
                 <div className="text-[10px] text-slate-500 mt-0.5">
-                  {totalCatalogSkus} SKUs (Retail: {formatBHD(inventoryRetailValuation)})
+                  {totalCatalogSkus} SKUs{canViewCostAndProfit ? ` (Retail: ${formatBHD(inventoryRetailValuation)})` : ''}
                 </div>
               </div>
 
@@ -1002,22 +1009,28 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
                     <span className="text-slate-700 font-semibold">(+) Gross Sales Revenue:</span>
                     <span className="font-mono font-bold text-slate-900">{formatBHD(totalRevenue)}</span>
                   </div>
-                  <div className="flex justify-between py-0.5 text-slate-600">
-                    <span>(-) Direct Cost of Goods Sold (COGS):</span>
-                    <span className="font-mono font-bold text-slate-700">({formatBHD(totalCost)})</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-t border-slate-200 text-emerald-800 font-bold bg-emerald-50/60 px-2 rounded">
-                    <span>(=) Gross Operating Profit:</span>
-                    <span className="font-mono font-black">{formatBHD(grossProfit)} ({grossMargin.toFixed(1)}%)</span>
-                  </div>
+                  {canViewCostAndProfit && (
+                    <>
+                      <div className="flex justify-between py-0.5 text-slate-600">
+                        <span>(-) Direct Cost of Goods Sold (COGS):</span>
+                        <span className="font-mono font-bold text-slate-700">({formatBHD(totalCost)})</span>
+                      </div>
+                      <div className="flex justify-between py-1 border-t border-slate-200 text-emerald-800 font-bold bg-emerald-50/60 px-2 rounded">
+                        <span>(=) Gross Operating Profit:</span>
+                        <span className="font-mono font-black">{formatBHD(grossProfit)} ({grossMargin.toFixed(1)}%)</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between py-0.5 text-rose-700">
                     <span>(-) Period Operating Expenses:</span>
                     <span className="font-mono font-bold">({formatBHD(periodExpenses)})</span>
                   </div>
-                  <div className={`flex justify-between py-1.5 border-t-2 border-slate-900 font-bold px-2 rounded ${netProfit >= 0 ? 'bg-blue-50/80 text-blue-900' : 'bg-rose-50/80 text-rose-900'}`}>
-                    <span className="text-xs uppercase">(=) Net Operating Profit:</span>
-                    <span className="font-mono font-black text-sm">{formatBHD(netProfit)} ({netMargin.toFixed(1)}%)</span>
-                  </div>
+                  {canViewCostAndProfit && (
+                    <div className={`flex justify-between py-1.5 border-t-2 border-slate-900 font-bold px-2 rounded ${netProfit >= 0 ? 'bg-blue-50/80 text-blue-900' : 'bg-rose-50/80 text-rose-900'}`}>
+                      <span className="text-xs uppercase">(=) Net Operating Profit:</span>
+                      <span className="font-mono font-black text-sm">{formatBHD(netProfit)} ({netMargin.toFixed(1)}%)</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Cash Flow & Balance Position Column */}

@@ -22,6 +22,7 @@ import {
   isRepairRevenueRecognized,
   getRepairCompletionDate,
 } from '../../../services/storage';
+import { useStorage } from '../../../hooks/useStorage';
 
 interface RepairsReportSectionProps {
   repairs: RepairTicket[];
@@ -36,6 +37,8 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
   isDateInPeriod,
   formatBHD,
 }) => {
+  const { storage } = useStorage();
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedTechnician, setSelectedTechnician] = useState<string>('all');
@@ -218,7 +221,7 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
   return (
     <div className="space-y-6 animate-in fade-in duration-200">
       {/* 1. Primary Financial & Revenue KPIs for the selected period */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${canViewCostAndProfit ? 'lg:grid-cols-4' : 'lg:grid-cols-2'} gap-3`}>
         {/* Repair Revenue */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <div className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
@@ -234,18 +237,20 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
         </div>
 
         {/* Spare Parts Cost */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-          <div className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
-            <span>Spare Parts Cost</span>
-            <Package className="w-4 h-4 text-amber-600" />
+        {canViewCostAndProfit && (
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+            <div className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
+              <span>Spare Parts Cost</span>
+              <Package className="w-4 h-4 text-amber-600" />
+            </div>
+            <div className="text-2xl font-black text-amber-700 font-mono mt-1">
+              {formatBHD(financialMetrics.partsCost)}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1">
+              Component acquisition cost used in service
+            </div>
           </div>
-          <div className="text-2xl font-black text-amber-700 font-mono mt-1">
-            {formatBHD(financialMetrics.partsCost)}
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            Component acquisition cost used in service
-          </div>
-        </div>
+        )}
 
         {/* Labor Charges */}
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
@@ -262,18 +267,20 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
         </div>
 
         {/* Net Repair Profit */}
-        <div className="bg-white p-4 rounded-2xl border border-emerald-200 bg-emerald-50/20 shadow-xs">
-          <div className="text-xs font-bold text-emerald-800 uppercase tracking-wider flex items-center justify-between">
-            <span>Repair Profit</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+        {canViewCostAndProfit && (
+          <div className="bg-white p-4 rounded-2xl border border-emerald-200 bg-emerald-50/20 shadow-xs">
+            <div className="text-xs font-bold text-emerald-800 uppercase tracking-wider flex items-center justify-between">
+              <span>Repair Profit</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            </div>
+            <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
+              {formatBHD(financialMetrics.profit)}
+            </div>
+            <div className="text-[11px] text-emerald-800 mt-1">
+              Revenue minus parts wholesale cost
+            </div>
           </div>
-          <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
-            {formatBHD(financialMetrics.profit)}
-          </div>
-          <div className="text-[11px] text-emerald-800 mt-1">
-            Revenue minus parts wholesale cost
-          </div>
-        </div>
+        )}
       </div>
 
       {/* 2. Pipeline Status Distribution (Received, Diagnosing, In Progress, Waiting for Parts, Ready, Delivered, Cancelled) */}
@@ -417,15 +424,15 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
                 <th className="p-3 text-center">Completed / Ready</th>
                 <th className="p-3 text-center">In Progress / Pending</th>
                 <th className="p-3 text-right">Revenue Generated</th>
-                <th className="p-3 text-right">Parts Cost</th>
+                {canViewCostAndProfit && <th className="p-3 text-right">Parts Cost</th>}
                 <th className="p-3 text-right">Labor Charges</th>
-                <th className="p-3 text-right font-bold text-emerald-700">Net Profit</th>
+                {canViewCostAndProfit && <th className="p-3 text-right font-bold text-emerald-700">Net Profit</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {technicianSummary.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="p-6 text-center text-slate-400">
+                  <td colSpan={canViewCostAndProfit ? 8 : 6} className="p-6 text-center text-slate-400">
                     No repair records found for the selected period.
                   </td>
                 </tr>
@@ -454,15 +461,19 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
                     <td className="p-3 text-right font-mono text-slate-900 font-bold whitespace-nowrap">
                       {formatBHD(tech.revenue)}
                     </td>
-                    <td className="p-3 text-right font-mono text-amber-700 whitespace-nowrap">
-                      {formatBHD(tech.partsCost)}
-                    </td>
+                    {canViewCostAndProfit && (
+                      <td className="p-3 text-right font-mono text-amber-700 whitespace-nowrap">
+                        {formatBHD(tech.partsCost)}
+                      </td>
+                    )}
                     <td className="p-3 text-right font-mono text-blue-700 whitespace-nowrap">
                       {formatBHD(tech.laborCost)}
                     </td>
-                    <td className="p-3 text-right font-mono font-black text-emerald-700 text-sm whitespace-nowrap">
-                      {formatBHD(tech.profit)}
-                    </td>
+                    {canViewCostAndProfit && (
+                      <td className="p-3 text-right font-mono font-black text-emerald-700 text-sm whitespace-nowrap">
+                        {formatBHD(tech.profit)}
+                      </td>
+                    )}
                   </tr>
                 ))
               )}
@@ -546,7 +557,7 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
                   <th className="p-3">Issue</th>
                   <th className="p-3">Technician</th>
                   <th className="p-3 text-center">Status</th>
-                  <th className="p-3 text-right">Parts Cost</th>
+                  {canViewCostAndProfit && <th className="p-3 text-right">Parts Cost</th>}
                   <th className="p-3 text-right">Labor</th>
                   <th className="p-3 text-right font-bold text-slate-900">Total Billed</th>
                   <th className="p-3 text-right text-rose-700">Due</th>
@@ -658,9 +669,11 @@ export const RepairsReportSection: React.FC<RepairsReportSectionProps> = ({
                       <td className="p-3 text-center whitespace-nowrap">
                         {statusBadge}
                       </td>
-                      <td className="p-3 text-right font-mono text-amber-700 whitespace-nowrap">
-                        {formatBHD(pCost)}
-                      </td>
+                      {canViewCostAndProfit && (
+                        <td className="p-3 text-right font-mono text-amber-700 whitespace-nowrap">
+                          {formatBHD(pCost)}
+                        </td>
+                      )}
                       <td className="p-3 text-right font-mono text-blue-700 whitespace-nowrap">
                         {formatBHD(lCost)}
                       </td>

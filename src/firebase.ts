@@ -1,16 +1,36 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc,
+  getDocFromServer,
+  Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 // Initialize Firebase using the project's provisioned configuration
 export const firebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 
-// Initialize Firestore with the provisioned custom database ID
-export const db = getFirestore(
-  firebaseApp,
-  firebaseConfig.firestoreDatabaseId || undefined
-);
+// Initialize Firestore with multi-tab persistent IndexedDB local cache & graceful fallback
+const firestoreDbId = firebaseConfig.firestoreDatabaseId || undefined;
+let firestoreInstance: Firestore;
+try {
+  firestoreInstance = initializeFirestore(
+    firebaseApp,
+    {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    },
+    firestoreDbId
+  );
+} catch {
+  firestoreInstance = getFirestore(firebaseApp, firestoreDbId);
+}
+export const db: Firestore = firestoreInstance;
 
 // Initialize Firebase Authentication
 export const auth = getAuth(firebaseApp);
@@ -83,4 +103,6 @@ async function testConnection() {
   }
 }
 
-testConnection();
+if (typeof window !== 'undefined' && (typeof navigator === 'undefined' || navigator.onLine)) {
+  testConnection();
+}

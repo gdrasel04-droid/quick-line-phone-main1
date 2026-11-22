@@ -71,6 +71,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const { state, storage, activeUser } = useStorage();
   const permissions = storage.getUserPermissions(activeUser);
+  const canViewProfitAndCost = permissions.canViewProfitAndCost;
 
   // Dashboard Date Filter State (Today, Yesterday, This Week, This Month, This Year, All Time, Custom Date Range)
   const [datePreset, setDatePreset] = useState<
@@ -112,19 +113,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   // Quick Repair Form State
   const [repairCustomerName, setRepairCustomerName] = useState('');
-  const [repairCustomerPhone, setRepairCustomerPhone] = useState('+973 ');
-  const [repairDeviceBrand, setRepairDeviceBrand] = useState('Apple');
+  const [repairCustomerPhone, setRepairCustomerPhone] = useState('');
+  const [repairDeviceBrand, setRepairDeviceBrand] = useState('');
   const [repairDeviceModel, setRepairDeviceModel] = useState('');
   const [repairIssue, setRepairIssue] = useState('');
   const [repairCost, setRepairCost] = useState('');
-  const [repairAdvance, setRepairAdvance] = useState('0');
+  const [repairAdvance, setRepairAdvance] = useState('');
 
   // Quick Customer Form State
   const [custName, setCustName] = useState('');
-  const [custPhone, setCustPhone] = useState('+973 ');
+  const [custPhone, setCustPhone] = useState('');
   const [custCPR, setCustCPR] = useState('');
   const [custEmail, setCustEmail] = useState('');
-  const [custAddress, setCustAddress] = useState('Sitra, Bahrain');
+  const [custAddress, setCustAddress] = useState('');
   const [custNotes, setCustNotes] = useState('');
 
   // Quick Expense Form State
@@ -315,7 +316,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const newTicket = storage.addRepairTicket({
       customerName: repairCustomerName.trim(),
       customerPhone: repairCustomerPhone.trim(),
-      deviceBrand: repairDeviceBrand,
+      deviceBrand: repairDeviceBrand || 'Other',
       deviceModel: repairDeviceModel.trim(),
       issueDescription: repairIssue.trim(),
       estimatedCost: estimated,
@@ -331,11 +332,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     // Reset form & close
     setRepairCustomerName('');
-    setRepairCustomerPhone('+973 ');
+    setRepairCustomerPhone('');
+    setRepairDeviceBrand('');
     setRepairDeviceModel('');
     setRepairIssue('');
     setRepairCost('');
-    setRepairAdvance('0');
+    setRepairAdvance('');
     setQuickRepairOpen(false);
 
     triggerToast(`Repair Ticket ${newTicket.ticketNumber} created successfully!`);
@@ -354,15 +356,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       phone: custPhone.trim(),
       cprNumber: custCPR.trim() || undefined,
       email: custEmail.trim() || undefined,
-      address: custAddress.trim() || 'Sitra, Bahrain',
+      address: custAddress.trim() || undefined,
       notes: custNotes.trim() || undefined,
     });
 
     setCustName('');
-    setCustPhone('+973 ');
+    setCustPhone('');
     setCustCPR('');
     setCustEmail('');
-    setCustAddress('Sitra, Bahrain');
+    setCustAddress('');
     setCustNotes('');
     setQuickCustomerOpen(false);
 
@@ -1359,25 +1361,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          <div className="bg-slate-50/80 rounded-xl px-3 py-2 border border-slate-200/80">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total COGS / Cost</div>
-            <div className="font-mono font-black text-sm text-slate-800 mt-0.5">
-              {formatBHD(metrics.todayCostAmount)}
-            </div>
-            <div className="text-[10px] text-slate-500 font-mono truncate">
-              Items: {formatBHD(metrics.todayProductCostAmount)} • Parts: {formatBHD(metrics.todayRepairCost)}
-            </div>
-          </div>
+          {canViewProfitAndCost && (
+            <>
+              <div className="bg-slate-50/80 rounded-xl px-3 py-2 border border-slate-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total COGS / Cost</div>
+                <div className="font-mono font-black text-sm text-slate-800 mt-0.5">
+                  {formatBHD(metrics.todayCostAmount)}
+                </div>
+                <div className="text-[10px] text-slate-500 font-mono truncate">
+                  Items: {formatBHD(metrics.todayProductCostAmount)} • Parts: {formatBHD(metrics.todayRepairCost)}
+                </div>
+              </div>
 
-          <div className="bg-emerald-50/60 rounded-xl px-3 py-2 border border-emerald-200/80">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Gross Profit</div>
-            <div className="font-mono font-black text-sm text-emerald-700 mt-0.5">
-              {formatBHD(metrics.grossProfit)}
-            </div>
-            <div className="text-[10px] text-emerald-700 font-mono truncate">
-              Sales - COGS ({profitMarginPercent || '0.0'}%)
-            </div>
-          </div>
+              <div className="bg-emerald-50/60 rounded-xl px-3 py-2 border border-emerald-200/80">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800">Gross Profit</div>
+                <div className="font-mono font-black text-sm text-emerald-700 mt-0.5">
+                  {formatBHD(metrics.grossProfit)}
+                </div>
+                <div className="text-[10px] text-emerald-700 font-mono truncate">
+                  Sales - COGS ({profitMarginPercent || '0.0'}%)
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="bg-rose-50/60 rounded-xl px-3 py-2 border border-rose-200/80">
             <div className="text-[10px] font-bold uppercase tracking-wider text-rose-800">Expenses</div>
@@ -1389,31 +1395,33 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          <div
-            className={`rounded-xl px-3 py-2 border ${
-              metrics.netProfit >= 0
-                ? 'bg-blue-50/60 border-blue-200/80'
-                : 'bg-rose-50/70 border-rose-200/80'
-            }`}
-          >
+          {canViewProfitAndCost && (
             <div
-              className={`text-[10px] font-bold uppercase tracking-wider ${
-                metrics.netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
+              className={`rounded-xl px-3 py-2 border ${
+                metrics.netProfit >= 0
+                  ? 'bg-blue-50/60 border-blue-200/80'
+                  : 'bg-rose-50/70 border-rose-200/80'
               }`}
             >
-              Net Profit
+              <div
+                className={`text-[10px] font-bold uppercase tracking-wider ${
+                  metrics.netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
+                }`}
+              >
+                Net Profit
+              </div>
+              <div
+                className={`font-mono font-black text-sm mt-0.5 ${
+                  metrics.netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'
+                }`}
+              >
+                {formatBHD(metrics.netProfit)}
+              </div>
+              <div className="text-[10px] text-slate-500 font-mono truncate">
+                Gross Profit - Expenses
+              </div>
             </div>
-            <div
-              className={`font-mono font-black text-sm mt-0.5 ${
-                metrics.netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'
-              }`}
-            >
-              {formatBHD(metrics.netProfit)}
-            </div>
-            <div className="text-[10px] text-slate-500 font-mono truncate">
-              Gross Profit - Expenses
-            </div>
-          </div>
+          )}
 
           <div className="bg-teal-50/60 rounded-xl px-3 py-2 border border-teal-200/80">
             <div className="text-[10px] font-bold uppercase tracking-wider text-teal-800">
@@ -1485,40 +1493,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         {/* 3. Gross Profit & Net Profit */}
-        <div
-          onClick={() => onNavigate('reports')}
-          className="bg-white rounded-2xl p-4 border border-emerald-200 shadow-xs bg-emerald-50/20 hover:border-emerald-300 hover:shadow-md transition-all cursor-pointer group"
-        >
-          <div className="flex items-center justify-between text-slate-500 text-xs font-semibold mb-2">
-            <span className="group-hover:text-emerald-700 transition-colors">Gross Profit</span>
-            <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center group-hover:bg-emerald-600 group-hover:text-white transition-colors">
-              <TrendingUp className="w-4 h-4" />
+        {canViewProfitAndCost && (
+          <div
+            onClick={() => onNavigate('reports')}
+            className="bg-white rounded-2xl p-4 border border-emerald-200 shadow-xs bg-emerald-50/20 hover:border-emerald-300 hover:shadow-md transition-all cursor-pointer group"
+          >
+            <div className="flex items-center justify-between text-slate-500 text-xs font-semibold mb-2">
+              <span className="group-hover:text-emerald-700 transition-colors">Gross Profit</span>
+              <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center group-hover:bg-emerald-600 group-hover:text-white transition-colors">
+                <TrendingUp className="w-4 h-4" />
+              </div>
+            </div>
+            <div className="text-lg sm:text-xl font-extrabold text-emerald-700 font-mono">
+              {formatBHD(metrics.grossProfit)}
+            </div>
+            <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 mt-1">
+              <span>COGS: {formatBHD(metrics.todayCostAmount || 0)}</span>
+              <span className="text-purple-700 font-semibold">
+                Repair Profit: {formatBHD(metrics.todayRepairProfit || 0)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-semibold mt-1 pt-1 border-t border-emerald-100/80">
+              <span className="text-emerald-700 truncate">
+                {profitMarginPercent ? `Margin: ${profitMarginPercent}%` : 'Revenue - Cost'}
+              </span>
+              <span
+                className={`px-1.5 py-0.2 text-[10px] font-bold font-mono rounded ${
+                  metrics.netProfit >= 0
+                    ? 'bg-blue-100 text-blue-800'
+                    : 'bg-rose-100 text-rose-800'
+                }`}
+              >
+                Net: {formatBHD(metrics.netProfit)}
+              </span>
             </div>
           </div>
-          <div className="text-lg sm:text-xl font-extrabold text-emerald-700 font-mono">
-            {formatBHD(metrics.grossProfit)}
-          </div>
-          <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 mt-1">
-            <span>COGS: {formatBHD(metrics.todayCostAmount || 0)}</span>
-            <span className="text-purple-700 font-semibold">
-              Repair Profit: {formatBHD(metrics.todayRepairProfit || 0)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] font-semibold mt-1 pt-1 border-t border-emerald-100/80">
-            <span className="text-emerald-700 truncate">
-              {profitMarginPercent ? `Margin: ${profitMarginPercent}%` : 'Revenue - Cost'}
-            </span>
-            <span
-              className={`px-1.5 py-0.2 text-[10px] font-bold font-mono rounded ${
-                metrics.netProfit >= 0
-                  ? 'bg-blue-100 text-blue-800'
-                  : 'bg-rose-100 text-rose-800'
-              }`}
-            >
-              Net: {formatBHD(metrics.netProfit)}
-            </span>
-          </div>
-        </div>
+        )}
 
         {/* 4. Period Expenses */}
         <div
@@ -1926,7 +1936,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <div className="min-w-0">
                       <div className="font-bold text-slate-800 truncate">{st.salesman?.name}</div>
                       <div className="text-[10px] text-slate-500 font-mono">
-                        {st.totalInvoices} inv • Profit: {formatBHD(st.grossProfit)}
+                        {st.totalInvoices} inv{canViewProfitAndCost ? ` • Profit: ${formatBHD(st.grossProfit)}` : ''}
                       </div>
                     </div>
                     <div className="text-right shrink-0 font-mono">
@@ -2497,10 +2507,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Device Brand</label>
                   <select
+                    required
                     value={repairDeviceBrand}
                     onChange={(e) => setRepairDeviceBrand(e.target.value)}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 bg-white"
                   >
+                    <option value="">Select Brand...</option>
                     <option value="Apple">Apple iPhone</option>
                     <option value="Samsung">Samsung Galaxy</option>
                     <option value="Xiaomi">Xiaomi / Redmi</option>
@@ -3140,14 +3152,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {formatBHD(smPeriodStats.totalSales)}
                     </span>
                   </div>
-                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
-                    <span className="text-[10px] font-bold text-emerald-700 uppercase block">
-                      Period Profit
-                    </span>
-                    <span className="font-mono font-black text-emerald-800">
-                      {formatBHD(smPeriodStats.grossProfit)}
-                    </span>
-                  </div>
+                  {canViewProfitAndCost && (
+                    <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                      <span className="text-[10px] font-bold text-emerald-700 uppercase block">
+                        Period Profit
+                      </span>
+                      <span className="font-mono font-black text-emerald-800">
+                        {formatBHD(smPeriodStats.grossProfit)}
+                      </span>
+                    </div>
+                  )}
                   <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200">
                     <span className="text-[10px] font-bold text-blue-700 uppercase block">
                       Period Collected
@@ -3265,7 +3279,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="min-w-0">
                         <div className="font-bold text-slate-800 truncate">{it.name || it.productName || 'Item'}</div>
                         <div className="text-[10px] text-slate-500 font-mono">
-                          Qty: {it.quantity} • Cost: {formatBHD(it.costPrice || it.purchasePrice || 0)}
+                          Qty: {it.quantity}{canViewProfitAndCost ? ` • Cost: ${formatBHD(it.costPrice || it.purchasePrice || 0)}` : ''}
                         </div>
                       </div>
                       <span className="font-mono font-bold text-slate-900 shrink-0">
@@ -3369,14 +3383,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
-                  Purchase Cost
-                </span>
-                <span className="font-mono font-bold text-slate-700">
-                  {formatBHD(selectedImeiDetail.costPrice || selectedImeiDetail.purchasePrice || 0)}
-                </span>
-              </div>
+              {canViewProfitAndCost && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
+                    Purchase Cost
+                  </span>
+                  <span className="font-mono font-bold text-slate-700">
+                    {formatBHD(selectedImeiDetail.costPrice || selectedImeiDetail.purchasePrice || 0)}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-3 border-t border-slate-100">
@@ -3464,14 +3480,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
               </div>
 
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
-                  Cost Price
-                </span>
-                <span className="font-mono font-bold text-slate-700">
-                  {formatBHD(selectedProductDetail.costPrice || selectedProductDetail.purchasePrice || 0)}
-                </span>
-              </div>
+              {canViewProfitAndCost && (
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">
+                    Cost Price
+                  </span>
+                  <span className="font-mono font-bold text-slate-700">
+                    {formatBHD(selectedProductDetail.costPrice || selectedProductDetail.purchasePrice || 0)}
+                  </span>
+                </div>
+              )}
 
               <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
                 <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block mb-0.5">

@@ -30,6 +30,7 @@ import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { isSuperAdminEmail } from '../../services/authService';
 import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from './FirebaseAuthModal';
+import { PWAInstallButton } from './PWAInstallButton';
 import { getCurrentTime12h } from '../../utils/dateUtils';
 
 interface HeaderProps {
@@ -88,7 +89,7 @@ export const Header: React.FC<HeaderProps> = ({
     setIsRefreshing(true);
     try {
       // Safely pull latest cloud documents without duplicating transactions or signing user out
-      await syncService.triggerSync(0);
+      await syncService.syncWithFirebase({ forcePull: true });
       storage.notify();
       if (onRefreshData) {
         onRefreshData('App data safely refreshed from database.');
@@ -152,16 +153,22 @@ export const Header: React.FC<HeaderProps> = ({
                   POS Live
                 </span>
               </div>
-              <div className="flex items-center gap-1 text-xs text-slate-500 mt-0.5">
-                <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
-                <span className="truncate max-w-[150px] sm:max-w-none">{state.settings.address || state.settings.location || 'Kingdom of Bahrain'}</span>
-                {Boolean(state.settings.crNumber) && (
-                  <>
-                    <span className="text-slate-300">•</span>
-                    <span className="text-slate-600 font-mono text-[11px] shrink-0">CR: {state.settings.crNumber}</span>
-                  </>
-                )}
-              </div>
+              {(Boolean(state.settings.address || state.settings.location) || Boolean(state.settings.crNumber)) && (
+                <div className="flex items-center gap-1 text-xs text-slate-500 mt-0.5">
+                  {Boolean(state.settings.address || state.settings.location) && (
+                    <>
+                      <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
+                      <span className="truncate max-w-[150px] sm:max-w-none">{state.settings.address || state.settings.location}</span>
+                    </>
+                  )}
+                  {Boolean(state.settings.crNumber) && (
+                    <>
+                      {Boolean(state.settings.address || state.settings.location) && <span className="text-slate-300">•</span>}
+                      <span className="text-slate-600 font-mono text-[11px] shrink-0">CR: {state.settings.crNumber}</span>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -230,8 +237,10 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
 
-        {/* Right: Cloud Sync, Time, Active User */}
+        {/* Right: Cloud Sync, PWA Install, Time, Active User */}
         <div className="flex items-center gap-2.5">
+          <PWAInstallButton compact />
+
           {/* Requirement 4: Clearly Visible Refresh Button near top of app */}
           <button
             type="button"
@@ -254,15 +263,19 @@ export const Header: React.FC<HeaderProps> = ({
                 ? 'bg-amber-50 text-amber-850 border-amber-300 hover:bg-amber-100'
                 : sync.isSyncing
                 ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100 animate-pulse'
+                : sync.pendingQueueCount > 0
+                ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
                 : isAuthenticated
                 ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                 : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
             }`}
             title={
               !sync.isOnline
-                ? 'Offline Mode: Data saved in local storage. Automatic cloud sync resumes when online.'
+                ? `Offline Mode: Saved in IndexedDB${sync.pendingQueueCount > 0 ? ` (${sync.pendingQueueCount} pending upload)` : ''}. Auto-sync resumes when online.`
                 : sync.isSyncing
                 ? 'Syncing changes with Firebase Firestore...'
+                : sync.pendingQueueCount > 0
+                ? `${sync.pendingQueueCount} pending change(s) queued for Firebase sync`
                 : isAuthenticated
                 ? `Firebase Connected: ${firebaseUser?.email} • Auto-sync active`
                 : 'Firebase Auth: Click to Sign In'
@@ -281,9 +294,13 @@ export const Header: React.FC<HeaderProps> = ({
             )}
             <span className="font-medium text-[11px]">
               {!sync.isOnline
-                ? 'Offline (Local)'
+                ? sync.pendingQueueCount > 0
+                  ? `Offline (${sync.pendingQueueCount} Queued)`
+                  : 'Offline (IndexedDB)'
                 : sync.isSyncing
                 ? 'Syncing...'
+                : sync.pendingQueueCount > 0
+                ? `Queued (${sync.pendingQueueCount})`
                 : isAuthenticated
                 ? 'Firebase Active'
                 : 'Firebase Login'}

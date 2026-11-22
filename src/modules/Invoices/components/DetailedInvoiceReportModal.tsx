@@ -54,7 +54,9 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   customEndDate,
   sales,
 }) => {
-  const { state } = useStorage();
+  const { state, storage } = useStorage();
+  const canViewProfitAndCost = storage.hasSpecialPermission('viewProfitAndCost');
+  const shopSettings = storage.getShopSettings();
 
   // Persisted field selection (Requirement 6: Remember user's last selected fields for next PDF download)
   const [selectedFields, setSelectedFields] = useState<DetailedPdfFieldSelection>(() =>
@@ -67,6 +69,16 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   const [validationWarning, setValidationWarning] = useState<string | null>(null);
   const [reportSearchQuery, setReportSearchQuery] = useState<string>('');
   const [isGeneratingPdf, setIsGeneratingPdf] = useState<boolean>(false);
+
+  const effectiveSelectedFields = useMemo<DetailedPdfFieldSelection>(() => {
+    if (canViewProfitAndCost) return selectedFields;
+    return {
+      ...selectedFields,
+      purchaseCostPrice: false,
+      cogs: false,
+      profit: false,
+    };
+  }, [selectedFields, canViewProfitAndCost]);
 
   // Reload saved fields and start on the selection popup whenever modal opens
   useEffect(() => {
@@ -94,6 +106,11 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   const handleSelectAll = () => {
     setValidationWarning(null);
     const allSelected = createAllSelectedDetailedPdfFields();
+    if (!canViewProfitAndCost) {
+      allSelected.purchaseCostPrice = false;
+      allSelected.cogs = false;
+      allSelected.profit = false;
+    }
     setSelectedFields(allSelected);
     saveDetailedPdfFields(allSelected);
   };
@@ -106,13 +123,21 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   };
 
   const isVatEnabled =
-    state.settings.vatEnabled !== false && state.settings.enableVat !== false;
+    shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
+
+  const isFieldVisible = (key: DetailedPdfFieldKey) => {
+    if (!isVatEnabled && key === 'vat') return false;
+    if (!canViewProfitAndCost && (key === 'purchaseCostPrice' || key === 'cogs' || key === 'profit')) {
+      return false;
+    }
+    return true;
+  };
 
   const selectedCount = useMemo(() => {
     return DETAILED_PDF_FIELD_DEFINITIONS.filter(
-      (def) => (isVatEnabled || def.key !== 'vat') && selectedFields[def.key]
+      (def) => isFieldVisible(def.key) && effectiveSelectedFields[def.key]
     ).length;
-  }, [selectedFields, isVatEnabled]);
+  }, [effectiveSelectedFields, isVatEnabled, canViewProfitAndCost]);
 
   // Filtered sales inside modal if search query applied
   const filteredSales = useMemo(() => {
@@ -147,7 +172,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
     const totalVAT = validSales.reduce((sum, s) => sum + (s.taxAmount || 0), 0);
 
     const totalItemsCount = validSales.reduce((acc, s) => {
-      return acc + (s.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0);
+      return acc + (s.items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0);
     }, 0);
 
     return {
@@ -177,37 +202,34 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
   // Check if any item-level table column is selected
   const hasAnyItemColumnSelected = useMemo(() => {
     return Boolean(
-      selectedFields.itemName ||
-        selectedFields.itemCodeSku ||
-        selectedFields.barcode ||
-        selectedFields.imei ||
-        selectedFields.description ||
-        selectedFields.returnRefundStatus ||
-        selectedFields.quantity ||
-        selectedFields.purchaseCostPrice ||
-        selectedFields.saleUnitPrice ||
-        selectedFields.discount ||
-        selectedFields.vat ||
-        selectedFields.lineTotal ||
-        selectedFields.cogs ||
-        selectedFields.profit
+      effectiveSelectedFields.itemName ||
+        effectiveSelectedFields.itemCodeSku ||
+        effectiveSelectedFields.barcode ||
+        effectiveSelectedFields.imei ||
+        effectiveSelectedFields.description ||
+        effectiveSelectedFields.returnRefundStatus ||
+        effectiveSelectedFields.quantity ||
+        effectiveSelectedFields.purchaseCostPrice ||
+        effectiveSelectedFields.saleUnitPrice ||
+        effectiveSelectedFields.discount ||
+        effectiveSelectedFields.vat ||
+        effectiveSelectedFields.lineTotal ||
+        effectiveSelectedFields.cogs ||
+        effectiveSelectedFields.profit
     );
-  }, [selectedFields]);
+  }, [effectiveSelectedFields]);
 
   // Early return ONLY after all hooks have been unconditionally called
   if (!isOpen) return null;
 
   // Metadata & Shop Information from saved Settings (Requirement 13)
-  const isMainShop = state.activeShopId === 'branch_1' || !state.activeShopId;
-  const storeName = state.settings.shopName || state.settings.storeName || (isMainShop ? 'Quick Line Phone' : '');
-  const shopLogo = state.settings.logoUrl || state.settings.logo || '';
-  const crNumber = state.settings.crNumber || (isMainShop ? '89421-3' : '');
-  const vatNumber = isVatEnabled
-    ? state.settings.vatNumber || (isMainShop ? '200089421000002' : '')
-    : '';
-  const address = state.settings.address || state.settings.location || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const phone = state.settings.phone || (isMainShop ? '+973 3998 7412' : '');
-  const email = state.settings.email || '';
+  const storeName = shopSettings.shopName || shopSettings.storeName || '';
+  const shopLogo = shopSettings.logoUrl || shopSettings.logo || '';
+  const crNumber = shopSettings.crNumber || '';
+  const vatNumber = isVatEnabled ? shopSettings.vatNumber || '' : '';
+  const address = shopSettings.address || shopSettings.location || '';
+  const phone = shopSettings.phone || '';
+  const email = shopSettings.email || '';
 
   const now = new Date();
   const printTimestamp =
@@ -246,11 +268,11 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
       const pdfBlob = await generateDetailedReportPdfBlob({
         sales: filteredSales,
         periodLabel,
-        settings: state.settings,
+        settings: shopSettings,
         reportDocNumber,
         printTimestamp,
         summary,
-        selectedFields,
+        selectedFields: effectiveSelectedFields,
         customers: state.customers,
         products: state.products,
         salesmen: state.salesmen,
@@ -276,8 +298,10 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
       `📅 Period: ${periodLabel}\n` +
       `🧾 Total Invoices: ${summary.totalInvoices}\n` +
       `💰 Total Sales: ${formatBHD(summary.totalSales)}\n` +
-      `📦 Total COGS: ${formatBHD(summary.totalCOGS)}\n` +
-      `📈 Gross Profit: ${formatBHD(summary.grossProfit)} (${summary.grossMargin.toFixed(1)}%)\n` +
+      (canViewProfitAndCost
+        ? `📦 Total COGS: ${formatBHD(summary.totalCOGS)}\n` +
+          `📈 Gross Profit: ${formatBHD(summary.grossProfit)} (${summary.grossMargin.toFixed(1)}%)\n`
+        : '') +
       `✅ Total Paid: ${formatBHD(summary.totalPaid)}\n` +
       `⏳ Total Due: ${formatBHD(summary.totalDue)}\n` +
       `🕒 Generated: ${printTimestamp}`
@@ -295,7 +319,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
       const pdfBlob = await generateDetailedReportPdfBlob({
         sales: filteredSales,
         periodLabel,
-        settings: state.settings,
+        settings: shopSettings,
         reportDocNumber,
         printTimestamp,
         summary,
@@ -353,11 +377,11 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
       const pdfBlob = await generateDetailedReportPdfBlob({
         sales: filteredSales,
         periodLabel,
-        settings: state.settings,
+        settings: shopSettings,
         reportDocNumber,
         printTimestamp,
         summary,
-        selectedFields,
+        selectedFields: effectiveSelectedFields,
         customers: state.customers,
         products: state.products,
         salesmen: state.salesmen,
@@ -382,10 +406,10 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
     (d) => d.group === 'invoice_customer'
   );
   const itemDetailFields = DETAILED_PDF_FIELD_DEFINITIONS.filter(
-    (d) => d.group === 'item_details'
+    (d) => d.group === 'item_details' && isFieldVisible(d.key)
   );
   const financialFields = DETAILED_PDF_FIELD_DEFINITIONS.filter(
-    (d) => d.group === 'financials' && (isVatEnabled || d.key !== 'vat')
+    (d) => d.group === 'financials' && isFieldVisible(d.key)
   );
 
   return createPortal(
@@ -588,20 +612,24 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                       {formatBHD(summary.totalSales)}
                     </div>
                   </div>
-                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div className="text-[10px] font-bold uppercase text-slate-500">Total COGS</div>
-                    <div className="text-sm font-black font-mono text-slate-800 mt-0.5">
-                      {formatBHD(summary.totalCOGS)}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
-                    <div className="text-[10px] font-bold uppercase text-emerald-800">
-                      Gross Profit
-                    </div>
-                    <div className="text-sm font-black font-mono text-emerald-900 mt-0.5">
-                      {formatBHD(summary.grossProfit)}
-                    </div>
-                  </div>
+                  {canViewProfitAndCost && (
+                    <>
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                        <div className="text-[10px] font-bold uppercase text-slate-500">Total COGS</div>
+                        <div className="text-sm font-black font-mono text-slate-800 mt-0.5">
+                          {formatBHD(summary.totalCOGS)}
+                        </div>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                        <div className="text-[10px] font-bold uppercase text-emerald-800">
+                          Gross Profit
+                        </div>
+                        <div className="text-sm font-black font-mono text-emerald-900 mt-0.5">
+                          {formatBHD(summary.grossProfit)}
+                        </div>
+                      </div>
+                    </>
+                  )}
                   <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                     <div className="text-[10px] font-bold uppercase text-slate-500">Total Paid</div>
                     <div className="text-sm font-black font-mono text-emerald-700 mt-0.5">
@@ -815,11 +843,15 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                   Total Revenue:{' '}
                   <strong className="text-blue-700">{formatBHD(summary.totalSales)}</strong>
                 </span>
-                <span>•</span>
-                <span>
-                  Gross Profit:{' '}
-                  <strong className="text-emerald-700">{formatBHD(summary.grossProfit)}</strong>
-                </span>
+                {canViewProfitAndCost && (
+                  <>
+                    <span>•</span>
+                    <span>
+                      Gross Profit:{' '}
+                      <strong className="text-emerald-700">{formatBHD(summary.grossProfit)}</strong>
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -953,10 +985,14 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
               <div className="mb-5 bg-slate-50 border border-slate-300 rounded-xl p-3.5 print:border-slate-400">
                 <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 mb-2 flex items-center justify-between border-b border-slate-200 pb-1.5">
                   <span>Executive Summary • Period: {periodLabel}</span>
-                  <span>Accounting Base: Sales − COGS = Gross Profit</span>
+                  <span>
+                    {canViewProfitAndCost
+                      ? 'Accounting Base: Sales − COGS = Gross Profit'
+                      : 'Sales & Payment Summary'}
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                <div className={`grid grid-cols-2 ${canViewProfitAndCost ? 'sm:grid-cols-6' : 'sm:grid-cols-4'} gap-2.5`}>
                   {/* 1. Total Invoices */}
                   <div className="p-2.5 bg-white rounded-lg border border-slate-200 text-center">
                     <div className="text-[9.5px] uppercase font-bold text-slate-400">
@@ -979,27 +1015,31 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                     <div className="text-[8.5px] text-blue-600">Total revenue</div>
                   </div>
 
-                  {/* 3. Total COGS */}
-                  <div className="p-2.5 bg-white rounded-lg border border-slate-200 text-center">
-                    <div className="text-[9.5px] uppercase font-bold text-slate-500">Total COGS</div>
-                    <div className="text-base font-black font-mono text-slate-800 mt-0.5">
-                      {formatBHD(summary.totalCOGS)}
-                    </div>
-                    <div className="text-[8.5px] text-slate-400">Cost of goods sold</div>
-                  </div>
+                  {canViewProfitAndCost && (
+                    <>
+                      {/* 3. Total COGS */}
+                      <div className="p-2.5 bg-white rounded-lg border border-slate-200 text-center">
+                        <div className="text-[9.5px] uppercase font-bold text-slate-500">Total COGS</div>
+                        <div className="text-base font-black font-mono text-slate-800 mt-0.5">
+                          {formatBHD(summary.totalCOGS)}
+                        </div>
+                        <div className="text-[8.5px] text-slate-400">Cost of goods sold</div>
+                      </div>
 
-                  {/* 4. Gross Profit */}
-                  <div className="p-2.5 bg-emerald-50/60 rounded-lg border border-emerald-200 text-center">
-                    <div className="text-[9.5px] uppercase font-bold text-emerald-800">
-                      Gross Profit
-                    </div>
-                    <div className="text-base font-black font-mono text-emerald-900 mt-0.5">
-                      {formatBHD(summary.grossProfit)}
-                    </div>
-                    <div className="text-[8.5px] text-emerald-700 font-semibold">
-                      {summary.grossMargin.toFixed(1)}% margin
-                    </div>
-                  </div>
+                      {/* 4. Gross Profit */}
+                      <div className="p-2.5 bg-emerald-50/60 rounded-lg border border-emerald-200 text-center">
+                        <div className="text-[9.5px] uppercase font-bold text-emerald-800">
+                          Gross Profit
+                        </div>
+                        <div className="text-base font-black font-mono text-emerald-900 mt-0.5">
+                          {formatBHD(summary.grossProfit)}
+                        </div>
+                        <div className="text-[8.5px] text-emerald-700 font-semibold">
+                          {summary.grossMargin.toFixed(1)}% margin
+                        </div>
+                      </div>
+                    </>
+                  )}
 
                   {/* 5. Total Paid */}
                   <div className="p-2.5 bg-white rounded-lg border border-slate-200 text-center">
@@ -1044,13 +1084,13 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                     const { dateStr, timeStr } = extractSavedInvoiceDateTime(sale);
                     const cust = resolveDetailedInvoiceCustomer(sale, state.customers);
                     const hasFooterFields = Boolean(
-                      selectedFields.discount ||
-                        selectedFields.vat ||
-                        selectedFields.cogs ||
-                        selectedFields.profit ||
-                        selectedFields.invoiceTotal ||
-                        selectedFields.paid ||
-                        selectedFields.due
+                      effectiveSelectedFields.discount ||
+                        effectiveSelectedFields.vat ||
+                        effectiveSelectedFields.cogs ||
+                        effectiveSelectedFields.profit ||
+                        effectiveSelectedFields.invoiceTotal ||
+                        effectiveSelectedFields.paid ||
+                        effectiveSelectedFields.due
                     );
 
                     return (
@@ -1144,27 +1184,27 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                   {selectedFields.quantity && (
                                     <th className="py-1.5 px-2 text-center">Qty</th>
                                   )}
-                                  {selectedFields.purchaseCostPrice && (
+                                  {effectiveSelectedFields.purchaseCostPrice && (
                                     <th className="py-1.5 px-2 text-right">Cost Price</th>
                                   )}
-                                  {selectedFields.saleUnitPrice && (
+                                  {effectiveSelectedFields.saleUnitPrice && (
                                     <th className="py-1.5 px-2 text-right">Unit Price</th>
                                   )}
-                                  {selectedFields.discount && (
+                                  {effectiveSelectedFields.discount && (
                                     <th className="py-1.5 px-2 text-right">Discount</th>
                                   )}
-                                  {selectedFields.vat && (
+                                  {effectiveSelectedFields.vat && (
                                     <th className="py-1.5 px-2 text-right">VAT</th>
                                   )}
-                                  {selectedFields.lineTotal && (
+                                  {effectiveSelectedFields.lineTotal && (
                                     <th className="py-1.5 px-2 text-right font-black">
                                       Line Total
                                     </th>
                                   )}
-                                  {selectedFields.cogs && (
+                                  {effectiveSelectedFields.cogs && (
                                     <th className="py-1.5 px-2 text-right text-slate-500">COGS</th>
                                   )}
-                                  {selectedFields.profit && (
+                                  {effectiveSelectedFields.profit && (
                                     <th className="py-1.5 px-2 text-right font-bold text-emerald-800">
                                       Profit
                                     </th>
@@ -1232,37 +1272,37 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                             {meta.quantity}
                                           </td>
                                         )}
-                                        {selectedFields.purchaseCostPrice && (
+                                        {effectiveSelectedFields.purchaseCostPrice && (
                                           <td className="py-1.5 px-2 text-right font-mono text-slate-600 whitespace-nowrap">
                                             {formatBHD(meta.unitCost)}
                                           </td>
                                         )}
-                                        {selectedFields.saleUnitPrice && (
+                                        {effectiveSelectedFields.saleUnitPrice && (
                                           <td className="py-1.5 px-2 text-right font-mono text-slate-700 whitespace-nowrap">
                                             {formatBHD(meta.unitPrice)}
                                           </td>
                                         )}
-                                        {selectedFields.discount && (
+                                        {effectiveSelectedFields.discount && (
                                           <td className="py-1.5 px-2 text-right font-mono text-slate-500 whitespace-nowrap">
                                             {formatBHD(meta.itemDiscount)}
                                           </td>
                                         )}
-                                        {selectedFields.vat && (
+                                        {effectiveSelectedFields.vat && (
                                           <td className="py-1.5 px-2 text-right font-mono text-slate-500 whitespace-nowrap">
                                             {formatBHD(meta.itemVAT)}
                                           </td>
                                         )}
-                                        {selectedFields.lineTotal && (
+                                        {effectiveSelectedFields.lineTotal && (
                                           <td className="py-1.5 px-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
                                             {formatBHD(meta.lineTotal)}
                                           </td>
                                         )}
-                                        {selectedFields.cogs && (
+                                        {effectiveSelectedFields.cogs && (
                                           <td className="py-1.5 px-2 text-right font-mono text-slate-500 whitespace-nowrap">
                                             {formatBHD(meta.itemCOGS)}
                                           </td>
                                         )}
-                                        {selectedFields.profit && (
+                                        {effectiveSelectedFields.profit && (
                                           <td
                                             className={`py-1.5 px-2 text-right font-mono font-bold whitespace-nowrap ${
                                               meta.itemProfit >= 0
@@ -1311,7 +1351,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                                   </strong>
                                 </span>
                               )}
-                              {selectedFields.cogs && (
+                              {effectiveSelectedFields.cogs && (
                                 <span>
                                   COGS:{' '}
                                   <strong className="text-slate-800">{formatBHD(saleCost)}</strong>
@@ -1320,7 +1360,7 @@ export const DetailedInvoiceReportModal: React.FC<DetailedInvoiceReportModalProp
                             </div>
 
                             <div className="flex items-center gap-3 font-bold flex-wrap">
-                              {selectedFields.profit && (
+                              {effectiveSelectedFields.profit && (
                                 <span>
                                   Profit:{' '}
                                   <strong className="text-emerald-800">

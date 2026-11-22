@@ -40,7 +40,17 @@ import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
-import { recalculateSaleItemWithDiscount } from '../../utils/invoiceDiscountSummary';
+import {
+  recalculateSaleItemWithDiscount,
+  resolveSaleVatPresentation,
+  roundBHD,
+} from '../../utils/invoiceDiscountSummary';
+import {
+  computeConsignmentSellingVat,
+  computeSaleLineVat,
+  normalizeVatRatePercent,
+} from '../../utils/consignmentVat';
+import { buildOriginalInvoiceWarrantyRemarks } from '../../utils/warrantyReplacementService';
 
 interface InvoicesViewProps {
   onPrintInvoice: (sale: Sale, options?: { autoSendWhatsApp?: boolean }) => void;
@@ -99,6 +109,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   const [editSettlementDate, setEditSettlementDate] = useState<string>('');
   const [isSavingInvoiceDate, setIsSavingInvoiceDate] = useState<boolean>(false);
 
+  // Post-Sale Staff / Salesman Reassignment State
+  const [isStaffReassignOpen, setIsStaffReassignOpen] = useState<boolean>(false);
+  const [selectedReassignStaffValue, setSelectedReassignStaffValue] = useState<string>('__not_assigned__');
+  const [staffReassignReason, setStaffReassignReason] = useState<string>('');
+  const [staffReassignError, setStaffReassignError] = useState<string>('');
+  const [isSavingStaffReassign, setIsSavingStaffReassign] = useState<boolean>(false);
+
   // Close three-dot menu when clicking outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -114,11 +131,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
 
-  const isAdmin =
-    !activeUser ||
-    activeUser.role === 'admin' ||
-    activeUser.role === 'manager' ||
-    activeUser.role === 'super_admin';
+  const perms = storage.getUserPermissions(activeUser);
+  const canViewProfitAndCost = perms.canViewProfitAndCost;
+  const canEditInvoice = perms.isSuperAdmin || perms.isAdmin || perms.actions?.edit || perms.canEditInvoices;
+  const canAssignStaff = storage.canAssignInvoiceStaff(activeUser);
+  const canDeleteInvoice = perms.isSuperAdmin || perms.isAdmin || perms.canDeleteRecords;
 
   const allSalesAndRepairInvoices = useMemo(() => {
     return getUnifiedSalesAndRepairInvoices(state.sales, state.repairs || [], state.invoices || []);
@@ -142,8 +159,89 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
       }
       setEditInvoiceTime(cleanTime);
       setEditSettlementDate(liveSelectedInvoice.settlementDate || dPart || new Date().toISOString().slice(0, 10));
+      const resolvedStaff = storage.resolveSaleStaffSelection(liveSelectedInvoice, state.salesmen);
+      setSelectedReassignStaffValue(
+        resolvedStaff.selectionValue === '__legacy_named__' ? '__not_assigned__' : resolvedStaff.selectionValue
+      );
+      setStaffReassignError('');
+      setStaffReassignReason('');
     }
   }, [liveSelectedInvoice?.id, isInvoiceEditMode]);
+
+  const invoiceStaffOptions = useMemo(() => {
+    if (!liveSelectedInvoice) return [];
+    const invShopId = liveSelectedInvoice.shopId || state.activeShopId || 'branch_1';
+    return (state.salesmen || []).filter(
+      (sm) =>
+        (sm.shopId || 'branch_1') === invShopId &&
+        (sm.active !== false || sm.id === liveSelectedInvoice.salesmanId)
+    );
+  }, [liveSelectedInvoice, state.salesmen, state.activeShopId]);
+
+  const liveInvoiceStaffHistory = useMemo(() => {
+    if (!liveSelectedInvoice) return [];
+    return storage.getStaffAssignmentHistory(
+      liveSelectedInvoice.id,
+      liveSelectedInvoice.shopId || state.activeShopId
+    );
+  }, [liveSelectedInvoice?.id, liveSelectedInvoice?.shopId, state.staff_assignment_logs, state.activeShopId, storage]);
+
+  const handleSaveStaffReassignment = () => {
+    if (!liveSelectedInvoice) return;
+    if (!canAssignStaff) {
+      setStaffReassignError('Access Denied: You do not have permission to reassign staff on invoices.');
+      return;
+    }
+    if (liveSelectedInvoice.status === 'refunded') {
+      setStaffReassignError('Cannot change staff assignment on a refunded invoice.');
+      return;
+    }
+
+    setIsSavingStaffReassign(true);
+    setStaffReassignError('');
+    try {
+      const targetType =
+        selectedReassignStaffValue === '__owner_admin__'
+          ? 'owner_admin'
+          : selectedReassignStaffValue === '__not_assigned__'
+          ? 'unassigned'
+          : 'salesman';
+
+      const res = storage.reassignSaleStaff(liveSelectedInvoice.id, {
+        targetType,
+        salesmanId: targetType === 'salesman' ? selectedReassignStaffValue : undefined,
+        reason: staffReassignReason.trim() || undefined,
+      });
+
+      if (!res.success) {
+        setStaffReassignError(res.error || 'Failed to update staff assignment.');
+        return;
+      }
+
+      if (res.noOp) {
+        setModalNotice('Staff assignment is already set to this selection.');
+        setIsStaffReassignOpen(false);
+        setTimeout(() => setModalNotice(''), 3500);
+        return;
+      }
+
+      if (res.updatedSale) {
+        setSelectedInvoice(res.updatedSale);
+      }
+      setIsStaffReassignOpen(false);
+      setStaffReassignReason('');
+      const newStaffLabel = res.historyEntry?.newStaffName || 'Selected Staff';
+      const msg = `Staff updated to "${newStaffLabel}" on ${liveSelectedInvoice.invoiceNumber}. Sales history & item-wise commission reconciled.`;
+      setModalNotice(msg);
+      setActionSuccessNotice(msg);
+      setTimeout(() => {
+        setModalNotice('');
+        setActionSuccessNotice('');
+      }, 4500);
+    } finally {
+      setIsSavingStaffReassign(false);
+    }
+  };
 
   const availableProductsForEdit = useMemo(() => {
     return state.products.filter((p) => p.status !== 'archived' && (p.stock || 0) > 0);
@@ -166,8 +264,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   }, [addItemSearch, availableProductsForEdit, state.products]);
 
   const handleUpdateInvoiceItemQty = (idx: number, newQty: number) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only authorized Admin users can edit invoices.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow editing invoices.');
       setTimeout(() => setPermissionNotice(''), 4000);
       return;
     }
@@ -197,8 +295,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   };
 
   const handleRemoveInvoiceItem = (idx: number) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only authorized Admin users can edit invoices.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow editing invoices.');
       setTimeout(() => setPermissionNotice(''), 4000);
       return;
     }
@@ -222,8 +320,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   };
 
   const handleAddProductToInvoice = (product: Product, qtyToAdd: number = 1) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only authorized Admin users can edit invoices.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow editing invoices.');
       setTimeout(() => setPermissionNotice(''), 4000);
       return;
     }
@@ -252,32 +350,67 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
         imeiList.length === 0
     );
 
+    const invoiceShopSettings = storage.getShopSettings(liveSelectedInvoice.shopId);
+    const saleVat = resolveSaleVatPresentation(liveSelectedInvoice, invoiceShopSettings);
+
     let updatedItems: SaleItem[];
     if (existingIdx >= 0) {
       updatedItems = currentItems.map((it, i) => {
         if (i !== existingIdx) return it;
         const nextQty = (it.quantity || 1) + cleanQty;
         const price = Number(it.unitPrice) || Number(product.sellingPrice) || 0;
-        const disc = Number(it.discount) || 0;
+        const recalc = recalculateSaleItemWithDiscount(it, nextQty, price);
         return {
           ...it,
           quantity: nextQty,
-          total: Number(Math.max(0, nextQty * price - disc).toFixed(3)),
+          ...recalc,
         };
       });
     } else {
-      const unitPrice = Number(product.sellingPrice) || 0;
+      const rawSellingPrice = Math.max(0, Number(product.sellingPrice) || 0);
+      const isSaleVatOn = saleVat.isVatApplied && saleVat.taxRatePercent > 0;
+      const pricing = isSaleVatOn
+        ? invoiceShopSettings.pricesIncludeTax === true
+          ? {
+              unitPrice: computeConsignmentSellingVat({
+                enteredSellingPrice: rawSellingPrice,
+                sellingVatApplicable: true,
+                sellingVatMode: 'inclusive',
+                vatRate: saleVat.taxRatePercent,
+                shopVatEnabled: true,
+              }).sellingPriceExclVat,
+              vatApplicable: true,
+              taxRate: saleVat.taxRatePercent,
+              sellingVatMode: 'inclusive' as const,
+            }
+          : {
+              unitPrice: roundBHD(rawSellingPrice),
+              vatApplicable: true,
+              taxRate: saleVat.taxRatePercent,
+              sellingVatMode: 'exclusive' as const,
+            }
+        : {
+            unitPrice: roundBHD(rawSellingPrice),
+            vatApplicable: false,
+            taxRate: 0,
+            sellingVatMode: 'exempt' as const,
+          };
       const unitCost = Number(product.costPrice) || 0;
+      const lineSub = roundBHD(pricing.unitPrice * cleanQty);
       const newItem: SaleItem = {
         productId: product.id,
         productName: product.name,
         sku: product.sku || product.code,
         category: product.category || 'accessories',
         unitCost,
-        unitPrice,
+        unitPrice: pricing.unitPrice,
         quantity: cleanQty,
+        subtotal: lineSub,
         discount: 0,
-        total: Number((unitPrice * cleanQty).toFixed(3)),
+        total: lineSub,
+        vatApplicable: pricing.vatApplicable,
+        taxRate: pricing.taxRate,
+        sellingVatMode: pricing.sellingVatMode,
         imeiNumbers: imeiList,
         warranty: product.warranty?.trim() || undefined,
       };
@@ -303,7 +436,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
   // Keyboard shortcuts in Invoice Edit / Breakdown Modal (F2 = Edit Qty, F4 = Remove Item & Return Stock)
   useEffect(() => {
-    if (!liveSelectedInvoice || liveSelectedInvoice.status === 'refunded' || !isAdmin) return;
+    if (!liveSelectedInvoice || liveSelectedInvoice.status === 'refunded' || !canEditInvoice) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (liveSelectedInvoice.items.length === 0) return;
       if (e.key === 'F2') {
@@ -328,13 +461,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [liveSelectedInvoice, selectedItemIndex, isAdmin]);
+  }, [liveSelectedInvoice, selectedItemIndex, canEditInvoice]);
 
   // Open Delete Confirmation Modal
   const handleOpenDelete = (sale: Sale, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Admin or Manager can delete or void Sales Invoices.');
+    if (!canDeleteInvoice) {
+      setPermissionNotice('Access Denied: You do not have permission to delete or void Sales Invoices.');
       setTimeout(() => setPermissionNotice(''), 4500);
       return;
     }
@@ -345,8 +478,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
   // Confirm and Execute Deletion / Reversal
   const handleConfirmDelete = () => {
-    if (!isAdmin) {
-      setDeleteError('Access Denied: Only Admin or Manager can delete or void Sales Invoices.');
+    if (!canDeleteInvoice) {
+      setDeleteError('Access Denied: You do not have permission to delete or void Sales Invoices.');
       return;
     }
     if (!invoiceToDelete || isDeleting || deletingSaleRef.current) return;
@@ -403,8 +536,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   // --- Three-Dot Menu Action Handlers ---
 
   const handleOpenEditInvoice = (sale: Sale) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Administrator or Manager can edit sales invoices.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow editing sales invoices.');
       setTimeout(() => setPermissionNotice(''), 4500);
       return;
     }
@@ -428,8 +561,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   };
 
   const handleSaveInvoiceDateTime = () => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Administrator or Manager can customize invoice dates.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow customizing invoice dates.');
       setTimeout(() => setPermissionNotice(''), 4500);
       return;
     }
@@ -496,8 +629,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   };
 
   const handleOpenRefundModal = (sale: Sale) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Administrator or Manager can process invoice refunds.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow processing invoice refunds.');
       setTimeout(() => setPermissionNotice(''), 4500);
       return;
     }
@@ -515,8 +648,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
   const handleConfirmRefund = () => {
     if (!invoiceToRefund) return;
-    if (!isAdmin) {
-      setRefundError('Access Denied: Administrator or Manager role required.');
+    if (!canEditInvoice) {
+      setRefundError('Access Denied: Edit Records permission required.');
       return;
     }
     if (invoiceToRefund.status === 'refunded') {
@@ -542,8 +675,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
   };
 
   const handleOpenReturnModal = (sale: Sale) => {
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Administrator or Manager can process item returns.');
+    if (!canEditInvoice) {
+      setPermissionNotice('Access Denied: Your assigned role does not allow processing item returns.');
       setTimeout(() => setPermissionNotice(''), 4500);
       return;
     }
@@ -573,8 +706,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
   const handleConfirmReturn = () => {
     if (!invoiceToReturn) return;
-    if (!isAdmin) {
-      setReturnError('Access Denied: Administrator or Manager role required.');
+    if (!canEditInvoice) {
+      setReturnError('Access Denied: Edit Records permission required.');
       return;
     }
     if (invoiceToReturn.status === 'refunded') {
@@ -616,11 +749,21 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
         if (remainingQty > 0) {
           const unitPrice = Number(item.unitPrice) || 0;
-          const disc = Number(item.discount) || 0;
+          const repriced = recalculateSaleItemWithDiscount(item, remainingQty, unitPrice);
+          const normalizedRate = normalizeVatRatePercent(item.taxRate);
+          const itemVatApplicable = item.vatApplicable !== false && normalizedRate > 0;
+          const lineVat = computeSaleLineVat({
+            netLineTotal: repriced.total,
+            vatApplicable: itemVatApplicable,
+            taxRate: itemVatApplicable ? normalizedRate : 0,
+          });
           updatedItems.push({
             ...item,
             quantity: remainingQty,
-            total: Number(Math.max(0, remainingQty * unitPrice - disc).toFixed(3)),
+            ...repriced,
+            taxableAmount: lineVat.taxableAmount,
+            taxAmount: lineVat.taxAmount,
+            totalInclVat: lineVat.totalInclVat,
             imeiNumbers: (item.imeiNumbers || []).slice(0, remainingQty),
           });
         }
@@ -1011,29 +1154,33 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
             <div className="text-[10px] text-blue-600 mt-0.5">Revenue before costs</div>
           </div>
 
-          {/* 3. Total Cost / COGS */}
-          <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
-            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-              Total Cost/COGS
-            </div>
-            <div className="text-lg font-black text-slate-800 font-mono mt-1">
-              {formatBHD(summaryMetrics.totalCost)}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">Cost of goods sold</div>
-          </div>
+          {canViewProfitAndCost && (
+            <>
+              {/* 3. Total Cost / COGS */}
+              <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
+                <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Total Cost/COGS
+                </div>
+                <div className="text-lg font-black text-slate-800 font-mono mt-1">
+                  {formatBHD(summaryMetrics.totalCost)}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">Cost of goods sold</div>
+              </div>
 
-          {/* 4. Gross Profit */}
-          <div className="bg-white p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 shadow-xs">
-            <div className="text-[11px] font-semibold text-emerald-800 uppercase tracking-wider">
-              Gross Profit
-            </div>
-            <div className={`text-lg font-black font-mono mt-1 ${
-              summaryMetrics.grossProfit >= 0 ? 'text-emerald-900' : 'text-rose-900'
-            }`}>
-              {formatBHD(summaryMetrics.grossProfit)}
-            </div>
-            <div className="text-[10px] text-emerald-700 mt-0.5">Sales minus product cost</div>
-          </div>
+              {/* 4. Gross Profit */}
+              <div className="bg-white p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 shadow-xs">
+                <div className="text-[11px] font-semibold text-emerald-800 uppercase tracking-wider">
+                  Gross Profit
+                </div>
+                <div className={`text-lg font-black font-mono mt-1 ${
+                  summaryMetrics.grossProfit >= 0 ? 'text-emerald-900' : 'text-rose-900'
+                }`}>
+                  {formatBHD(summaryMetrics.grossProfit)}
+                </div>
+                <div className="text-[10px] text-emerald-700 mt-0.5">Sales minus product cost</div>
+              </div>
+            </>
+          )}
 
           {/* 5. Total Paid */}
           <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
@@ -1111,8 +1258,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                 <th className="p-3 text-right">Total</th>
                 <th className="p-3 text-right">Paid</th>
                 <th className="p-3 text-right">Due</th>
-                <th className="p-3 text-right">Cost</th>
-                <th className="p-3 text-right">Profit</th>
+                {canViewProfitAndCost && <th className="p-3 text-right">Cost</th>}
+                {canViewProfitAndCost && <th className="p-3 text-right">Profit</th>}
                 <th className="p-3 text-center">Status</th>
                 <th className="p-3 text-right">Actions</th>
               </tr>
@@ -1202,16 +1349,20 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     </td>
 
                     {/* Cost */}
-                    <td className="p-3 text-right font-mono text-slate-600 font-medium">
-                      {formatBHD(cost)}
-                    </td>
+                    {canViewProfitAndCost && (
+                      <td className="p-3 text-right font-mono text-slate-600 font-medium">
+                        {formatBHD(cost)}
+                      </td>
+                    )}
 
                     {/* Profit */}
-                    <td className="p-3 text-right font-mono font-bold">
-                      <span className={profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                        {formatBHD(profit)}
-                      </span>
-                    </td>
+                    {canViewProfitAndCost && (
+                      <td className="p-3 text-right font-mono font-bold">
+                        <span className={profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                          {formatBHD(profit)}
+                        </span>
+                      </td>
+                    )}
 
                     {/* Status */}
                     <td className="p-3 text-center">
@@ -1311,6 +1462,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
 
                               {/* Group 1: Edit & View/Download PDF */}
                               <div className="py-1">
+                                {storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1332,6 +1484,33 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                                     <div className="text-[10px] text-slate-400">Modify items, qty, totals</div>
                                   </div>
                                 </button>
+                                )}
+
+                                {canAssignStaff && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setActiveActionMenuSaleId(null);
+                                      setSelectedInvoice(sale);
+                                      setIsInvoiceEditMode(false);
+                                      setIsStaffReassignOpen(true);
+                                    }}
+                                    disabled={sale.status === 'refunded'}
+                                    className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
+                                      sale.status === 'refunded'
+                                        ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
+                                        : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
+                                    }`}
+                                  >
+                                    <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                                      <UserCheck className="w-3.5 h-3.5" />
+                                    </div>
+                                    <div>
+                                      <div className="font-bold text-slate-800">Assign / Change Staff</div>
+                                      <div className="text-[10px] text-slate-400">Reassign salesman &amp; commission</div>
+                                    </div>
+                                  </button>
+                                )}
 
                                 <button
                                   type="button"
@@ -1364,6 +1543,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                               </div>
 
                               {/* Group 2: Return & Refund */}
+                              {storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice && (
                               <div className="py-1">
                                 <button
                                   type="button"
@@ -1411,26 +1591,29 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                                   </div>
                                 </button>
                               </div>
+                              )}
 
                               {/* Group 3: Delete / Void */}
-                              <div className="py-1">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleOpenDelete(sale, e);
-                                  }}
-                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-rose-700">Delete Invoice</div>
-                                    <div className="text-[10px] text-rose-400">Admin void &amp; reversal</div>
-                                  </div>
-                                </button>
-                              </div>
+                              {canDeleteInvoice && (
+                                <div className="py-1">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      setActiveActionMenuSaleId(null);
+                                      handleOpenDelete(sale, e);
+                                    }}
+                                    className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
+                                  >
+                                    <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </div>
+                                    <div>
+                                      <div className="font-bold text-rose-700">Delete Invoice</div>
+                                      <div className="text-[10px] text-rose-400">Authorized void &amp; reversal</div>
+                                    </div>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1476,19 +1659,45 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                       Repair Invoice {liveSelectedInvoice.repairTicketNumber ? `• ${liveSelectedInvoice.repairTicketNumber}` : ''}
                     </span>
                   )}
-                  {isAdmin && liveSelectedInvoice.status !== 'refunded' && liveSelectedInvoice.invoiceType !== 'repair' && (
+                  {canEditInvoice && liveSelectedInvoice.status !== 'refunded' && liveSelectedInvoice.invoiceType !== 'repair' && (
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-100 text-amber-900 border border-amber-300">
                       Edit Invoice Mode (Same Invoice #)
                     </span>
                   )}
                 </div>
-                <div className="text-xs text-slate-500 break-words [overflow-wrap:anywhere] mt-0.5">
-                  Customer: <strong className="text-slate-700">{liveSelectedInvoice.customerName}</strong> • Staff / Salesman:{' '}
-                  <strong className="text-indigo-700">
-                    {resolveInvoiceStaffName(liveSelectedInvoice, state.salesmen)}
-                  </strong>
+                <div className="text-xs text-slate-500 break-words [overflow-wrap:anywhere] mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>
+                    Customer: <strong className="text-slate-700">{liveSelectedInvoice.customerName}</strong>
+                  </span>
+                  <span>•</span>
+                  <span className="inline-flex items-center gap-1.5 flex-wrap">
+                    <span>Staff / Salesman:</span>
+                    <strong className="text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">
+                      {resolveInvoiceStaffName(liveSelectedInvoice, state.salesmen)}
+                    </strong>
+                    {canAssignStaff && liveSelectedInvoice.status !== 'refunded' && (
+                      <button
+                        type="button"
+                        id="btn-open-assign-change-staff"
+                        onClick={() => {
+                          const resolvedStaff = storage.resolveSaleStaffSelection(liveSelectedInvoice, state.salesmen);
+                          setSelectedReassignStaffValue(
+                            resolvedStaff.selectionValue === '__legacy_named__'
+                              ? '__not_assigned__'
+                              : resolvedStaff.selectionValue
+                          );
+                          setStaffReassignError('');
+                          setIsStaffReassignOpen((prev) => !prev);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition-colors cursor-pointer"
+                      >
+                        <UserCheck className="w-3 h-3" />
+                        <span>{isStaffReassignOpen ? 'Close Staff Editor' : 'Assign / Change Staff'}</span>
+                      </button>
+                    )}
+                  </span>
                 </div>
-                {isAdmin && liveSelectedInvoice.status !== 'refunded' && (
+                {canEditInvoice && liveSelectedInvoice.status !== 'refunded' && (
                   <div className="text-[10.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1 mt-2 inline-flex items-center gap-1.5 font-medium flex-wrap">
                     <span>Shortcuts:</span>
                     <kbd className="px-1.5 py-0.2 bg-white border border-amber-300 rounded font-mono font-bold">F2</kbd>
@@ -1504,6 +1713,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                 onClick={() => {
                   setSelectedInvoice(null);
                   setIsInvoiceEditMode(false);
+                  setIsStaffReassignOpen(false);
                   setAddItemSearch('');
                 }}
                 className="text-slate-400 hover:text-slate-600 p-1 rounded-lg shrink-0"
@@ -1519,8 +1729,105 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
               </div>
             )}
 
+            {/* Post-Sale Assign / Change Staff Panel */}
+            {isStaffReassignOpen && canAssignStaff && liveSelectedInvoice.status !== 'refunded' && (
+              <div className="mb-3.5 p-3.5 bg-gradient-to-r from-indigo-50/90 via-slate-50 to-white border border-indigo-200 rounded-2xl shadow-2xs space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <UserCheck className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <div className="font-extrabold text-indigo-950 text-xs tracking-tight">
+                        Assign / Change Staff on Completed Sale
+                      </div>
+                      <p className="text-[10.5px] text-slate-600 font-medium">
+                        Reconciles staff sales history &amp; item-wise commission without altering invoice totals, VAT, payments, customer due, or stock.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {staffReassignError && (
+                  <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg text-[11px] text-rose-700 font-semibold flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{staffReassignError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-5">
+                    <label className="block text-[10.5px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                      Assigned Agent / Salesman / Staff
+                    </label>
+                    <select
+                      id="select-invoice-staff-reassign"
+                      value={selectedReassignStaffValue}
+                      onChange={(e) => setSelectedReassignStaffValue(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-indigo-300 rounded-lg text-xs font-bold text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    >
+                      <option value="__not_assigned__">No Assigned Staff (Not Assigned)</option>
+                      <option value="__owner_admin__">Owner / Admin (Shop Counter)</option>
+                      {invoiceStaffOptions.length > 0 && (
+                        <optgroup label="Registered Agents / Salesmen">
+                          {invoiceStaffOptions.map((sm) => (
+                            <option key={sm.id} value={sm.id}>
+                              {sm.name}
+                              {sm.commissionType === 'percentage' && sm.commissionRate
+                                ? ` (${sm.commissionRate}% profit comm.)`
+                                : sm.commissionType === 'fixed_block' && sm.profitBlockSize
+                                ? ` (${sm.commissionPerBlock} BD / ${sm.profitBlockSize} BD)`
+                                : ''}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10.5px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                      Reason / Audit Note (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      id="input-staff-reassign-reason"
+                      value={staffReassignReason}
+                      onChange={(e) => setStaffReassignReason(e.target.value)}
+                      placeholder="e.g. Wrong staff selected at checkout"
+                      maxLength={140}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-3 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      id="btn-save-staff-reassign"
+                      disabled={isSavingStaffReassign}
+                      onClick={handleSaveStaffReassignment}
+                      className="flex-1 py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold shadow-xs transition-colors flex items-center justify-center gap-1 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>{isSavingStaffReassign ? 'Saving...' : 'Save Staff'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsStaffReassignOpen(false);
+                        setStaffReassignError('');
+                      }}
+                      className="py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Customizable Invoice Date & Accounting Attribution (Past / Future) */}
-            {isAdmin && liveSelectedInvoice.status !== 'refunded' && (
+            {canEditInvoice && liveSelectedInvoice.status !== 'refunded' && (
               <div className="mb-3.5 p-3.5 bg-gradient-to-r from-blue-50/90 via-indigo-50/70 to-slate-50 border border-blue-200 rounded-2xl shadow-2xs space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1698,7 +2005,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                           )}
                         </td>
                         <td className="p-2 text-center font-mono align-top">
-                          {isAdmin && liveSelectedInvoice.status !== 'refunded' ? (
+                          {canEditInvoice && liveSelectedInvoice.status !== 'refunded' ? (
                             <input
                               ref={(el) => {
                                 qtyInputRefs.current[idx] = el;
@@ -1725,7 +2032,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                           {formatBHD(item.total)}
                         </td>
                         <td className="p-2 text-center align-top">
-                          {isAdmin && liveSelectedInvoice.status !== 'refunded' && (
+                          {canEditInvoice && liveSelectedInvoice.status !== 'refunded' && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1753,8 +2060,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                 </table>
               </div>
 
-              {/* Add Item to Edited Invoice (Admin Only) */}
-              {isAdmin && liveSelectedInvoice.status !== 'refunded' && (
+              {/* Add Item to Edited Invoice */}
+              {canEditInvoice && liveSelectedInvoice.status !== 'refunded' && (
                 <div className="p-3 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="font-bold text-blue-950 text-[11px] uppercase tracking-wider flex items-center gap-1.5">
@@ -1867,9 +2174,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                 )}
                 <div className="flex justify-between text-slate-500">
                   <span>
-                    {liveSelectedInvoice.taxAmount > 0
-                      ? `VAT (${liveSelectedInvoice.taxRate ? (liveSelectedInvoice.taxRate > 1 ? liveSelectedInvoice.taxRate : Math.round(liveSelectedInvoice.taxRate * 100)) : 10}%):`
-                      : 'VAT (0% Exempt):'}
+                    {(() => {
+                      const detailVat = resolveSaleVatPresentation(
+                        liveSelectedInvoice,
+                        storage.getShopSettings(liveSelectedInvoice.shopId)
+                      );
+                      return detailVat.isVatApplied
+                        ? `VAT (${detailVat.taxRatePercent || normalizeVatRatePercent(liveSelectedInvoice.taxRate) || 10}%):`
+                        : 'VAT (0% Exempt):';
+                    })()}
                   </span>
                   <span className="font-mono">{formatBHD(liveSelectedInvoice.taxAmount)}</span>
                 </div>
@@ -1895,6 +2208,91 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                   </div>
                 )}
               </div>
+
+              {(() => {
+                const invReplacements = storage.getWarrantyReplacementsForSale(
+                  liveSelectedInvoice.id,
+                  liveSelectedInvoice.invoiceNumber
+                );
+                const remarkGroups = buildOriginalInvoiceWarrantyRemarks(
+                  liveSelectedInvoice,
+                  invReplacements,
+                  state.products
+                );
+                if (remarkGroups.length === 0) return null;
+                return (
+                  <div className="p-3 bg-violet-50/80 border border-violet-200 rounded-xl space-y-2 text-xs">
+                    {remarkGroups.map((g) => (
+                      <div key={g.saleItemIndex} className="space-y-1 border-b last:border-b-0 border-violet-200 pb-2 last:pb-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-black text-violet-950 uppercase tracking-wide text-[11px]">
+                            WARRANTY REPLACEMENT HISTORY
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-violet-100 text-violet-900 font-bold text-[10px] border border-violet-200">
+                            Replacement Count: {g.replacementCount} {g.replacementCount === 1 ? 'Time' : 'Times'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-slate-700">
+                          <div>Original Sale Date: <strong>{g.originalSaleDateDisplay}</strong></div>
+                          <div>Original Invoice: <strong className="font-mono">{g.originalInvoiceNumber}</strong></div>
+                          <div>Product: <strong>{g.productName}</strong></div>
+                          <div>Warranty: <strong>{g.warrantyDuration}</strong></div>
+                          <div className="col-span-2">Original Warranty Expiry: <strong className="text-violet-900">{g.originalWarrantyExpiryDateDisplay}</strong></div>
+                        </div>
+                        <div className="pt-1 space-y-0.5 text-[11px] text-slate-800">
+                          <div className="font-bold text-slate-700 text-[10.5px]">Replacement History:</div>
+                          {g.entries.map((entry) => (
+                            <div key={entry.replacementDocumentNumber} className="pl-2">
+                              • <strong>{entry.ordinalLabel} Replacement:</strong> {entry.replacementDateDisplay}{' '}
+                              <span className="font-mono text-[10px] text-violet-800">[{entry.replacementDocumentNumber}]</span>
+                              {(entry.oldSerialImei || entry.newSerialImei) && (
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {' '}• {entry.oldSerialImei || '-'} → {entry.newSerialImei || '-'}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+
+              {/* Permanent Staff Assignment Change History */}
+              {liveInvoiceStaffHistory.length > 0 && (
+                <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-xl space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black text-indigo-950 uppercase tracking-wide text-[11px] flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>Staff Assignment History</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-900 font-bold text-[10px] border border-indigo-200">
+                      {liveInvoiceStaffHistory.length} {liveInvoiceStaffHistory.length === 1 ? 'Change' : 'Changes'}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {liveInvoiceStaffHistory.map((log) => (
+                      <div
+                        key={log.id}
+                        className="p-2 bg-white rounded-lg border border-indigo-100 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px]"
+                      >
+                        <div>
+                          <span className="text-slate-500">{log.previousStaffName}</span>
+                          <span className="mx-1.5 text-indigo-600 font-bold">→</span>
+                          <strong className="text-indigo-900">{log.newStaffName}</strong>
+                          {log.reason && (
+                            <span className="text-slate-500 italic ml-1.5">({log.reason})</span>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 shrink-0">
+                          {log.changedAtDisplay} • by <strong className="text-slate-700">{log.changedByUserName}</strong>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center justify-between pt-4 mt-3 border-t border-slate-200">
@@ -1926,23 +2324,21 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     <span>Collect Due</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const inv = liveSelectedInvoice;
-                    setSelectedInvoice(null);
-                    handleOpenDelete(inv);
-                  }}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    isAdmin
-                      ? 'border-rose-200 text-rose-600 hover:bg-rose-50'
-                      : 'border-slate-200 text-slate-400 cursor-not-allowed'
-                  }`}
-                  title={isAdmin ? 'Delete / Void Invoice' : 'Admin privilege required'}
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Delete / Void</span>
-                </button>
+                {canDeleteInvoice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const inv = liveSelectedInvoice;
+                      setSelectedInvoice(null);
+                      handleOpenDelete(inv);
+                    }}
+                    className="px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border-rose-200 text-rose-600 hover:bg-rose-50"
+                    title="Delete / Void Invoice"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete / Void</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -2031,18 +2427,22 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                     -{formatBHD(invoiceToDelete.grandTotal)}
                   </span>
                 </div>
-                <div className="bg-white p-2.5 rounded-lg border border-slate-200">
-                  <span className="text-[11px] text-slate-500 block">COGS Reversal</span>
-                  <span className="font-mono font-bold text-rose-600 text-sm">
-                    -{formatBHD(getSaleCost(invoiceToDelete))}
-                  </span>
-                </div>
-                <div className="bg-white p-2.5 rounded-lg border border-slate-200">
-                  <span className="text-[11px] text-slate-500 block">Gross Profit Reversal</span>
-                  <span className="font-mono font-bold text-rose-600 text-sm">
-                    -{formatBHD(getSaleProfit(invoiceToDelete))}
-                  </span>
-                </div>
+                {canViewProfitAndCost && (
+                  <>
+                    <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                      <span className="text-[11px] text-slate-500 block">COGS Reversal</span>
+                      <span className="font-mono font-bold text-rose-600 text-sm">
+                        -{formatBHD(getSaleCost(invoiceToDelete))}
+                      </span>
+                    </div>
+                    <div className="bg-white p-2.5 rounded-lg border border-slate-200">
+                      <span className="text-[11px] text-slate-500 block">Gross Profit Reversal</span>
+                      <span className="font-mono font-bold text-rose-600 text-sm">
+                        -{formatBHD(getSaleProfit(invoiceToDelete))}
+                      </span>
+                    </div>
+                  </>
+                )}
                 <div className="bg-white p-2.5 rounded-lg border border-slate-200">
                   <span className="text-[11px] text-slate-500 block">
                     {invoiceToDelete.paymentMethod === 'cash' ? 'Cash Reversal' : 'Bank Reversal'}
@@ -2118,7 +2518,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
               <button
                 type="button"
                 onClick={handleConfirmDelete}
-                disabled={isDeleting || !isAdmin}
+                disabled={isDeleting || !canDeleteInvoice}
                 className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
               >
                 <Trash2 className="w-4 h-4" />
@@ -2233,7 +2633,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
                 <button
                   type="button"
                   onClick={handleConfirmRefund}
-                  disabled={isProcessingRefund || !isAdmin}
+                  disabled={isProcessingRefund || !canEditInvoice}
                   className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                 >
                   <DollarSign className="w-4 h-4" />
@@ -2392,7 +2792,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({ onPrintInvoice }) =>
               <button
                 type="button"
                 onClick={handleConfirmReturn}
-                disabled={isProcessingReturn || !isAdmin}
+                disabled={isProcessingReturn || !canEditInvoice}
                 className="px-4 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
               >
                 <RotateCcw className="w-4 h-4" />

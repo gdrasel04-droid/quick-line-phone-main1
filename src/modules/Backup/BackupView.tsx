@@ -1,28 +1,53 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Database,
   Download,
   Upload,
   RefreshCw,
-  Server,
   CheckCircle2,
   AlertTriangle,
   FileJson,
   Cloud,
   HardDrive,
+  Wifi,
+  WifiOff,
+  Layers,
+  ShieldCheck,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
+import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { syncService } from '../../services/syncService';
+import { idbStorage, IDBDiagnostics } from '../../services/idbStorage';
+import { pwaService, PWAOfflineStatus } from '../../services/pwaService';
+import { PWAInstallButton } from '../../components/common/PWAInstallButton';
 
 export const BackupView: React.FC = () => {
   const { state, storage } = useStorage();
+  const sync = useSyncStatus();
+  const planAllowsJsonBackup = storage.hasFeatureAccess('action.backup_json_export_import');
+  const roleAllowsJsonBackup = storage.hasSpecialPermission('exportRestoreBackups');
+  const canExportImportJson = planAllowsJsonBackup && roleAllowsJsonBackup;
 
   const [restoreMessage, setRestoreMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [cloudEndpoint, setCloudEndpoint] = useState(
-    state.cloudConfig?.apiEndpoint || 'https://api.quicklinephone-bahrain.com/v1/sync'
+    state.cloudConfig?.apiEndpoint || ''
   );
   const [syncStatus, setSyncStatus] = useState<string | null>(null);
+  const [idbDiag, setIdbDiag] = useState<IDBDiagnostics>(() => idbStorage.getDiagnostics());
+  const [pwaStatus, setPwaStatus] = useState<PWAOfflineStatus>(() => pwaService.getStatus());
+  const [checkingCache, setCheckingCache] = useState(false);
+
+  useEffect(() => {
+    const unsubIdb = idbStorage.subscribe((diag) => setIdbDiag(diag));
+    const unsubPwa = pwaService.subscribe((st) => setPwaStatus(st));
+    void idbStorage.refreshDiagnostics();
+    void pwaService.checkStatus();
+    return () => {
+      unsubIdb();
+      unsubPwa();
+    };
+  }, []);
 
   // Export state to JSON file
   const handleDownloadBackup = () => {
@@ -36,6 +61,7 @@ export const BackupView: React.FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // Import JSON file
@@ -51,11 +77,11 @@ export const BackupView: React.FC = () => {
         const text = evt.target?.result as string;
         const success = storage.importData(text);
         if (success) {
-          setRestoreMessage('System state successfully restored from backup file!');
+          setRestoreMessage('System state successfully restored from backup file and mirrored to IndexedDB!');
         } else {
           setErrorMessage('Invalid JSON format or missing core tables.');
         }
-      } catch (err) {
+      } catch {
         setErrorMessage('Failed to read or parse backup file.');
       }
     };
@@ -64,19 +90,32 @@ export const BackupView: React.FC = () => {
 
   const handleTestCloudSync = async () => {
     if (!navigator.onLine) {
-      setSyncStatus('Offline mode: Internet unavailable. Local storage is fully active and changes will sync automatically when back online.');
+      setSyncStatus(
+        `Offline mode: Local ${idbDiag.isAvailable ? 'IndexedDB' : 'localStorage'} is active (${sync.pendingQueueCount} pending operation(s) queued).`
+      );
       return;
     }
-    setSyncStatus('Connecting to Firebase Firestore (quick-line-phone-main)...');
+    setSyncStatus('Checking Firestore connection and syncing...');
     try {
-      const res = await syncService.syncWithFirebase();
+      const res = await syncService.syncWithFirebase({ forcePull: true });
+      await idbStorage.refreshDiagnostics();
       if (res.success) {
-        setSyncStatus('Firebase Cloud Sync Active: Local storage is synchronized with Firestore database without duplicates.');
+        setSyncStatus('Firebase Cloud Sync Complete: Local IndexedDB and Firestore are synchronized.');
       } else {
-        setSyncStatus(`Sync Status: Local storage preserved. ${res.error || 'Cloud synchronization queued for retry.'}`);
+        setSyncStatus(`Sync Deferred: Local data safe in ${idbDiag.isAvailable ? 'IndexedDB' : 'localStorage'}. ${res.error || 'Queued for retry.'}`);
       }
     } catch (e: any) {
-      setSyncStatus(`Sync Status: Local storage preserved. ${e?.message || 'Queued for automatic sync.'}`);
+      setSyncStatus(`Sync Deferred: Local data safe. ${e?.message || 'Queued for automatic retry.'}`);
+    }
+  };
+
+  const handleRefreshOfflineCache = async () => {
+    setCheckingCache(true);
+    try {
+      await pwaService.refreshOfflineCache();
+      await idbStorage.refreshDiagnostics();
+    } finally {
+      setCheckingCache(false);
     }
   };
 
@@ -89,9 +128,10 @@ export const BackupView: React.FC = () => {
             Backup, Restore &amp; Database Architecture
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Safeguard your Sitra shop records, export local JSON archives, and configure remote synchronization
+            Live IndexedDB offline persistence diagnostics, Service Worker cache health, JSON export/restore, and Firebase sync telemetry
           </p>
         </div>
+        <PWAInstallButton />
       </div>
 
       {restoreMessage && (
@@ -118,7 +158,7 @@ export const BackupView: React.FC = () => {
           </div>
 
           <p className="text-xs text-slate-600 leading-relaxed">
-            Download a full snapshot of all products, IMEI serial logs, accessories, invoices, repair tickets, customer CPR records, supplier dues, and expenses as a single encrypted JSON file.
+            Download a full snapshot of all products, IMEI serial logs, accessories, invoices, repair tickets, customer records, supplier dues, and expenses as a single JSON archive.
           </p>
 
           <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1 font-mono text-slate-600">
@@ -131,16 +171,23 @@ export const BackupView: React.FC = () => {
 
           <button
             type="button"
+            disabled={!canExportImportJson}
             onClick={handleDownloadBackup}
-            className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-all active:scale-98"
+            className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-all active:scale-98 cursor-pointer disabled:cursor-not-allowed"
           >
             <FileJson className="w-4 h-4" />
-            <span>Download Full Backup File (.json)</span>
+            <span>
+              {canExportImportJson
+                ? 'Download Full Backup File (.json)'
+                : !planAllowsJsonBackup
+                ? 'JSON Export Locked on Plan'
+                : 'Backup Export Disabled for Your Role'}
+            </span>
           </button>
         </div>
 
         {/* Restore Card */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className={`bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4 ${!canExportImportJson ? 'opacity-65 pointer-events-none' : ''}`}>
           <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
             <Upload className="w-4 h-4 text-purple-600" />
             <h3 className="font-bold text-sm text-slate-900">Restore from Backup</h3>
@@ -163,47 +210,209 @@ export const BackupView: React.FC = () => {
               <div className="text-xs font-bold text-slate-800">
                 Click or Drag Backup JSON here
               </div>
-              <div className="text-[11px] text-slate-400 mt-1">Supports QuickLinePhone format</div>
+              <div className="text-[11px] text-slate-400 mt-1">Supports QUICK BILL / QuickLinePhone JSON</div>
             </label>
           </div>
 
           <div className="text-[11px] text-slate-400 text-center">
-            * Restoring replaces the current in-memory &amp; localStorage tables immediately.
+            * Restoring updates both IndexedDB stores and the localStorage mirror immediately.
           </div>
         </div>
       </div>
 
-      {/* Cloud Connectivity Architecture */}
+      {/* Live Local Storage, IndexedDB & PWA Offline Diagnostics */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-        <div className="flex items-center gap-2 pb-2 border-b border-slate-100">
-          <Cloud className="w-4 h-4 text-emerald-600" />
-          <h3 className="font-bold text-sm text-slate-900">Cloud Database Integration Architecture</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-emerald-600" />
+            <h3 className="font-bold text-sm text-slate-900">
+              Live Offline Database, PWA App Shell &amp; Cloud Sync Health
+            </h3>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+              sync.isOnline
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}
+          >
+            {sync.isOnline ? (
+              <>
+                <Wifi className="w-3 h-3" />
+                <span>Online</span>
+              </>
+            ) : (
+              <>
+                <WifiOff className="w-3 h-3" />
+                <span>Offline</span>
+              </>
+            )}
+          </span>
         </div>
 
-        <p className="text-xs text-slate-600 leading-relaxed">
-          The system architecture includes an abstract <code className="bg-slate-100 px-1 py-0.5 rounded font-mono font-bold">CloudDatabaseDriver</code> interface with automated offline-first fallback. When configured with credentials, it automatically synchronizes multi-branch inventory between Windows PC, iPhone, and Android devices.
-        </p>
+        {/* Live Fact Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 uppercase">
+              <HardDrive className="w-3.5 h-3.5 text-blue-600" />
+              <span>Active Storage Driver</span>
+            </div>
+            <div className="font-mono font-bold text-slate-800 break-words">
+              {idbDiag.driverName}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              IndexedDB:{' '}
+              <span className={idbDiag.isAvailable ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
+                {idbDiag.isAvailable ? 'Available & Active' : 'Unavailable (Fallback)'}
+              </span>
+            </div>
+            {idbDiag.error && (
+              <div className="text-[10px] text-rose-600 font-medium">{idbDiag.error}</div>
+            )}
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 uppercase">
+              <Layers className="w-3.5 h-3.5 text-purple-600" />
+              <span>Shop Data Isolation</span>
+            </div>
+            <div className="font-bold text-slate-800">
+              {idbDiag.partitionCount} Isolated Shop Partition{idbDiag.partitionCount === 1 ? '' : 's'}
+            </div>
+            <div className="text-[11px] font-mono text-slate-500 truncate" title={idbDiag.partitionShopIds.join(', ')}>
+              IDs: {idbDiag.partitionShopIds.length > 0 ? idbDiag.partitionShopIds.join(', ') : 'None yet'}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Active Shop Scope: <span className="font-mono font-bold text-slate-700">{storage.getActiveShopId()}</span>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-500 uppercase">
+              <Cloud className="w-3.5 h-3.5 text-emerald-600" />
+              <span>Firebase Sharded Sync</span>
+            </div>
+            <div className="font-bold text-slate-800">
+              Pending Queue:{' '}
+              <span className={sync.pendingQueueCount > 0 ? 'text-amber-700' : 'text-emerald-700'}>
+                {sync.pendingQueueCount} operation{sync.pendingQueueCount === 1 ? '' : 's'}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-600">
+              Architecture:{' '}
+              <span className="font-mono font-bold text-slate-800">
+                {sync.snapshotArchitecture === 'sharded_v2' ? `Sharded v${sync.schemaVersion}` : `Legacy v${sync.schemaVersion}`}
+              </span>
+              {sync.activeShardsCount > 0 && (
+                <span className="text-slate-500">
+                  {' '}
+                  • {sync.activeShardsCount} shard{sync.activeShardsCount === 1 ? '' : 's'} (max {(sync.largestShardBytes / 1024).toFixed(1)} KB / 1,024 KB)
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Last Manifest Published:{' '}
+              <span className="font-mono text-slate-700">
+                {sync.lastManifestPublishedAt
+                  ? new Date(sync.lastManifestPublishedAt).toLocaleString()
+                  : sync.lastSyncTime
+                  ? sync.lastSyncTime.toLocaleString()
+                  : 'Pending first cloud sync'}
+              </span>
+            </div>
+            <div className="text-[10px] font-mono text-slate-500">
+              Session Reads: {sync.sessionCloudReads} • Writes: {sync.sessionCloudWrites} • Skipped: {sync.skippedRedundantReads}
+            </div>
+          </div>
+        </div>
+
+        {/* Service Worker / Offline Cache Status */}
+        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-3 text-xs">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                <ShieldCheck className={`w-4 h-4 ${pwaStatus.offlineCacheReady ? 'text-emerald-600' : 'text-amber-600'}`} />
+                <span>
+                  Offline App Shell &amp; Service Worker:{' '}
+                  <span className={pwaStatus.offlineCacheReady ? 'text-emerald-700' : 'text-amber-700'}>
+                    {!pwaStatus.supported
+                      ? 'Unsupported Browser Context'
+                      : pwaStatus.offlineCacheReady
+                      ? `Verified Ready (${pwaStatus.cachedAssetCount} cached assets)`
+                      : `Incomplete: ${pwaStatus.registrationState} (${pwaStatus.cachedAssetCount} cached assets)`}
+                  </span>
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500">
+                SW Controller: {pwaStatus.controllerActive ? 'Controlling page' : 'Not yet active (reload once if freshly installed)'}
+                {pwaStatus.lastCheckedAt ? ` • Verified: ${new Date(pwaStatus.lastCheckedAt).toLocaleTimeString()}` : ''}
+                {pwaStatus.error ? ` • Notice: ${pwaStatus.error}` : ''}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleRefreshOfflineCache}
+              disabled={checkingCache}
+              className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs font-bold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingCache ? 'animate-spin' : ''}`} />
+              <span>Verify Offline Cache</span>
+            </button>
+          </div>
+
+          {pwaStatus.supported && (
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70 text-[11px]">
+              {[
+                { label: 'HTML Shell', ok: pwaStatus.assetChecks.indexHtml },
+                { label: 'Manifest', ok: pwaStatus.assetChecks.manifest },
+                { label: 'App JS', ok: pwaStatus.assetChecks.appScripts },
+                { label: 'CSS Styles', ok: pwaStatus.assetChecks.styles },
+                { label: 'App Icons', ok: pwaStatus.assetChecks.icons },
+              ].map((chk) => (
+                <span
+                  key={chk.label}
+                  className={`px-2 py-0.5 rounded-md border font-semibold ${
+                    chk.ok
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {chk.ok ? '✓' : '✗'} {chk.label}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {pwaStatus.missingAssets.length > 0 && (
+            <div className="text-[11px] font-mono text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 break-all">
+              Missing essential cached resources: {pwaStatus.missingAssets.slice(0, 6).join(', ')}
+              {pwaStatus.missingAssets.length > 6 ? ` (+${pwaStatus.missingAssets.length - 6} more)` : ''}
+            </div>
+          )}
+        </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Active Storage Driver
+              Last IndexedDB Local Write
             </label>
-            <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-100 border border-slate-200 font-mono text-xs font-bold text-slate-800">
-              <HardDrive className="w-4 h-4 text-blue-600" />
-              <span>Local Storage (IndexedDB / HTML5 Web Storage)</span>
+            <div className="p-2 rounded-xl bg-slate-100 border border-slate-200 font-mono text-xs text-slate-700">
+              {idbDiag.lastPersistedAt
+                ? new Date(idbDiag.lastPersistedAt).toLocaleString()
+                : 'Pending initial persistence'}
             </div>
           </div>
 
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Cloud Sync REST / Firestore Endpoint
+              Cloud Sync REST / Firestore Endpoint (Optional Override)
             </label>
             <input
               type="text"
               value={cloudEndpoint}
               onChange={(e) => setCloudEndpoint(e.target.value)}
-              placeholder="https://api.quicklinephone-bahrain.com/v1/sync"
+              placeholder="Default: Firebase Firestore Project Endpoint"
               className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono text-xs"
             />
           </div>
@@ -212,16 +421,20 @@ export const BackupView: React.FC = () => {
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
           {syncStatus ? (
             <span className="text-xs text-blue-700 font-semibold">{syncStatus}</span>
+          ) : sync.error ? (
+            <span className="text-xs text-rose-600 font-semibold">Last Sync Notice: {sync.error}</span>
           ) : (
-            <span className="text-xs text-slate-400">Offline-ready • Continuous auto-save enabled</span>
+            <span className="text-xs text-slate-500">
+              IndexedDB auto-save active • Queued edits automatically upload upon reconnection
+            </span>
           )}
 
           <button
             type="button"
             onClick={handleTestCloudSync}
-            className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-all"
+            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all cursor-pointer shrink-0"
           >
-            Check Sync Health
+            Check Sync Health / Sync Now
           </button>
         </div>
       </div>

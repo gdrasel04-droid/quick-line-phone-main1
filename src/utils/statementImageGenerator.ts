@@ -63,16 +63,21 @@ export async function generateCustomerStatementImageBlob(
     if (!isMeasure) {
       ctx.fillStyle = '#ffffff';
       ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
-      ctx.fillText(params.shopName || 'QUICK LINE PHONE', 24, y + 14);
+      ctx.fillText(params.shopName || '', 24, y + 14);
 
       ctx.fillStyle = '#94a3b8';
       ctx.font = '12px system-ui, -apple-system, sans-serif';
-      ctx.fillText(params.shopAddress || 'Sitra, Kingdom of Bahrain', 24, y + 36);
-      ctx.fillText(
-        `Tel: ${params.shopPhone || '+973 3458 6629'}   |   CR: ${params.shopCr || '154823-1'}   |   VAT: ${params.shopVat || '200014582300002'}`,
-        24,
-        y + 54
-      );
+      if (params.shopAddress) {
+        ctx.fillText(params.shopAddress, 24, y + 36);
+      }
+      const metaParts = [
+        params.shopPhone ? `Tel: ${params.shopPhone}` : '',
+        params.shopCr ? `CR: ${params.shopCr}` : '',
+        params.shopVat ? `VAT: ${params.shopVat}` : '',
+      ].filter(Boolean);
+      if (metaParts.length > 0) {
+        ctx.fillText(metaParts.join('   |   '), 24, y + (params.shopAddress ? 54 : 36));
+      }
 
       // Statement Badge (Right)
       ctx.fillStyle = '#1e293b';
@@ -411,16 +416,21 @@ export async function generateSupplierStatementImageBlob(
 
       ctx.fillStyle = '#ffffff';
       ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
-      ctx.fillText(params.shopName || 'QUICK LINE PHONE', 24, y + 14);
+      ctx.fillText(params.shopName || '', 24, y + 14);
 
       ctx.fillStyle = '#94a3b8';
       ctx.font = '12px system-ui, -apple-system, sans-serif';
-      ctx.fillText(params.shopAddress || 'Sitra, Kingdom of Bahrain', 24, y + 36);
-      ctx.fillText(
-        `Tel: ${params.shopPhone || '+973 3458 6629'}   |   CR: ${params.shopCr || '154823-1'}   |   VAT: ${params.shopVat || '200014582300002'}`,
-        24,
-        y + 54
-      );
+      if (params.shopAddress) {
+        ctx.fillText(params.shopAddress, 24, y + 36);
+      }
+      const metaParts = [
+        params.shopPhone ? `Tel: ${params.shopPhone}` : '',
+        params.shopCr ? `CR: ${params.shopCr}` : '',
+        params.shopVat ? `VAT: ${params.shopVat}` : '',
+      ].filter(Boolean);
+      if (metaParts.length > 0) {
+        ctx.fillText(metaParts.join('   |   '), 24, y + (params.shopAddress ? 54 : 36));
+      }
 
       // Statement Badge (Right)
       ctx.fillStyle = '#1e293b';

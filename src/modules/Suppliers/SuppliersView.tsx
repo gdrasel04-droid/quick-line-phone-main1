@@ -39,14 +39,16 @@ export const SuppliersView: React.FC = () => {
   const [actionNotice, setActionNotice] = useState<string>('');
   const [statementSupplier, setStatementSupplier] = useState<Supplier | null>(null);
 
-  const isAdmin = storage.isAdmin();
+  const permissions = storage.getUserPermissions();
+  const canDeleteSupplier = permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
+  const canEditSupplier = permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.edit;
 
   // Add Form
   const [companyName, setCompanyName] = useState('');
   const [contactPerson, setContactPerson] = useState('');
-  const [phone, setPhone] = useState('+973 ');
+  const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
-  const [address, setAddress] = useState('Manama / Sitra, Bahrain');
+  const [address, setAddress] = useState('');
   const [vatNumber, setVatNumber] = useState('');
   const [crNumber, setCrNumber] = useState('');
   const [notes, setNotes] = useState('');
@@ -98,7 +100,7 @@ export const SuppliersView: React.FC = () => {
     setEditingSupplier(sup);
     setEditCompanyName(sup.companyName || sup.name || '');
     setEditContactPerson(sup.contactPerson || '');
-    setEditPhone(sup.phone || '+973 ');
+    setEditPhone(sup.phone || '');
     setEditEmail(sup.email || '');
     setEditAddress(sup.address || '');
     setEditVatNumber(sup.vatNumber || '');
@@ -168,8 +170,9 @@ export const SuppliersView: React.FC = () => {
     setAddModalOpen(false);
     setCompanyName('');
     setContactPerson('');
-    setPhone('+973 ');
+    setPhone('');
     setEmail('');
+    setAddress('');
     setVatNumber('');
     setCrNumber('');
     setNotes('');
@@ -368,25 +371,29 @@ export const SuppliersView: React.FC = () => {
                         >
                           Details
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setStatementSupplier(supplier)}
-                          className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="View Statement, Download PDF & Share WhatsApp PNG"
-                        >
-                          <Receipt className="w-3 h-3 text-purple-600" />
-                          <span>Statement</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEditSupplier(supplier)}
-                          className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="Edit Supplier / Party Details"
-                        >
-                          <Edit3 className="w-3 h-3" />
-                          <span>Edit</span>
-                        </button>
-                        {isAdmin && (
+                        {storage.hasFeatureAccess('action.customer_supplier_statements', supplier.shopId) && (
+                          <button
+                            type="button"
+                            onClick={() => setStatementSupplier(supplier)}
+                            className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            title="View Statement, Download PDF & Share WhatsApp PNG"
+                          >
+                            <Receipt className="w-3 h-3 text-purple-600" />
+                            <span>Statement</span>
+                          </button>
+                        )}
+                        {canEditSupplier && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditSupplier(supplier)}
+                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                            title="Edit Supplier / Party Details"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        {canDeleteSupplier && (
                           supplier.status === 'archived' || supplier.status === 'inactive' ? (
                             <button
                               type="button"
@@ -718,18 +725,20 @@ export const SuppliersView: React.FC = () => {
             </div>
 
             <div className="flex items-center justify-between pt-4 mt-3 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={() => {
-                  const sup = selectedSupplier;
-                  setSelectedSupplier(null);
-                  setStatementSupplier(sup);
-                }}
-                className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>Statement &amp; PDF</span>
-              </button>
+              {storage.hasFeatureAccess('action.customer_supplier_statements', selectedSupplier.shopId) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sup = selectedSupplier;
+                    setSelectedSupplier(null);
+                    setStatementSupplier(sup);
+                  }}
+                  className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Statement &amp; PDF</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setSelectedSupplier(null)}

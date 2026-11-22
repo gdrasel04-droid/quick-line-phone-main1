@@ -5,8 +5,14 @@ import { formatBHD } from '../../../services/storage';
 import { formatTime12h } from '../../../utils/dateUtils';
 import {
   calculateSaleItemAmounts,
+  computeSaleInvoiceTotals,
   recalculateSaleItemWithDiscount,
 } from '../../../utils/invoiceDiscountSummary';
+import {
+  computeConsignmentSellingVat,
+  normalizeVatRatePercent,
+  roundBHD,
+} from '../../../utils/consignmentVat';
 import { POSImeiModal } from './POSImeiModal';
 import { POSNewCustomerModal } from './POSNewCustomerModal';
 import { POSQuickCustomerModal } from './POSQuickCustomerModal';
@@ -417,28 +423,79 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   // Held carts count
   const heldCartsCount = (state.heldCarts || state.held_sales || []).length;
 
-  // Financial Calculations
-  const subtotal = useMemo(() => {
-    return Number(cart.reduce((acc, it) => acc + (it.total || 0), 0).toFixed(3));
-  }, [cart]);
+  // Financial Calculations (Strictly shop-scoped & reconciled in 3-decimal BHD)
+  const shopSettings = storage.getShopSettings(currentShopId);
+  const vatEnabled = shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
+  const taxRatePercent = vatEnabled
+    ? normalizeVatRatePercent(shopSettings.taxRate ?? 10)
+    : 0;
+  const shopPricesIncludeTax =
+    vatEnabled && taxRatePercent > 0 && shopSettings.pricesIncludeTax === true;
+  const taxRate = taxRatePercent;
 
   const totalItemDiscounts = useMemo(() => {
-    return Number(cart.reduce((acc, it) => acc + Math.max(0, Number(it.discount) || 0), 0).toFixed(3));
+    return roundBHD(
+      cart.reduce((acc, it) => acc + Math.max(0, Number(it.discount) || 0), 0)
+    );
   }, [cart]);
 
-  const discountValue = useMemo(() => {
-    if (discountType === 'percent') {
-      return Number(((subtotal * discountAmount) / 100).toFixed(3));
-    }
-    return Number(Math.min(subtotal, discountAmount).toFixed(3));
-  }, [subtotal, discountAmount, discountType]);
+  const {
+    computedCartItems,
+    subtotal,
+    discountValue,
+    taxableAmount,
+    taxAmount,
+    grandTotal,
+  } = useMemo(() => {
+    const res = computeSaleInvoiceTotals({
+      items: cart,
+      discountInput: discountAmount,
+      discountType,
+      vatEnabled,
+      defaultTaxRatePercent: taxRatePercent,
+    });
+    return {
+      computedCartItems: res.items,
+      subtotal: res.subtotal,
+      discountValue: res.discount,
+      taxableAmount: res.taxableAmount,
+      taxAmount: res.taxAmount,
+      grandTotal: res.grandTotal,
+    };
+  }, [cart, discountAmount, discountType, vatEnabled, taxRatePercent]);
 
-  const taxableAmount = Math.max(0, subtotal - discountValue);
-  const vatEnabled = state.settings.vatEnabled !== false;
-  const taxRatePercent = vatEnabled ? (state.settings.taxRate ?? 10) : 0;
-  const taxRate = taxRatePercent / 100;
-  const taxAmount = Number((taxableAmount * taxRate).toFixed(3));
-  const grandTotal = Number((taxableAmount + taxAmount).toFixed(3));
+  const resolveCatalogSellingPricing = (rawSellingPrice: number) => {
+    const cleanRaw = Math.max(0, Number(rawSellingPrice) || 0);
+    if (!vatEnabled || taxRatePercent <= 0) {
+      return {
+        unitPrice: roundBHD(cleanRaw),
+        vatApplicable: false,
+        taxRate: 0,
+        sellingVatMode: 'exempt' as const,
+      };
+    }
+    if (shopPricesIncludeTax) {
+      const breakdown = computeConsignmentSellingVat({
+        enteredSellingPrice: cleanRaw,
+        sellingVatApplicable: true,
+        sellingVatMode: 'inclusive',
+        vatRate: taxRatePercent,
+        shopVatEnabled: true,
+      });
+      return {
+        unitPrice: breakdown.sellingPriceExclVat,
+        vatApplicable: true,
+        taxRate: taxRatePercent,
+        sellingVatMode: 'inclusive' as const,
+      };
+    }
+    return {
+      unitPrice: roundBHD(cleanRaw),
+      vatApplicable: true,
+      taxRate: taxRatePercent,
+      sellingVatMode: 'exclusive' as const,
+    };
+  };
 
   // Customer Advance Balance memo & calculations
   const customerAdvanceBalance = selectedCustomer?.advanceBalance || 0;
@@ -462,10 +519,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     }
     if (!isPartialPayment && paymentMethod === 'customer_credit') return 0;
     if (isPartialPayment) {
-      return Math.min(grandTotal, Math.max(0, parseFloat(paidAmountInput) || 0));
+      return roundBHD(Math.min(grandTotal, Math.max(0, parseFloat(paidAmountInput) || 0)));
     }
     if (paidAmountInput !== '') {
-      return Math.min(grandTotal, Math.max(0, parseFloat(paidAmountInput) || 0));
+      return roundBHD(Math.min(grandTotal, Math.max(0, parseFloat(paidAmountInput) || 0)));
     }
     return grandTotal;
   }, [grandTotal, paidAmountInput, paymentMethod, isPartialPayment, useAdvance, effectiveAdvanceAmount, advanceRemainderMethod]);
@@ -487,7 +544,6 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const changeDue = Math.max(0, Number((tenderedNum - calculatedPaidAmount).toFixed(3)));
 
   // Card POS Fee calculations (Shop-specific & applied ONLY when paymentMethod === 'card')
-  const shopSettings = storage.getShopSettings(currentShopId);
   const isCardFeeEnabled = Boolean(shopSettings.cardFeeEnabled);
   const cardFeePercentage = shopSettings.cardFeePercentage ?? 2.5;
   const isCardPayment = !isPartialPayment && paymentMethod === 'card';
@@ -499,8 +555,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     : grandTotal;
 
   // Split payment remainder
-  const splitPart1 = parseFloat(splitAmount1) || 0;
-  const splitPart2 = Math.max(0, Number((grandTotal - splitPart1).toFixed(3)));
+  const splitPart1 = roundBHD(Math.min(grandTotal, Math.max(0, parseFloat(splitAmount1) || 0)));
+  const splitPart2 = roundBHD(Math.max(0, grandTotal - splitPart1));
 
   // Filtered customer list
   const filteredCustomers = useMemo(() => {
@@ -679,15 +735,32 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           return updated;
         }
 
+        const isSellingVat =
+          vatEnabled &&
+          consignmentSource.sellingVatApplicable !== false &&
+          consignmentSource.sellingVatMode !== 'exempt' &&
+          normalizeVatRatePercent(consignmentSource.sellingVatRate ?? taxRatePercent) > 0;
+        const resolvedSellRate = isSellingVat
+          ? normalizeVatRatePercent(consignmentSource.sellingVatRate ?? taxRatePercent)
+          : 0;
+        const sellVatMode = isSellingVat
+          ? consignmentSource.sellingVatMode || 'exclusive'
+          : 'exempt';
+
         const newItem: SaleItem = {
           productId: product.id,
           productName: product.name,
           sku: consignmentSource.sku || product.sku || product.code,
           category: product.category,
           quantity: 1,
-          unitPrice: consignmentSource.sellingPrice,
+          unitPrice: roundBHD(consignmentSource.sellingPrice),
           unitCost: consignmentSource.supplierCost,
-          total: consignmentSource.sellingPrice,
+          subtotal: roundBHD(consignmentSource.sellingPrice),
+          discount: 0,
+          total: roundBHD(consignmentSource.sellingPrice),
+          vatApplicable: isSellingVat,
+          taxRate: resolvedSellRate,
+          sellingVatMode: sellVatMode,
           warranty: (consignmentSource.warranty ?? product.warranty)?.trim() || undefined,
           stockType: 'consignment',
           consignmentStockId: consignmentSource.id,
@@ -767,7 +840,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
             ph.imei1.trim().toLowerCase() === resolvedImei!.trim().toLowerCase() ||
             (ph.imei2 && ph.imei2.trim().toLowerCase() === resolvedImei!.trim().toLowerCase())
         );
-        const unitPrice = phoneObj?.sellingPrice || product.sellingPrice;
+        const rawUnitPrice = phoneObj?.sellingPrice || product.sellingPrice;
+        const pricing = resolveCatalogSellingPricing(rawUnitPrice);
         const unitCost = (phoneObj?.purchasePrice ?? phoneObj?.purchaseCost) || product.costPrice || 0;
 
         // Serialized unit - single line item with attached IMEI
@@ -776,9 +850,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           productName: displayName,
           category: product.category,
           quantity: 1,
-          unitPrice,
+          unitPrice: pricing.unitPrice,
           unitCost,
-          total: unitPrice,
+          subtotal: pricing.unitPrice,
+          discount: 0,
+          total: pricing.unitPrice,
+          vatApplicable: pricing.vatApplicable,
+          taxRate: pricing.taxRate,
+          sellingVatMode: pricing.sellingVatMode,
           imeiNumbers: [phoneObj?.imei1 || resolvedImei],
           warranty: phoneObj?.warranty || phoneObj?.warrantyPeriod || product.warranty,
           stockType: 'shop_owned',
@@ -810,16 +889,22 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       }
 
       const initialFifo = storage.previewFifoCost(product.id, 1);
+      const pricing = resolveCatalogSellingPricing(product.sellingPrice);
       const newItem: SaleItem = {
         productId: product.id,
         productName: product.name,
         sku: product.sku || product.code,
         category: product.category,
         quantity: 1,
-        unitPrice: product.sellingPrice,
+        unitPrice: pricing.unitPrice,
         unitCost: initialFifo.allocations.length > 0 ? initialFifo.averageUnitCost : (product.costPrice || 0),
         totalCost: initialFifo.allocations.length > 0 ? initialFifo.totalCost : undefined,
-        total: product.sellingPrice,
+        subtotal: pricing.unitPrice,
+        discount: 0,
+        total: pricing.unitPrice,
+        vatApplicable: pricing.vatApplicable,
+        taxRate: pricing.taxRate,
+        sellingVatMode: pricing.sellingVatMode,
         warranty: product.warranty?.trim() || undefined,
         stockType: 'shop_owned',
       };
@@ -860,7 +945,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
     if (!activeProductForImei) return;
 
-    const unitPrice = phoneObj?.sellingPrice || activeProductForImei.sellingPrice;
+    const rawUnitPrice = phoneObj?.sellingPrice || activeProductForImei.sellingPrice;
+    const pricing = resolveCatalogSellingPricing(rawUnitPrice);
     const unitCost = (phoneObj?.purchasePrice ?? phoneObj?.purchaseCost) || activeProductForImei.costPrice || 0;
     const displayName =
       activeProductForImei.brand &&
@@ -873,11 +959,17 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       productName: displayName,
       category: activeProductForImei.category,
       quantity: 1,
-      unitPrice,
+      unitPrice: pricing.unitPrice,
       unitCost,
-      total: unitPrice,
+      subtotal: pricing.unitPrice,
+      discount: 0,
+      total: pricing.unitPrice,
+      vatApplicable: pricing.vatApplicable,
+      taxRate: pricing.taxRate,
+      sellingVatMode: pricing.sellingVatMode,
       imeiNumbers: [imei],
       warranty: phoneObj?.warranty || phoneObj?.warrantyPeriod || activeProductForImei.warranty,
+      stockType: 'shop_owned',
     };
 
     setCart((prev) => [...prev, newItem]);
@@ -1000,10 +1092,10 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
       if (targetSourceId === 'shop_owned') {
         if (!prod) return prev;
-        const unitPrice = prod.sellingPrice;
+        const pricing = resolveCatalogSellingPricing(prod.sellingPrice);
         const fifo = storage.previewFifoCost(prod.id, item.quantity);
         const unitCost = fifo.allocations.length > 0 ? fifo.averageUnitCost : (prod.costPrice || 0);
-        const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, unitPrice);
+        const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, pricing.unitPrice);
         updated[index] = {
           ...item,
           stockType: 'shop_owned',
@@ -1011,8 +1103,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           consignmentSupplierId: undefined,
           consignmentSupplierName: undefined,
           warranty: prod.warranty?.trim() || undefined,
-          unitPrice,
+          unitPrice: pricing.unitPrice,
           unitCost,
+          vatApplicable: pricing.vatApplicable,
+          taxRate: pricing.taxRate,
+          sellingVatMode: pricing.sellingVatMode,
           totalCost: fifo.allocations.length > 0 ? fifo.totalCost : undefined,
           ...nextPricing,
         };
@@ -1021,6 +1116,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         if (!cons) return prev;
         const clampedQty = Math.min(item.quantity, Math.max(1, cons.remainingQuantity));
         const nextPricing = recalculateSaleItemWithDiscount(item, clampedQty, cons.sellingPrice);
+        const isSellingVat =
+          vatEnabled &&
+          cons.sellingVatApplicable !== false &&
+          cons.sellingVatMode !== 'exempt' &&
+          normalizeVatRatePercent(cons.sellingVatRate ?? taxRatePercent) > 0;
+        const resolvedSellRate = isSellingVat
+          ? normalizeVatRatePercent(cons.sellingVatRate ?? taxRatePercent)
+          : 0;
         updated[index] = {
           ...item,
           quantity: clampedQty,
@@ -1029,8 +1132,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           consignmentSupplierId: cons.supplierId,
           consignmentSupplierName: cons.supplierName,
           warranty: (cons.warranty ?? prod?.warranty)?.trim() || undefined,
-          unitPrice: cons.sellingPrice,
+          unitPrice: roundBHD(cons.sellingPrice),
           unitCost: cons.supplierCost,
+          vatApplicable: isSellingVat,
+          taxRate: resolvedSellRate,
+          sellingVatMode: isSellingVat ? cons.sellingVatMode || 'exclusive' : 'exempt',
           ...nextPricing,
         };
       }
@@ -1038,19 +1144,68 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     });
   };
 
-  // Flexible Selling Rate: update unit price per sale item on the fly
-  const handleUpdateUnitPrice = (index: number, newPrice: number) => {
+  // Flexible Selling Rate: update unit price per sale item on the fly (supports Excl or Incl entry)
+  const handleUpdateUnitPrice = (index: number, newPrice: number, enteredAsInclusive: boolean = false) => {
     setCart((prev) => {
       const updated = [...prev];
       const item = updated[index];
       if (!item) return prev;
 
-      const price = Math.max(0, Number(newPrice.toFixed(3)));
-      const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, price);
+      const isVatItem =
+        vatEnabled && item.vatApplicable !== false && normalizeVatRatePercent(item.taxRate ?? taxRatePercent) > 0;
+      const itemRate = isVatItem ? normalizeVatRatePercent(item.taxRate ?? taxRatePercent) : 0;
+      const converted = enteredAsInclusive && isVatItem
+        ? computeConsignmentSellingVat({
+            enteredSellingPrice: Math.max(0, newPrice),
+            sellingVatApplicable: true,
+            sellingVatMode: 'inclusive',
+            vatRate: itemRate,
+            shopVatEnabled: vatEnabled,
+          }).sellingPriceExclVat
+        : Math.max(0, roundBHD(newPrice));
+
+      const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, converted);
       updated[index] = {
         ...item,
-        unitPrice: price,
+        unitPrice: converted,
         ...nextPricing,
+      };
+      return updated;
+    });
+  };
+
+  // Toggle per-item VAT between shop VAT rate and Exempt 0%
+  const handleToggleItemVat = (index: number) => {
+    if (!vatEnabled) return;
+    setCart((prev) => {
+      const updated = [...prev];
+      const item = updated[index];
+      if (!item) return prev;
+      const currentlyVat = item.vatApplicable !== false && normalizeVatRatePercent(item.taxRate ?? taxRatePercent) > 0;
+      const nextVatApplicable = !currentlyVat && taxRatePercent > 0;
+      updated[index] = {
+        ...item,
+        vatApplicable: nextVatApplicable,
+        taxRate: nextVatApplicable ? taxRatePercent : 0,
+        sellingVatMode: nextVatApplicable ? (shopPricesIncludeTax ? 'inclusive' : 'exclusive') : 'exempt',
+      };
+      return updated;
+    });
+  };
+
+  // Toggle price entry mode between Excl. VAT and Incl. VAT display for that line
+  const handleToggleItemPriceMode = (index: number) => {
+    if (!vatEnabled) return;
+    setCart((prev) => {
+      const updated = [...prev];
+      const item = updated[index];
+      if (!item) return prev;
+      const isVatItem = item.vatApplicable !== false && (item.taxRate ?? taxRatePercent) > 0;
+      if (!isVatItem) return prev;
+      const nextMode = item.sellingVatMode === 'inclusive' ? 'exclusive' : 'inclusive';
+      updated[index] = {
+        ...item,
+        sellingVatMode: nextMode,
       };
       return updated;
     });
@@ -1277,11 +1432,12 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       const invoiceNumber = await storage.acquireNextInvoiceNumber(resolvedSaleShopId);
 
       const completed = storage.completeSale({
+        shopId: resolvedSaleShopId,
         customerId: selectedCustomer?.id || undefined,
         customerName: selectedCustomer?.name || 'Walk-in Customer',
         customerPhone: selectedCustomer?.phone || '',
         advanceAmountUsed: (useAdvance && effectiveAdvanceAmount > 0) ? effectiveAdvanceAmount : undefined,
-        items: cart.map((it) => ({ ...it })),
+        items: computedCartItems.map((it) => ({ ...it })),
         subtotal,
         discount: discountValue,
         discountType: discountType,
@@ -2015,20 +2171,60 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                           </div>
                         </td>
 
-                        {/* 6. Flexible Selling Rate (Directly Editable on the fly!) */}
-                        <td className="py-2 px-3 text-right">
-                          <div className="inline-flex items-center justify-end gap-1 bg-slate-50 hover:bg-white focus-within:bg-white border border-slate-200 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 rounded-md px-1.5 py-0.5">
-                            <span className="text-[10px] text-slate-400 font-mono">BD</span>
-                            <input
-                              type="number"
-                              step="0.05"
-                              min="0"
-                              value={item.unitPrice}
-                              onChange={(e) => handleUpdateUnitPrice(index, parseFloat(e.target.value) || 0)}
-                              className="w-20 text-right font-mono font-bold text-xs bg-transparent focus:outline-hidden"
-                              title="Flexible Selling Price - Edit rate directly"
-                            />
-                          </div>
+                        {/* 6. Flexible Selling Rate (Excl or Incl VAT entry, stored Excl VAT) */}
+                        <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
+                          {(() => {
+                            const isVatItem =
+                              vatEnabled &&
+                              item.vatApplicable !== false &&
+                              (item.taxRate ?? taxRatePercent) > 0;
+                            const itemRate = isVatItem
+                              ? Number(item.taxRate ?? taxRatePercent)
+                              : 0;
+                            const isInclMode =
+                              isVatItem && item.sellingVatMode === 'inclusive';
+                            const displayPrice = isInclMode
+                              ? roundBHD(item.unitPrice * (1 + itemRate / 100))
+                              : item.unitPrice;
+                            return (
+                              <div className="inline-flex flex-col items-end gap-0.5">
+                                <div className="inline-flex items-center justify-end gap-1 bg-slate-50 hover:bg-white focus-within:bg-white border border-slate-200 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500 rounded-md px-1.5 py-0.5">
+                                  <span className="text-[10px] text-slate-400 font-mono">BD</span>
+                                  <input
+                                    type="number"
+                                    step="0.05"
+                                    min="0"
+                                    value={displayPrice}
+                                    onChange={(e) =>
+                                      handleUpdateUnitPrice(
+                                        index,
+                                        parseFloat(e.target.value) || 0,
+                                        isInclMode
+                                      )
+                                    }
+                                    className="w-20 text-right font-mono font-bold text-xs bg-transparent focus:outline-hidden"
+                                    title={
+                                      isInclMode
+                                        ? 'VAT-Inclusive Selling Price (auto-extracts Excl. VAT base)'
+                                        : 'VAT-Exclusive Selling Price'
+                                    }
+                                  />
+                                </div>
+                                {isVatItem && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleItemPriceMode(index)}
+                                    className="text-[9px] font-mono text-blue-600 hover:underline cursor-pointer"
+                                    title="Switch between VAT-Exclusive and VAT-Inclusive unit price entry"
+                                  >
+                                    {isInclMode
+                                      ? `Incl (Excl: ${formatBHD(item.unitPrice)})`
+                                      : `Excl (Incl: ${formatBHD(roundBHD(item.unitPrice * (1 + itemRate / 100)))})`}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         {/* 7. Per-Item Discount (Independent Fixed BHD or %) */}
@@ -2109,11 +2305,42 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                           })()}
                         </td>
 
-                        {/* 8. VAT Rate */}
-                        <td className="py-2 px-2 text-center">
-                          <span className="text-[10px] font-bold px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded">
-                            {vatEnabled ? `${taxRatePercent}%` : '0%'}
-                          </span>
+                        {/* 8. VAT Rate (Click to toggle Taxable vs Exempt 0% when shop VAT is enabled) */}
+                        <td className="py-2 px-2 text-center" onClick={(e) => e.stopPropagation()}>
+                          {(() => {
+                            const computedItem = computedCartItems[index];
+                            const itemIsVat =
+                              vatEnabled &&
+                              item.vatApplicable !== false &&
+                              (item.taxRate ?? taxRatePercent) > 0;
+                            const itemRate = itemIsVat
+                              ? Number(item.taxRate ?? taxRatePercent)
+                              : 0;
+                            return (
+                              <button
+                                type="button"
+                                disabled={!vatEnabled}
+                                onClick={() => handleToggleItemVat(index)}
+                                title={
+                                  vatEnabled
+                                    ? 'Click to toggle VAT vs Exempt (0%) for this item'
+                                    : 'Shop VAT is disabled'
+                                }
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded border transition cursor-pointer disabled:cursor-default ${
+                                  itemIsVat
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                                }`}
+                              >
+                                <div>{itemIsVat ? `${itemRate}%` : 'Exempt'}</div>
+                                {vatEnabled && computedItem && (
+                                  <div className="text-[8.5px] font-mono font-normal">
+                                    {formatBHD(computedItem.taxAmount || 0)}
+                                  </div>
+                                )}
+                              </button>
+                            );
+                          })()}
                         </td>
 
                         {/* 9. Total Amount (BHD) */}
@@ -3077,9 +3304,13 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   <input
                     type="number"
                     min="0"
+                    max={discountType === 'percent' ? 100 : subtotal}
                     step={discountType === 'percent' ? '1' : '0.5'}
                     value={discountAmount || ''}
-                    onChange={(e) => setDiscountAmount(parseFloat(e.target.value) || 0)}
+                    onChange={(e) => {
+                      const raw = Math.max(0, parseFloat(e.target.value) || 0);
+                      setDiscountAmount(discountType === 'percent' ? Math.min(100, raw) : raw);
+                    }}
                     placeholder="0.000"
                     className="w-20 px-2 py-0.5 text-right font-mono font-bold bg-white border border-slate-300 rounded text-xs"
                   />
@@ -3180,14 +3411,16 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
             >
               Clear Cart
             </button>
-            <button
-              type="button"
-              onClick={handleHoldCart}
-              disabled={cart.length === 0}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-amber-900/40 text-amber-300 hover:text-amber-200 rounded-xl text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
-            >
-              Hold Cart
-            </button>
+            {storage.hasFeatureAccess('action.pos_hold_cart') && (
+              <button
+                type="button"
+                onClick={handleHoldCart}
+                disabled={cart.length === 0}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-amber-900/40 text-amber-300 hover:text-amber-200 rounded-xl text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
+              >
+                Hold Cart
+              </button>
+            )}
             <div className="hidden sm:block text-xs text-slate-400 border-l border-slate-700 pl-3">
               Total: <strong className="text-white font-mono">{formatBHD(grandTotal)}</strong>
             </div>
@@ -3217,21 +3450,23 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
             </button>
 
             {/* One-Click Sale & WhatsApp (Saves sale once & triggers 1-click WhatsApp invoice with PDF) */}
-            <button
-              type="button"
-              id="btn-sale-and-whatsapp"
-              onClick={() => handleCompleteSale(false, true)}
-              disabled={isProcessing || cart.length === 0}
-              className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 active:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
-              title={
-                selectedCustomer?.phone
-                  ? `Complete sale & send invoice on WhatsApp to ${selectedCustomer.phone}`
-                  : 'Complete sale & send invoice on WhatsApp'
-              }
-            >
-              <MessageCircle className="w-4 h-4 fill-current text-white" />
-              <span>Sale &amp; WhatsApp</span>
-            </button>
+            {storage.hasFeatureAccess('whatsapp.send_invoice') && (
+              <button
+                type="button"
+                id="btn-sale-and-whatsapp"
+                onClick={() => handleCompleteSale(false, true)}
+                disabled={isProcessing || cart.length === 0}
+                className="px-3.5 py-2 bg-teal-600 hover:bg-teal-500 active:bg-teal-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
+                title={
+                  selectedCustomer?.phone
+                    ? `Complete sale & send invoice on WhatsApp to ${selectedCustomer.phone}`
+                    : 'Complete sale & send invoice on WhatsApp'
+                }
+              >
+                <MessageCircle className="w-4 h-4 fill-current text-white" />
+                <span>Sale &amp; WhatsApp</span>
+              </button>
+            )}
 
             {/* Sale & Print (80mm Thermal Receipt using saved Thermal Printer) */}
             <button

@@ -35,6 +35,7 @@ interface PurchasesViewProps {
 
 export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase }) => {
   const { state, storage, activeUser } = useStorage();
+  const canDeletePO = storage.getUserPermissions(activeUser).canDeleteRecords;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -168,8 +169,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
 
   const handleConfirmDeletePurchase = () => {
     if (!poToDelete || deletingPORef.current) return;
-    if (activeUser?.role !== 'admin' && activeUser?.role !== 'manager') {
-      setDeleteError('Only Admin or Manager users can permanently delete purchase records and roll back stock.');
+    if (!canDeletePO) {
+      setDeleteError('Permission Denied: Your role does not allow deleting purchase records and rolling back stock.');
       return;
     }
 
@@ -202,7 +203,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
             Purchase Orders &amp; Stock Receiving
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Log supplier shipments, inventory intake, Bahrain 10% VAT, and supplier dues for Sitra store
+            Log supplier shipments, inventory intake, Bahrain 10% VAT, and supplier dues
           </p>
         </div>
 
@@ -430,23 +431,17 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                           <Eye className="w-3.5 h-3.5" />
                         </button>
 
-                        {/* Delete PO (Admin Only) */}
-                        <button
-                          type="button"
-                          onClick={() => handleOpenDeleteModal(po)}
-                          className={`p-1.5 rounded-lg transition-colors ${
-                            activeUser?.role === 'admin'
-                              ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
-                              : 'text-slate-300 hover:text-rose-500 hover:bg-rose-50/50'
-                          }`}
-                          title={
-                            activeUser?.role === 'admin'
-                              ? 'Delete Purchase & Roll Back Stock (Admin Only)'
-                              : 'Delete Purchase (Admin permission required)'
-                          }
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {/* Delete PO */}
+                        {canDeletePO && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDeleteModal(po)}
+                            className="p-1.5 rounded-lg transition-colors text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            title="Delete Purchase & Roll Back Stock"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -809,19 +804,25 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
               <div className="border-b-2 border-slate-900 pb-4 mb-4 flex justify-between items-start">
                 <div>
                   <h1 className="text-xl font-black text-slate-900 tracking-tight uppercase">
-                    AL QASSAB MOBILES W.L.L.
+                    {state.settings.shopName || state.settings.storeName || ''}
                   </h1>
-                  <p className="text-[11px] text-slate-600 mt-0.5">
-                    Telecom Devices, Smartphones, Accessories &amp; Component Repairs
-                  </p>
-                  <p className="text-[10px] text-slate-500 font-mono">
-                    Shop 14, Building 892, Road 112, Sitra, Kingdom of Bahrain
-                  </p>
-                  <div className="text-[10px] font-mono text-slate-600 flex gap-3 mt-1">
-                    <span>CR: 102938-1</span>
-                    <span>•</span>
-                    <span>VAT TRN: 200019283700002</span>
-                  </div>
+                  {state.settings.tagline && (
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      {state.settings.tagline}
+                    </p>
+                  )}
+                  {(state.settings.address || state.settings.location) && (
+                    <p className="text-[10px] text-slate-500 font-mono">
+                      {state.settings.address || state.settings.location}
+                    </p>
+                  )}
+                  {(state.settings.crNumber || state.settings.vatNumber) && (
+                    <div className="text-[10px] font-mono text-slate-600 flex gap-3 mt-1">
+                      {state.settings.crNumber && <span>CR: {state.settings.crNumber}</span>}
+                      {state.settings.crNumber && state.settings.vatNumber && <span>•</span>}
+                      {state.settings.vatNumber && <span>VAT TRN: {state.settings.vatNumber}</span>}
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-right">
@@ -933,7 +934,9 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                 <div>
                   <div className="h-14 border-b border-slate-400 border-dashed" />
                   <div className="font-bold text-slate-900 mt-1">Received By / Storekeeper</div>
-                  <div className="text-[10px] text-slate-500">Al Qassab Mobiles - Sitra Store</div>
+                  {Boolean(state.settings.shopName || state.settings.storeName) && (
+                    <div className="text-[10px] text-slate-500">{state.settings.shopName || state.settings.storeName}</div>
+                  )}
                 </div>
 
                 <div>
@@ -951,7 +954,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
       {deleteModalOpen && poToDelete && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
-            {activeUser?.role === 'admin' || activeUser?.role === 'manager' ? (
+            {canDeletePO ? (
               <div className="space-y-4 text-xs">
                 <div className="flex items-start gap-3">
                   <div className="p-2.5 bg-rose-100 text-rose-700 rounded-xl">
@@ -1015,10 +1018,10 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                 </div>
                 <div>
                   <h3 className="font-bold text-base text-slate-900">
-                    Admin Permission Required
+                    Delete Permission Required
                   </h3>
                   <p className="text-slate-500 mt-1">
-                    Only administrators can delete purchase orders and reverse inventory stock.
+                    Your assigned role does not have permission to delete purchase orders and reverse inventory stock.
                   </p>
                 </div>
                 <button

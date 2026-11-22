@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   DollarSign,
   ArrowUpRight,
@@ -23,7 +23,19 @@ import { CollectDueModal } from './CollectDueModal';
 export const PaymentsDueView: React.FC = () => {
   const { state, storage } = useStorage();
 
-  const [activeTab, setActiveTab] = useState<'all' | 'customers' | 'suppliers'>('all');
+  const allowedPaymentTabs = useMemo(() => {
+    const allTabs: Array<'all' | 'customers' | 'suppliers'> = ['all', 'customers', 'suppliers'];
+    const filtered = allTabs.filter((t) => storage.isTabAllowed('payments', t));
+    return filtered.length > 0 ? filtered : (['all'] as Array<'all' | 'customers' | 'suppliers'>);
+  }, [storage, state.users, state.custom_roles]);
+
+  const [activeTab, setActiveTab] = useState<'all' | 'customers' | 'suppliers'>(allowedPaymentTabs[0] || 'all');
+
+  useEffect(() => {
+    if (!allowedPaymentTabs.includes(activeTab)) {
+      setActiveTab(allowedPaymentTabs[0]);
+    }
+  }, [allowedPaymentTabs, activeTab]);
   const [searchTerm, setSearchTerm] = useState('');
 
   // Collect Customer Due Modal
@@ -139,39 +151,45 @@ export const PaymentsDueView: React.FC = () => {
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-4">
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 p-1 bg-slate-100 rounded-xl">
-            <button
-              type="button"
-              onClick={() => setActiveTab('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'all'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              All Dues
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('customers')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'customers'
-                  ? 'bg-white text-amber-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Customer Dues ({outstandingDues.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('suppliers')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                activeTab === 'suppliers'
-                  ? 'bg-white text-rose-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Suppliers ({supplierDues.length})
-            </button>
+            {allowedPaymentTabs.includes('all') && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('all')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                  activeTab === 'all'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All Dues
+              </button>
+            )}
+            {allowedPaymentTabs.includes('customers') && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('customers')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                  activeTab === 'customers'
+                    ? 'bg-white text-amber-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Customer Dues ({outstandingDues.length})
+              </button>
+            )}
+            {allowedPaymentTabs.includes('suppliers') && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('suppliers')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                  activeTab === 'suppliers'
+                    ? 'bg-white text-rose-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Suppliers ({supplierDues.length})
+              </button>
+            )}
           </div>
 
           <div className="relative w-full sm:w-64">

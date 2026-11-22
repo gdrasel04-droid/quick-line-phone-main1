@@ -49,6 +49,9 @@ interface RepairsViewProps {
 
 export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const { state, storage, activeUser } = useStorage();
+  const permissions = storage.getUserPermissions(activeUser);
+  const canDeleteTicket =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
   const newTicketFormRef = React.useRef<HTMLFormElement>(null);
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -71,19 +74,19 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
   // Form: New Ticket
   const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('+973 ');
-  const [deviceBrand, setDeviceBrand] = useState('Apple');
-  const [newBrandOption, setNewBrandOption] = useState('Apple');
+  const [customerPhone, setCustomerPhone] = useState('');
+  const [deviceBrand, setDeviceBrand] = useState('');
+  const [newBrandOption, setNewBrandOption] = useState('');
   const [newCustomBrand, setNewCustomBrand] = useState('');
   const [deviceModel, setDeviceModel] = useState('');
   const [deviceImei, setDeviceImei] = useState('');
   const [devicePasscode, setDevicePasscode] = useState('');
-  const [deviceColor, setDeviceColor] = useState('Black');
+  const [deviceColor, setDeviceColor] = useState('');
   const [issueDescription, setIssueDescription] = useState('');
-  const [estimatedCost, setEstimatedCost] = useState('25.000');
-  const [advancePaid, setAdvancePaid] = useState('0.000');
-  const [technicianName, setTechnicianName] = useState('Sayed (Lead Tech)');
-  const [warranty, setWarranty] = useState('3 Months Warranty');
+  const [estimatedCost, setEstimatedCost] = useState('');
+  const [advancePaid, setAdvancePaid] = useState('');
+  const [technicianName, setTechnicianName] = useState('');
+  const [warranty, setWarranty] = useState('');
   const [newTicketNotes, setNewTicketNotes] = useState('');
   const [printSlipFormat, setPrintSlipFormat] = useState<'a4' | 'thermal'>('a4');
 
@@ -150,24 +153,24 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [editingTicket, setEditingTicket] = useState<RepairJob | null>(null);
   const [editCustomerName, setEditCustomerName] = useState('');
   const [editCustomerPhone, setEditCustomerPhone] = useState('');
-  const [editBrandOption, setEditBrandOption] = useState('Apple');
+  const [editBrandOption, setEditBrandOption] = useState('');
   const [editCustomBrand, setEditCustomBrand] = useState('');
   const [editDeviceModel, setEditDeviceModel] = useState('');
-  const [editDeviceColor, setEditDeviceColor] = useState('Black');
+  const [editDeviceColor, setEditDeviceColor] = useState('');
   const [editDevicePasscode, setEditDevicePasscode] = useState('');
   const [editDeviceImei, setEditDeviceImei] = useState('');
   const [editIssueDescription, setEditIssueDescription] = useState('');
   const [editTechnicianName, setEditTechnicianName] = useState('');
-  const [editEstimatedCost, setEditEstimatedCost] = useState('0.000');
-  const [editFinalCost, setEditFinalCost] = useState('0.000');
-  const [editAdvancePaid, setEditAdvancePaid] = useState('0.000');
+  const [editEstimatedCost, setEditEstimatedCost] = useState('');
+  const [editFinalCost, setEditFinalCost] = useState('');
+  const [editAdvancePaid, setEditAdvancePaid] = useState('');
   const [editStatus, setEditStatus] = useState<RepairStatus>('received');
   const [editNotes, setEditNotes] = useState('');
 
   // Cancel Ticket Modal
   const [cancelModalOpen, setCancelModalOpen] = useState(false);
   const [ticketToCancel, setTicketToCancel] = useState<RepairJob | null>(null);
-  const [cancelReason, setCancelReason] = useState('Customer requested return without repair');
+  const [cancelReason, setCancelReason] = useState('');
 
   // Delete Ticket Modal (Admin only)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -413,15 +416,19 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
     setNewTicketModalOpen(false);
     // Reset
     setCustomerName('');
+    setCustomerPhone('');
     setDeviceModel('');
+    setDeviceColor('');
     setDeviceImei('');
     setDevicePasscode('');
     setIssueDescription('');
     setNewTicketNotes('');
-    setNewBrandOption('Apple');
+    setNewBrandOption('');
     setNewCustomBrand('');
-    setEstimatedCost('25.000');
-    setAdvancePaid('0.000');
+    setEstimatedCost('');
+    setAdvancePaid('');
+    setTechnicianName('');
+    setWarranty('');
 
     if (generateBarcodeAfterSave && onNavigate) {
       onNavigate('barcode_generator', created.id);
@@ -519,7 +526,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
   const openCancelModal = (job: RepairJob) => {
     setTicketToCancel(job);
-    setCancelReason('Customer requested return without repair');
+    setCancelReason('');
     setCancelModalOpen(true);
   };
 
@@ -532,13 +539,14 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   };
 
   const openDeleteModal = (job: RepairJob) => {
+    if (!canDeleteTicket) return;
     setTicketToDelete(job);
     setDeleteModalOpen(true);
   };
 
   const handleConfirmDeleteTicket = () => {
     if (!ticketToDelete || isDeletingTicket || deletingTicketRef.current) return;
-    if (activeUser?.role !== 'admin') {
+    if (!canDeleteTicket) {
       return;
     }
     deletingTicketRef.current = true;
@@ -972,16 +980,17 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
                       <button
                         type="button"
+                        disabled={!canDeleteTicket}
                         onClick={() => openDeleteModal(job)}
                         className={`p-1.5 rounded-lg transition-colors ${
-                          activeUser?.role === 'admin'
-                            ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50'
-                            : 'text-slate-300 hover:text-rose-500 hover:bg-rose-50/50'
+                          canDeleteTicket
+                            ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
+                            : 'text-slate-300 opacity-50 cursor-not-allowed'
                         }`}
                         title={
-                          activeUser?.role === 'admin'
-                            ? 'Permanently Delete Ticket (Admin Only)'
-                            : 'Delete Ticket (Admin permission required)'
+                          canDeleteTicket
+                            ? 'Permanently Delete Ticket'
+                            : 'Delete permission required'
                         }
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -1051,6 +1060,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">Brand *</label>
                   <select
+                    required
                     value={newBrandOption}
                     onChange={(e) => {
                       setNewBrandOption(e.target.value);
@@ -1060,6 +1070,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                     }}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold"
                   >
+                    <option value="">Select Brand...</option>
                     <option value="Apple">Apple</option>
                     <option value="Samsung">Samsung</option>
                     <option value="Xiaomi">Xiaomi</option>
@@ -1688,6 +1699,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                   <div>
                     <label className="block font-semibold text-slate-700 mb-1">Brand *</label>
                     <select
+                      required
                       value={editBrandOption}
                       onChange={(e) => {
                         setEditBrandOption(e.target.value);
@@ -1697,6 +1709,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       }}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     >
+                      <option value="">Select Brand...</option>
                       <option value="Apple">Apple</option>
                       <option value="Samsung">Samsung</option>
                       <option value="Xiaomi">Xiaomi</option>
@@ -1933,17 +1946,19 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       <span>Cancel Repair</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditTicketModalOpen(false);
-                      openDeleteModal(editingTicket);
-                    }}
-                    className="px-3 py-2 text-rose-700 hover:bg-rose-50 rounded-xl font-semibold border border-rose-200 flex items-center gap-1.5"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Delete Ticket</span>
-                  </button>
+                  {canDeleteTicket && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditTicketModalOpen(false);
+                        openDeleteModal(editingTicket);
+                      }}
+                      className="px-3 py-2 text-rose-700 hover:bg-rose-50 rounded-xl font-semibold border border-rose-200 flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Ticket</span>
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -2277,15 +2292,15 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                     const fin = getRepairFinancials(activePrintTicket);
                     const repairShopId = activePrintTicket.shopId || state.activeShopId;
                     const repairSettings = storage.getShopSettings(repairShopId);
-                    const isMainShop = repairShopId === 'branch_1';
-                    const shopName =
-                      repairSettings.shopName || repairSettings.storeName || (isMainShop ? 'QUICK LINE PHONE' : '');
-                    const shopAddress =
-                      repairSettings.address ||
-                      repairSettings.location ||
-                      (isMainShop ? 'Sitra, Kingdom of Bahrain' : '');
-                    const shopPhone = repairSettings.phone || (isMainShop ? '+973 3998 7412' : '');
-                    const shopCr = repairSettings.crNumber || (isMainShop ? '89421-3' : '');
+                    const shopName = repairSettings.shopName || repairSettings.storeName || '';
+                    const shopAddress = repairSettings.address || repairSettings.location || '';
+                    const shopPhone = repairSettings.phone || '';
+                    const shopCr = repairSettings.crNumber || '';
+                    const headerMetaParts = [
+                      shopAddress,
+                      shopPhone ? `Tel: ${shopPhone}` : '',
+                      shopCr ? `CR: ${shopCr}` : '',
+                    ].filter(Boolean);
                     const repairDateTime = formatRepairDateTime(
                       activePrintTicket.receivedDate,
                       activePrintTicket.createdAt
@@ -2316,12 +2331,16 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                         <div className="space-y-3.5 print:p-1">
                           {/* Store Header */}
                           <div className="text-center pb-3 border-b-2 border-slate-800 print-avoid-break">
-                            <h2 className="font-black text-base sm:text-lg text-slate-950 uppercase tracking-tight break-words [overflow-wrap:anywhere]">
-                              {shopName}
-                            </h2>
-                            <div className="text-[11px] text-slate-700 break-words [overflow-wrap:anywhere] mt-0.5">
-                              {shopAddress} &bull; Tel: {shopPhone} &bull; CR: {shopCr}
-                            </div>
+                            {shopName && (
+                              <h2 className="font-black text-base sm:text-lg text-slate-950 uppercase tracking-tight break-words [overflow-wrap:anywhere]">
+                                {shopName}
+                              </h2>
+                            )}
+                            {headerMetaParts.length > 0 && (
+                              <div className="text-[11px] text-slate-700 break-words [overflow-wrap:anywhere] mt-0.5">
+                                {headerMetaParts.join(' \u2022 ')}
+                              </div>
+                            )}
                             <div className="mt-1.5 inline-block px-3 py-0.5 bg-slate-100 border border-slate-300 rounded font-bold text-xs uppercase tracking-wider text-slate-900">
                               REPAIR CLAIM SLIP / SERVICE TICKET
                             </div>

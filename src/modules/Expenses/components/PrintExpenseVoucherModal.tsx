@@ -108,13 +108,17 @@ export const PrintExpenseVoucherModal: React.FC<PrintExpenseVoucherModalProps> =
                       {state.settings.tagline}
                     </div>
                   )}
-                  <div className="text-xs text-slate-600">
-                    {state.settings.address || 'Kingdom of Bahrain'}
-                  </div>
-                  <div className="text-xs text-slate-600 font-mono flex items-center gap-3">
-                    <span>Tel: {state.settings.phone || '+973 1700 0000'}</span>
-                    {state.settings.email && <span>Email: {state.settings.email}</span>}
-                  </div>
+                  {Boolean(state.settings.address || state.settings.location) && (
+                    <div className="text-xs text-slate-600">
+                      {state.settings.address || state.settings.location}
+                    </div>
+                  )}
+                  {(state.settings.phone || state.settings.email) && (
+                    <div className="text-xs text-slate-600 font-mono flex items-center gap-3">
+                      {state.settings.phone && <span>Tel: {state.settings.phone}</span>}
+                      {state.settings.email && <span>Email: {state.settings.email}</span>}
+                    </div>
+                  )}
                   {(state.settings.crNumber || state.settings.vatNumber) && (
                     <div className="text-[11px] text-slate-500 font-mono pt-0.5">
                       {state.settings.crNumber && <span>CR No: {state.settings.crNumber}</span>}

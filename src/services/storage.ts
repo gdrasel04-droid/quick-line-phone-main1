@@ -38,11 +38,17 @@ import {
   CashBankDirection,
   CashBankTransactionType,
   ConsignmentStockItem,
+  ConsignmentBatch,
+  ConsignmentVatModeType,
   ConsignmentSaleLink,
   ConsignmentSettlement,
   ConsignmentSettlementItem,
   ConsignmentStockLog,
   ShopBranch,
+  ShopLicenseType,
+  SubscriptionPlan,
+  ShopFeatureOverrideEntry,
+  ShopFeatureOverrideMode,
   ModuleId,
   OwnerHandoverPurchase,
   OwnerHandoverExpense,
@@ -58,9 +64,37 @@ import {
   BusinessDocStatus,
   StockBatch,
   StockBatchAllocation,
+  StaffLimitType,
+  StaffRolePresetId,
+  RoleCrudPermissions,
+  RoleSpecialPermissions,
+  CustomRole,
+  ReminderCustomTemplate,
+  ReminderTemplateCategory,
+  WarrantyReplacementRecord,
+  DefectiveUnitDisposition,
+  StaffAssignmentType,
+  StaffAssignmentHistoryEntry,
 } from '../types';
+import {
+  calculateOriginalWarrantySchedule,
+  formatDisplayDateDMY,
+  parseCanonicalIsoDate,
+} from '../utils/warrantyReplacementService';
 import { createRandomPublicQrCredentials } from '../utils/publicInvoiceLinks';
 import { publishPublicInvoiceForSale } from './publicInvoiceService';
+import {
+  computeConsignmentPurchaseVat,
+  computeConsignmentSellingVat,
+  computeSaleLineVat,
+  normalizeVatRatePercent,
+  roundBHD,
+} from '../utils/consignmentVat';
+import {
+  calculateSaleItemAmounts,
+  computeSaleInvoiceTotals,
+  resolveSaleVatPresentation,
+} from '../utils/invoiceDiscountSummary';
 import {
   initialProducts,
   initialCategories,
@@ -86,11 +120,48 @@ import {
 import { doc, runTransaction, setDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
+import { idbStorage } from './idbStorage';
 import {
+  formatDateTime12h,
   getBahrainNowDate,
   getBahrainNowDateTime,
   parseBahrainTimestampMs,
 } from '../utils/dateUtils';
+import {
+  ResolvedShopLicenseInfo,
+  buildExtendedLicensePatch,
+  buildRenewedLicensePatch,
+  calculateLicenseConfig,
+  getTrustedNowMs,
+  resolveShopLicenseInfo,
+} from '../utils/shopLicense';
+import {
+  ResolvedFeatureAccess,
+  ShopOverrideSummary,
+  buildDefaultSubscriptionPlans,
+  buildOverrideEntry,
+  getShopOverrideSummary as computeShopOverrideSummary,
+  isSystemPlanId,
+  normalizePlanPercentage,
+  resolveEffectiveFeatureAccess,
+  resolveEffectiveModuleAccess,
+  sanitizeSubscriptionPlansList,
+} from '../utils/subscriptionPlans';
+import {
+  STAFF_LIMIT_EXCEEDED_MESSAGE,
+  ResolvedShopStaffLimitInfo,
+  calculateStaffLimitConfig,
+  isStaffAllowanceConsumer,
+  isSuperAdminIdentityEmail,
+  resolveShopStaffLimitInfo,
+} from '../utils/staffLimits';
+import {
+  MODULE_CATALOG_FOR_ROLES,
+  getDefaultPresetIdForLegacyRole,
+  getPresetDefinition,
+  inferLegacyRoleFromCustomPermissions,
+  sanitizeCustomRole,
+} from '../utils/customRoles';
 
 let fifoBatchMonotonicSeq = 0;
 
@@ -151,6 +222,9 @@ export interface DatabaseState {
   settings: StoreSettings;
   // Multi-shop / Branch locations (Managed by Super Admin)
   branches?: ShopBranch[];
+  subscription_plans?: SubscriptionPlan[];
+  custom_roles?: CustomRole[];
+  reminder_templates?: ReminderCustomTemplate[];
   activeShopId?: string;
   // Field Salesmen
   salesmen: Salesman[];
@@ -175,6 +249,7 @@ export interface DatabaseState {
 
   // Consignment Module Collections
   consignment_stocks: ConsignmentStockItem[];
+  consignment_batches?: ConsignmentBatch[];
   consignment_sales: ConsignmentSaleLink[];
   consignment_settlements: ConsignmentSettlement[];
   consignment_logs: ConsignmentStockLog[];
@@ -187,12 +262,57 @@ export interface DatabaseState {
   // Staff Profit Commission Settlements
   staff_commission_payments?: StaffCommissionPayment[];
 
+  // Warranty Replacement Tracking & History
+  warranty_replacements?: WarrantyReplacementRecord[];
+
+  // Post-Sale Staff Assignment Audit History
+  staff_assignment_logs?: StaffAssignmentHistoryEntry[];
+
   // Permanent Deletion Tombstone Tracking
   deleted_markers?: DeletionMarker[];
 }
 
 const STORAGE_KEY = 'quick_line_phone_db_v2';
 const DELETED_MARKERS_KEY = 'quickline_deleted_markers_v1';
+const SUBSCRIPTION_PLANS_KEY = 'quickline_subscription_plans_v1';
+const CUSTOM_ROLES_KEY = 'quickline_custom_roles_v1';
+const REMINDER_TEMPLATES_KEY = 'quickline_reminder_templates_v1';
+const WARRANTY_REPLACEMENTS_KEY = 'quickline_warranty_replacements_v1';
+const STAFF_ASSIGNMENT_LOGS_KEY = 'quickline_staff_assignment_logs_v1';
+
+const VALID_REMINDER_CATEGORIES: ReadonlySet<string> = new Set([
+  'due_partial',
+  'repair_ready',
+  'invoice_thank_you',
+  'promo_stock',
+  'greetings',
+  'custom',
+]);
+
+export function sanitizeReminderTemplate(raw: any): ReminderCustomTemplate | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || '').trim();
+  const name = String(raw.name || '').trim();
+  const body = String(raw.body || '');
+  if (!id || !name || !body.trim()) return null;
+  const rawCat = String(raw.category || 'custom').trim();
+  const category = (
+    VALID_REMINDER_CATEGORIES.has(rawCat) ? rawCat : 'custom'
+  ) as ReminderTemplateCategory;
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    shopId: String(raw.shopId || 'branch_1').trim() || 'branch_1',
+    name,
+    category,
+    body,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    createdAt: String(raw.createdAt || nowIso),
+    updatedAt: String(raw.updatedAt || raw.createdAt || nowIso),
+    createdBy: typeof raw.createdBy === 'string' ? raw.createdBy : undefined,
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : undefined,
+  };
+}
 
 /**
  * Safely writes a key-value pair to localStorage with automatic quota management,
@@ -787,8 +907,12 @@ export const buildRepairInvoiceSale = (ticket: RepairTicket, existingInv?: Invoi
     netProfit: fin.repairProfit,
     profitMargin: fin.repairTotal > 0 ? (fin.repairProfit / fin.repairTotal) * 100 : 0,
     paymentMethod: (ticket.paymentMethod || existingInv?.paymentMethod || 'cash') as PaymentMethod,
-    cashierId: ticket.technicianId || 'staff_repair',
-    cashierName: ticket.technicianName || existingInv?.cashierName || 'Technician',
+    cashierId: existingInv?.createdById || ticket.technicianId || 'staff_repair',
+    cashierName: existingInv?.cashierName || ticket.technicianName || 'Technician',
+    salesmanId: existingInv?.salesmanId,
+    salesmanName: existingInv?.salesmanName,
+    isFieldSale: existingInv?.isFieldSale,
+    shopId: ticket.shopId || existingInv?.shopId || 'branch_1',
     date: completionDate,
     createdAt: completionDate,
     status: dueAmount > 0.0001 ? 'partial_due' : 'completed',
@@ -894,29 +1018,57 @@ export function normalizeUserRole(rawRole?: string): UserStaff['role'] {
 }
 
 export interface RolePermissionSet {
-  roleLabel: 'Super Admin' | 'Admin' | 'Manager' | 'Cashier' | 'Technical' | 'Salesman';
+  roleLabel: string;
   summary: string;
   isSuperAdmin: boolean;
   isAdmin: boolean;
+  isCustomRole?: boolean;
+  customRoleId?: string;
+  presetId?: StaffRolePresetId;
   canManageUsers: boolean;
   canManageRoles: boolean;
   canManageShops: boolean;
   canManageSettings: boolean;
   canDeleteRecords: boolean;
   canEditInvoices: boolean;
+  canAssignInvoiceStaff: boolean;
   canManageStockAndPurchases: boolean;
   canProcessPOS: boolean;
   canManageRepairs: boolean;
   canAccessFieldSales: boolean;
   canBackup: boolean;
   canFactoryReset: boolean;
+  canViewProfitAndCost: boolean;
+  canEditProductPricesAndStock: boolean;
+  actions: RoleCrudPermissions;
+  special: RoleSpecialPermissions;
+}
+
+const DEFAULT_CRUD_VIEW_ONLY: RoleCrudPermissions = {
+  view: true,
+  create: false,
+  edit: false,
+  delete: false,
+};
+
+function resolveAssignedCustomRole(user?: UserStaff | null): CustomRole | undefined {
+  if (!user || !user.customRoleId) return undefined;
+  try {
+    if (typeof storage !== 'undefined' && storage) {
+      const targetShopId =
+        user.shopId && user.shopId !== 'all' ? user.shopId : storage.getActiveShopId();
+      return storage.getCustomRoleByIdForShop(user.customRoleId, targetShopId);
+    }
+  } catch {
+    // Ignore during initial module bootstrap before storage instance is constructed
+  }
+  return undefined;
 }
 
 export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissionSet {
   const role = normalizeUserRole(user?.role);
   const email = (user?.email || '').trim().toLowerCase();
-  const name = (user?.name || '').trim().toLowerCase();
-  const isSuperAdmin = email === 'gdrasel04@gmail.com';
+  const isSuperAdmin = isSuperAdminIdentityEmail(email);
 
   if (isSuperAdmin) {
     return {
@@ -931,36 +1083,150 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
       canManageSettings: true,
       canDeleteRecords: true,
       canEditInvoices: true,
+      canAssignInvoiceStaff: true,
       canManageStockAndPurchases: true,
       canProcessPOS: true,
       canManageRepairs: true,
       canAccessFieldSales: true,
       canBackup: true,
-      canFactoryReset: true,
+      canFactoryReset: email === 'gdrasel04@gmail.com',
+      canViewProfitAndCost: true,
+      canEditProductPricesAndStock: true,
+      actions: { view: true, create: true, edit: true, delete: true },
+      special: {
+        viewProfitAndCost: true,
+        editProductPricesAndStock: true,
+        deleteInvoicesOrRecords: true,
+        modifyShopSettings: true,
+        exportRestoreBackups: true,
+      },
+    };
+  }
+
+  if (role === 'admin') {
+    return {
+      roleLabel: 'Admin',
+      summary:
+        'Store administrator with operational access to staff accounts, custom shop roles, reports, inventory, sales, customer ledgers, and day-to-day settings.',
+      isSuperAdmin: false,
+      isAdmin: true,
+      canManageUsers: true,
+      canManageRoles: true,
+      canManageShops: false,
+      canManageSettings: true,
+      canDeleteRecords: true,
+      canEditInvoices: true,
+      canAssignInvoiceStaff: true,
+      canManageStockAndPurchases: true,
+      canProcessPOS: true,
+      canManageRepairs: true,
+      canAccessFieldSales: true,
+      canBackup: true,
+      canFactoryReset: false,
+      canViewProfitAndCost: true,
+      canEditProductPricesAndStock: true,
+      actions: { view: true, create: true, edit: true, delete: true },
+      special: {
+        viewProfitAndCost: true,
+        editProductPricesAndStock: true,
+        deleteInvoicesOrRecords: true,
+        modifyShopSettings: true,
+        exportRestoreBackups: true,
+      },
+    };
+  }
+
+  // Layer 3 Custom Role Resolution (strictly scoped by user's shopId)
+  const customRole = resolveAssignedCustomRole(user);
+  if (customRole) {
+    const mods = new Set(customRole.allowedModules || []);
+    const actions: RoleCrudPermissions = {
+      view: customRole.actions?.view !== false,
+      create: Boolean(customRole.actions?.create),
+      edit: Boolean(customRole.actions?.edit),
+      delete: Boolean(customRole.actions?.delete),
+    };
+    const special: RoleSpecialPermissions = {
+      viewProfitAndCost: Boolean(customRole.special?.viewProfitAndCost),
+      editProductPricesAndStock: Boolean(customRole.special?.editProductPricesAndStock),
+      deleteInvoicesOrRecords: Boolean(customRole.special?.deleteInvoicesOrRecords),
+      modifyShopSettings: Boolean(customRole.special?.modifyShopSettings),
+      exportRestoreBackups: Boolean(customRole.special?.exportRestoreBackups),
+    };
+    return {
+      roleLabel: customRole.name,
+      summary:
+        customRole.description ||
+        `Custom role (${customRole.allowedModules.length} modules permitted)`,
+      isSuperAdmin: false,
+      isAdmin: false,
+      isCustomRole: true,
+      customRoleId: customRole.id,
+      presetId: 'custom',
+      canManageUsers: mods.has('users') && (actions.create || actions.edit),
+      canManageRoles: false,
+      canManageShops: false,
+      canManageSettings: mods.has('settings') && special.modifyShopSettings,
+      canDeleteRecords: Boolean(actions.delete && special.deleteInvoicesOrRecords),
+      canEditInvoices: mods.has('invoices') && actions.edit,
+      canAssignInvoiceStaff: mods.has('invoices') && actions.edit,
+      canManageStockAndPurchases:
+        (mods.has('inventory') ||
+          mods.has('purchases') ||
+          mods.has('quick_purchase') ||
+          mods.has('accessories') ||
+          mods.has('imei') ||
+          mods.has('item_history_adjustment')) &&
+        (actions.create || actions.edit || special.editProductPricesAndStock),
+      canProcessPOS: mods.has('pos') && (actions.view || actions.create),
+      canManageRepairs: mods.has('repairs') && (actions.create || actions.edit),
+      canAccessFieldSales: mods.has('salesmen'),
+      canBackup: mods.has('backup') && special.exportRestoreBackups,
+      canFactoryReset: false,
+      canViewProfitAndCost: special.viewProfitAndCost,
+      canEditProductPricesAndStock: special.editProductPricesAndStock,
+      actions,
+      special,
+    };
+  }
+
+  // Layer 3 Built-in Preset Resolution (for extended presets like inventory_purchase_clerk / accounts_audit)
+  const preset =
+    user?.rolePresetId && user.rolePresetId !== 'custom'
+      ? getPresetDefinition(user.rolePresetId)
+      : undefined;
+  if (preset) {
+    const mods = new Set(preset.allowedModules);
+    return {
+      roleLabel: preset.name,
+      summary: preset.description,
+      isSuperAdmin: false,
+      isAdmin: false,
+      isCustomRole: false,
+      presetId: preset.presetId,
+      canManageUsers: false,
+      canManageRoles: false,
+      canManageShops: false,
+      canManageSettings: mods.has('settings') && preset.special.modifyShopSettings,
+      canDeleteRecords: Boolean(preset.actions.delete && preset.special.deleteInvoicesOrRecords),
+      canEditInvoices: mods.has('invoices') && preset.actions.edit,
+      canAssignInvoiceStaff: mods.has('invoices') && preset.actions.edit,
+      canManageStockAndPurchases:
+        (mods.has('inventory') || mods.has('purchases') || mods.has('quick_purchase') || mods.has('item_history_adjustment')) &&
+        (preset.actions.create || preset.actions.edit || preset.special.editProductPricesAndStock),
+      canProcessPOS: mods.has('pos'),
+      canManageRepairs: mods.has('repairs') && (preset.actions.create || preset.actions.edit),
+      canAccessFieldSales: mods.has('salesmen'),
+      canBackup: mods.has('backup') && preset.special.exportRestoreBackups,
+      canFactoryReset: false,
+      canViewProfitAndCost: preset.special.viewProfitAndCost,
+      canEditProductPricesAndStock: preset.special.editProductPricesAndStock,
+      actions: { ...preset.actions },
+      special: { ...preset.special },
     };
   }
 
   switch (role) {
-    case 'admin':
-      return {
-        roleLabel: 'Admin',
-        summary:
-          'Store administrator with operational access to staff accounts, reports, inventory, sales, customer ledgers, and day-to-day settings.',
-        isSuperAdmin: false,
-        isAdmin: true,
-        canManageUsers: true,
-        canManageRoles: false,
-        canManageShops: false,
-        canManageSettings: true,
-        canDeleteRecords: true,
-        canEditInvoices: true,
-        canManageStockAndPurchases: true,
-        canProcessPOS: true,
-        canManageRepairs: true,
-        canAccessFieldSales: true,
-        canBackup: true,
-        canFactoryReset: false,
-      };
     case 'manager':
       return {
         roleLabel: 'Manager',
@@ -968,18 +1234,30 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
           'Manages stock adjustments, supplier purchases, customer dues collection, invoice editing/voiding, and daily sales auditing.',
         isSuperAdmin: false,
         isAdmin: false,
+        presetId: 'shop_manager',
         canManageUsers: false,
         canManageRoles: false,
         canManageShops: false,
         canManageSettings: false,
         canDeleteRecords: false,
         canEditInvoices: true,
+        canAssignInvoiceStaff: true,
         canManageStockAndPurchases: true,
         canProcessPOS: true,
         canManageRepairs: true,
         canAccessFieldSales: true,
         canBackup: false,
         canFactoryReset: false,
+        canViewProfitAndCost: true,
+        canEditProductPricesAndStock: true,
+        actions: { view: true, create: true, edit: true, delete: false },
+        special: {
+          viewProfitAndCost: true,
+          editProductPricesAndStock: true,
+          deleteInvoicesOrRecords: false,
+          modifyShopSettings: false,
+          exportRestoreBackups: false,
+        },
       };
     case 'technician':
       return {
@@ -988,18 +1266,30 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
           'Access to repair job tickets, device diagnostics, passcode reference, spare parts usage, and claim slips.',
         isSuperAdmin: false,
         isAdmin: false,
+        presetId: 'repair_technician',
         canManageUsers: false,
         canManageRoles: false,
         canManageShops: false,
         canManageSettings: false,
         canDeleteRecords: false,
         canEditInvoices: false,
+        canAssignInvoiceStaff: false,
         canManageStockAndPurchases: false,
         canProcessPOS: false,
         canManageRepairs: true,
         canAccessFieldSales: false,
         canBackup: false,
         canFactoryReset: false,
+        canViewProfitAndCost: false,
+        canEditProductPricesAndStock: false,
+        actions: { view: true, create: true, edit: true, delete: false },
+        special: {
+          viewProfitAndCost: false,
+          editProductPricesAndStock: false,
+          deleteInvoicesOrRecords: false,
+          modifyShopSettings: false,
+          exportRestoreBackups: false,
+        },
       };
     case 'salesman':
       return {
@@ -1008,18 +1298,30 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
           'Access to POS & field sales invoicing, customer order handling, and salesman cash handover tracking.',
         isSuperAdmin: false,
         isAdmin: false,
+        presetId: 'salesman_field',
         canManageUsers: false,
         canManageRoles: false,
         canManageShops: false,
         canManageSettings: false,
         canDeleteRecords: false,
         canEditInvoices: false,
+        canAssignInvoiceStaff: false,
         canManageStockAndPurchases: false,
         canProcessPOS: true,
         canManageRepairs: false,
         canAccessFieldSales: true,
         canBackup: false,
         canFactoryReset: false,
+        canViewProfitAndCost: false,
+        canEditProductPricesAndStock: false,
+        actions: { view: true, create: true, edit: false, delete: false },
+        special: {
+          viewProfitAndCost: false,
+          editProductPricesAndStock: false,
+          deleteInvoicesOrRecords: false,
+          modifyShopSettings: false,
+          exportRestoreBackups: false,
+        },
       };
     case 'cashier':
     default:
@@ -1029,18 +1331,30 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
           'Access to front-counter POS checkout, thermal receipt printing, BenefitPay collection, and customer registration.',
         isSuperAdmin: false,
         isAdmin: false,
+        presetId: 'cashier_pos',
         canManageUsers: false,
         canManageRoles: false,
         canManageShops: false,
         canManageSettings: false,
         canDeleteRecords: false,
         canEditInvoices: false,
+        canAssignInvoiceStaff: false,
         canManageStockAndPurchases: false,
         canProcessPOS: true,
         canManageRepairs: false,
         canAccessFieldSales: false,
         canBackup: false,
         canFactoryReset: false,
+        canViewProfitAndCost: false,
+        canEditProductPricesAndStock: false,
+        actions: { ...DEFAULT_CRUD_VIEW_ONLY, create: true },
+        special: {
+          viewProfitAndCost: false,
+          editProductPricesAndStock: false,
+          deleteInvoicesOrRecords: false,
+          modifyShopSettings: false,
+          exportRestoreBackups: false,
+        },
       };
   }
 }
@@ -1052,91 +1366,227 @@ export function isModuleAllowedForUser(
   if (!user) return false;
   const role = normalizeUserRole(user.role);
   const email = (user.email || '').trim().toLowerCase();
-  const name = (user.name || '').trim().toLowerCase();
-  const isSuper = email === 'gdrasel04@gmail.com';
+  const isSuper = isSuperAdminIdentityEmail(email);
 
   if (isSuper) {
     return true; // Super Admin has access to all modules
   }
 
-  switch (role) {
-    case 'admin':
-      // Admin has full operational access to all shop modules, including backup, import, and export
-      return true;
+  let roleAllowed = false;
+  if (role === 'admin') {
+    // Admin has full role access to all shop modules, bounded by shop license + subscription plan & overrides
+    roleAllowed = true;
+  } else {
+    const customRole = resolveAssignedCustomRole(user);
+    if (customRole) {
+      roleAllowed = customRole.allowedModules.includes(moduleId);
+    } else {
+      const preset =
+        user.rolePresetId && user.rolePresetId !== 'custom'
+          ? getPresetDefinition(user.rolePresetId)
+          : undefined;
+      if (preset) {
+        roleAllowed = preset.allowedModules.includes(moduleId);
+      } else {
+        switch (role) {
+          case 'manager':
+            roleAllowed =
+              moduleId === 'dashboard' ||
+              moduleId === 'pos' ||
+              moduleId === 'salesmen' ||
+              moduleId === 'inventory' ||
+              moduleId === 'imei' ||
+              moduleId === 'accessories' ||
+              moduleId === 'purchases' ||
+              moduleId === 'quick_purchase' ||
+              moduleId === 'consignment' ||
+              moduleId === 'barcode_generator' ||
+              moduleId === 'customers' ||
+              moduleId === 'suppliers' ||
+              moduleId === 'repairs' ||
+              moduleId === 'warranty_lookup' ||
+              moduleId === 'price_stock_checker' ||
+              moduleId === 'cash_bank' ||
+              moduleId === 'expenses' ||
+              moduleId === 'payments' ||
+              moduleId === 'invoices' ||
+              moduleId === 'reports' ||
+              moduleId === 'item_history_adjustment' ||
+              moduleId === 'vat_report' ||
+              moduleId === 'audit_log' ||
+              moduleId === 'owner_handover' ||
+              moduleId === 'reminder_hub';
+            break;
 
-    case 'manager':
-      // Manager has operational access to stock, purchases, sales, repairs, invoices, and accounting
-      return (
-        moduleId === 'dashboard' ||
-        moduleId === 'pos' ||
-        moduleId === 'salesmen' ||
-        moduleId === 'inventory' ||
-        moduleId === 'imei' ||
-        moduleId === 'accessories' ||
-        moduleId === 'purchases' ||
-        moduleId === 'consignment' ||
-        moduleId === 'barcode_generator' ||
-        moduleId === 'customers' ||
-        moduleId === 'suppliers' ||
-        moduleId === 'repairs' ||
-        moduleId === 'warranty_lookup' ||
-        moduleId === 'price_stock_checker' ||
-        moduleId === 'cash_bank' ||
-        moduleId === 'expenses' ||
-        moduleId === 'payments' ||
-        moduleId === 'invoices' ||
-        moduleId === 'reports' ||
-        moduleId === 'item_history_adjustment' ||
-        moduleId === 'vat_report' ||
-        moduleId === 'audit_log' ||
-        moduleId === 'owner_handover'
-      );
+          case 'cashier':
+            roleAllowed =
+              moduleId === 'dashboard' ||
+              moduleId === 'pos' ||
+              moduleId === 'customers' ||
+              moduleId === 'warranty_lookup' ||
+              moduleId === 'price_stock_checker' ||
+              moduleId === 'invoices' ||
+              moduleId === 'reminder_hub';
+            break;
 
-    case 'cashier':
-      // Cashier only has access to POS sales checkout, customer registration, warranty check, price/stock lookup, and invoice lookups
-      return (
-        moduleId === 'dashboard' ||
-        moduleId === 'pos' ||
-        moduleId === 'customers' ||
-        moduleId === 'warranty_lookup' ||
-        moduleId === 'price_stock_checker' ||
-        moduleId === 'invoices'
-      );
+          case 'salesman':
+            roleAllowed =
+              moduleId === 'dashboard' ||
+              moduleId === 'salesmen' ||
+              moduleId === 'pos' ||
+              moduleId === 'customers' ||
+              moduleId === 'warranty_lookup' ||
+              moduleId === 'price_stock_checker' ||
+              moduleId === 'invoices' ||
+              moduleId === 'reminder_hub';
+            break;
 
-    case 'salesman':
-      // Salesman only has access to field sales, POS, customers, warranty check, price/stock lookup, and invoice receipts
-      return (
-        moduleId === 'dashboard' ||
-        moduleId === 'salesmen' ||
-        moduleId === 'pos' ||
-        moduleId === 'customers' ||
-        moduleId === 'warranty_lookup' ||
-        moduleId === 'price_stock_checker' ||
-        moduleId === 'invoices'
-      );
+          case 'technician':
+            roleAllowed =
+              moduleId === 'dashboard' ||
+              moduleId === 'repairs' ||
+              moduleId === 'warranty_lookup' ||
+              moduleId === 'price_stock_checker' ||
+              moduleId === 'customers' ||
+              moduleId === 'reminder_hub';
+            break;
 
-    case 'technician':
-      // Technician has access to repair workshop, customer repair lookups, warranty checking, and parts stock lookup
-      return (
-        moduleId === 'dashboard' ||
-        moduleId === 'repairs' ||
-        moduleId === 'warranty_lookup' ||
-        moduleId === 'price_stock_checker' ||
-        moduleId === 'customers'
-      );
-
-    default:
-      return moduleId === 'dashboard' || moduleId === 'pos';
+          default:
+            roleAllowed = moduleId === 'dashboard' || moduleId === 'pos';
+            break;
+        }
+      }
+    }
   }
+
+  if (!roleAllowed) return false;
+
+  // Enforce Layer 1 (Active Shop License) + Layer 2 (Subscription Plan + Individual Shop Overrides).
+  // Staff role permissions (including Custom Roles) can NEVER bypass license or shop plan/override restrictions.
+  try {
+    if (typeof storage !== 'undefined' && storage) {
+      const blockedLicense = storage.getBlockedShopLicenseForUser(user);
+      if (blockedLicense) {
+        return false;
+      }
+      const targetShopId =
+        user.shopId && user.shopId !== 'all' ? user.shopId : storage.getActiveShopId();
+      return storage.hasModuleFeatureAccess(moduleId, targetShopId);
+    }
+  } catch {
+    // During initial module bootstrap before storage instance finishes constructing
+  }
+  return true;
+}
+
+export function isTabAllowedForUser(
+  user: UserStaff | null | undefined,
+  moduleId: ModuleId,
+  tabId: string
+): boolean {
+  if (!user) return false;
+  if (!isModuleAllowedForUser(user, moduleId)) return false;
+
+  const email = (user.email || '').trim().toLowerCase();
+  if (isSuperAdminIdentityEmail(email)) return true;
+  if (normalizeUserRole(user.role) === 'admin') return true;
+
+  const customRole = resolveAssignedCustomRole(user);
+  if (customRole) {
+    const allowedTabs = customRole.allowedTabs?.[moduleId];
+    if (Array.isArray(allowedTabs) && allowedTabs.length > 0) {
+      return allowedTabs.includes(tabId);
+    }
+    return true;
+  }
+
+  const preset =
+    user.rolePresetId && user.rolePresetId !== 'custom'
+      ? getPresetDefinition(user.rolePresetId)
+      : undefined;
+  if (preset) {
+    const allowedTabs = preset.allowedTabs?.[moduleId];
+    if (Array.isArray(allowedTabs) && allowedTabs.length > 0) {
+      return allowedTabs.includes(tabId);
+    }
+  }
+
+  return true;
+}
+
+export function hasSpecialPermissionForUser(
+  user: UserStaff | null | undefined,
+  permKey: keyof RoleSpecialPermissions
+): boolean {
+  if (!user) return false;
+  const perms = getRolePermissionsForUser(user);
+  if (perms.isSuperAdmin || perms.isAdmin) return true;
+  return Boolean(perms.special?.[permKey]);
+}
+
+export function hasCrudPermissionForUser(
+  user: UserStaff | null | undefined,
+  action: keyof RoleCrudPermissions
+): boolean {
+  if (!user) return false;
+  const perms = getRolePermissionsForUser(user);
+  if (perms.isSuperAdmin || perms.isAdmin) return true;
+  return Boolean(perms.actions?.[action]);
 }
 
 export function getDefaultModuleForUser(user: UserStaff | null | undefined): ModuleId {
   if (!user) return 'dashboard';
+  const customRole = resolveAssignedCustomRole(user);
+  if (customRole && customRole.allowedModules.length > 0) {
+    for (const mod of customRole.allowedModules) {
+      if (isModuleAllowedForUser(user, mod)) {
+        return mod;
+      }
+    }
+  }
+
+  const preset =
+    user.rolePresetId && user.rolePresetId !== 'custom'
+      ? getPresetDefinition(user.rolePresetId)
+      : undefined;
+  if (preset && preset.allowedModules.length > 0) {
+    for (const mod of preset.allowedModules) {
+      if (isModuleAllowedForUser(user, mod)) {
+        return mod;
+      }
+    }
+  }
+
   const role = normalizeUserRole(user.role);
-  if (role === 'technician') return 'repairs';
-  if (role === 'cashier') return 'pos';
-  if (role === 'salesman') return 'salesmen';
-  return 'dashboard';
+  const candidates: ModuleId[] =
+    role === 'technician'
+      ? ['repairs', 'warranty_lookup', 'price_stock_checker', 'customers', 'dashboard']
+      : role === 'cashier'
+      ? ['pos', 'dashboard', 'invoices', 'customers', 'warranty_lookup', 'price_stock_checker']
+      : role === 'salesman'
+      ? ['salesmen', 'pos', 'dashboard', 'customers', 'invoices', 'warranty_lookup']
+      : [
+          'dashboard',
+          'pos',
+          'invoices',
+          'inventory',
+          'repairs',
+          'customers',
+          'purchases',
+          'quick_purchase',
+          'cash_bank',
+          'expenses',
+          'payments',
+          'reports',
+          'settings',
+        ];
+
+  for (const mod of candidates) {
+    if (isModuleAllowedForUser(user, mod)) {
+      return mod;
+    }
+  }
+  return candidates[0];
 }
 
 function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
@@ -1145,9 +1595,8 @@ function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
     name: 'Rasel',
     username: 'rasel',
     role: 'super_admin',
-    phone: '+973 3998 7412',
+    phone: '',
     email: 'gdrasel04@gmail.com',
-    pin: '1234',
     active: true,
     avatarColor: 'bg-purple-600',
     shopId: 'all',
@@ -1329,6 +1778,10 @@ export function calculateStaffProfitCommission(
 export class StorageRepository {
   private state: DatabaseState;
   private listeners: Set<() => void> = new Set();
+  private localRevision: number = 0;
+  private idbPersistTimer: any = null;
+  private idbHydrated: boolean = false;
+  private internalHydrationActive: boolean = false;
 
   constructor() {
     this.state = this.loadFromStorage();
@@ -1347,6 +1800,132 @@ export class StorageRepository {
     } catch {
       // ignore
     }
+    if (typeof window !== 'undefined') {
+      void this.initIndexedDBPersistence();
+    }
+  }
+
+  public getLocalRevision(): number {
+    return this.localRevision;
+  }
+
+  public isInternalHydrationActive(): boolean {
+    return this.internalHydrationActive;
+  }
+
+  public isIndexedDBHydrated(): boolean {
+    return this.idbHydrated;
+  }
+
+  public buildAllShopPartitions(): Array<Record<string, any> & { shopId: string }> {
+    const branches = Array.isArray(this.state?.branches) ? this.state.branches : [];
+    const seen = new Set<string>();
+    const partitions: Array<Record<string, any> & { shopId: string }> = [];
+
+    for (const b of branches) {
+      const sId = (b?.id || '').trim();
+      if (!sId || sId === 'all' || seen.has(sId)) continue;
+      seen.add(sId);
+      partitions.push({
+        ...(this.getShopDataForSync(sId) as Record<string, any>),
+        shopId: sId,
+      });
+    }
+
+    if (!seen.has('branch_1')) {
+      partitions.push({
+        ...(this.getShopDataForSync('branch_1') as Record<string, any>),
+        shopId: 'branch_1',
+      });
+    }
+    return partitions;
+  }
+
+  public async flushIndexedDB(): Promise<boolean> {
+    if (this.idbPersistTimer) {
+      clearTimeout(this.idbPersistTimer);
+      this.idbPersistTimer = null;
+    }
+    try {
+      return await idbStorage.saveFullStateSnapshot({
+        state: this.state,
+        shopPartitions: this.buildAllShopPartitions(),
+        deletedMarkers: this.getDeletedMarkers().slice(-5000),
+      });
+    } catch {
+      return false;
+    }
+  }
+
+  private scheduleIdbPersist(immediate: boolean = false) {
+    if (!idbStorage.isSupported()) return;
+    if (immediate) {
+      void this.flushIndexedDB();
+      return;
+    }
+    if (this.idbPersistTimer) {
+      clearTimeout(this.idbPersistTimer);
+    }
+    this.idbPersistTimer = setTimeout(() => {
+      this.idbPersistTimer = null;
+      void this.flushIndexedDB();
+    }, 25);
+  }
+
+  public async initIndexedDBPersistence(): Promise<void> {
+    try {
+      const dbInstance = await idbStorage.openDatabase();
+      if (!dbInstance) {
+        this.idbHydrated = true;
+        return;
+      }
+
+      const idbSnapshot = await idbStorage.loadFullStateSnapshot();
+      const hasLocalStoragePrimary = (() => {
+        try {
+          return Boolean(localStorage.getItem(STORAGE_KEY));
+        } catch {
+          return false;
+        }
+      })();
+
+      this.internalHydrationActive = true;
+      try {
+        // Restore full tombstone set (IndexedDB keeps up to 5000 vs localStorage's 200 cap)
+        if (Array.isArray(idbSnapshot.deletedMarkers) && idbSnapshot.deletedMarkers.length > 0) {
+          this.recordDeletions(idbSnapshot.deletedMarkers);
+        }
+
+        if (idbSnapshot.state && typeof idbSnapshot.state === 'object') {
+          if (!hasLocalStoragePrimary) {
+            // Browser cleared localStorage (or storage quota prevented write) -> recover completely from IndexedDB
+            this.state = {
+              ...this.state,
+              ...idbSnapshot.state,
+              subscription_plans: sanitizeSubscriptionPlansList(idbSnapshot.state.subscription_plans),
+            };
+            this.reconcileIMEIInventory();
+            this.reconcileRepairsData();
+            this.reconcileCustomerDues();
+            this.persist();
+          } else {
+            // Non-destructively merge any overflow records persisted only in IndexedDB
+            this.mergeFromCloud(idbSnapshot.state, {
+              protectLocalSettings: true,
+              hasPendingLocalChanges: true,
+            });
+          }
+        }
+      } finally {
+        this.internalHydrationActive = false;
+      }
+
+      this.idbHydrated = true;
+      await this.flushIndexedDB();
+    } catch (err) {
+      this.idbHydrated = true;
+      console.warn('IndexedDB initialization note:', err);
+    }
   }
 
   private loadFromStorage(): DatabaseState {
@@ -1354,8 +1933,8 @@ export class StorageRepository {
       const serialized = localStorage.getItem(STORAGE_KEY);
       if (serialized) {
         const parsed = JSON.parse(serialized);
-        const imeiList = parsed.product_imei || parsed.imeiPhones || initialIMEIPhones;
-        const repList = parsed.repairs || parsed.repairTickets || initialRepairTickets;
+        const imeiList = parsed.product_imei || parsed.imeiPhones || [];
+        const repList = parsed.repairs || parsed.repairTickets || [];
         let savedUsersSource = parsed.users || parsed.staff || initialStaff;
         try {
           const dedicatedUsers = localStorage.getItem('quickline_users_v1');
@@ -1432,11 +2011,12 @@ export class StorageRepository {
           branchesList = [
             {
               id: 'branch_1',
-              name: 'Quick Line Phone - Sitra Main Branch',
-              location: 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-              phone: '+973 3458 6629',
-              crNumber: '154823-1',
-              vatNumber: '200014582300002',
+              name: '',
+              location: '',
+              phone: '',
+              email: '',
+              crNumber: '',
+              vatNumber: '',
               isMain: true,
               active: true,
               createdAt: '2024-01-01',
@@ -1458,8 +2038,18 @@ export class StorageRepository {
           if (bSettings.qrCodeUrl && !bSettings.qrCode) bSettings.qrCode = bSettings.qrCodeUrl;
           if (bSettings.qrCode && !bSettings.qrCodeUrl) bSettings.qrCodeUrl = bSettings.qrCode;
 
-          const resolvedName = bSettings.shopName || bSettings.storeName || b.name;
-          const resolvedLocation = bSettings.address || bSettings.location || b.location;
+          const resolvedName =
+            bSettings.shopName !== undefined
+              ? bSettings.shopName
+              : bSettings.storeName !== undefined
+              ? bSettings.storeName
+              : b.name;
+          const resolvedLocation =
+            bSettings.address !== undefined
+              ? bSettings.address
+              : bSettings.location !== undefined
+              ? bSettings.location
+              : b.location;
           const resolvedPhone = bSettings.phone !== undefined ? bSettings.phone : b.phone;
           const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
           const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
@@ -1530,7 +2120,7 @@ export class StorageRepository {
         };
 
         return {
-          products: (parsed.products || initialProducts)
+          products: (parsed.products || [])
             .filter((p: Product) => !isDeleted(p.id, 'products', p.barcode || p.sku, p.shopId))
             .map((p: Product) => ({
               ...p,
@@ -1548,19 +2138,19 @@ export class StorageRepository {
               ...i,
               shopId: i.shopId || defaultShopId,
             })),
-          purchases: (parsed.purchases || initialPurchases)
+          purchases: (parsed.purchases || [])
             .filter((p: PurchaseOrder) => !isDeleted(p.id, 'purchases', p.purchaseNumber, p.shopId))
             .map((p: PurchaseOrder) => ({
               ...p,
               shopId: p.shopId || defaultShopId,
             })),
-          purchase_items: (parsed.purchase_items || initialPurchaseItems)
+          purchase_items: (parsed.purchase_items || [])
             .filter((pi: PurchaseItem) => !isDeleted(pi.id, 'purchase_items', undefined, pi.shopId))
             .map((pi: PurchaseItem) => ({
               ...pi,
               shopId: pi.shopId || defaultShopId,
             })),
-          sales: (parsed.sales || initialSales)
+          sales: (parsed.sales || [])
             .filter((s: Sale) => !isDeleted(s.id, 'sales', s.invoiceNumber, s.shopId))
             .map((s: Sale) => {
               const cost = getSaleCost(s);
@@ -1575,13 +2165,13 @@ export class StorageRepository {
                 profitMargin: rev > 0 ? (profit / rev) * 100 : 0,
               };
             }),
-          sale_items: (parsed.sale_items || initialSaleItems)
+          sale_items: (parsed.sale_items || [])
             .filter((si: SaleItemRecord) => !isDeleted(si.id, 'sale_items', undefined, si.shopId))
             .map((si: SaleItemRecord) => ({
               ...si,
               shopId: si.shopId || defaultShopId,
             })),
-          customers: (parsed.customers || initialCustomers)
+          customers: (parsed.customers || [])
             .filter((c: any) => !isDeleted(c.id, 'customers', c.phone ? c.phone.replace(/\D/g, '') : undefined, c.shopId))
             .map((c: any) => ({
               ...c,
@@ -1590,7 +2180,7 @@ export class StorageRepository {
               totalPaid: typeof c.totalPaid === 'number' ? c.totalPaid : Math.max(0, (c.totalPurchases || 0) - (c.dueBalance ?? c.balanceDue ?? 0)),
             })),
           customer_advances: Array.isArray(parsed.customer_advances) ? parsed.customer_advances : [],
-          suppliers: (parsed.suppliers || initialSuppliers)
+          suppliers: (parsed.suppliers || [])
             .filter((s: Supplier) => !isDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId))
             .map((s: Supplier) => ({
               ...s,
@@ -1602,25 +2192,25 @@ export class StorageRepository {
               ...r,
               shopId: r.shopId || defaultShopId,
             })),
-          repair_parts: (parsed.repair_parts || initialRepairParts)
+          repair_parts: (parsed.repair_parts || [])
             .filter((rp: RepairPartRecord) => !isDeleted(rp.id, 'repair_parts', undefined, rp.shopId))
             .map((rp: RepairPartRecord) => ({
               ...rp,
               shopId: rp.shopId || defaultShopId,
             })),
-          expenses: (parsed.expenses || initialExpenses)
+          expenses: (parsed.expenses || [])
             .filter((e: Expense) => !isDeleted(e.id, 'expenses', (e as any).voucherNo || e.referenceNo, e.shopId))
             .map((e: Expense) => ({
               ...e,
               shopId: e.shopId || defaultShopId,
             })),
-          payments: (parsed.payments || initialPaymentTransactions)
+          payments: (parsed.payments || [])
             .filter((p: PaymentTransaction) => !isDeleted(p.id, 'payments', p.voucherNo, p.shopId))
             .map((p: PaymentTransaction) => ({
               ...p,
               shopId: p.shopId || defaultShopId,
             })),
-          invoices: (parsed.invoices || initialInvoices)
+          invoices: (parsed.invoices || [])
             .filter((inv: InvoiceRecord) => !isDeleted(inv.id, 'invoices', inv.invoiceNumber, inv.shopId))
             .map((inv: InvoiceRecord) => ({
               ...inv,
@@ -1632,13 +2222,108 @@ export class StorageRepository {
               ...u,
               shopId: u.shopId || (u.role === 'super_admin' ? 'all' : defaultShopId),
             })),
-          stock_movements: (parsed.stock_movements || initialStockMovements)
+          stock_movements: (parsed.stock_movements || [])
             .filter((m: StockMovement) => !isDeleted(m.id, 'stock_movements', m.referenceNumber || m.referenceId, m.shopId))
             .map((m: StockMovement) => ({
               ...m,
               shopId: m.shopId || defaultShopId,
             })),
           branches: branchesList,
+          subscription_plans: (() => {
+            let savedPlans: SubscriptionPlan[] | undefined = Array.isArray(parsed.subscription_plans)
+              ? parsed.subscription_plans
+              : undefined;
+            try {
+              const dedicatedPlans = localStorage.getItem(SUBSCRIPTION_PLANS_KEY);
+              if (dedicatedPlans) {
+                const parsedPlans = JSON.parse(dedicatedPlans);
+                if (Array.isArray(parsedPlans) && parsedPlans.length > 0) {
+                  savedPlans = parsedPlans;
+                }
+              }
+            } catch {}
+            return sanitizeSubscriptionPlansList(
+              (savedPlans || []).filter(
+                (pl: SubscriptionPlan) =>
+                  pl && (isSystemPlanId(pl.id) || !isDeleted(pl.id, 'subscription_plans', pl.name, 'all'))
+              )
+            );
+          })(),
+          custom_roles: (() => {
+            let savedRoles: CustomRole[] = Array.isArray(parsed.custom_roles)
+              ? parsed.custom_roles
+              : [];
+            try {
+              const dedicatedRoles = localStorage.getItem(CUSTOM_ROLES_KEY);
+              if (dedicatedRoles) {
+                const parsedRoles = JSON.parse(dedicatedRoles);
+                if (Array.isArray(parsedRoles) && parsedRoles.length > savedRoles.length) {
+                  savedRoles = parsedRoles;
+                }
+              }
+            } catch {}
+            return savedRoles
+              .map((cr) => sanitizeCustomRole(cr))
+              .filter(
+                (cr): cr is CustomRole =>
+                  Boolean(cr) && !isDeleted(cr!.id, 'custom_roles', cr!.name.toLowerCase(), cr!.shopId)
+              );
+          })(),
+          reminder_templates: (() => {
+            let savedTemplates: ReminderCustomTemplate[] = Array.isArray(parsed.reminder_templates)
+              ? parsed.reminder_templates
+              : [];
+            try {
+              const dedicated = localStorage.getItem(REMINDER_TEMPLATES_KEY);
+              if (dedicated) {
+                const parsedDed = JSON.parse(dedicated);
+                if (Array.isArray(parsedDed) && parsedDed.length > savedTemplates.length) {
+                  savedTemplates = parsedDed;
+                }
+              }
+            } catch {}
+            return savedTemplates
+              .map((rt) => sanitizeReminderTemplate(rt))
+              .filter(
+                (rt): rt is ReminderCustomTemplate =>
+                  Boolean(rt) &&
+                  !isDeleted(rt!.id, 'reminder_templates', rt!.name.toLowerCase(), rt!.shopId)
+              );
+          })(),
+          warranty_replacements: (() => {
+            let savedReplacements: WarrantyReplacementRecord[] = Array.isArray(parsed.warranty_replacements)
+              ? parsed.warranty_replacements
+              : [];
+            try {
+              const dedicated = localStorage.getItem(WARRANTY_REPLACEMENTS_KEY);
+              if (dedicated) {
+                const parsedDed = JSON.parse(dedicated);
+                if (Array.isArray(parsedDed) && parsedDed.length > savedReplacements.length) {
+                  savedReplacements = parsedDed;
+                }
+              }
+            } catch {}
+            return savedReplacements
+              .filter((wr: any) => wr && wr.id && !isDeleted(wr.id, 'warranty_replacements', undefined, wr.shopId))
+              .map((wr: any) => ({ ...wr, shopId: wr.shopId || defaultShopId }));
+          })(),
+          staff_assignment_logs: (() => {
+            let savedLogs: StaffAssignmentHistoryEntry[] = Array.isArray(parsed.staff_assignment_logs)
+              ? parsed.staff_assignment_logs
+              : [];
+            try {
+              const dedicated = localStorage.getItem(STAFF_ASSIGNMENT_LOGS_KEY);
+              if (dedicated) {
+                const parsedDed = JSON.parse(dedicated);
+                if (Array.isArray(parsedDed) && parsedDed.length > savedLogs.length) {
+                  savedLogs = parsedDed;
+                }
+              }
+            } catch {}
+            return savedLogs
+              .filter((sal: any) => sal && sal.id && !isDeleted(sal.id, 'staff_assignment_logs', undefined, sal.shopId))
+              .map((sal: any) => ({ ...sal, shopId: sal.shopId || defaultShopId }));
+          })(),
           activeShopId: savedActiveShopId,
           settings: (() => {
             let loaded: StoreSettings = { ...initialStoreSettings, ...(parsed.settings || {}) };
@@ -1651,7 +2336,12 @@ export class StorageRepository {
             } catch (e) {
               console.warn('Failed reading dedicated settings', e);
             }
-            const sName = loaded.shopName || loaded.storeName || initialStoreSettings.storeName;
+            const sName =
+              loaded.shopName !== undefined
+                ? loaded.shopName
+                : loaded.storeName !== undefined
+                ? loaded.storeName
+                : initialStoreSettings.storeName;
             loaded.storeName = sName;
             loaded.shopName = sName;
             let fText =
@@ -1870,7 +2560,7 @@ export class StorageRepository {
             .filter((r: RepairTicket) => !isDeleted(r.id, 'repairs', r.ticketNumber, r.shopId))
             .map((r: RepairTicket) => ({ ...r, shopId: r.shopId || defaultShopId })),
           staff: userList,
-          accessories: (parsed.accessories || initialAccessories)
+          accessories: (parsed.accessories || [])
             .filter((a: AccessoryItem) => !isDeleted(a.id, 'accessories', a.barcode || a.name, a.shopId))
             .map((a: AccessoryItem) => ({
               ...a,
@@ -1897,6 +2587,9 @@ export class StorageRepository {
           consignment_stocks: (Array.isArray(parsed.consignment_stocks) ? parsed.consignment_stocks : [])
             .filter((cs: any) => !isDeleted(cs.id, 'consignment_stocks', undefined, cs.shopId))
             .map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
+          consignment_batches: (Array.isArray(parsed.consignment_batches) ? parsed.consignment_batches : [])
+            .filter((cb: any) => !isDeleted(cb.id, 'consignment_batches', undefined, cb.shopId))
+            .map((cb: any) => ({ ...cb, shopId: cb.shopId || defaultShopId })),
           consignment_sales: (Array.isArray(parsed.consignment_sales) ? parsed.consignment_sales : [])
             .filter((cs: any) => !isDeleted(cs.id, 'consignment_sales', undefined, cs.shopId))
             .map((cs: any) => ({ ...cs, shopId: cs.shopId || defaultShopId })),
@@ -2044,7 +2737,12 @@ export class StorageRepository {
             loaded = { ...loaded, ...parsedDed };
           }
         } catch (e) {}
-        const sName = loaded.shopName || loaded.storeName || initialStoreSettings.storeName;
+        const sName =
+          loaded.shopName !== undefined
+            ? loaded.shopName
+            : loaded.storeName !== undefined
+            ? loaded.storeName
+            : initialStoreSettings.storeName;
         loaded.storeName = sName;
         loaded.shopName = sName;
         let fText =
@@ -2219,6 +2917,7 @@ export class StorageRepository {
       heldCarts: [],
       held_sales: [],
       consignment_stocks: [],
+      consignment_batches: [],
       consignment_sales: [],
       consignment_settlements: [],
       consignment_logs: [],
@@ -2233,16 +2932,98 @@ export class StorageRepository {
       branches: [
         {
           id: 'branch_1',
-          name: 'Quick Line Phone - Sitra Main Branch',
-          location: 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-          phone: '+973 3458 6629',
-          crNumber: '154823-1',
-          vatNumber: '200014582300002',
+          name: '',
+          location: '',
+          phone: '',
+          email: '',
+          crNumber: '',
+          vatNumber: '',
           isMain: true,
           active: true,
           createdAt: '2024-01-01',
         },
       ],
+      subscription_plans: (() => {
+        try {
+          const rawPlans = localStorage.getItem(SUBSCRIPTION_PLANS_KEY);
+          if (rawPlans) {
+            const parsedPlans = JSON.parse(rawPlans);
+            if (Array.isArray(parsedPlans) && parsedPlans.length > 0) {
+              return sanitizeSubscriptionPlansList(parsedPlans);
+            }
+          }
+        } catch {}
+        return buildDefaultSubscriptionPlans();
+      })(),
+      custom_roles: (() => {
+        try {
+          const rawRoles = localStorage.getItem(CUSTOM_ROLES_KEY);
+          if (rawRoles) {
+            const parsedRoles = JSON.parse(rawRoles);
+            if (Array.isArray(parsedRoles)) {
+              return parsedRoles
+                .map((cr) => sanitizeCustomRole(cr))
+                .filter(
+                  (cr): cr is CustomRole =>
+                    Boolean(cr) && !isFallbackDeleted(cr!.id, 'custom_roles', cr!.name.toLowerCase(), cr!.shopId)
+                );
+            }
+          }
+        } catch {}
+        return [];
+      })(),
+      reminder_templates: (() => {
+        try {
+          const rawTpls = localStorage.getItem(REMINDER_TEMPLATES_KEY);
+          if (rawTpls) {
+            const parsedTpls = JSON.parse(rawTpls);
+            if (Array.isArray(parsedTpls)) {
+              return parsedTpls
+                .map((rt) => sanitizeReminderTemplate(rt))
+                .filter(
+                  (rt): rt is ReminderCustomTemplate =>
+                    Boolean(rt) &&
+                    !isFallbackDeleted(rt!.id, 'reminder_templates', rt!.name.toLowerCase(), rt!.shopId)
+                );
+            }
+          }
+        } catch {}
+        return [];
+      })(),
+      warranty_replacements: (() => {
+        try {
+          const rawWr = localStorage.getItem(WARRANTY_REPLACEMENTS_KEY);
+          if (rawWr) {
+            const parsedWr = JSON.parse(rawWr);
+            if (Array.isArray(parsedWr)) {
+              return parsedWr.filter(
+                (wr: any) =>
+                  wr &&
+                  wr.id &&
+                  !isFallbackDeleted(wr.id, 'warranty_replacements', undefined, wr.shopId)
+              );
+            }
+          }
+        } catch {}
+        return [];
+      })(),
+      staff_assignment_logs: (() => {
+        try {
+          const rawSal = localStorage.getItem(STAFF_ASSIGNMENT_LOGS_KEY);
+          if (rawSal) {
+            const parsedSal = JSON.parse(rawSal);
+            if (Array.isArray(parsedSal)) {
+              return parsedSal.filter(
+                (sal: any) =>
+                  sal &&
+                  sal.id &&
+                  !isFallbackDeleted(sal.id, 'staff_assignment_logs', undefined, sal.shopId)
+              );
+            }
+          }
+        } catch {}
+        return [];
+      })(),
       activeShopId: 'branch_1',
     };
   }
@@ -2253,6 +3034,7 @@ export class StorageRepository {
     this.state.repairTickets = this.state.repairs;
     this.state.staff = this.state.users;
     this.state.held_sales = this.state.heldCarts || [];
+    this.localRevision += 1;
 
     try {
       safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
@@ -2282,12 +3064,35 @@ export class StorageRepository {
       if (this.state.activeShopId) {
         safeLocalStorageSet('quickline_active_shop_id_v1', this.state.activeShopId);
       }
+      safeLocalStorageSet(
+        SUBSCRIPTION_PLANS_KEY,
+        JSON.stringify(sanitizeSubscriptionPlansList(this.state.subscription_plans))
+      );
+      safeLocalStorageSet(
+        CUSTOM_ROLES_KEY,
+        JSON.stringify(this.state.custom_roles || [])
+      );
+      safeLocalStorageSet(
+        REMINDER_TEMPLATES_KEY,
+        JSON.stringify(this.state.reminder_templates || [])
+      );
+      safeLocalStorageSet(
+        WARRANTY_REPLACEMENTS_KEY,
+        JSON.stringify(this.state.warranty_replacements || [])
+      );
+      safeLocalStorageSet(
+        STAFF_ASSIGNMENT_LOGS_KEY,
+        JSON.stringify(this.state.staff_assignment_logs || [])
+      );
       if (Array.isArray(this.state.deleted_markers)) {
-        safeLocalStorageSet(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers.slice(-150)));
+        safeLocalStorageSet(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers.slice(-200)));
       }
     } catch (err) {
       console.warn('Managed state persistence notice:', err);
     }
+
+    // Mirror complete full-fidelity state & isolated shop_partitions into IndexedDB
+    this.scheduleIdbPersist();
     this.notify();
   }
 
@@ -2532,6 +3337,7 @@ export class StorageRepository {
       expenses: filterByShop(raw.expenses),
       stock_movements: filterByShop(raw.stock_movements),
       consignment_stocks: filterByShop(raw.consignment_stocks),
+      consignment_batches: filterByShop(raw.consignment_batches || []),
       consignment_sales: filterByShop(raw.consignment_sales),
       consignment_settlements: filterByShop(raw.consignment_settlements),
       consignment_logs: filterByShop(raw.consignment_logs || []),
@@ -2545,6 +3351,15 @@ export class StorageRepository {
       heldCarts: filterByShop(raw.heldCarts || []),
       users: isAll ? raw.users : filterByShop(raw.users),
       branches: syncBranches,
+      subscription_plans: sanitizeSubscriptionPlansList(raw.subscription_plans),
+      custom_roles: isAll ? (raw.custom_roles || []) : filterByShop(raw.custom_roles || []),
+      reminder_templates: isAll ? (raw.reminder_templates || []) : filterByShop(raw.reminder_templates || []),
+      warranty_replacements: isAll
+        ? (raw.warranty_replacements || [])
+        : filterByShop(raw.warranty_replacements || []),
+      staff_assignment_logs: isAll
+        ? (raw.staff_assignment_logs || [])
+        : filterByShop(raw.staff_assignment_logs || []),
       settings: this.sanitizeSettingsForSync(this.getShopSettings(targetShopId)),
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
@@ -2562,17 +3377,44 @@ export class StorageRepository {
     return payload;
   }
 
-  public mergeFromCloud(cloudData: any): { updated: boolean; count: number } {
+  public mergeFromCloud(
+    cloudData: any,
+    options?: { protectLocalSettings?: boolean; hasPendingLocalChanges?: boolean }
+  ): { updated: boolean; count: number } {
     if (!cloudData || typeof cloudData !== 'object') {
       return { updated: false, count: 0 };
     }
 
+    const protectPending = Boolean(options?.hasPendingLocalChanges);
+    const protectSettings = Boolean(options?.protectLocalSettings || options?.hasPendingLocalChanges);
     let updatedCount = 0;
 
     // 1. Ingest incoming cloud deleted markers/tombstones first
     if (Array.isArray(cloudData.deleted_markers) && cloudData.deleted_markers.length > 0) {
       this.recordDeletions(cloudData.deleted_markers);
     }
+
+    // Helper for timestamp-aware settings merge so offline edits are never clobbered by stale cloud snapshots
+    const mergeSettingsSafely = (localObj: any, cloudObj: any): Record<string, any> => {
+      const localClean = localObj && typeof localObj === 'object' ? localObj : {};
+      const cloudClean = cloudObj && typeof cloudObj === 'object' ? cloudObj : {};
+      const lTime = typeof localClean.updatedAt === 'string' ? localClean.updatedAt : '';
+      const cTime = typeof cloudClean.updatedAt === 'string' ? cloudClean.updatedAt : '';
+
+      if (cTime && (!lTime || cTime > lTime)) {
+        if (protectSettings && lTime && cTime <= lTime) {
+          return { ...cloudClean, ...localClean };
+        }
+        return { ...localClean, ...cloudClean };
+      }
+      if (lTime && (!cTime || lTime >= cTime)) {
+        return { ...cloudClean, ...localClean };
+      }
+      if (protectSettings && Object.keys(localClean).length > 0) {
+        return { ...cloudClean, ...localClean };
+      }
+      return { ...localClean, ...cloudClean };
+    };
 
     // Helper for safe non-duplicating entity merge that respects tombstones
     const mergeRecords = <T extends { id: string; updatedAt?: string; date?: string; createdAt?: string }>(
@@ -2645,8 +3487,11 @@ export class StorageRepository {
           } else if (lDate && (!cDate || lDate > cDate)) {
             // Local version is strictly newer; preserve local item and do not overwrite with stale cloud data
             map.set(existingId, existingItem);
+          } else if (protectPending) {
+            // Offline/pending local edits with equal or missing timestamp MUST be preserved over older/equal cloud pull
+            map.set(existingId, existingItem);
           } else {
-            // If timestamps match or are omitted, compare fields to merge any edits without overwriting local active edits
+            // If timestamps match or are omitted and no pending local edits exist, sync remote differences
             let hasDifference = false;
             const cKeys = Object.keys(cItem);
             for (let i = 0; i < cKeys.length; i++) {
@@ -2845,6 +3690,79 @@ export class StorageRepository {
             b.updatedAt = cloudUpdated || new Date().toISOString();
             statusMap[b.id] = { active: b.active, updatedAt: b.updatedAt };
           }
+
+          // Preserve newer authoritative license fields without clobbering pending Super Admin edits
+          const cloudLicTs = cloudBranch.licenseUpdatedAt || cloudBranch.updatedAt || '';
+          const localLicTs = b.licenseUpdatedAt || '';
+          const cloudHasLicense =
+            cloudBranch.licenseType !== undefined ||
+            cloudBranch.licenseExpiryDate !== undefined ||
+            cloudBranch.licenseExpiresAtMs !== undefined ||
+            cloudBranch.licenseStatusOverride !== undefined;
+          const localHasLicense =
+            b.licenseType !== undefined ||
+            b.licenseExpiryDate !== undefined ||
+            b.licenseExpiresAtMs !== undefined ||
+            b.licenseStatusOverride !== undefined;
+          if (cloudHasLicense && (!localHasLicense || !localLicTs || cloudLicTs >= localLicTs)) {
+            b.licenseType = cloudBranch.licenseType;
+            b.licenseStartDate = cloudBranch.licenseStartDate;
+            b.licenseExpiryDate = cloudBranch.licenseExpiryDate;
+            b.licenseDurationDays = cloudBranch.licenseDurationDays;
+            b.licenseExpiresAtMs = cloudBranch.licenseExpiresAtMs;
+            b.licenseStatusOverride = cloudBranch.licenseStatusOverride;
+            b.licenseUpdatedAt = cloudBranch.licenseUpdatedAt;
+            b.licenseUpdatedBy = cloudBranch.licenseUpdatedBy;
+            b.licenseNotes = cloudBranch.licenseNotes;
+          }
+
+          // Preserve newer authoritative subscription plan & individual shop overrides without clobbering pending Super Admin edits
+          const cloudSubTs = cloudBranch.subscriptionUpdatedAt || cloudBranch.updatedAt || '';
+          const localSubTs = b.subscriptionUpdatedAt || '';
+          const cloudHasSub =
+            cloudBranch.subscriptionPlanId !== undefined ||
+            cloudBranch.featureOverrides !== undefined;
+          const localHasSub =
+            b.subscriptionPlanId !== undefined ||
+            (b.featureOverrides && Object.keys(b.featureOverrides).length > 0);
+          if (cloudHasSub && (!localHasSub || !localSubTs || cloudSubTs >= localSubTs)) {
+            if (cloudBranch.subscriptionPlanId !== undefined) {
+              b.subscriptionPlanId = cloudBranch.subscriptionPlanId;
+            }
+            if (cloudBranch.featureOverrides !== undefined) {
+              b.featureOverrides = cloudBranch.featureOverrides;
+            }
+            if (cloudBranch.subscriptionUpdatedAt !== undefined) {
+              b.subscriptionUpdatedAt = cloudBranch.subscriptionUpdatedAt;
+            }
+            if (cloudBranch.subscriptionUpdatedBy !== undefined) {
+              b.subscriptionUpdatedBy = cloudBranch.subscriptionUpdatedBy;
+            }
+          }
+
+          // Preserve newer authoritative staff limit fields without clobbering pending Super Admin edits
+          const cloudLimitTs = cloudBranch.staffLimitUpdatedAt || cloudBranch.updatedAt || '';
+          const localLimitTs = b.staffLimitUpdatedAt || '';
+          const cloudHasLimit =
+            cloudBranch.staffLimitType !== undefined ||
+            cloudBranch.maxStaffLimit !== undefined;
+          const localHasLimit =
+            b.staffLimitType !== undefined ||
+            b.maxStaffLimit !== undefined;
+          if (cloudHasLimit && (!localHasLimit || !localLimitTs || cloudLimitTs >= localLimitTs)) {
+            if (cloudBranch.staffLimitType !== undefined) {
+              b.staffLimitType = cloudBranch.staffLimitType;
+            }
+            if (cloudBranch.maxStaffLimit !== undefined) {
+              b.maxStaffLimit = cloudBranch.maxStaffLimit;
+            }
+            if (cloudBranch.staffLimitUpdatedAt !== undefined) {
+              b.staffLimitUpdatedAt = cloudBranch.staffLimitUpdatedAt;
+            }
+            if (cloudBranch.staffLimitUpdatedBy !== undefined) {
+              b.staffLimitUpdatedBy = cloudBranch.staffLimitUpdatedBy;
+            }
+          }
         } else if (localStatus) {
           b.active = localStatus.active === true;
         } else {
@@ -2855,7 +3773,7 @@ export class StorageRepository {
         try {
           const localSaved = localStorage.getItem(`quickline_shop_settings_${b.id}_v1`);
           if (localSaved) {
-            bSettings = { ...JSON.parse(localSaved), ...bSettings };
+            bSettings = mergeSettingsSafely(JSON.parse(localSaved), bSettings);
           }
         } catch {}
 
@@ -2876,7 +3794,7 @@ export class StorageRepository {
         const resolvedVat = bSettings.vatNumber !== undefined ? bSettings.vatNumber : b.vatNumber;
 
         if (b.id === 'branch_1') {
-          this.state.settings = { ...this.state.settings, ...bSettings };
+          this.state.settings = mergeSettingsSafely(this.state.settings, bSettings) as StoreSettings;
           try {
             localStorage.setItem('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
           } catch {}
@@ -2897,6 +3815,53 @@ export class StorageRepository {
         localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
         localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
       } catch {}
+    }
+    if (Array.isArray(cloudData.subscription_plans) && cloudData.subscription_plans.length > 0) {
+      const mergedPlans = mergeRecords(
+        'subscription_plans',
+        sanitizeSubscriptionPlansList(this.state.subscription_plans),
+        cloudData.subscription_plans,
+        (pl) => pl.id
+      );
+      this.state.subscription_plans = sanitizeSubscriptionPlansList(mergedPlans);
+      try {
+        safeLocalStorageSet(SUBSCRIPTION_PLANS_KEY, JSON.stringify(this.state.subscription_plans));
+      } catch {}
+      updatedCount++;
+    }
+    if (Array.isArray(cloudData.custom_roles) && cloudData.custom_roles.length > 0) {
+      const mergedRoles = mergeRecords(
+        'custom_roles',
+        this.state.custom_roles || [],
+        cloudData.custom_roles
+          .map((cr: any) => sanitizeCustomRole(cr))
+          .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr)),
+        (cr) => `${shopPrefix(cr)}_${cr.id}`
+      );
+      this.state.custom_roles = mergedRoles
+        .map((cr) => sanitizeCustomRole(cr))
+        .filter((cr): cr is CustomRole => Boolean(cr));
+      try {
+        safeLocalStorageSet(CUSTOM_ROLES_KEY, JSON.stringify(this.state.custom_roles));
+      } catch {}
+      updatedCount++;
+    }
+    if (Array.isArray(cloudData.reminder_templates) && cloudData.reminder_templates.length > 0) {
+      const mergedTemplates = mergeRecords(
+        'reminder_templates',
+        this.state.reminder_templates || [],
+        cloudData.reminder_templates
+          .map((rt: any) => sanitizeReminderTemplate(rt))
+          .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt)),
+        (rt) => `${shopPrefix(rt)}_${rt.id}`
+      );
+      this.state.reminder_templates = mergedTemplates
+        .map((rt) => sanitizeReminderTemplate(rt))
+        .filter((rt): rt is ReminderCustomTemplate => Boolean(rt));
+      try {
+        safeLocalStorageSet(REMINDER_TEMPLATES_KEY, JSON.stringify(this.state.reminder_templates));
+      } catch {}
+      updatedCount++;
     }
     if (cloudData.shopId && cloudData.settings && cloudData.shopId !== 'all') {
       const targetId = cloudData.shopId;
@@ -2924,23 +3889,24 @@ export class StorageRepository {
       if (s.qrCodeUrl && !s.qrCode) s.qrCode = s.qrCodeUrl;
       if (s.qrCode && !s.qrCodeUrl) s.qrCodeUrl = s.qrCode;
 
-      targetBranch.settings = { ...(targetBranch.settings || {}), ...s };
-      if (s.storeName || s.shopName) {
-        targetBranch.name = s.shopName || s.storeName;
+      const mergedBranchSettings = mergeSettingsSafely(targetBranch.settings || {}, s);
+      targetBranch.settings = mergedBranchSettings as StoreSettings;
+      if (mergedBranchSettings.storeName || mergedBranchSettings.shopName) {
+        targetBranch.name = mergedBranchSettings.shopName || mergedBranchSettings.storeName;
       }
-      if (s.address || s.location) {
-        targetBranch.location = s.address || s.location;
+      if (mergedBranchSettings.address || mergedBranchSettings.location) {
+        targetBranch.location = mergedBranchSettings.address || mergedBranchSettings.location;
       }
-      if (s.phone) targetBranch.phone = s.phone;
-      if (s.email) targetBranch.email = s.email;
-      if (s.crNumber) targetBranch.crNumber = s.crNumber;
-      if (s.vatNumber) targetBranch.vatNumber = s.vatNumber;
+      if (mergedBranchSettings.phone !== undefined) targetBranch.phone = mergedBranchSettings.phone;
+      if (mergedBranchSettings.email !== undefined) targetBranch.email = mergedBranchSettings.email;
+      if (mergedBranchSettings.crNumber !== undefined) targetBranch.crNumber = mergedBranchSettings.crNumber;
+      if (mergedBranchSettings.vatNumber !== undefined) targetBranch.vatNumber = mergedBranchSettings.vatNumber;
       try {
         localStorage.setItem(`quickline_shop_settings_${targetId}_v1`, JSON.stringify(targetBranch.settings));
         localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
       } catch {}
       if (targetId === 'branch_1') {
-        this.state.settings = { ...this.state.settings, ...s };
+        this.state.settings = mergeSettingsSafely(this.state.settings, mergedBranchSettings) as StoreSettings;
       }
       updatedCount++;
     }
@@ -2966,6 +3932,14 @@ export class StorageRepository {
         this.state.consignment_stocks || [],
         cloudData.consignment_stocks,
         (cs) => (cs.supplierId && cs.productId ? `${shopPrefix(cs)}_${cs.supplierId}_${cs.productId}` : `${shopPrefix(cs)}_${cs.id}`)
+      );
+    }
+    if (cloudData.consignment_batches) {
+      this.state.consignment_batches = mergeRecords(
+        'consignment_batches',
+        this.state.consignment_batches || [],
+        cloudData.consignment_batches,
+        (cb) => `${shopPrefix(cb)}_${cb.id}`
       );
     }
     if (cloudData.consignment_sales) {
@@ -3000,6 +3974,34 @@ export class StorageRepository {
         cloudData.consignment_logs,
         (csl) => `${shopPrefix(csl)}_${csl.id}`
       );
+    }
+    if (cloudData.warranty_replacements) {
+      this.state.warranty_replacements = mergeRecords(
+        'warranty_replacements',
+        this.state.warranty_replacements || [],
+        cloudData.warranty_replacements,
+        (wr) => `${shopPrefix(wr)}_${wr.id}`
+      );
+      try {
+        safeLocalStorageSet(
+          WARRANTY_REPLACEMENTS_KEY,
+          JSON.stringify(this.state.warranty_replacements || [])
+        );
+      } catch {}
+    }
+    if (cloudData.staff_assignment_logs) {
+      this.state.staff_assignment_logs = mergeRecords(
+        'staff_assignment_logs',
+        this.state.staff_assignment_logs || [],
+        cloudData.staff_assignment_logs,
+        (sal) => `${shopPrefix(sal)}_${sal.id}`
+      );
+      try {
+        safeLocalStorageSet(
+          STAFF_ASSIGNMENT_LOGS_KEY,
+          JSON.stringify(this.state.staff_assignment_logs || [])
+        );
+      } catch {}
     }
     if (cloudData.heldCarts) {
       this.state.heldCarts = mergeRecords(
@@ -3227,8 +4229,8 @@ export class StorageRepository {
     const shops = this.getShops();
     const fallbackShop: ShopBranch = {
       id: 'branch_1',
-      name: 'Main Branch',
-      location: 'Manama, Bahrain',
+      name: '',
+      location: '',
       active: true,
       isMain: true,
     };
@@ -3278,6 +4280,7 @@ export class StorageRepository {
     const filteredHeldCarts = (this.state.heldCarts || []).filter((h) => matchesShop(h.shopId));
 
     const filteredConsignmentStocks = (this.state.consignment_stocks || []).filter((c) => matchesShop(c.shopId));
+    const filteredConsignmentBatches = (this.state.consignment_batches || []).filter((c) => matchesShop(c.shopId));
     const filteredConsignmentSales = (this.state.consignment_sales || []).filter((c) => matchesShop(c.shopId));
     const filteredConsignmentSettlements = (this.state.consignment_settlements || []).filter((c) =>
       matchesShop(c.shopId)
@@ -3351,6 +4354,7 @@ export class StorageRepository {
       stock_movements: filteredStockMovements,
       salesmen: filteredSalesmen,
       consignment_stocks: filteredConsignmentStocks,
+      consignment_batches: filteredConsignmentBatches,
       consignment_sales: filteredConsignmentSales,
       consignment_settlements: filteredConsignmentSettlements,
       consignment_logs: filteredConsignmentLogs,
@@ -3364,6 +4368,14 @@ export class StorageRepository {
       held_sales: filteredHeldCarts,
       users: filteredUsers,
       staff: filteredUsers,
+      custom_roles: (this.state.custom_roles || []).filter((r) => matchesShop(r.shopId)),
+      reminder_templates: (this.state.reminder_templates || []).filter((t) => matchesShop(t.shopId)),
+      warranty_replacements: (this.state.warranty_replacements || []).filter((wr) =>
+        matchesShop(wr.shopId)
+      ),
+      staff_assignment_logs: (this.state.staff_assignment_logs || []).filter((sal) =>
+        matchesShop(sal.shopId)
+      ),
       branches: isSuper ? shops : shops.filter((b) => b.id === activeShopId),
       settings: scopedSettings,
     };
@@ -3483,8 +4495,202 @@ export class StorageRepository {
     return false;
   }
 
+  /**
+   * Resolves current license status for a given shop branch or active shop.
+   * Pre-existing shops without license fields remain unlimited and active.
+   */
+  public getShopLicenseInfo(
+    shopOrId?: ShopBranch | string | null,
+    referenceNowMs?: number
+  ): ResolvedShopLicenseInfo {
+    const allShops = this.getAllShopsRaw();
+    let targetShop: ShopBranch | undefined;
+    if (typeof shopOrId === 'string') {
+      targetShop = allShops.find((s) => s.id === shopOrId);
+    } else if (shopOrId && typeof shopOrId === 'object') {
+      targetShop = allShops.find((s) => s.id === shopOrId.id) || shopOrId;
+    } else {
+      targetShop = this.getActiveShop();
+    }
+    return resolveShopLicenseInfo(targetShop || allShops[0], referenceNowMs ?? getTrustedNowMs());
+  }
+
+  /**
+   * Checks whether a user's assigned shop is blocked due to license expiration or suspension.
+   * Super Admin is NEVER blocked regardless of any shop's license state.
+   */
+  public getBlockedShopLicenseForUser(
+    userOrEmail?: UserStaff | string | null,
+    referenceNowMs?: number
+  ): ResolvedShopLicenseInfo | null {
+    const target = userOrEmail ?? this.getActiveUser();
+    if (!target) return null;
+
+    let cleanEmail = '';
+    let shopId = '';
+
+    if (typeof target === 'string') {
+      cleanEmail = target.trim().toLowerCase();
+      if (cleanEmail === 'gdrasel04@gmail.com' || cleanEmail === 'vrsstar8767@gmail.com') {
+        return null;
+      }
+      const found = (this.state.users || []).find(
+        (u) =>
+          (u.email || '').trim().toLowerCase() === cleanEmail ||
+          (u.username || '').trim().toLowerCase() === cleanEmail
+      );
+      if (found) {
+        if (this.isSuperAdmin(found) || found.role === 'super_admin' || found.shopId === 'all') {
+          return null;
+        }
+        shopId = found.shopId || '';
+      }
+    } else {
+      cleanEmail = (target.email || '').trim().toLowerCase();
+      shopId = target.shopId || '';
+      if (
+        this.isSuperAdmin(target) ||
+        cleanEmail === 'gdrasel04@gmail.com' ||
+        cleanEmail === 'vrsstar8767@gmail.com' ||
+        target.role === 'super_admin' ||
+        shopId === 'all'
+      ) {
+        return null;
+      }
+    }
+
+    const allShops = this.getAllShopsRaw();
+    let assignedShop: ShopBranch | undefined;
+    if (shopId && shopId !== 'all') {
+      assignedShop = allShops.find((s) => s.id === shopId);
+    }
+    if (!assignedShop && cleanEmail) {
+      assignedShop = allShops.find(
+        (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
+      );
+    }
+    if (!assignedShop) {
+      const currentShopId = this.getActiveShopId();
+      if (currentShopId && currentShopId !== 'all') {
+        assignedShop = allShops.find((s) => s.id === currentShopId);
+      }
+    }
+    if (!assignedShop) return null;
+
+    const info = resolveShopLicenseInfo(assignedShop, referenceNowMs ?? getTrustedNowMs());
+    return info.isBlocked ? info : null;
+  }
+
+  /**
+   * Authoritatively applies an incoming /shops/{shopId} document from Firestore
+   * (especially license updates, suspension, or renewal) without resetting business data
+   * or enqueuing redundant local sync pushes.
+   */
+  public upsertShopFromCloud(cloudShop: Partial<ShopBranch> & { id: string }): void {
+    if (!cloudShop || !cloudShop.id) return;
+    const current = this.getAllShopsRaw();
+    const existingIdx = current.findIndex((b) => b.id === cloudShop.id);
+    const nowIso = new Date().toISOString();
+
+    if (existingIdx >= 0) {
+      const existing = current[existingIdx];
+      const incomingSubTs = cloudShop.subscriptionUpdatedAt || cloudShop.updatedAt || '';
+      const existingSubTs = existing.subscriptionUpdatedAt || '';
+      const shouldTakeSubFromCloud =
+        (cloudShop.subscriptionPlanId !== undefined || cloudShop.featureOverrides !== undefined) &&
+        (!existingSubTs || !incomingSubTs || incomingSubTs >= existingSubTs);
+
+      const incomingLimitTs = cloudShop.staffLimitUpdatedAt || cloudShop.updatedAt || '';
+      const existingLimitTs = existing.staffLimitUpdatedAt || '';
+      const shouldTakeLimitFromCloud =
+        (cloudShop.staffLimitType !== undefined || cloudShop.maxStaffLimit !== undefined) &&
+        (!existingLimitTs || !incomingLimitTs || incomingLimitTs >= existingLimitTs);
+
+      const merged: ShopBranch = {
+        ...existing,
+        ...cloudShop,
+        id: existing.id,
+        subscriptionPlanId: shouldTakeSubFromCloud
+          ? (cloudShop.subscriptionPlanId ?? existing.subscriptionPlanId)
+          : existing.subscriptionPlanId,
+        featureOverrides: shouldTakeSubFromCloud
+          ? (cloudShop.featureOverrides ?? existing.featureOverrides)
+          : existing.featureOverrides,
+        subscriptionUpdatedAt: shouldTakeSubFromCloud
+          ? (cloudShop.subscriptionUpdatedAt ?? existing.subscriptionUpdatedAt)
+          : existing.subscriptionUpdatedAt,
+        subscriptionUpdatedBy: shouldTakeSubFromCloud
+          ? (cloudShop.subscriptionUpdatedBy ?? existing.subscriptionUpdatedBy)
+          : existing.subscriptionUpdatedBy,
+        staffLimitType: shouldTakeLimitFromCloud
+          ? (cloudShop.staffLimitType ?? existing.staffLimitType)
+          : existing.staffLimitType,
+        maxStaffLimit: shouldTakeLimitFromCloud
+          ? (cloudShop.maxStaffLimit !== undefined ? cloudShop.maxStaffLimit : existing.maxStaffLimit)
+          : existing.maxStaffLimit,
+        staffLimitUpdatedAt: shouldTakeLimitFromCloud
+          ? (cloudShop.staffLimitUpdatedAt ?? existing.staffLimitUpdatedAt)
+          : existing.staffLimitUpdatedAt,
+        staffLimitUpdatedBy: shouldTakeLimitFromCloud
+          ? (cloudShop.staffLimitUpdatedBy ?? existing.staffLimitUpdatedBy)
+          : existing.staffLimitUpdatedBy,
+        settings: existing.settings
+          ? { ...existing.settings, ...(cloudShop.settings || {}) }
+          : cloudShop.settings,
+      };
+      this.state.branches = current.map((b, idx) => (idx === existingIdx ? merged : b));
+    } else {
+      this.state.branches = [
+        ...current,
+        {
+          id: cloudShop.id,
+          name: cloudShop.name || `Shop ${cloudShop.id}`,
+          location: cloudShop.location || '',
+          active: cloudShop.active !== false,
+          ...cloudShop,
+        } as ShopBranch,
+      ];
+    }
+
+    try {
+      const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+      const statusMap = statusMapRaw ? JSON.parse(statusMapRaw) : {};
+      const updatedTarget = this.state.branches.find((b) => b.id === cloudShop.id);
+      if (updatedTarget) {
+        statusMap[cloudShop.id] = {
+          active: updatedTarget.active !== false,
+          updatedAt: updatedTarget.updatedAt || nowIso,
+        };
+        localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
+      }
+      localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {}
+
+    this.scheduleIdbPersist();
+    this.notify();
+  }
+
   public isModuleAllowed(moduleId: ModuleId, user?: UserStaff | null): boolean {
     return isModuleAllowedForUser(user || this.getActiveUser(), moduleId);
+  }
+
+  public isTabAllowed(moduleId: ModuleId, tabId: string, user?: UserStaff | null): boolean {
+    return isTabAllowedForUser(user || this.getActiveUser(), moduleId, tabId);
+  }
+
+  public hasSpecialPermission(
+    permKey: keyof RoleSpecialPermissions,
+    user?: UserStaff | null
+  ): boolean {
+    return hasSpecialPermissionForUser(user || this.getActiveUser(), permKey);
+  }
+
+  public hasCrudPermission(
+    action: keyof RoleCrudPermissions,
+    user?: UserStaff | null
+  ): boolean {
+    return hasCrudPermissionForUser(user || this.getActiveUser(), action);
   }
 
   public getDefaultModule(user?: UserStaff | null): ModuleId {
@@ -4016,9 +5222,16 @@ export class StorageRepository {
     this.persist();
   }
 
-  public deleteProduct(id: string) {
+  public deleteProduct(id: string): boolean {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return false;
+      }
+    }
     const prod = this.state.products.find((p) => p.id === id);
-    if (!prod || !this.isItemAccessible(prod.shopId)) return;
+    if (!prod || !this.isItemAccessible(prod.shopId)) return false;
     const prodShopId = prod.shopId || this.getActiveShopId() || 'branch_1';
 
     // Also remove and mark associated IMEIs for this product if still in_stock
@@ -4227,6 +5440,21 @@ export class StorageRepository {
     newStock?: number;
     batchAllocations?: StockBatchAllocation[];
   } {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (
+        !perms.isSuperAdmin &&
+        !perms.isAdmin &&
+        !perms.canEditProductPricesAndStock &&
+        !perms.actions.edit
+      ) {
+        return {
+          success: false,
+          error: 'Access Denied: Stock adjustment permission is required.',
+        };
+      }
+    }
     const prod = this.state.products.find((p) => p.id === id);
     if (!prod || !this.isItemAccessible(prod.shopId)) {
       return { success: false, error: 'Product not found or access denied.' };
@@ -5522,21 +6750,29 @@ export class StorageRepository {
     purchase.items.forEach((item, itemIdx) => {
       const purchaseItemId = generateStableUniqueId('poi', `${newPO.id}_${itemIdx}_${(item as any).productId || 'item'}`);
 
-      // 1. Find product or create if missing
+      // 1. Find product (strictly scoped by shop) or create if missing
+      const itemBarcodeClean = ((item as any).barcode || '').trim().toLowerCase();
       let prod = this.state.products.find(
         (p) =>
-          p.id === (item as any).productId ||
-          p.name.toLowerCase() === item.name.toLowerCase() ||
-          (p.sku && (item as any).sku && p.sku.toLowerCase() === (item as any).sku.toLowerCase())
+          (p.shopId || 'branch_1') === assignedShopId &&
+          (p.id === (item as any).productId ||
+            (itemBarcodeClean && p.barcode && p.barcode.trim().toLowerCase() === itemBarcodeClean) ||
+            p.name.toLowerCase() === item.name.toLowerCase() ||
+            (p.sku && (item as any).sku && p.sku.toLowerCase() === (item as any).sku.toLowerCase()))
       );
 
       const previousStock = prod ? prod.stock : 0;
       const addedQty = item.quantity;
       const newStock = previousStock + addedQty;
+      const allowZeroSelling = Boolean((item as any).allowZeroSellingPrice);
       const itemSellingPriceResolved =
         (item as any).sellingPrice && Number((item as any).sellingPrice) > 0
           ? Number((item as any).sellingPrice)
-          : (prod?.sellingPrice ?? Number((item.costPrice * 1.25).toFixed(3)));
+          : (prod?.sellingPrice ?? (allowZeroSelling ? 0 : Number((item.costPrice * 1.25).toFixed(3))));
+      const itemWarrantyResolved =
+        (item as any).warranty !== undefined
+          ? String((item as any).warranty).trim()
+          : (newPO.createdVia === 'quick_purchase' ? '' : '1 Year Official Warranty');
       const existingProdBatches = prod ? this.ensureBatchesForMutation(prod) : [];
       const maxPoBatchMs = existingProdBatches.reduce((maxMs, b) => {
         const ms = new Date(b.createdAt || 0).getTime();
@@ -5616,8 +6852,8 @@ export class StorageRepository {
           supplier: purchase.supplierName,
           supplierId: purchase.supplierId,
           supplierName: purchase.supplierName,
-          warranty: (item as any).warranty || '1 Year Warranty',
-          unit: 'pcs',
+          warranty: itemWarrantyResolved,
+          unit: (item as any).unit || 'pcs',
           hasImei: Boolean(item.imeis && item.imeis.length > 0),
           productType: item.category === 'phones' ? 'phone' : 'accessory',
         });
@@ -5636,6 +6872,8 @@ export class StorageRepository {
         productName: prod.name,
         sku: prod.sku,
         barcode: prod.barcode || (item as any).barcode || '',
+        batchNo: (item as any).batchNo,
+        unit: (item as any).unit || prod.unit || 'pcs',
         category: prod.category,
         costPrice: item.costPrice,
         unitPrice: item.costPrice,
@@ -5643,11 +6881,13 @@ export class StorageRepository {
           (typeof (item as any).sellingPrice === 'number' && (item as any).sellingPrice > 0)
             ? Number((item as any).sellingPrice)
             : prod.sellingPrice,
+        lineDiscount: (item as any).lineDiscount,
+        vatRate: (item as any).vatRate,
         quantity: item.quantity,
         receivedQuantity: item.quantity,
         total: item.total,
         imeis: item.imeis || [],
-        warranty: (item as any).warranty || '1 Year Official Warranty',
+        warranty: itemWarrantyResolved,
         shopId: newPO.shopId,
         createdAt: nowStr,
       };
@@ -5826,18 +7066,14 @@ export class StorageRepository {
     message: string;
     error?: string;
   } {
-    // 1. Role verification
+    // 1. Role & Special Permission verification
     const activeUser = this.getActiveUser();
-    const isAdmin =
-      !activeUser ||
-      activeUser.role === 'admin' ||
-      activeUser.role === 'manager' ||
-      activeUser.role === 'super_admin' ||
-      this.isSuperAdmin(activeUser);
-    if (!isAdmin) {
+    const perms = activeUser ? this.getUserPermissions(activeUser) : null;
+    const canDeletePO = !perms || perms.isSuperAdmin || perms.isAdmin || perms.canDeleteRecords;
+    if (!canDeletePO) {
       return {
         success: false,
-        message: 'Access Denied: Only Administrator or Manager can delete purchase orders.',
+        message: 'Access Denied: Your assigned role does not have permission to delete purchase orders.',
         error: 'Unauthorized',
       };
     }
@@ -6142,11 +7378,11 @@ export class StorageRepository {
     const highestLocal = this.getHighestInvoiceNumberForShop(cleanShopId);
     let assignedNumber = 0;
 
-    // Try Firestore atomic transaction if online and db is initialized
+    // Try Firestore atomic transaction if online and db is initialized (bounded by 3500ms timeout)
     if (typeof navigator !== 'undefined' && navigator.onLine && db) {
       try {
         const seqDocRef = doc(db, 'store_sequences', `invoice_${safeShopDocId}`);
-        assignedNumber = await runTransaction(db, async (transaction) => {
+        const txPromise = runTransaction(db, async (transaction) => {
           const seqSnap = await transaction.get(seqDocRef);
           let currentVal = 0;
           if (seqSnap.exists()) {
@@ -6170,6 +7406,10 @@ export class StorageRepository {
           );
           return nextVal;
         });
+        const timeoutPromise = new Promise<number>((_, reject) =>
+          setTimeout(() => reject(new Error('sequence transaction timeout (>3500ms)')), 3500)
+        );
+        assignedNumber = await Promise.race([txPromise, timeoutPromise]);
       } catch (cloudErr) {
         console.warn('Firestore sequence transaction unavailable, using atomic local sequence fallback:', cloudErr);
       }
@@ -6280,14 +7520,62 @@ export class StorageRepository {
       }
     }
 
+    // Pre-validate consignment remaining stock across all lines so negative stock is prevented atomically
+    const requestedConsignmentQtyByStock = new Map<string, { requested: number; name: string }>();
+    for (const rawItem of saleData.items || []) {
+      const isCons = rawItem.stockType === 'consignment' || Boolean(rawItem.consignmentStockId);
+      if (!isCons) continue;
+      const matchedCs = (this.state.consignment_stocks || []).find(
+        (cs) =>
+          (rawItem.consignmentStockId && cs.id === rawItem.consignmentStockId) ||
+          (!rawItem.consignmentStockId &&
+            rawItem.consignmentSupplierId &&
+            cs.supplierId === rawItem.consignmentSupplierId &&
+            cs.productId === rawItem.productId &&
+            (cs.shopId || 'branch_1') === resolvedSaleShopId)
+      );
+      if (!matchedCs) {
+        throw new Error(`Consignment stock record for "${rawItem.productName}" could not be found.`);
+      }
+      const prev = requestedConsignmentQtyByStock.get(matchedCs.id) || { requested: 0, name: matchedCs.productName };
+      prev.requested += Math.max(1, Number(rawItem.quantity) || 1);
+      requestedConsignmentQtyByStock.set(matchedCs.id, prev);
+    }
+    for (const [stockId, info] of requestedConsignmentQtyByStock.entries()) {
+      const cs = (this.state.consignment_stocks || []).find((c) => c.id === stockId);
+      const avail = cs ? cs.remainingQuantity : 0;
+      if (info.requested > avail) {
+        throw new Error(
+          `Insufficient consignment stock for "${info.name}". Requested ${info.requested} pcs, available ${avail} pcs.`
+        );
+      }
+    }
+
     // 2. AUTOMATIC PROFIT CALCULATION (Shop COGS uses FIFO Batches & excludes Consignment Supplier Cost; Shop Profit includes Consignment Profit)
     let totalSaleCost = 0;
     let consignmentSupplierCostOnSale = 0;
     const processedSaleItems: SaleItemRecord[] = [];
     const saleItems: SaleItem[] = (saleData.items || []).map((it) => ({ ...it }));
     const workingProdById = new Map<string, Product>();
+    const shopVatConfig = this.getShopSettings(resolvedSaleShopId);
+    const shopVatEnabled =
+      shopVatConfig.vatEnabled !== false && shopVatConfig.enableVat !== false;
+    const explicitInputRate =
+      saleData.taxRate !== undefined ? normalizeVatRatePercent(saleData.taxRate) : undefined;
+    const explicitSaleVatOff =
+      !shopVatEnabled ||
+      (explicitInputRate !== undefined &&
+        explicitInputRate <= 0 &&
+        (Number(saleData.taxAmount) || 0) <= 0.0001);
+    const shopConfiguredRate = normalizeVatRatePercent(shopVatConfig.taxRate ?? 10) || 10;
+    const defaultSaleTaxRate = explicitSaleVatOff
+      ? 0
+      : explicitInputRate !== undefined && explicitInputRate > 0
+      ? explicitInputRate
+      : shopConfiguredRate;
 
-    saleItems.forEach((item, itemIdx) => {
+    // Normalize line prices, discounts, costs, stock links, and warranties first
+    saleItems.forEach((item) => {
       // Find matching product (by productId, name, or linked IMEI phone)
       const matchedImeiPhone =
         item.imeiNumbers && item.imeiNumbers.length > 0 ? this.findIMEI(item.imeiNumbers[0]) : undefined;
@@ -6312,16 +7600,21 @@ export class StorageRepository {
               cs.id === item.consignmentStockId ||
               (item.consignmentSupplierId &&
                 cs.supplierId === item.consignmentSupplierId &&
-                cs.productId === item.productId)
+                cs.productId === item.productId &&
+                (cs.shopId || 'branch_1') === resolvedSaleShopId)
           )
         : undefined;
+
+      const qty = Number.isFinite(Number(item.quantity)) ? Math.max(0, Number(item.quantity)) : 0;
+      item.quantity = qty;
+      item.unitPrice = roundBHD(Math.max(0, Number(item.unitPrice) || 0));
 
       let unitCost = 0;
       let lineCost = 0;
 
       if (isConsignmentItem) {
-        unitCost = item.unitCost ?? matchedConsignmentStock?.supplierCost ?? 0;
-        lineCost = Number((unitCost * item.quantity).toFixed(3));
+        unitCost = item.unitCost ?? matchedConsignmentStock?.unitCostExclVat ?? matchedConsignmentStock?.supplierCost ?? 0;
+        lineCost = roundBHD(unitCost * qty);
         item.stockType = 'consignment';
         if (matchedConsignmentStock) {
           item.consignmentStockId = matchedConsignmentStock.id;
@@ -6340,38 +7633,60 @@ export class StorageRepository {
             Array.isArray(prod.stockBatches) ? prod.stockBatches.some((b) => b.remainingQuantity > 0) : prod.stock > 0;
           if (explicitImeiCost !== undefined && explicitImeiCost > 0) {
             unitCost = explicitImeiCost;
-            lineCost = Number((unitCost * item.quantity).toFixed(3));
-            const syncFifo = this.consumeBatchesFifoMut(prod, item.quantity, matchedImeiPhone?.purchaseInvoiceNo);
+            lineCost = roundBHD(unitCost * qty);
+            const syncFifo = this.consumeBatchesFifoMut(prod, qty, matchedImeiPhone?.purchaseInvoiceNo);
             item.batchAllocations = syncFifo.allocations;
-            prod.stock = Math.max(0, prod.stock - item.quantity);
+            prod.stock = Math.max(0, prod.stock - qty);
             prod.quantity = prod.stock;
             prod.stockBatches = syncFifo.updatedBatches;
             workingProdById.set(prod.id, prod);
-          } else if (hasBatchPool && item.quantity > 0) {
+          } else if (hasBatchPool && qty > 0) {
             // Allocate FIFO across active cost batches
-            const fifoResult = this.consumeBatchesFifoMut(prod, item.quantity);
+            const fifoResult = this.consumeBatchesFifoMut(prod, qty);
             unitCost = fifoResult.averageUnitCost;
             lineCost = fifoResult.totalCost;
             item.batchAllocations = fifoResult.allocations;
-            prod.stock = Math.max(0, prod.stock - item.quantity);
+            prod.stock = Math.max(0, prod.stock - qty);
             prod.quantity = prod.stock;
             prod.stockBatches = fifoResult.updatedBatches;
             workingProdById.set(prod.id, prod);
           } else {
             unitCost = item.unitCost ?? prod.costPrice ?? 0;
-            lineCost = Number((unitCost * item.quantity).toFixed(3));
+            lineCost = roundBHD(unitCost * qty);
           }
         } else {
           unitCost = item.unitCost ?? explicitImeiCost ?? 0;
-          lineCost = Number((unitCost * item.quantity).toFixed(3));
+          lineCost = roundBHD(unitCost * qty);
         }
       }
 
       item.unitCost = unitCost;
       item.totalCost = lineCost;
-      const lineRevenue = item.total;
-      const lineProfit = Number((lineRevenue - lineCost).toFixed(3));
-      item.profit = lineProfit;
+      if (!item.category && prod?.category) {
+        item.category = prod.category;
+      }
+
+      // Normalize per-item VAT defaults before authoritative invoice reconciliation
+      const resolvedVatApplicable =
+        !explicitSaleVatOff &&
+        (item.vatApplicable !== undefined
+          ? item.vatApplicable
+          : isConsignmentItem && matchedConsignmentStock?.sellingVatApplicable !== undefined
+          ? matchedConsignmentStock.sellingVatApplicable
+          : defaultSaleTaxRate > 0);
+      const resolvedTaxRate = !resolvedVatApplicable
+        ? 0
+        : item.taxRate !== undefined
+        ? normalizeVatRatePercent(item.taxRate)
+        : isConsignmentItem && matchedConsignmentStock?.sellingVatRate !== undefined
+        ? normalizeVatRatePercent(matchedConsignmentStock.sellingVatRate)
+        : defaultSaleTaxRate;
+
+      item.vatApplicable = resolvedVatApplicable && resolvedTaxRate > 0;
+      item.taxRate = item.vatApplicable ? resolvedTaxRate : 0;
+      if (!item.sellingVatMode && matchedConsignmentStock?.sellingVatMode) {
+        item.sellingVatMode = matchedConsignmentStock.sellingVatMode;
+      }
 
       if (isConsignmentItem) {
         consignmentSupplierCostOnSale += lineCost;
@@ -6392,54 +7707,77 @@ export class StorageRepository {
           prod?.warranty;
       const resolvedWarranty = (rawResolvedWarranty || '').trim() || undefined;
       item.warranty = resolvedWarranty;
+    });
 
-      const itemGross = Number((item.unitPrice * item.quantity).toFixed(3));
-      const itemDisc = Number(Math.min(itemGross, Math.max(0, Number(item.discount) || 0)).toFixed(3));
-      const itemDiscPct =
-        typeof item.discountPercent === 'number' && !Number.isNaN(item.discountPercent)
-          ? item.discountPercent
-          : itemGross > 0 && itemDisc > 0
-          ? Number(((itemDisc / itemGross) * 100).toFixed(2))
-          : 0;
-      item.discount = itemDisc;
-      if (itemDisc > 0 && !item.discountPercent) {
-        item.discountPercent = itemDiscPct;
-      }
+    // Authoritative invoice calculation across all lines, discounts, and Bahrain VAT
+    const authoritativeTotals = computeSaleInvoiceTotals({
+      items: saleItems,
+      discountInput: Math.max(0, Number(saleData.discount) || 0),
+      discountType: 'fixed',
+      vatEnabled: !explicitSaleVatOff && defaultSaleTaxRate > 0,
+      defaultTaxRatePercent: defaultSaleTaxRate,
+    });
 
+    const finalSubtotal = authoritativeTotals.subtotal;
+    const finalDiscount = authoritativeTotals.discount;
+    const finalTaxRate = authoritativeTotals.taxRate;
+    const finalTaxAmount = authoritativeTotals.taxAmount;
+    const finalGrandTotal = authoritativeTotals.grandTotal;
+    const finalPaidAmount = roundBHD(
+      Math.min(finalGrandTotal, Math.max(0, Number(saleData.paidAmount) || 0))
+    );
+    const finalDueAmount = roundBHD(Math.max(0, finalGrandTotal - finalPaidAmount));
+
+    authoritativeTotals.items.forEach((reconciledItem, itemIdx) => {
+      const targetItem = saleItems[itemIdx];
+      Object.assign(targetItem, reconciledItem);
+      const lineCost = roundBHD(Number(targetItem.totalCost) || 0);
+      const lineNetRevenue =
+        targetItem.taxableAmount !== undefined ? targetItem.taxableAmount : targetItem.total;
+      const lineProfit = roundBHD(lineNetRevenue - lineCost);
+      targetItem.profit = lineProfit;
+
+      const prod = this.state.products.find((p) => p.id === targetItem.productId);
       const saleItemRecord: SaleItemRecord = {
-        id: generateStableUniqueId('sli', `${saleId}_${itemIdx}_${item.productId || 'item'}`),
+        id: generateStableUniqueId('sli', `${saleId}_${itemIdx}_${targetItem.productId || 'item'}`),
         saleId,
         invoiceNumber,
-        productId: item.productId,
-        productName: item.productName,
-        sku: prod?.sku || `SKU-${item.productId}`,
-        category: item.category || prod?.category || 'general',
-        unitCost,
-        unitPrice: item.unitPrice,
-        quantity: item.quantity,
-        subtotal: itemGross,
-        discount: itemDisc,
-        discountType: item.discountType,
-        discountValue: item.discountValue,
-        discountPercent: itemDisc > 0 ? itemDiscPct : 0,
-        total: item.total,
+        productId: targetItem.productId,
+        productName: targetItem.productName,
+        sku: prod?.sku || `SKU-${targetItem.productId}`,
+        category: targetItem.category || prod?.category || 'general',
+        unitCost: targetItem.unitCost,
+        unitPrice: targetItem.unitPrice,
+        quantity: targetItem.quantity,
+        subtotal: targetItem.subtotal ?? roundBHD(targetItem.unitPrice * targetItem.quantity),
+        discount: targetItem.discount ?? 0,
+        discountType: targetItem.discountType,
+        discountValue: targetItem.discountValue,
+        discountPercent: targetItem.discountPercent ?? 0,
+        vatApplicable: targetItem.vatApplicable,
+        taxRate: targetItem.taxRate,
+        taxableAmount: targetItem.taxableAmount,
+        taxAmount: targetItem.taxAmount,
+        totalInclVat: targetItem.totalInclVat,
+        sellingVatMode: targetItem.sellingVatMode,
+        total: targetItem.total,
         totalCost: lineCost,
         profit: lineProfit,
-        imeiNumbers: item.imeiNumbers || [],
-        warranty: resolvedWarranty,
-        stockType: item.stockType,
-        consignmentStockId: item.consignmentStockId,
-        consignmentSupplierId: item.consignmentSupplierId,
-        consignmentSupplierName: item.consignmentSupplierName,
-        batchAllocations: item.batchAllocations,
+        imeiNumbers: targetItem.imeiNumbers || [],
+        warranty: targetItem.warranty,
+        stockType: targetItem.stockType,
+        consignmentStockId: targetItem.consignmentStockId,
+        consignmentSupplierId: targetItem.consignmentSupplierId,
+        consignmentSupplierName: targetItem.consignmentSupplierName,
+        batchAllocations: targetItem.batchAllocations,
         shopId: resolvedSaleShopId,
         createdAt: nowStr,
       };
 
       processedSaleItems.push(saleItemRecord);
     });
-    totalSaleCost = Number(totalSaleCost.toFixed(3));
-    consignmentSupplierCostOnSale = Number(consignmentSupplierCostOnSale.toFixed(3));
+    totalSaleCost = roundBHD(totalSaleCost);
+    consignmentSupplierCostOnSale = roundBHD(consignmentSupplierCostOnSale);
 
     // Card POS Fee Calculation (Shop-Scoped & applied ONLY when paymentMethod is 'card'):
     const shopConfig = this.getShopSettings(resolvedSaleShopId);
@@ -6451,15 +7789,15 @@ export class StorageRepository {
           : (shopConfig.cardFeePercentage ?? 2.5))
       : undefined;
     const cardFeeAmount = isCardFeeEnabled && cardFeePercentage !== undefined
-      ? Number(((saleData.grandTotal * cardFeePercentage) / 100).toFixed(3))
+      ? Number(((finalGrandTotal * cardFeePercentage) / 100).toFixed(3))
       : undefined;
-    const grossSaleAmount = saleData.grandTotal;
+    const grossSaleAmount = finalGrandTotal;
     const netSalesAmount = cardFeeAmount !== undefined
-      ? Number(Math.max(0, saleData.grandTotal - cardFeeAmount).toFixed(3))
-      : saleData.grandTotal;
+      ? Number(Math.max(0, finalGrandTotal - cardFeeAmount).toFixed(3))
+      : finalGrandTotal;
 
     const baseRecognizedSalesRevenue = Number(
-      Math.max(0, saleData.grandTotal - consignmentSupplierCostOnSale).toFixed(3)
+      Math.max(0, finalGrandTotal - consignmentSupplierCostOnSale).toFixed(3)
     );
     // Deduct Card POS fee exactly once from recognized net sales revenue
     const shopRecognizedSalesRevenue = Number(
@@ -6495,13 +7833,20 @@ export class StorageRepository {
     const currentCustomerBalance =
       typeof saleData.currentCustomerBalance === 'number' && !Number.isNaN(saleData.currentCustomerBalance)
         ? Number(Math.max(0, saleData.currentCustomerBalance).toFixed(3))
-        : Number(Math.max(0, previousCustomerBalance + (saleData.dueAmount || 0)).toFixed(3));
+        : Number(Math.max(0, previousCustomerBalance + finalDueAmount).toFixed(3));
 
     const nowIso = new Date().toISOString();
     const publicQrCreds = createRandomPublicQrCredentials(resolvedSaleShopId, saleId, invoiceNumber);
     const newSale: Sale = {
       ...saleData,
       items: saleItems,
+      subtotal: finalSubtotal,
+      discount: finalDiscount,
+      taxRate: finalTaxRate,
+      taxAmount: finalTaxAmount,
+      grandTotal: finalGrandTotal,
+      paidAmount: finalPaidAmount,
+      dueAmount: finalDueAmount,
       id: saleId,
       shopId: resolvedSaleShopId,
       invoiceNumber,
@@ -6529,10 +7874,31 @@ export class StorageRepository {
     };
 
     // 3. INVENTORY DEDUCTION & STOCK MOVEMENT TRACEABILITY
+    let updatedConsignmentCostTotal = 0;
     newSale.items.forEach((item, itemIdx) => {
-      // If item is from Consignment Stock, deduct ONLY from Consignment Stock and NEVER from Shop-Owned stock
+      // If item is from Consignment Stock, deduct ONLY from Consignment Batches (FIFO) and NEVER from Shop-Owned stock
       if (item.stockType === 'consignment' || Boolean(item.consignmentStockId)) {
-        this.recordConsignmentSaleFromInvoice(newSale, item, itemIdx);
+        const consResult = this.recordConsignmentSaleFromInvoice(newSale, item, itemIdx);
+        if (consResult) {
+          item.unitCost = consResult.averageUnitCost;
+          item.totalCost = consResult.totalCostExclVat;
+          item.consignmentSupplierPayable = consResult.totalPayableInclVat;
+          item.batchAllocations = consResult.allocations;
+          item.profit = roundBHD(
+            (item.taxableAmount !== undefined ? item.taxableAmount : item.total) -
+              consResult.totalCostExclVat
+          );
+          if (processedSaleItems[itemIdx]) {
+            processedSaleItems[itemIdx].unitCost = item.unitCost;
+            processedSaleItems[itemIdx].totalCost = item.totalCost;
+            processedSaleItems[itemIdx].consignmentSupplierPayable = item.consignmentSupplierPayable;
+            processedSaleItems[itemIdx].batchAllocations = item.batchAllocations;
+            processedSaleItems[itemIdx].profit = item.profit;
+          }
+          updatedConsignmentCostTotal = roundBHD(updatedConsignmentCostTotal + consResult.totalCostExclVat);
+        } else {
+          updatedConsignmentCostTotal = roundBHD(updatedConsignmentCostTotal + (item.totalCost || 0));
+        }
         return;
       }
 
@@ -6604,6 +7970,21 @@ export class StorageRepository {
         });
       }
     });
+
+    // Sync FIFO consignment cost into Sale profit totals if consignment batches differed from placeholder unitCost
+    if (updatedConsignmentCostTotal !== consignmentSupplierCostOnSale) {
+      const updatedBaseRec = Number(
+        Math.max(0, finalGrandTotal - updatedConsignmentCostTotal).toFixed(3)
+      );
+      const updatedShopRec = Number(
+        Math.max(0, updatedBaseRec - (cardFeeAmount || 0)).toFixed(3)
+      );
+      const updatedGrossProfit = Number((updatedShopRec - totalSaleCost).toFixed(3));
+      newSale.grossProfit = updatedGrossProfit;
+      newSale.netProfit = updatedGrossProfit;
+      newSale.profitMargin =
+        updatedShopRec > 0 ? (updatedGrossProfit / updatedShopRec) * 100 : 0;
+    }
 
     // 5. STORE SALE ITEMS (Table 8)
     this.state.sale_items = [...processedSaleItems, ...this.state.sale_items];
@@ -7023,18 +8404,14 @@ export class StorageRepository {
     reversedProfit?: number;
     reversedItemsCount?: number;
   } {
-    // 1. Role verification (Requirement 1: Admin-only access)
+    // 1. Role & Special Permission verification
     const activeUser = this.getActiveUser();
-    const isAdmin =
-      !activeUser ||
-      activeUser.role === 'admin' ||
-      activeUser.role === 'manager' ||
-      activeUser.role === 'super_admin' ||
-      this.isSuperAdmin(activeUser);
-    if (!isAdmin) {
+    const perms = activeUser ? this.getUserPermissions(activeUser) : null;
+    const canDeleteSale = !perms || perms.isSuperAdmin || perms.isAdmin || perms.canDeleteRecords;
+    if (!canDeleteSale) {
       return {
         success: false,
-        message: 'Access Denied: Only Administrator or Manager can delete or void sales invoices.',
+        message: 'Access Denied: Your assigned role does not have permission to delete or void sales invoices.',
         error: 'Unauthorized',
       };
     }
@@ -7596,26 +8973,30 @@ export class StorageRepository {
       }
     });
 
-    // 2. Recalculate Invoice Financials, COGS & Gross Profit
-    const normalizedItems: SaleItem[] = safeUpdatedItems.map((it) => {
+    const shopConfig = this.getShopSettings(sale.shopId);
+    const originalVat = resolveSaleVatPresentation(sale, shopConfig);
+    const defaultEditTaxRate = originalVat.isVatApplied
+      ? originalVat.taxRatePercent || normalizeVatRatePercent(shopConfig.taxRate ?? 10) || 10
+      : 0;
+
+    // 2. Recalculate Invoice Financials, COGS, Sales VAT & Gross Profit
+    const prelimNormalized = safeUpdatedItems.map((it) => {
       const prod = resolveProduct(it);
       const itemKey = prod?.id || it.productId || it.productName.toLowerCase();
       const reconciledBatchInfo = reconciledLineCostByProd.get(itemKey);
       const matchedImeiPhone =
         it.imeiNumbers && it.imeiNumbers.length > 0 ? this.findIMEI(it.imeiNumbers[0]) : undefined;
       const qty = Math.max(1, Number(it.quantity) || 1);
-      const price = Math.max(0, Number(it.unitPrice) || 0);
-      const grossAmt = Number((qty * price).toFixed(3));
-      const disc =
-        it.discountType === 'percent' && typeof it.discountValue === 'number' && !Number.isNaN(it.discountValue)
-          ? Number(Math.min(grossAmt, Math.max(0, (grossAmt * Math.min(100, Math.max(0, it.discountValue))) / 100)).toFixed(3))
-          : Number(Math.min(grossAmt, Math.max(0, Number(it.discount) || 0)).toFixed(3));
-      const discPct =
-        it.discountType === 'percent' && typeof it.discountValue === 'number'
-          ? Number(Math.min(100, Math.max(0, it.discountValue)).toFixed(2))
-          : grossAmt > 0 && disc > 0
-          ? Number(((disc / grossAmt) * 100).toFixed(2))
-          : 0;
+      const price = roundBHD(Math.max(0, Number(it.unitPrice) || 0));
+      const mode: 'fixed' | 'percent' = it.discountType === 'percent' ? 'percent' : 'fixed';
+      const rawDiscVal =
+        typeof it.discountValue === 'number' && !Number.isNaN(it.discountValue)
+          ? Math.max(0, it.discountValue)
+          : mode === 'percent'
+          ? Math.max(0, Number(it.discountPercent || 0))
+          : Math.max(0, Number(it.discount || 0));
+      const calc = calculateSaleItemAmounts(qty, price, rawDiscVal, mode);
+
       const resolvedCost = reconciledBatchInfo
         ? reconciledBatchInfo.unitCost
         : Number(
@@ -7625,43 +9006,70 @@ export class StorageRepository {
               ? matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost
               : prod?.costPrice) || 0
           );
-      const lineTotal = Number(Math.max(0, grossAmt - disc).toFixed(3));
       const lineCost = reconciledBatchInfo
         ? reconciledBatchInfo.totalCost
-        : Number((resolvedCost * qty).toFixed(3));
+        : roundBHD(resolvedCost * qty);
+
+      const itemExplicitRate = normalizeVatRatePercent(it.taxRate);
+      const itemVatApplicable =
+        it.vatApplicable !== undefined
+          ? it.vatApplicable
+          : originalVat.isVatApplied;
+      const itemTaxRate = !itemVatApplicable
+        ? 0
+        : itemExplicitRate > 0
+        ? itemExplicitRate
+        : defaultEditTaxRate;
+
       return {
-        ...it,
-        productId: prod?.id || it.productId,
-        category: it.category || prod?.category || 'accessories',
-        quantity: qty,
-        unitPrice: price,
-        unitCost: resolvedCost,
-        subtotal: grossAmt,
-        discount: disc,
-        discountType: it.discountType,
-        discountValue: it.discountValue,
-        discountPercent: disc > 0 ? discPct : 0,
-        total: lineTotal,
-        totalCost: lineCost,
-        profit: Number((lineTotal - lineCost).toFixed(3)),
-        ...(reconciledBatchInfo ? { batchAllocations: reconciledBatchInfo.allocations } : {}),
+        item: {
+          ...it,
+          productId: prod?.id || it.productId,
+          category: it.category || prod?.category || 'accessories',
+          quantity: qty,
+          unitPrice: price,
+          unitCost: resolvedCost,
+          subtotal: calc.grossAmount,
+          discount: calc.discount,
+          discountType: mode,
+          discountValue: rawDiscVal > 0 ? rawDiscVal : 0,
+          discountPercent: calc.discount > 0 ? calc.discountPercent : 0,
+          vatApplicable: itemVatApplicable && itemTaxRate > 0,
+          taxRate: itemVatApplicable ? itemTaxRate : 0,
+          total: calc.total,
+          totalCost: lineCost,
+          ...(reconciledBatchInfo ? { batchAllocations: reconciledBatchInfo.allocations } : {}),
+        } as SaleItem,
+        lineCost,
       };
     });
 
-    const newSubtotal = Number(
-      normalizedItems.reduce((sum, it) => sum + (it.total || 0), 0).toFixed(3)
-    );
-    const requestedDiscount =
-      options?.discount !== undefined ? Number(options.discount) || 0 : Number(sale.discount || 0);
-    const newDiscount = Math.min(newSubtotal, Math.max(0, requestedDiscount));
-    const taxableAmount = Math.max(0, newSubtotal - newDiscount);
-    const rateFraction =
-      sale.taxRate > 1 ? sale.taxRate / 100 : sale.taxRate || (sale.taxAmount > 0 ? 0.1 : 0);
-    const newTaxAmount =
-      sale.taxAmount > 0 || rateFraction > 0
-        ? Number((taxableAmount * rateFraction).toFixed(3))
-        : 0;
-    const newGrandTotal = Number((taxableAmount + newTaxAmount).toFixed(3));
+    const editTotals = computeSaleInvoiceTotals({
+      items: prelimNormalized.map((p) => p.item),
+      discountInput:
+        options?.discount !== undefined ? Math.max(0, Number(options.discount) || 0) : Math.max(0, Number(sale.discount || 0)),
+      discountType: 'fixed',
+      vatEnabled:
+        defaultEditTaxRate > 0 ||
+        prelimNormalized.some((p) => p.item.vatApplicable === true && (Number(p.item.taxRate) || 0) > 0),
+      defaultTaxRatePercent: defaultEditTaxRate > 0 ? defaultEditTaxRate : normalizeVatRatePercent(shopConfig.taxRate ?? 10) || 10,
+    });
+
+    const normalizedItems: SaleItem[] = editTotals.items.map((calcItem, idx) => {
+      const lineCost = prelimNormalized[idx]?.lineCost ?? roundBHD(Number(calcItem.totalCost) || 0);
+      const netRev = calcItem.taxableAmount !== undefined ? calcItem.taxableAmount : calcItem.total;
+      return {
+        ...calcItem,
+        totalCost: lineCost,
+        profit: roundBHD(netRev - lineCost),
+      };
+    });
+
+    const newSubtotal = editTotals.subtotal;
+    const newDiscount = editTotals.discount;
+    const updatedSaleTaxRate = editTotals.taxRate;
+    const newTaxAmount = editTotals.taxAmount;
+    const newGrandTotal = editTotals.grandTotal;
 
     const newTotalCost = Number(
       normalizedItems
@@ -7675,14 +9083,13 @@ export class StorageRepository {
         }, 0)
         .toFixed(3)
     );
-    const updatedConsignmentCost = Number(
+    let updatedConsignmentCost = Number(
       normalizedItems
         .filter((it) => it.stockType === 'consignment' || Boolean(it.consignmentStockId))
-        .reduce((sum, it) => sum + (Number(it.unitCost) || 0) * (Number(it.quantity) || 1), 0)
+        .reduce((sum, it) => sum + (Number(it.totalCost ?? (Number(it.unitCost) || 0) * (Number(it.quantity) || 1))), 0)
         .toFixed(3)
     );
     const isCard = sale.paymentMethod === 'card';
-    const shopConfig = this.getShopSettings(sale.shopId);
     const isCardFeeEnabled = isCard && (sale.cardFeeAmount !== undefined || Boolean(shopConfig.cardFeeEnabled));
     const cardFeePercentage = isCardFeeEnabled
       ? (sale.cardFeePercentage ?? shopConfig.cardFeePercentage ?? 2.5)
@@ -7697,8 +9104,8 @@ export class StorageRepository {
 
     const baseUpdatedShopRevenue = Number(Math.max(0, newGrandTotal - updatedConsignmentCost).toFixed(3));
     const updatedShopRevenue = Number(Math.max(0, baseUpdatedShopRevenue - (cardFeeAmount || 0)).toFixed(3));
-    const newGrossProfit = Number((updatedShopRevenue - newTotalCost).toFixed(3));
-    const newProfitMargin =
+    let newGrossProfit = Number((updatedShopRevenue - newTotalCost).toFixed(3));
+    let newProfitMargin =
       updatedShopRevenue > 0 ? Number(((newGrossProfit / updatedShopRevenue) * 100).toFixed(2)) : 0;
 
     // Preserve baseline received payment across temporary 0-item state during item replacement
@@ -7756,6 +9163,7 @@ export class StorageRepository {
       updatedAt: new Date().toISOString(),
       subtotal: newSubtotal,
       discount: newDiscount,
+      taxRate: updatedSaleTaxRate,
       taxAmount: newTaxAmount,
       grandTotal: newGrandTotal,
       paidAmount: newPaidAmount,
@@ -7780,10 +9188,6 @@ export class StorageRepository {
       status: newDueAmount > 0 ? 'partial_due' : 'completed',
       ...( { originalPaidAmount: baselinePaid } as any ),
     };
-
-    this.state.sales = this.state.sales.map((s) =>
-      s.id === saleId ? updatedSaleRecord : s
-    );
 
     // Reconcile consignment items if any existed on old or updated sale
     const hadConsignment = sale.items.some((it) => it.stockType === 'consignment' || Boolean(it.consignmentStockId));
@@ -7824,11 +9228,37 @@ export class StorageRepository {
       );
 
       this.reverseConsignmentSalesForInvoice(sale.id, sale.invoiceNumber, sale.shopId, { skipDeletionMarkers: true });
+
+      let recomputedConsCost = 0;
       normalizedItems.forEach((it, itemIdx) => {
         if (it.stockType === 'consignment' || Boolean(it.consignmentStockId)) {
-          this.recordConsignmentSaleFromInvoice(updatedSaleRecord, it, itemIdx);
+          const consRes = this.recordConsignmentSaleFromInvoice(updatedSaleRecord, it, itemIdx);
+          if (consRes) {
+            it.unitCost = consRes.averageUnitCost;
+            it.totalCost = consRes.totalCostExclVat;
+            it.consignmentSupplierPayable = consRes.totalPayableInclVat;
+            it.batchAllocations = consRes.allocations;
+            it.profit = roundBHD(
+              (it.taxableAmount !== undefined ? it.taxableAmount : it.total) -
+                consRes.totalCostExclVat
+            );
+            recomputedConsCost = roundBHD(recomputedConsCost + consRes.totalCostExclVat);
+          } else {
+            recomputedConsCost = roundBHD(recomputedConsCost + (it.totalCost || 0));
+          }
         }
       });
+
+      if (recomputedConsCost !== updatedConsignmentCost) {
+        updatedConsignmentCost = recomputedConsCost;
+        const revBase = Number(Math.max(0, newGrandTotal - updatedConsignmentCost).toFixed(3));
+        const revShop = Number(Math.max(0, revBase - (cardFeeAmount || 0)).toFixed(3));
+        newGrossProfit = Number((revShop - newTotalCost).toFixed(3));
+        newProfitMargin = revShop > 0 ? Number(((newGrossProfit / revShop) * 100).toFixed(2)) : 0;
+        updatedSaleRecord.grossProfit = newGrossProfit;
+        updatedSaleRecord.netProfit = newGrossProfit;
+        updatedSaleRecord.profitMargin = newProfitMargin;
+      }
 
       const rebuiltLinkIds = new Set(
         (this.state.consignment_sales || [])
@@ -7860,9 +9290,10 @@ export class StorageRepository {
           if (link.saleId !== sale.id) return link;
           const bucket = priorSettledByStock.get(link.consignmentStockId);
           if (!bucket || bucket.remainingSettledAmt <= 0.0001) return link;
-          const applyAmt = Number(Math.min(link.soldCostTotal, bucket.remainingSettledAmt).toFixed(3));
+          const linkLiability = link.soldPayableTotal ?? link.soldCostTotal;
+          const applyAmt = Number(Math.min(linkLiability, bucket.remainingSettledAmt).toFixed(3));
           bucket.remainingSettledAmt = Number(Math.max(0, bucket.remainingSettledAmt - applyAmt).toFixed(3));
-          const fullySettled = Math.abs(applyAmt - link.soldCostTotal) <= 0.001;
+          const fullySettled = Math.abs(applyAmt - linkLiability) <= 0.001;
           return {
             ...link,
             settledAmount: applyAmt,
@@ -7878,6 +9309,10 @@ export class StorageRepository {
       }
     }
 
+    this.state.sales = this.state.sales.map((s) =>
+      s.id === saleId ? updatedSaleRecord : s
+    );
+
     this.state.invoices = (this.state.invoices || []).map((inv) =>
       inv.invoiceNumber === sale.invoiceNumber || inv.referenceId === saleId
         ? {
@@ -7887,6 +9322,7 @@ export class StorageRepository {
             items: normalizedItems,
             subtotal: newSubtotal,
             discount: newDiscount,
+            taxRate: updatedSaleTaxRate,
             taxAmount: newTaxAmount,
             grandTotal: newGrandTotal,
             paidAmount: newPaidAmount,
@@ -7909,7 +9345,7 @@ export class StorageRepository {
         : inv
     );
 
-    // Update sale_items table with customized date
+    // Update sale_items table with customized date, VAT, and reconciled FIFO costs/allocations
     const saleItemShopId = sale.shopId || 'branch_1';
     const isMatchingSaleItem = (si: any) =>
       si.saleId === saleId ||
@@ -7940,15 +9376,23 @@ export class StorageRepository {
       discountType: it.discountType,
       discountValue: it.discountValue,
       discountPercent: it.discountPercent,
-      taxAmount: 0,
+      vatApplicable: it.vatApplicable,
+      taxRate: it.taxRate,
+      taxableAmount: it.taxableAmount,
+      taxAmount: it.taxAmount ?? 0,
+      totalInclVat: it.totalInclVat,
+      sellingVatMode: it.sellingVatMode,
       total: it.total,
-      profit: (it.total || 0) - (it.unitCost || 0) * (it.quantity || 1),
+      totalCost: it.totalCost ?? Number(((it.unitCost || 0) * (it.quantity || 1)).toFixed(3)),
+      profit: it.profit ?? Number(((it.total || 0) - (it.totalCost ?? (it.unitCost || 0) * (it.quantity || 1))).toFixed(3)),
       imeiNumbers: it.imeiNumbers || [],
       warranty: it.warranty,
       stockType: it.stockType,
       consignmentStockId: it.consignmentStockId,
       consignmentSupplierId: it.consignmentSupplierId,
       consignmentSupplierName: it.consignmentSupplierName,
+      consignmentSupplierPayable: it.consignmentSupplierPayable,
+      batchAllocations: it.batchAllocations,
       shopId: saleItemShopId,
       createdAt: newDate,
       date: newDate,
@@ -9712,6 +11156,13 @@ export class StorageRepository {
   }
 
   public deleteRepairTicket(id: string): boolean {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return false;
+      }
+    }
     const ticket = this.state.repairs.find((t) => t.id === id);
     if (!ticket || !this.isItemAccessible(ticket.shopId)) return false;
 
@@ -10218,9 +11669,16 @@ export class StorageRepository {
     return true;
   }
 
-  public deleteExpense(id: string) {
+  public deleteExpense(id: string): boolean {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return false;
+      }
+    }
     const target = this.state.expenses.find((e) => e.id === id);
-    if (!target || !this.isItemAccessible(target.shopId)) return;
+    if (!target || !this.isItemAccessible(target.shopId)) return false;
     const expShopId = target.shopId || this.getActiveShopId() || 'branch_1';
     const voucher = (target as any).voucherNo || target.referenceNo;
 
@@ -10233,6 +11691,7 @@ export class StorageRepository {
 
     this.state.expenses = this.state.expenses.filter((e) => e.id !== id);
     this.persist();
+    return true;
   }
 
   // ==========================================
@@ -10693,48 +12152,100 @@ export class StorageRepository {
     const hasProductReturn = Boolean(params.hasProductReturn && params.items && params.items.length > 0);
     if (hasProductReturn && params.items) {
       params.items.forEach((item) => {
-        if (item.productId && item.returnToStock !== false && item.quantity > 0) {
-          const product = this.state.products.find((p) => p.id === item.productId);
-          if (product) {
-            const oldStock = product.stock || product.quantity || 0;
-            const newStock = oldStock + item.quantity;
-            const restoredBatches = this.restoreBatchesMut(
-              product,
-              item.quantity,
-              undefined,
-              product.costPrice || product.purchasePrice || 0,
-              {
-                referenceNumber: uniqueNumber,
-                sourceId: uniqueNumber,
-                notes: `Credit Note Return (${uniqueNumber})`,
-              }
+        if (item.returnToStock !== false && item.quantity > 0) {
+          const isConsignmentReturn =
+            item.stockType === 'consignment' || Boolean(item.consignmentStockId);
+          if (isConsignmentReturn) {
+            const targetCons = (this.state.consignment_stocks || []).find(
+              (cs) =>
+                (item.consignmentStockId && cs.id === item.consignmentStockId) ||
+                (item.productId &&
+                  cs.productId === item.productId &&
+                  (!item.consignmentSupplierId || cs.supplierId === item.consignmentSupplierId))
             );
-            product.stock = newStock;
-            product.quantity = newStock;
-            product.stockBatches = restoredBatches;
-            product.updatedAt = new Date().toISOString();
+            if (targetCons) {
+              this.ensureLegacyConsignmentBatchesMut(targetCons.id);
+              const restored = this.restoreConsignmentBatchesFifoMut(targetCons.id, item.quantity);
+              const targetIdx = (this.state.consignment_stocks || []).findIndex((c) => c.id === targetCons.id);
+              if (targetIdx !== -1) {
+                const cur = this.state.consignment_stocks[targetIdx];
+                const nextSoldQty = Math.max(0, cur.soldQuantity - item.quantity);
+                const nextRemQty = cur.remainingQuantity + item.quantity;
+                this.state.consignment_stocks[targetIdx] = {
+                  ...cur,
+                  soldQuantity: nextSoldQty,
+                  remainingQuantity: nextRemQty,
+                  updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
+                };
+              }
+              const logEntry: ConsignmentStockLog = {
+                id: generateStableUniqueId('csl'),
+                consignmentStockId: targetCons.id,
+                supplierId: targetCons.supplierId,
+                supplierName: targetCons.supplierName,
+                productId: targetCons.productId,
+                productName: targetCons.productName,
+                sku: targetCons.sku,
+                type: 'sale_reversed',
+                quantity: item.quantity,
+                supplierCost: targetCons.unitCostExclVat ?? targetCons.supplierCost,
+                sellingPrice: item.unitPrice || targetCons.sellingPrice,
+                batchAllocations: restored,
+                referenceNo: uniqueNumber,
+                date: creditDate,
+                periodMonth: creditDate.slice(0, 7),
+                shopId: resolvedShopId,
+                notes: params.notes || `Credit Note Consignment Return (${uniqueNumber})`,
+                createdAt: getBahrainNowDateTime(),
+              };
+              if (!Array.isArray(this.state.consignment_logs)) this.state.consignment_logs = [];
+              this.state.consignment_logs = [logEntry, ...this.state.consignment_logs];
+            }
+            return;
+          }
+          if (item.productId) {
+            const product = this.state.products.find((p) => p.id === item.productId);
+            if (product) {
+              const oldStock = product.stock || product.quantity || 0;
+              const newStock = oldStock + item.quantity;
+              const restoredBatches = this.restoreBatchesMut(
+                product,
+                item.quantity,
+                undefined,
+                product.costPrice || product.purchasePrice || 0,
+                {
+                  referenceNumber: uniqueNumber,
+                  sourceId: uniqueNumber,
+                  notes: `Credit Note Return (${uniqueNumber})`,
+                }
+              );
+              product.stock = newStock;
+              product.quantity = newStock;
+              product.stockBatches = restoredBatches;
+              product.updatedAt = new Date().toISOString();
 
-            const smId = generateStableUniqueId('sm', `${uniqueNumber}_${item.productId}_${Date.now()}`);
-            this.state.stock_movements.push({
-              id: smId,
-              productId: product.id,
-              productName: product.name,
-              sku: product.sku || product.barcode || '',
-              movementType: 'return_in',
-              quantity: item.quantity,
-              previousStock: oldStock,
-              newStock,
-              unitCost: product.costPrice || product.purchasePrice || 0,
-              unitPrice: item.unitPrice || product.sellingPrice || 0,
-              referenceType: 'refund',
-              referenceNumber: uniqueNumber,
-              referenceId: uniqueNumber,
-              notes: params.notes || `Credit Note Return: ${params.reason || 'Goods returned to store'} (${uniqueNumber})`,
-              performedByName: currentUser.name,
-              performedById: currentUser.id,
-              shopId: resolvedShopId,
-              createdAt: getBahrainNowDateTime(),
-            });
+              const smId = generateStableUniqueId('sm', `${uniqueNumber}_${item.productId}_${Date.now()}`);
+              this.state.stock_movements.push({
+                id: smId,
+                productId: product.id,
+                productName: product.name,
+                sku: product.sku || product.barcode || '',
+                movementType: 'return_in',
+                quantity: item.quantity,
+                previousStock: oldStock,
+                newStock,
+                unitCost: product.costPrice || product.purchasePrice || 0,
+                unitPrice: item.unitPrice || product.sellingPrice || 0,
+                referenceType: 'refund',
+                referenceNumber: uniqueNumber,
+                referenceId: uniqueNumber,
+                notes: params.notes || `Credit Note Return: ${params.reason || 'Goods returned to store'} (${uniqueNumber})`,
+                performedByName: currentUser.name,
+                performedById: currentUser.id,
+                shopId: resolvedShopId,
+                createdAt: getBahrainNowDateTime(),
+              });
+            }
           }
         }
       });
@@ -11313,10 +12824,11 @@ export class StorageRepository {
 
       return {
         ...sale,
-        salesmanId: sale.salesmanId || inv.salesmanId,
-        salesmanName: sale.salesmanName || inv.salesmanName,
-        cashierName: sale.cashierName || inv.cashierName,
-        isFieldSale: sale.isFieldSale ?? inv.isFieldSale,
+        salesmanId: sale.salesmanId !== undefined ? sale.salesmanId : inv.salesmanId,
+        salesmanName: sale.salesmanName !== undefined ? sale.salesmanName : inv.salesmanName,
+        cashierId: sale.cashierId !== undefined ? sale.cashierId : (inv as any).createdById,
+        cashierName: sale.cashierName !== undefined ? sale.cashierName : inv.cashierName,
+        isFieldSale: sale.isFieldSale !== undefined ? sale.isFieldSale : inv.isFieldSale,
         paidAmount: effectivePaid,
         dueAmount: effectiveDue,
         status: effectiveDue <= 0.0001 ? 'completed' : (effectivePaid > 0 ? 'partial_due' : 'completed'),
@@ -11343,10 +12855,10 @@ export class StorageRepository {
       if (sale.status === 'refunded' || inv.status === 'refunded') {
         return {
           ...inv,
-          salesmanId: sale.salesmanId || inv.salesmanId,
-          salesmanName: sale.salesmanName || inv.salesmanName,
-          cashierName: sale.cashierName || inv.cashierName,
-          isFieldSale: sale.isFieldSale ?? inv.isFieldSale,
+          salesmanId: sale.salesmanId !== undefined ? sale.salesmanId : inv.salesmanId,
+          salesmanName: sale.salesmanName !== undefined ? sale.salesmanName : inv.salesmanName,
+          cashierName: sale.cashierName !== undefined ? sale.cashierName : inv.cashierName,
+          isFieldSale: sale.isFieldSale !== undefined ? sale.isFieldSale : inv.isFieldSale,
           status: 'refunded' as any,
           paymentStatus: 'refunded' as const,
           dueAmount: 0,
@@ -11364,10 +12876,10 @@ export class StorageRepository {
 
       return {
         ...inv,
-        salesmanId: sale.salesmanId || inv.salesmanId,
-        salesmanName: sale.salesmanName || inv.salesmanName,
-        cashierName: sale.cashierName || inv.cashierName,
-        isFieldSale: sale.isFieldSale ?? inv.isFieldSale,
+        salesmanId: sale.salesmanId !== undefined ? sale.salesmanId : inv.salesmanId,
+        salesmanName: sale.salesmanName !== undefined ? sale.salesmanName : inv.salesmanName,
+        cashierName: sale.cashierName !== undefined ? sale.cashierName : inv.cashierName,
+        isFieldSale: sale.isFieldSale !== undefined ? sale.isFieldSale : inv.isFieldSale,
         grandTotal,
         paidAmount: paid,
         dueAmount: due,
@@ -11840,19 +13352,563 @@ export class StorageRepository {
     return this.getUsers();
   }
 
-  public addStaff(user: Omit<UserStaff, 'id'> & { id?: string }): UserStaff {
+  // ==========================================
+  // PART 3: STAFF ACCOUNT LIMITS & CUSTOM ROLES
+  // ==========================================
+
+  private inFlightStaffReservations: Map<string, Set<string>> = new Map();
+
+  private getInFlightReservedCount(shopId: string): number {
+    return this.inFlightStaffReservations.get(shopId)?.size || 0;
+  }
+
+  public getShopStaffLimitInfo(shopOrId?: ShopBranch | string | null): ResolvedShopStaffLimitInfo {
+    const allShops = this.getAllShopsRaw();
+    let targetShop: ShopBranch | undefined;
+    if (typeof shopOrId === 'string') {
+      targetShop =
+        shopOrId === 'all'
+          ? allShops.find((s) => s.isMain) || allShops[0]
+          : allShops.find((s) => s.id === shopOrId);
+    } else if (shopOrId && typeof shopOrId === 'object') {
+      targetShop = allShops.find((s) => s.id === shopOrId.id) || shopOrId;
+    } else {
+      const activeShopId = this.getActiveShopId();
+      targetShop =
+        allShops.find((s) => s.id === activeShopId) ||
+        allShops.find((s) => s.isMain) ||
+        allShops[0];
+    }
+    const targetShopId = targetShop?.id || (typeof shopOrId === 'string' && shopOrId !== 'all' ? shopOrId : 'branch_1');
+    return resolveShopStaffLimitInfo(
+      targetShop,
+      this.state.users || [],
+      this.getInFlightReservedCount(targetShopId)
+    );
+  }
+
+  /**
+   * Synchronous in-memory reservation lock used BEFORE async Firebase Auth provisioning
+   * so simultaneous staff creation requests cannot exceed a shop's staff allowance.
+   */
+  public reserveStaffCreationSlot(
+    shopId: string,
+    roleOrDraft?: Partial<UserStaff>
+  ): { allowed: boolean; token?: string; error?: string; info: ResolvedShopStaffLimitInfo } {
+    const targetShopId = shopId && shopId !== 'all' ? shopId : this.getActiveShopId();
+    const info = this.getShopStaffLimitInfo(targetShopId);
+
+    const consumesSlot = isStaffAllowanceConsumer({
+      role: roleOrDraft?.role || 'cashier',
+      email: roleOrDraft?.email,
+      shopId: targetShopId,
+      active: roleOrDraft?.active !== false,
+    });
+
+    if (!consumesSlot || info.isUnlimited) {
+      const token = `res_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+      return { allowed: true, token, info };
+    }
+
+    if (info.isLimitReached || (info.availableSlots !== null && info.availableSlots <= 0)) {
+      return {
+        allowed: false,
+        error: STAFF_LIMIT_EXCEEDED_MESSAGE,
+        info,
+      };
+    }
+
+    const token = `res_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const existingSet = this.inFlightStaffReservations.get(targetShopId) || new Set<string>();
+    existingSet.add(token);
+    this.inFlightStaffReservations.set(targetShopId, existingSet);
+    return {
+      allowed: true,
+      token,
+      info: this.getShopStaffLimitInfo(targetShopId),
+    };
+  }
+
+  public releaseStaffCreationSlot(shopId: string, token?: string): void {
+    if (!shopId || !token) return;
+    const existingSet = this.inFlightStaffReservations.get(shopId);
+    if (!existingSet) return;
+    existingSet.delete(token);
+    if (existingSet.size === 0) {
+      this.inFlightStaffReservations.delete(shopId);
+    }
+  }
+
+  public updateShopStaffLimit(
+    shopId: string,
+    config: { limitType: StaffLimitType; customMax?: number | string | null }
+  ): ShopBranch | null {
+    // Only Super Admin can modify a shop's staff limit; Shop Admin can NEVER increase or override their limit
+    if (!this.isSuperAdmin()) return null;
+    const calc = calculateStaffLimitConfig(config);
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    this.updateShop(shopId, {
+      staffLimitType: calc.staffLimitType,
+      maxStaffLimit: calc.maxStaffLimit,
+      staffLimitUpdatedAt: nowIso,
+      staffLimitUpdatedBy: activeUser?.email || 'Super Admin',
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public getCustomRoles(targetShopId?: string): CustomRole[] {
+    const isSuper = this.isSuperAdmin();
+    const resolvedShopId = isSuper
+      ? (targetShopId || this.getActiveShopId())
+      : this.getActiveShopId();
+    const allRoles = (this.state.custom_roles || [])
+      .map((cr) => sanitizeCustomRole(cr))
+      .filter((cr): cr is CustomRole => Boolean(cr));
+    if (isSuper && resolvedShopId === 'all' && !targetShopId) {
+      return allRoles;
+    }
+    return allRoles.filter((r) => r.shopId === resolvedShopId);
+  }
+
+  public getCustomRoleByIdForShop(roleId?: string | null, targetShopId?: string): CustomRole | undefined {
+    if (!roleId) return undefined;
+    const resolvedShopId = targetShopId && targetShopId !== 'all'
+      ? targetShopId
+      : this.getActiveShopId();
+    const match = (this.state.custom_roles || []).find(
+      (r) => r.id === roleId && r.shopId === resolvedShopId
+    );
+    return match ? sanitizeCustomRole(match) || undefined : undefined;
+  }
+
+  public createCustomRole(input: {
+    shopId?: string;
+    name: string;
+    description?: string;
+    basePresetId?: StaffRolePresetId;
+    allowedModules: ModuleId[];
+    allowedTabs?: Partial<Record<ModuleId, string[]>>;
+    actions: RoleCrudPermissions;
+    special: RoleSpecialPermissions;
+  }): { success: boolean; role?: CustomRole; error?: string } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.canManageRoles) {
+      return { success: false, error: 'Forbidden: Only Super Admin or Shop Admin can manage custom roles.' };
+    }
+
+    const targetShopId = perms.isSuperAdmin
+      ? (input.shopId && input.shopId !== 'all' ? input.shopId : this.resolveNewItemShopId())
+      : this.getActiveShopId();
+
+    const cleanName = (input.name || '').trim();
+    if (!cleanName) {
+      return { success: false, error: 'Custom Role Name is required.' };
+    }
+    const existingDuplicate = (this.state.custom_roles || []).find(
+      (r) => r.shopId === targetShopId && r.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (existingDuplicate) {
+      return {
+        success: false,
+        error: `A custom role named "${cleanName}" already exists in this shop.`,
+      };
+    }
+
+    const requestedModules = Array.isArray(input.allowedModules) ? input.allowedModules : [];
+    const effectiveModules = perms.isSuperAdmin
+      ? requestedModules
+      : requestedModules.filter((mod) => this.hasModuleFeatureAccess(mod, targetShopId));
+
+    if (!perms.isSuperAdmin && requestedModules.length > 0 && effectiveModules.length === 0) {
+      return {
+        success: false,
+        error:
+          'Forbidden: Shop Admin cannot grant access to modules outside the shop\'s authorized subscription plan.',
+      };
+    }
+
+    const canGrantBackupRestore =
+      perms.isSuperAdmin ||
+      (this.hasModuleFeatureAccess('backup', targetShopId) &&
+        this.hasFeatureAccess('action.backup_json_export_import', targetShopId));
+    const effectiveSpecial: RoleSpecialPermissions = {
+      ...input.special,
+      exportRestoreBackups: canGrantBackupRestore
+        ? Boolean(input.special?.exportRestoreBackups)
+        : false,
+    };
+
+    const nowIso = new Date().toISOString();
+    const id = generateStableUniqueId('crole');
+    const created = sanitizeCustomRole({
+      id,
+      shopId: targetShopId,
+      name: cleanName,
+      description: input.description || '',
+      basePresetId: input.basePresetId || 'custom',
+      allowedModules: effectiveModules,
+      allowedTabs: input.allowedTabs || {},
+      actions: input.actions,
+      special: effectiveSpecial,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: activeUser?.email || activeUser?.name || 'Admin',
+      updatedBy: activeUser?.email || activeUser?.name || 'Admin',
+    });
+
+    if (!created) {
+      return { success: false, error: 'Invalid custom role data.' };
+    }
+
+    this.removeDeletion(created.id, 'custom_roles');
+    this.state.custom_roles = [created, ...(this.state.custom_roles || [])];
+    this.persist();
+    return { success: true, role: created };
+  }
+
+  public updateCustomRole(
+    roleId: string,
+    updates: Partial<Omit<CustomRole, 'id' | 'shopId' | 'createdAt'>>
+  ): { success: boolean; role?: CustomRole; error?: string } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.canManageRoles) {
+      return { success: false, error: 'Forbidden: Only Super Admin or Shop Admin can edit custom roles.' };
+    }
+
+    const existing = (this.state.custom_roles || []).find((r) => r.id === roleId);
+    if (!existing) {
+      return { success: false, error: 'Custom role not found.' };
+    }
+    if (!perms.isSuperAdmin && existing.shopId !== this.getActiveShopId()) {
+      return { success: false, error: 'Forbidden: Cannot edit a custom role belonging to another shop.' };
+    }
+
+    const nextName = updates.name !== undefined ? updates.name.trim() : existing.name;
+    if (!nextName) {
+      return { success: false, error: 'Custom Role Name cannot be empty.' };
+    }
+    const duplicate = (this.state.custom_roles || []).find(
+      (r) =>
+        r.id !== roleId &&
+        r.shopId === existing.shopId &&
+        r.name.trim().toLowerCase() === nextName.toLowerCase()
+    );
+    if (duplicate) {
+      return {
+        success: false,
+        error: `Another custom role named "${nextName}" already exists in this shop.`,
+      };
+    }
+
+    const rawNextModules =
+      updates.allowedModules !== undefined ? updates.allowedModules : existing.allowedModules;
+    const effectiveModules = perms.isSuperAdmin
+      ? rawNextModules
+      : (rawNextModules || []).filter((mod) => this.hasModuleFeatureAccess(mod, existing.shopId));
+
+    if (!perms.isSuperAdmin && (rawNextModules || []).length > 0 && effectiveModules.length === 0) {
+      return {
+        success: false,
+        error:
+          'Forbidden: Shop Admin cannot grant access to modules outside the shop\'s authorized subscription plan.',
+      };
+    }
+
+    const rawSpecial = updates.special !== undefined ? updates.special : existing.special;
+    const canGrantBackupRestore =
+      perms.isSuperAdmin ||
+      (this.hasModuleFeatureAccess('backup', existing.shopId) &&
+        this.hasFeatureAccess('action.backup_json_export_import', existing.shopId));
+    const effectiveSpecial: RoleSpecialPermissions = {
+      ...rawSpecial,
+      exportRestoreBackups: canGrantBackupRestore ? Boolean(rawSpecial?.exportRestoreBackups) : false,
+    };
+
+    const nowIso = new Date().toISOString();
+    const merged = sanitizeCustomRole({
+      ...existing,
+      ...updates,
+      id: existing.id,
+      shopId: existing.shopId, // shopId is permanently immutable
+      name: nextName,
+      allowedModules: effectiveModules,
+      special: effectiveSpecial,
+      updatedAt: nowIso,
+      updatedBy: activeUser?.email || activeUser?.name || 'Admin',
+    });
+
+    if (!merged) {
+      return { success: false, error: 'Invalid custom role configuration.' };
+    }
+
+    this.state.custom_roles = (this.state.custom_roles || []).map((r) =>
+      r.id === roleId ? merged : r
+    );
+    // Keep denormalized customRoleName synced on assigned shop users
+    this.state.users = (this.state.users || []).map((u) =>
+      u.customRoleId === roleId && u.shopId === existing.shopId
+        ? {
+            ...u,
+            role: inferLegacyRoleFromCustomPermissions(merged),
+            customRoleName: merged.name,
+            updatedAt: nowIso,
+          }
+        : u
+    );
+    this.state.staff = this.state.users;
+    this.persist();
+    return { success: true, role: merged };
+  }
+
+  public deleteCustomRole(roleId: string): { success: boolean; error?: string; affectedStaffCount?: number } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.canManageRoles) {
+      return { success: false, error: 'Forbidden: Only Super Admin or Shop Admin can delete custom roles.' };
+    }
+
+    const existing = (this.state.custom_roles || []).find((r) => r.id === roleId);
+    if (!existing) {
+      return { success: false, error: 'Custom role not found.' };
+    }
+    if (!perms.isSuperAdmin && existing.shopId !== this.getActiveShopId()) {
+      return { success: false, error: 'Forbidden: Cannot delete a custom role belonging to another shop.' };
+    }
+
+    let affectedStaffCount = 0;
+    const nowIso = new Date().toISOString();
+    this.state.users = (this.state.users || []).map((u) => {
+      if (u.customRoleId === roleId && u.shopId === existing.shopId) {
+        affectedStaffCount += 1;
+        return {
+          ...u,
+          customRoleId: undefined,
+          customRoleName: undefined,
+          rolePresetId: getDefaultPresetIdForLegacyRole(u.role),
+          updatedAt: nowIso,
+        };
+      }
+      return u;
+    });
+    this.state.staff = this.state.users;
+
+    this.recordDeletion({
+      id: existing.id,
+      collection: 'custom_roles',
+      shopId: existing.shopId,
+      secondaryKey: existing.name.trim().toLowerCase(),
+    });
+    this.state.custom_roles = (this.state.custom_roles || []).filter((r) => r.id !== roleId);
+    this.persist();
+    return { success: true, affectedStaffCount };
+  }
+
+  // --- REMINDER MESSAGE HUB: PER-SHOP CUSTOM TEMPLATES ---
+
+  public getReminderTemplates(targetShopId?: string): ReminderCustomTemplate[] {
+    const isSuper = this.isSuperAdmin();
+    const resolvedShopId = isSuper
+      ? targetShopId || this.getActiveShopId()
+      : this.getActiveShopId();
+    const allTemplates = (this.state.reminder_templates || [])
+      .map((rt) => sanitizeReminderTemplate(rt))
+      .filter((rt): rt is ReminderCustomTemplate => Boolean(rt));
+    if (isSuper && resolvedShopId === 'all' && !targetShopId) {
+      return allTemplates;
+    }
+    if (resolvedShopId === 'branch_1') {
+      return allTemplates.filter((t) => !t.shopId || t.shopId === 'branch_1');
+    }
+    return allTemplates.filter((t) => t.shopId === resolvedShopId);
+  }
+
+  public createReminderTemplate(input: {
+    shopId?: string;
+    name: string;
+    category?: ReminderTemplateCategory;
+    body: string;
+    description?: string;
+  }): { success: boolean; template?: ReminderCustomTemplate; error?: string } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.isAdmin) {
+      return {
+        success: false,
+        error: 'Only Shop Admin or Super Admin can create and save custom reminder templates.',
+      };
+    }
+
+    const targetShopId = perms.isSuperAdmin
+      ? input.shopId && input.shopId !== 'all'
+        ? input.shopId
+        : this.resolveNewItemShopId()
+      : this.getActiveShopId();
+
+    const cleanName = (input.name || '').trim();
+    const cleanBody = (input.body || '').trim();
+    if (!cleanName) {
+      return { success: false, error: 'Template Name is required.' };
+    }
+    if (!cleanBody) {
+      return { success: false, error: 'Template message content is required.' };
+    }
+
+    const duplicate = (this.state.reminder_templates || []).find(
+      (t) => t.shopId === targetShopId && t.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (duplicate) {
+      return {
+        success: false,
+        error: `A reminder template named "${cleanName}" already exists in this shop.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const created = sanitizeReminderTemplate({
+      id: generateStableUniqueId('rtpl'),
+      shopId: targetShopId,
+      name: cleanName,
+      category: input.category || 'custom',
+      body: input.body,
+      description: input.description || '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      createdBy: activeUser?.email || activeUser?.name || 'Admin',
+      updatedBy: activeUser?.email || activeUser?.name || 'Admin',
+    });
+
+    if (!created) {
+      return { success: false, error: 'Invalid reminder template data.' };
+    }
+
+    this.removeDeletion(created.id, 'reminder_templates');
+    this.state.reminder_templates = [created, ...(this.state.reminder_templates || [])];
+    this.persist();
+    return { success: true, template: created };
+  }
+
+  public updateReminderTemplate(
+    templateId: string,
+    updates: Partial<Omit<ReminderCustomTemplate, 'id' | 'shopId' | 'createdAt'>>
+  ): { success: boolean; template?: ReminderCustomTemplate; error?: string } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.isAdmin) {
+      return {
+        success: false,
+        error: 'Only Shop Admin or Super Admin can edit saved custom reminder templates.',
+      };
+    }
+
+    const existing = (this.state.reminder_templates || []).find((t) => t.id === templateId);
+    if (!existing) {
+      return { success: false, error: 'Reminder template not found.' };
+    }
+    if (!perms.isSuperAdmin && existing.shopId !== this.getActiveShopId()) {
+      return {
+        success: false,
+        error: 'Forbidden: Cannot edit a reminder template belonging to another shop.',
+      };
+    }
+
+    const nextName = updates.name !== undefined ? updates.name.trim() : existing.name;
+    const nextBody = updates.body !== undefined ? updates.body : existing.body;
+    if (!nextName) {
+      return { success: false, error: 'Template Name cannot be empty.' };
+    }
+    if (!nextBody.trim()) {
+      return { success: false, error: 'Template message content cannot be empty.' };
+    }
+
+    const duplicate = (this.state.reminder_templates || []).find(
+      (t) =>
+        t.id !== templateId &&
+        t.shopId === existing.shopId &&
+        t.name.trim().toLowerCase() === nextName.toLowerCase()
+    );
+    if (duplicate) {
+      return {
+        success: false,
+        error: `Another reminder template named "${nextName}" already exists in this shop.`,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const merged = sanitizeReminderTemplate({
+      ...existing,
+      ...updates,
+      id: existing.id,
+      shopId: existing.shopId,
+      name: nextName,
+      body: nextBody,
+      updatedAt: nowIso,
+      updatedBy: activeUser?.email || activeUser?.name || 'Admin',
+    });
+
+    if (!merged) {
+      return { success: false, error: 'Invalid reminder template update.' };
+    }
+
+    this.state.reminder_templates = (this.state.reminder_templates || []).map((t) =>
+      t.id === templateId ? merged : t
+    );
+    this.persist();
+    return { success: true, template: merged };
+  }
+
+  public deleteReminderTemplate(templateId: string): { success: boolean; error?: string } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+    if (!perms.isSuperAdmin && !perms.isAdmin) {
+      return {
+        success: false,
+        error: 'Only Shop Admin or Super Admin can delete custom reminder templates.',
+      };
+    }
+
+    const existing = (this.state.reminder_templates || []).find((t) => t.id === templateId);
+    if (!existing) {
+      return { success: false, error: 'Reminder template not found.' };
+    }
+    if (!perms.isSuperAdmin && existing.shopId !== this.getActiveShopId()) {
+      return {
+        success: false,
+        error: 'Forbidden: Cannot delete a reminder template belonging to another shop.',
+      };
+    }
+
+    this.recordDeletion({
+      id: existing.id,
+      collection: 'reminder_templates',
+      shopId: existing.shopId,
+      secondaryKey: existing.name.trim().toLowerCase(),
+    });
+    this.state.reminder_templates = (this.state.reminder_templates || []).filter(
+      (t) => t.id !== templateId
+    );
+    this.persist();
+    return { success: true };
+  }
+
+  public addStaff(
+    user: Omit<UserStaff, 'id'> & { id?: string },
+    options?: { reservationToken?: string; bypassStaffLimit?: boolean }
+  ): UserStaff {
     const isSuper = this.isSuperAdmin();
     const activeUser = this.getActiveUser();
     const cleanEmail = (user.email || '').trim().toLowerCase();
     let normalizedRole = normalizeUserRole(user.role);
-    // Super Admin role is permanently locked: only gdrasel04@gmail.com can ever be Super Admin
-    if (normalizedRole === 'super_admin' && cleanEmail !== 'gdrasel04@gmail.com') {
+    // Super Admin role is permanently locked: only global Super Admin emails can ever be Super Admin
+    if (normalizedRole === 'super_admin' && !isSuperAdminIdentityEmail(cleanEmail)) {
       normalizedRole = 'admin';
     }
 
     let assignedShopId: string;
     if (isSuper) {
-      if (normalizedRole === 'super_admin' && cleanEmail === 'gdrasel04@gmail.com') {
+      if (normalizedRole === 'super_admin' && isSuperAdminIdentityEmail(cleanEmail)) {
         assignedShopId = 'all';
       } else if (user.shopId && user.shopId !== 'all') {
         assignedShopId = user.shopId;
@@ -11863,6 +13919,63 @@ export class StorageRepository {
       // Non-super-admins (Admins) are strictly locked to their assigned shop
       assignedShopId = activeUser?.shopId || this.getActiveShopId();
     }
+
+    // Validate Custom Role ownership (never allow cross-shop custom role reference)
+    let resolvedCustomRoleId = user.customRoleId || undefined;
+    let resolvedCustomRoleName = user.customRoleName || undefined;
+    let resolvedPresetId = user.rolePresetId;
+    if (normalizedRole === 'admin' || normalizedRole === 'super_admin') {
+      resolvedCustomRoleId = undefined;
+      resolvedCustomRoleName = undefined;
+      resolvedPresetId = undefined;
+    } else if (resolvedCustomRoleId) {
+      const roleObj = this.getCustomRoleByIdForShop(resolvedCustomRoleId, assignedShopId);
+      if (roleObj) {
+        normalizedRole = inferLegacyRoleFromCustomPermissions(roleObj);
+        resolvedCustomRoleName = roleObj.name;
+        resolvedPresetId = 'custom';
+      } else {
+        resolvedCustomRoleId = undefined;
+        resolvedCustomRoleName = undefined;
+      }
+    }
+
+    // Enforce Staff Account Limit atomically before mutating state
+    const isActiveNew = user.active !== false;
+    const consumesAllowance = isStaffAllowanceConsumer({
+      role: normalizedRole,
+      email: cleanEmail,
+      shopId: assignedShopId,
+      active: isActiveNew,
+    });
+
+    if (consumesAllowance && !options?.bypassStaffLimit) {
+      const alreadyExistsByEmailOrId =
+        (cleanEmail &&
+          this.state.users.some((u) => (u.email || '').trim().toLowerCase() === cleanEmail)) ||
+        (user.id && this.state.users.some((u) => u.id === user.id));
+
+      if (!alreadyExistsByEmailOrId) {
+        const shopObj = this.getAllShopsRaw().find((b) => b.id === assignedShopId);
+        // Count currently persisted active non-admin staff plus other in-flight reservations
+        const totalReserved = this.getInFlightReservedCount(assignedShopId);
+        const hasOwnToken = Boolean(
+          options?.reservationToken &&
+            this.inFlightStaffReservations.get(assignedShopId)?.has(options.reservationToken)
+        );
+        const effectiveOtherInFlight = Math.max(0, totalReserved - (hasOwnToken ? 1 : 0));
+        const limitInfo = resolveShopStaffLimitInfo(
+          shopObj || { id: assignedShopId },
+          this.state.users || [],
+          effectiveOtherInFlight
+        );
+
+        if (!limitInfo.isUnlimited && limitInfo.effectiveUsedCount >= (limitInfo.maxStaff ?? 0)) {
+          throw new Error(STAFF_LIMIT_EXCEEDED_MESSAGE);
+        }
+      }
+    }
+
     const derivedName =
       (user.name || '').trim() ||
       (cleanEmail ? cleanEmail.split('@')[0] : 'Staff Member');
@@ -11879,18 +13992,29 @@ export class StorageRepository {
       name: derivedName,
       username: derivedUsername,
       role: normalizedRole,
+      ...(resolvedPresetId ? { rolePresetId: resolvedPresetId } : {}),
+      ...(resolvedCustomRoleId ? { customRoleId: resolvedCustomRoleId } : {}),
+      ...(resolvedCustomRoleName ? { customRoleName: resolvedCustomRoleName } : {}),
       shopId: assignedShopId,
       id: user.id || `usr_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       createdAt: user.createdAt || new Date().toISOString().split('T')[0],
     };
+
+    if (options?.reservationToken) {
+      this.releaseStaffCreationSlot(assignedShopId, options.reservationToken);
+    }
+
     this.state.users = [...this.state.users, newUser];
     this.state.staff = this.state.users;
     this.persist();
     return newUser;
   }
 
-  public createStaff(user: Omit<UserStaff, 'id'>): UserStaff {
-    return this.addStaff(user);
+  public createStaff(
+    user: Omit<UserStaff, 'id'>,
+    options?: { reservationToken?: string; bypassStaffLimit?: boolean }
+  ): UserStaff {
+    return this.addStaff(user, options);
   }
 
   public createUser(user: any): UserStaff {
@@ -11900,38 +14024,105 @@ export class StorageRepository {
   public updateStaff(id: string, updates: Partial<UserStaff>) {
     const isSuper = this.isSuperAdmin();
     const activeShopId = this.getActiveShopId();
+    const existingTarget = this.state.users.find((u) => u.id === id);
+    if (!existingTarget) return;
+
+    const targetEmail = (existingTarget.email || '').trim().toLowerCase();
+    const isExistingSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
+    if (!isSuper) {
+      if (isExistingSuperAdmin) return;
+      if (existingTarget.shopId && existingTarget.shopId !== activeShopId && existingTarget.shopId !== 'all') {
+        return;
+      }
+    }
+
+    let nextRole =
+      updates.role !== undefined ? normalizeUserRole(updates.role) : normalizeUserRole(existingTarget.role);
+    if (nextRole === 'super_admin' && !isExistingSuperAdmin) {
+      nextRole = 'admin';
+    }
+    const nextShopId = isSuper
+      ? isExistingSuperAdmin
+        ? 'all'
+        : updates.shopId !== undefined && updates.shopId !== 'all'
+        ? updates.shopId
+        : existingTarget.shopId
+      : existingTarget.shopId || activeShopId;
+    const nextActive = updates.active !== undefined ? updates.active : existingTarget.active !== false;
+
+    const wasConsumer = isStaffAllowanceConsumer(existingTarget);
+    const willBeConsumer = isStaffAllowanceConsumer({
+      role: nextRole,
+      email: isExistingSuperAdmin ? targetEmail : updates.email ?? existingTarget.email,
+      shopId: nextShopId,
+      active: nextActive,
+    });
+    const movedShop = nextShopId !== (existingTarget.shopId || 'branch_1');
+
+    // Check limit when enabling a disabled staff, demoting an admin to staff, or transferring active staff into another shop
+    if (willBeConsumer && (!wasConsumer || movedShop)) {
+      const targetShop = this.getAllShopsRaw().find((b) => b.id === nextShopId);
+      const limitInfo = resolveShopStaffLimitInfo(
+        targetShop || { id: nextShopId },
+        this.state.users || [],
+        this.getInFlightReservedCount(nextShopId)
+      );
+      if (!limitInfo.isUnlimited && limitInfo.effectiveUsedCount >= (limitInfo.maxStaff ?? 0)) {
+        throw new Error(STAFF_LIMIT_EXCEEDED_MESSAGE);
+      }
+    }
 
     this.state.users = this.state.users.map((u) => {
       if (u.id !== id) return u;
       const uEmail = (u.email || '').trim().toLowerCase();
-      const isTargetSuperAdmin = uEmail === 'gdrasel04@gmail.com';
+      const isTargetSuperAdmin = isSuperAdminIdentityEmail(uEmail);
 
-      // Non-super-admins cannot modify super admin or users from other shops
-      if (!isSuper) {
-        if (isTargetSuperAdmin) return u;
-        if (u.shopId && u.shopId !== activeShopId && u.shopId !== 'all') return u;
+      let customRoleIdVal = updates.customRoleId !== undefined ? updates.customRoleId : u.customRoleId;
+      let customRoleNameVal = updates.customRoleName !== undefined ? updates.customRoleName : u.customRoleName;
+      let rolePresetIdVal = updates.rolePresetId !== undefined ? updates.rolePresetId : u.rolePresetId;
+      let finalRole = nextRole;
+
+      if (finalRole === 'admin' || isTargetSuperAdmin) {
+        customRoleIdVal = undefined;
+        customRoleNameVal = undefined;
+        rolePresetIdVal = undefined;
+      } else if (customRoleIdVal) {
+        const customObj = this.getCustomRoleByIdForShop(customRoleIdVal, nextShopId);
+        if (customObj) {
+          customRoleNameVal = customObj.name;
+          rolePresetIdVal = 'custom';
+          finalRole = inferLegacyRoleFromCustomPermissions(customObj);
+        } else if (updates.customRoleId !== undefined) {
+          customRoleIdVal = undefined;
+          customRoleNameVal = undefined;
+        }
       }
 
-      let nextRole = updates.role !== undefined ? normalizeUserRole(updates.role) : normalizeUserRole(u.role);
-      // Super Admin role is permanently locked: only gdrasel04@gmail.com can ever be Super Admin
-      if (nextRole === 'super_admin' && !isTargetSuperAdmin) {
-        nextRole = 'admin';
-      }
-
-      const nextShopId = isSuper
-        ? (isTargetSuperAdmin
-            ? 'all'
-            : (updates.shopId !== undefined && updates.shopId !== 'all' ? updates.shopId : u.shopId))
-        : (u.shopId || activeShopId);
-
-      return {
+      const nextUser: UserStaff = {
         ...u,
         ...updates,
         name: updates.name !== undefined ? updates.name : u.name,
-        email: isTargetSuperAdmin ? 'gdrasel04@gmail.com' : (updates.email !== undefined ? updates.email : u.email),
-        role: isTargetSuperAdmin ? 'super_admin' : (nextRole === 'super_admin' ? 'admin' : nextRole),
+        email: isTargetSuperAdmin ? u.email : updates.email !== undefined ? updates.email : u.email,
+        role: isTargetSuperAdmin ? 'super_admin' : finalRole === 'super_admin' ? 'admin' : finalRole,
         shopId: nextShopId,
+        active: nextActive,
+        updatedAt: new Date().toISOString(),
       };
+
+      if (customRoleIdVal) {
+        nextUser.customRoleId = customRoleIdVal;
+        nextUser.customRoleName = customRoleNameVal;
+      } else {
+        delete nextUser.customRoleId;
+        delete nextUser.customRoleName;
+      }
+      if (rolePresetIdVal) {
+        nextUser.rolePresetId = rolePresetIdVal;
+      } else {
+        delete nextUser.rolePresetId;
+      }
+
+      return nextUser;
     });
     this.state.staff = this.state.users;
     this.persist();
@@ -11949,7 +14140,7 @@ export class StorageRepository {
     const isSuper = this.isSuperAdmin();
     const activeShopId = this.getActiveShopId();
     const targetEmail = (target.email || '').trim().toLowerCase();
-    const isTargetSuperAdmin = targetEmail === 'gdrasel04@gmail.com';
+    const isTargetSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
 
     if (isTargetSuperAdmin) return;
     if (!isSuper && target.shopId && target.shopId !== activeShopId) return;
@@ -11970,18 +14161,30 @@ export class StorageRepository {
     this.persist();
   }
 
-  public toggleUserStatus(id: string): boolean {
+  public toggleUserStatusWithResult(id: string): { success: boolean; active?: boolean; error?: string } {
     const target = this.state.users.find((u) => u.id === id);
-    if (!target) return false;
+    if (!target) return { success: false, error: 'User account not found.' };
     const isSuper = this.isSuperAdmin();
     const activeShopId = this.getActiveShopId();
     const targetEmail = (target.email || '').trim().toLowerCase();
-    const isTargetSuperAdmin = targetEmail === 'gdrasel04@gmail.com';
-    if (isTargetSuperAdmin) return false;
-    if (!isSuper && target.shopId && target.shopId !== activeShopId) return false;
+    const isTargetSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
+    if (isTargetSuperAdmin) {
+      return { success: false, error: 'Super Admin account cannot be deactivated.' };
+    }
+    if (!isSuper && target.shopId && target.shopId !== activeShopId) {
+      return { success: false, error: 'Forbidden: Cannot modify staff outside your shop.' };
+    }
 
-    const nextStatus = !target.active;
-    this.updateStaff(id, { active: nextStatus });
+    const nextStatus = target.active === false;
+    try {
+      this.updateStaff(id, { active: nextStatus });
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || STAFF_LIMIT_EXCEEDED_MESSAGE,
+      };
+    }
+
     if (!nextStatus && this.state.activeUserId === id) {
       const fallback =
         this.state.users.find((u) => u.active && u.id !== id) || this.state.users[0];
@@ -11989,7 +14192,11 @@ export class StorageRepository {
         this.setActiveUser(fallback.id);
       }
     }
-    return true;
+    return { success: true, active: nextStatus };
+  }
+
+  public toggleUserStatus(id: string): boolean {
+    return this.toggleUserStatusWithResult(id).success;
   }
 
   // ==========================================
@@ -12025,12 +14232,12 @@ export class StorageRepository {
       this.state.branches = [
         {
           id: 'branch_1',
-          name: this.state.settings.shopName || this.state.settings.storeName || 'Quick Line Phone - Sitra Main Branch',
-          location: this.state.settings.address || this.state.settings.location || 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-          phone: this.state.settings.phone || '+973 3458 6629',
-          crNumber: this.state.settings.crNumber || '154823-1',
-          vatNumber: this.state.settings.vatNumber || '200014582300002',
-          email: this.state.settings.email || '',
+          name: this.state.settings.shopName ?? this.state.settings.storeName ?? '',
+          location: this.state.settings.address ?? this.state.settings.location ?? '',
+          phone: this.state.settings.phone ?? '',
+          crNumber: this.state.settings.crNumber ?? '',
+          vatNumber: this.state.settings.vatNumber ?? '',
+          email: this.state.settings.email ?? '',
           logo: this.state.settings.logoUrl || this.state.settings.logo || '',
           logoUrl: this.state.settings.logoUrl || this.state.settings.logo || '',
           adminEmail: 'gdrasel04@gmail.com',
@@ -12062,8 +14269,18 @@ export class StorageRepository {
           }
         } catch {}
 
-        const resolvedName = bSettings.shopName || bSettings.storeName || b.name;
-        const resolvedLocation = bSettings.address || bSettings.location || b.location;
+        const resolvedName =
+          bSettings.shopName !== undefined
+            ? bSettings.shopName
+            : bSettings.storeName !== undefined
+            ? bSettings.storeName
+            : b.name;
+        const resolvedLocation =
+          bSettings.address !== undefined
+            ? bSettings.address
+            : bSettings.location !== undefined
+            ? bSettings.location
+            : b.location;
         const resolvedPhone = bSettings.phone !== undefined ? bSettings.phone : b.phone;
         const resolvedEmail = bSettings.email !== undefined ? bSettings.email : b.email;
         const resolvedCr = bSettings.crNumber !== undefined ? bSettings.crNumber : b.crNumber;
@@ -12121,14 +14338,79 @@ export class StorageRepository {
   public addShop(shop: Omit<ShopBranch, 'id' | 'createdAt'>): ShopBranch | null {
     if (!this.isSuperAdmin()) return null;
     const current = this.getAllShopsRaw();
-    const newShopId = `branch_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const newShopId = (shop as Partial<ShopBranch>).id && typeof (shop as Partial<ShopBranch>).id === 'string'
+      ? (shop as Partial<ShopBranch>).id!
+      : `branch_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const nowIso = new Date().toISOString();
+
+    // Calculate additive license fields if licenseType/dates were configured, or preserve provided config
+    let licensePatch: Partial<ShopBranch> = {};
+    if (shop.licenseType) {
+      if (
+        shop.licenseExpiryDate !== undefined &&
+        shop.licenseDurationDays !== undefined &&
+        shop.licenseExpiresAtMs !== undefined
+      ) {
+        licensePatch = {
+          licenseType: shop.licenseType,
+          licenseStartDate: shop.licenseStartDate || getBahrainNowDate(),
+          licenseExpiryDate: shop.licenseExpiryDate,
+          licenseDurationDays: shop.licenseDurationDays,
+          licenseExpiresAtMs: shop.licenseExpiresAtMs,
+          licenseStatusOverride:
+            shop.licenseStatusOverride || (shop.active === false ? 'suspended' : 'active'),
+          licenseUpdatedAt: shop.licenseUpdatedAt || nowIso,
+          licenseUpdatedBy: shop.licenseUpdatedBy || this.getActiveUser()?.email || 'Super Admin',
+          ...(shop.licenseNotes ? { licenseNotes: shop.licenseNotes } : {}),
+        };
+      } else {
+        const calc = calculateLicenseConfig({
+          licenseType: shop.licenseType,
+          startDate: shop.licenseStartDate || getBahrainNowDate(),
+          expiryDate: shop.licenseExpiryDate,
+          customDays: shop.licenseDurationDays,
+          statusOverride:
+            shop.licenseStatusOverride || (shop.active === false ? 'suspended' : 'active'),
+        });
+        licensePatch = {
+          licenseType: calc.licenseType,
+          licenseStartDate: calc.licenseStartDate,
+          licenseExpiryDate: calc.licenseExpiryDate,
+          licenseDurationDays: calc.licenseDurationDays,
+          licenseExpiresAtMs: calc.licenseExpiresAtMs,
+          licenseStatusOverride: calc.licenseStatusOverride,
+          licenseUpdatedAt: shop.licenseUpdatedAt || nowIso,
+          licenseUpdatedBy: shop.licenseUpdatedBy || this.getActiveUser()?.email || 'Super Admin',
+          ...(shop.licenseNotes ? { licenseNotes: shop.licenseNotes } : {}),
+        };
+      }
+    }
+
+    const staffLimitCfg =
+      shop.staffLimitType !== undefined
+        ? calculateStaffLimitConfig({
+            limitType: shop.staffLimitType,
+            customMax: shop.maxStaffLimit,
+          })
+        : typeof shop.maxStaffLimit === 'number' && shop.maxStaffLimit >= 1
+        ? calculateStaffLimitConfig({ limitType: 'custom', customMax: shop.maxStaffLimit })
+        : calculateStaffLimitConfig({ limitType: 'unlimited' });
+
     const newShop: ShopBranch = {
       ...shop,
+      ...licensePatch,
+      staffLimitType: staffLimitCfg.staffLimitType,
+      maxStaffLimit: staffLimitCfg.maxStaffLimit,
+      staffLimitUpdatedAt: shop.staffLimitUpdatedAt || nowIso,
+      staffLimitUpdatedBy: shop.staffLimitUpdatedBy || this.getActiveUser()?.email || 'Super Admin',
+      subscriptionPlanId: shop.subscriptionPlanId || 'silver',
+      featureOverrides: shop.featureOverrides || {},
+      subscriptionUpdatedAt: shop.subscriptionUpdatedAt || nowIso,
+      subscriptionUpdatedBy: shop.subscriptionUpdatedBy || this.getActiveUser()?.email || 'Super Admin',
       id: newShopId,
-      createdAt: nowIso.split('T')[0],
+      createdAt: (shop as Partial<ShopBranch>).createdAt || nowIso.split('T')[0],
       updatedAt: nowIso,
-      isMain: false, // Newly created shops are always clean branches and never inherit main demo data
+      isMain: (shop as Partial<ShopBranch>).isMain === true && newShopId === 'branch_1', // Newly created shops are always clean branches and never inherit main demo data
       active: shop.active !== undefined ? shop.active : true,
       settings: {
         storeName: shop.name,
@@ -12192,12 +14474,19 @@ export class StorageRepository {
     this.state.invoices = (this.state.invoices || []).filter((inv) => inv.shopId !== newShopId);
     this.state.stock_movements = (this.state.stock_movements || []).filter((m) => m.shopId !== newShopId);
     this.state.consignment_stocks = (this.state.consignment_stocks || []).filter((cs) => cs.shopId !== newShopId);
+    this.state.consignment_batches = (this.state.consignment_batches || []).filter((cb) => cb.shopId !== newShopId);
     this.state.consignment_sales = (this.state.consignment_sales || []).filter((cs) => cs.shopId !== newShopId);
     this.state.consignment_settlements = (this.state.consignment_settlements || []).filter((cs) => cs.shopId !== newShopId);
     this.state.consignment_logs = (this.state.consignment_logs || []).filter((cl) => cl.shopId !== newShopId);
     this.state.heldCarts = (this.state.heldCarts || []).filter((hc) => hc.shopId !== newShopId);
     this.state.held_sales = (this.state.held_sales || []).filter((hc) => hc.shopId !== newShopId);
     this.state.salesmen = (this.state.salesmen || []).filter((sm) => sm.shopId !== newShopId);
+    this.state.warranty_replacements = (this.state.warranty_replacements || []).filter(
+      (wr) => wr.shopId !== newShopId
+    );
+    this.state.staff_assignment_logs = (this.state.staff_assignment_logs || []).filter(
+      (sal) => sal.shopId !== newShopId
+    );
 
     this.state.branches = [...current, newShop];
     try {
@@ -12290,13 +14579,13 @@ export class StorageRepository {
         active: updates.active !== undefined ? (updates.active === true) : (b.active !== false),
         updatedAt: nowIso,
       };
-      if (updates.name || updates.location || updates.phone !== undefined || updates.email !== undefined || updates.crNumber !== undefined || updates.vatNumber !== undefined) {
+      if (updates.name !== undefined || updates.location !== undefined || updates.phone !== undefined || updates.email !== undefined || updates.crNumber !== undefined || updates.vatNumber !== undefined) {
         const bSettings = { ...(b.settings || {}) };
-        if (updates.name) {
+        if (updates.name !== undefined) {
           bSettings.shopName = updates.name.trim();
           bSettings.storeName = updates.name.trim();
         }
-        if (updates.location) {
+        if (updates.location !== undefined) {
           bSettings.address = updates.location.trim();
           bSettings.location = updates.location.trim();
         }
@@ -12396,6 +14685,511 @@ export class StorageRepository {
     return true;
   }
 
+  // ==========================================
+  // SUPER ADMIN LICENSE MANAGEMENT (Strictly Super Admin Only)
+  // Zero modification/deletion of business data on expiry/suspension/renewal.
+  // ==========================================
+
+  private reactivateShopStaffAccounts(target: ShopBranch, nowIso: string): void {
+    this.state.users = (this.state.users || []).map((u) => {
+      const uEmail = (u.email || '').trim().toLowerCase();
+      const isAdminOfShop = target.adminEmail && uEmail === target.adminEmail.trim().toLowerCase();
+      const isStaffOfShop = u.shopId === target.id;
+      if (isAdminOfShop || isStaffOfShop) {
+        return { ...u, active: true, updatedAt: nowIso };
+      }
+      return u;
+    });
+    this.state.staff = this.state.users;
+  }
+
+  public updateShopLicense(
+    shopId: string,
+    params: {
+      licenseType: ShopLicenseType;
+      startDate?: string | null;
+      expiryDate?: string | null;
+      customDays?: number | null;
+      statusOverride?: 'active' | 'suspended';
+      notes?: string;
+    }
+  ): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const current = this.getAllShopsRaw();
+    const target = current.find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const calc = calculateLicenseConfig({
+      licenseType: params.licenseType,
+      startDate: params.startDate || target.licenseStartDate || getBahrainNowDate(),
+      expiryDate: params.expiryDate,
+      customDays: params.customDays,
+      statusOverride: params.statusOverride ?? (target.licenseStatusOverride || 'active'),
+    });
+
+    const nowIso = new Date().toISOString();
+    const isSuspending = calc.licenseStatusOverride === 'suspended' && !target.isMain;
+    const updates: Partial<ShopBranch> = {
+      licenseType: calc.licenseType,
+      licenseStartDate: calc.licenseStartDate,
+      licenseExpiryDate: calc.licenseExpiryDate,
+      licenseDurationDays: calc.licenseDurationDays,
+      licenseExpiresAtMs: calc.licenseExpiresAtMs,
+      licenseStatusOverride: target.isMain ? 'active' : calc.licenseStatusOverride,
+      active: isSuspending ? target.active : true,
+      licenseUpdatedAt: nowIso,
+      licenseUpdatedBy: activeUser?.email || 'Super Admin',
+      ...(params.notes !== undefined ? { licenseNotes: params.notes } : {}),
+    };
+
+    if (!isSuspending) {
+      this.reactivateShopStaffAccounts(target, nowIso);
+    }
+
+    this.updateShop(shopId, updates);
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public extendShopLicense(
+    shopId: string,
+    options: {
+      addDays?: number;
+      addMonths?: number;
+      addYears?: number;
+      reactivateIfSuspended?: boolean;
+      notes?: string;
+    }
+  ): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const current = this.getAllShopsRaw();
+    const target = current.find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const patch = buildExtendedLicensePatch({
+      shop: target,
+      addDays: options.addDays,
+      addMonths: options.addMonths,
+      addYears: options.addYears,
+      reactivateIfSuspended: options.reactivateIfSuspended,
+      updatedBy: activeUser?.email || 'Super Admin',
+      notes: options.notes,
+    });
+
+    if (patch.licenseStatusOverride === 'active') {
+      this.reactivateShopStaffAccounts(target, new Date().toISOString());
+    }
+
+    this.updateShop(shopId, patch);
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public renewShopLicense(
+    shopId: string,
+    params: {
+      licenseType: ShopLicenseType;
+      startDate?: string | null;
+      expiryDate?: string | null;
+      customDays?: number | null;
+      notes?: string;
+    }
+  ): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const current = this.getAllShopsRaw();
+    const target = current.find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const patch = buildRenewedLicensePatch({
+      licenseType: params.licenseType,
+      startDate: params.startDate || getBahrainNowDate(),
+      expiryDate: params.expiryDate,
+      customDays: params.customDays,
+      updatedBy: activeUser?.email || 'Super Admin',
+      notes: params.notes,
+    });
+
+    this.reactivateShopStaffAccounts(target, new Date().toISOString());
+    this.updateShop(shopId, patch);
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public suspendShopLicense(shopId: string, notes?: string): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const current = this.getAllShopsRaw();
+    const target = current.find((b) => b.id === shopId);
+    if (!target || target.isMain) return null;
+
+    const activeUser = this.getActiveUser();
+    const nowIso = new Date().toISOString();
+    this.updateShop(shopId, {
+      licenseStatusOverride: 'suspended',
+      licenseUpdatedAt: nowIso,
+      licenseUpdatedBy: activeUser?.email || 'Super Admin',
+      ...(notes !== undefined ? { licenseNotes: notes } : {}),
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public reactivateShopLicense(shopId: string, notes?: string): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const current = this.getAllShopsRaw();
+    const target = current.find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const nowIso = new Date().toISOString();
+    this.reactivateShopStaffAccounts(target, nowIso);
+    this.updateShop(shopId, {
+      active: true,
+      licenseStatusOverride: 'active',
+      licenseUpdatedAt: nowIso,
+      licenseUpdatedBy: activeUser?.email || 'Super Admin',
+      ...(notes !== undefined ? { licenseNotes: notes } : {}),
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  // ==========================================
+  // SUBSCRIPTION PLANS & INDIVIDUAL SHOP FEATURE OVERRIDES
+  // Strictly Super Admin controlled; zero deletion/modification of business data.
+  // ==========================================
+
+  public getSubscriptionPlans(): SubscriptionPlan[] {
+    const sanitized = sanitizeSubscriptionPlansList(this.state.subscription_plans);
+    return sanitized;
+  }
+
+  public getSubscriptionPlanById(planId?: string | null): SubscriptionPlan | undefined {
+    if (!planId) return undefined;
+    return this.getSubscriptionPlans().find((p) => p.id === planId);
+  }
+
+  /**
+   * Applies authoritative /subscription_plans documents fetched from Firestore without
+   * marking redundant pending sync operations.
+   */
+  public setSubscriptionPlansFromCloud(cloudPlans: SubscriptionPlan[]): void {
+    if (!Array.isArray(cloudPlans) || cloudPlans.length === 0) return;
+    const localList = sanitizeSubscriptionPlansList(this.state.subscription_plans);
+    const localMap = new Map(localList.map((p) => [p.id, p]));
+    const nextList: SubscriptionPlan[] = [];
+
+    for (const cPlan of cloudPlans) {
+      if (!cPlan || !cPlan.id) continue;
+      if (!isSystemPlanId(cPlan.id) && this.isRecordDeleted(cPlan.id, 'subscription_plans', cPlan.name, 'all')) {
+        continue;
+      }
+      const lPlan = localMap.get(cPlan.id);
+      if (!lPlan) {
+        localMap.set(cPlan.id, cPlan);
+      } else {
+        const cTs = cPlan.updatedAt || '';
+        const lTs = lPlan.updatedAt || '';
+        if (cTs && (!lTs || cTs >= lTs)) {
+          localMap.set(cPlan.id, cPlan);
+        }
+      }
+    }
+
+    for (const p of localMap.values()) {
+      if (!isSystemPlanId(p.id) && this.isRecordDeleted(p.id, 'subscription_plans', p.name, 'all')) {
+        continue;
+      }
+      nextList.push(p);
+    }
+
+    this.state.subscription_plans = sanitizeSubscriptionPlansList(nextList);
+    try {
+      safeLocalStorageSet(SUBSCRIPTION_PLANS_KEY, JSON.stringify(this.state.subscription_plans));
+      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {}
+    this.scheduleIdbPersist();
+    this.notify();
+  }
+
+  public createCustomSubscriptionPlan(params: {
+    name: string;
+    description?: string;
+    featureAccessPercentage: number;
+    features: Record<string, boolean>;
+    autoEnableNewFeatures?: boolean;
+  }): SubscriptionPlan | null {
+    if (!this.isSuperAdmin()) return null;
+    const cleanName = (params.name || '').trim();
+    if (!cleanName) return null;
+
+    const existing = this.getSubscriptionPlans();
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    const id = generateStableUniqueId('plan', `${cleanName.toLowerCase()}_${Date.now()}`);
+
+    const newPlan: SubscriptionPlan = {
+      id,
+      name: cleanName,
+      description: (params.description || '').trim(),
+      tierType: 'custom',
+      featureAccessPercentage: normalizePlanPercentage(params.featureAccessPercentage),
+      features: { ...(params.features || {}) },
+      autoEnableNewFeatures: Boolean(params.autoEnableNewFeatures),
+      sortOrder: existing.length + 10,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      updatedBy: activeUser?.email || 'Super Admin',
+    };
+
+    this.state.subscription_plans = sanitizeSubscriptionPlansList([...existing, newPlan]);
+    this.persist();
+    return this.getSubscriptionPlanById(id) || newPlan;
+  }
+
+  public updateSubscriptionPlan(
+    planId: string,
+    updates: Partial<
+      Pick<
+        SubscriptionPlan,
+        'name' | 'description' | 'featureAccessPercentage' | 'features' | 'autoEnableNewFeatures' | 'sortOrder'
+      >
+    >
+  ): SubscriptionPlan | null {
+    if (!this.isSuperAdmin()) return null;
+    const existing = this.getSubscriptionPlans();
+    const target = existing.find((p) => p.id === planId);
+    if (!target) return null;
+
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    const nextPlans = existing.map((p) => {
+      if (p.id !== planId) return p;
+      return {
+        ...p,
+        name:
+          updates.name !== undefined && updates.name.trim()
+            ? updates.name.trim()
+            : p.name,
+        description:
+          updates.description !== undefined ? updates.description.trim() : p.description,
+        featureAccessPercentage:
+          updates.featureAccessPercentage !== undefined
+            ? normalizePlanPercentage(updates.featureAccessPercentage)
+            : p.featureAccessPercentage,
+        features: updates.features !== undefined ? { ...updates.features } : p.features,
+        autoEnableNewFeatures:
+          updates.autoEnableNewFeatures !== undefined
+            ? Boolean(updates.autoEnableNewFeatures)
+            : p.autoEnableNewFeatures,
+        sortOrder: updates.sortOrder !== undefined ? updates.sortOrder : p.sortOrder,
+        tierType: isSystemPlanId(p.id) ? ('system' as const) : ('custom' as const),
+        updatedAt: nowIso,
+        updatedBy: activeUser?.email || 'Super Admin',
+      };
+    });
+
+    this.state.subscription_plans = sanitizeSubscriptionPlansList(nextPlans);
+    this.persist();
+    return this.getSubscriptionPlanById(planId) || null;
+  }
+
+  public deleteCustomSubscriptionPlan(planId: string): { success: boolean; error?: string } {
+    if (!this.isSuperAdmin()) {
+      return { success: false, error: 'Only Super Admin can delete subscription plans.' };
+    }
+    if (isSystemPlanId(planId)) {
+      return {
+        success: false,
+        error: 'System plans (Silver, Gold, Platinum) cannot be deleted.',
+      };
+    }
+    const existing = this.getSubscriptionPlans();
+    const target = existing.find((p) => p.id === planId);
+    if (!target) {
+      return { success: false, error: 'Custom plan not found.' };
+    }
+
+    this.recordDeletion({
+      id: target.id,
+      collection: 'subscription_plans',
+      shopId: 'all',
+      secondaryKey: target.name,
+    });
+
+    // Reassign any shops currently referencing the deleted custom plan back to 'silver'
+    // while preserving their individual featureOverrides intact.
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    this.state.branches = this.getAllShopsRaw().map((b) =>
+      b.subscriptionPlanId === planId
+        ? {
+            ...b,
+            subscriptionPlanId: 'silver',
+            subscriptionUpdatedAt: nowIso,
+            subscriptionUpdatedBy: activeUser?.email || 'Super Admin',
+            updatedAt: nowIso,
+          }
+        : b
+    );
+    this.state.subscription_plans = sanitizeSubscriptionPlansList(
+      existing.filter((p) => p.id !== planId)
+    );
+    this.persist();
+    return { success: true };
+  }
+
+  /**
+   * Assigns or changes a shop's subscription plan while preserving ALL individual shop featureOverrides.
+   */
+  public assignShopSubscriptionPlan(shopId: string, planId: string): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const plan = this.getSubscriptionPlanById(planId);
+    if (!plan) return null;
+    const nowIso = new Date().toISOString();
+    const activeUser = this.getActiveUser();
+    this.updateShop(shopId, {
+      subscriptionPlanId: plan.id,
+      subscriptionUpdatedAt: nowIso,
+      subscriptionUpdatedBy: activeUser?.email || 'Super Admin',
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  /**
+   * Sets an individual feature override ('enabled' | 'disabled' | 'default') for a specific shop,
+   * never affecting any other shop and never changing the shop's selected subscription plan.
+   */
+  public setShopFeatureOverride(
+    shopId: string,
+    featureKey: string,
+    mode: ShopFeatureOverrideMode | 'default',
+    options?: { expiresAt?: string | null; notes?: string }
+  ): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const target = this.getAllShopsRaw().find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const nowIso = new Date().toISOString();
+    const nextOverrides: Record<string, ShopFeatureOverrideEntry> = {
+      ...(target.featureOverrides || {}),
+    };
+
+    if (mode === 'default') {
+      delete nextOverrides[featureKey];
+    } else {
+      nextOverrides[featureKey] = buildOverrideEntry({
+        mode,
+        expiresAt: options?.expiresAt || null,
+        updatedBy: activeUser?.email || 'Super Admin',
+        notes: options?.notes,
+      });
+    }
+
+    this.updateShop(shopId, {
+      featureOverrides: nextOverrides,
+      subscriptionUpdatedAt: nowIso,
+      subscriptionUpdatedBy: activeUser?.email || 'Super Admin',
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public resetAllShopFeatureOverrides(shopId: string): ShopBranch | null {
+    if (!this.isSuperAdmin()) return null;
+    const target = this.getAllShopsRaw().find((b) => b.id === shopId);
+    if (!target) return null;
+
+    const activeUser = this.getActiveUser();
+    const nowIso = new Date().toISOString();
+    this.updateShop(shopId, {
+      featureOverrides: {},
+      subscriptionUpdatedAt: nowIso,
+      subscriptionUpdatedBy: activeUser?.email || 'Super Admin',
+    });
+    return this.getAllShopsRaw().find((b) => b.id === shopId) || null;
+  }
+
+  public resolveShopFeatureAccess(
+    featureKey: string,
+    shopOrId?: ShopBranch | string | null,
+    referenceNowMs?: number
+  ): ResolvedFeatureAccess {
+    const allShops = this.getAllShopsRaw();
+    let targetShop: ShopBranch | undefined;
+    if (typeof shopOrId === 'string') {
+      if (shopOrId === 'all') {
+        targetShop = allShops.find((s) => s.isMain) || allShops[0];
+      } else {
+        targetShop = allShops.find((s) => s.id === shopOrId);
+      }
+    } else if (shopOrId && typeof shopOrId === 'object') {
+      targetShop = allShops.find((s) => s.id === shopOrId.id) || shopOrId;
+    } else {
+      const activeShopId = this.getActiveShopId();
+      targetShop =
+        allShops.find((s) => s.id === activeShopId) || allShops.find((s) => s.isMain) || allShops[0];
+    }
+
+    return resolveEffectiveFeatureAccess({
+      shop: targetShop,
+      featureKey,
+      plans: this.getSubscriptionPlans(),
+      referenceNowMs: referenceNowMs ?? getTrustedNowMs(),
+    });
+  }
+
+  public hasFeatureAccess(
+    featureKey: string,
+    shopOrId?: ShopBranch | string | null,
+    options?: { respectSuperAdminBypass?: boolean }
+  ): boolean {
+    if (options?.respectSuperAdminBypass && this.isSuperAdmin()) {
+      return true;
+    }
+    return this.resolveShopFeatureAccess(featureKey, shopOrId).allowed;
+  }
+
+  public hasModuleFeatureAccess(
+    moduleId: ModuleId,
+    shopOrId?: ShopBranch | string | null
+  ): boolean {
+    const allShops = this.getAllShopsRaw();
+    let targetShop: ShopBranch | undefined;
+    if (typeof shopOrId === 'string' && shopOrId !== 'all') {
+      targetShop = allShops.find((s) => s.id === shopOrId);
+    } else if (shopOrId && typeof shopOrId === 'object') {
+      targetShop = allShops.find((s) => s.id === shopOrId.id) || shopOrId;
+    } else {
+      const activeShopId = this.getActiveShopId();
+      targetShop = allShops.find((s) => s.id === activeShopId) || allShops[0];
+    }
+
+    return resolveEffectiveModuleAccess({
+      shop: targetShop,
+      moduleId,
+      plans: this.getSubscriptionPlans(),
+      referenceNowMs: getTrustedNowMs(),
+    }).allowed;
+  }
+
+  public getShopOverrideSummary(
+    shopOrId?: ShopBranch | string | null,
+    referenceNowMs?: number
+  ): ShopOverrideSummary {
+    const allShops = this.getAllShopsRaw();
+    let targetShop: ShopBranch | undefined;
+    if (typeof shopOrId === 'string') {
+      targetShop = allShops.find((s) => s.id === shopOrId);
+    } else if (shopOrId && typeof shopOrId === 'object') {
+      targetShop = allShops.find((s) => s.id === shopOrId.id) || shopOrId;
+    } else {
+      targetShop = this.getActiveShop();
+    }
+    return computeShopOverrideSummary(
+      targetShop,
+      this.getSubscriptionPlans(),
+      referenceNowMs ?? getTrustedNowMs()
+    );
+  }
+
   public getShopDetails(id: string) {
     const isSuper = this.isSuperAdmin();
     const activeShopId = this.getActiveShopId();
@@ -12478,6 +15272,7 @@ export class StorageRepository {
     this.state.invoices = (this.state.invoices || []).filter((inv) => inv.shopId !== id);
     this.state.stock_movements = (this.state.stock_movements || []).filter((m) => m.shopId !== id);
     this.state.consignment_stocks = (this.state.consignment_stocks || []).filter((cs) => cs.shopId !== id);
+    this.state.consignment_batches = (this.state.consignment_batches || []).filter((cb) => cb.shopId !== id);
     this.state.consignment_sales = (this.state.consignment_sales || []).filter((cs) => cs.shopId !== id);
     this.state.consignment_settlements = (this.state.consignment_settlements || []).filter((cs) => cs.shopId !== id);
     this.state.consignment_logs = (this.state.consignment_logs || []).filter((cl) => cl.shopId !== id);
@@ -12487,6 +15282,14 @@ export class StorageRepository {
     this.state.heldCarts = (this.state.heldCarts || []).filter((hc) => hc.shopId !== id);
     this.state.held_sales = (this.state.held_sales || []).filter((hc) => hc.shopId !== id);
     this.state.salesmen = (this.state.salesmen || []).filter((sm) => sm.shopId !== id);
+    this.state.custom_roles = (this.state.custom_roles || []).filter((cr) => cr.shopId !== id);
+    this.state.reminder_templates = (this.state.reminder_templates || []).filter((rt) => rt.shopId !== id);
+    this.state.warranty_replacements = (this.state.warranty_replacements || []).filter(
+      (wr) => wr.shopId !== id
+    );
+    this.state.staff_assignment_logs = (this.state.staff_assignment_logs || []).filter(
+      (sal) => sal.shopId !== id
+    );
 
     // 4. Reset activeShopId if the deleted shop was active
     if (this.state.activeShopId === id) {
@@ -12653,11 +15456,12 @@ export class StorageRepository {
     const shops = this.getAllShopsRaw();
     const fallbackShop: ShopBranch = {
       id: 'branch_1',
-      name: 'Quick Line Phone - Sitra Main Branch',
-      location: 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-      phone: '+973 3458 6629',
-      crNumber: '154823-1',
-      vatNumber: '200014582300002',
+      name: '',
+      location: '',
+      phone: '',
+      email: '',
+      crNumber: '',
+      vatNumber: '',
       active: true,
       isMain: true,
     };
@@ -12755,17 +15559,34 @@ export class StorageRepository {
           ? bSettings.directBarcodePrint
           : (this.state.settings?.directBarcodePrint ?? true);
 
+      const resolvedMainShopName =
+        bSettings.shopName !== undefined
+          ? bSettings.shopName
+          : bSettings.storeName !== undefined
+          ? bSettings.storeName
+          : currentShop.name !== undefined
+          ? currentShop.name
+          : (this.state.settings.shopName ?? this.state.settings.storeName ?? '');
+      const resolvedMainAddress =
+        bSettings.address !== undefined
+          ? bSettings.address
+          : bSettings.location !== undefined
+          ? bSettings.location
+          : currentShop.location !== undefined
+          ? currentShop.location
+          : (this.state.settings.address ?? this.state.settings.location ?? '');
+
       return {
         ...initialStoreSettings,
         ...this.state.settings,
-        storeName: bSettings.storeName || bSettings.shopName || currentShop.name || this.state.settings.storeName,
-        shopName: bSettings.shopName || bSettings.storeName || currentShop.name || this.state.settings.shopName,
-        address: bSettings.address || bSettings.location || currentShop.location || this.state.settings.address,
-        location: bSettings.location || bSettings.address || currentShop.location || this.state.settings.location,
-        phone: bSettings.phone !== undefined ? bSettings.phone : (currentShop.phone || this.state.settings.phone),
-        email: bSettings.email !== undefined ? bSettings.email : (currentShop.email || this.state.settings.email),
-        crNumber: bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber || this.state.settings.crNumber),
-        vatNumber: bSettings.vatNumber !== undefined ? bSettings.vatNumber : (currentShop.vatNumber || this.state.settings.vatNumber),
+        storeName: resolvedMainShopName,
+        shopName: resolvedMainShopName,
+        address: resolvedMainAddress,
+        location: resolvedMainAddress,
+        phone: bSettings.phone !== undefined ? bSettings.phone : (currentShop.phone !== undefined ? currentShop.phone : (this.state.settings.phone ?? '')),
+        email: bSettings.email !== undefined ? bSettings.email : (currentShop.email !== undefined ? currentShop.email : (this.state.settings.email ?? '')),
+        crNumber: bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber !== undefined ? currentShop.crNumber : (this.state.settings.crNumber ?? '')),
+        vatNumber: bSettings.vatNumber !== undefined ? bSettings.vatNumber : (currentShop.vatNumber !== undefined ? currentShop.vatNumber : (this.state.settings.vatNumber ?? '')),
         ...bSettings,
         thermalWidth,
         thermalLogoSize,
@@ -12798,8 +15619,18 @@ export class StorageRepository {
 
     // Isolated shop-scoped settings for all other branches:
     // Strictly isolate branding, address, phone, email, CR/VAT, logo, payment QR, and invoice settings to this shop!
-    const shopName = bSettings.shopName || bSettings.storeName || currentShop.name || '';
-    const address = bSettings.address || bSettings.location || currentShop.location || '';
+    const shopName =
+      bSettings.shopName !== undefined
+        ? bSettings.shopName
+        : bSettings.storeName !== undefined
+        ? bSettings.storeName
+        : (currentShop.name || '');
+    const address =
+      bSettings.address !== undefined
+        ? bSettings.address
+        : bSettings.location !== undefined
+        ? bSettings.location
+        : (currentShop.location || '');
     const phone = bSettings.phone !== undefined ? bSettings.phone : (currentShop.phone || '');
     const email = bSettings.email !== undefined ? bSettings.email : (currentShop.email || '');
     const crNumber = bSettings.crNumber !== undefined ? bSettings.crNumber : (currentShop.crNumber || '');
@@ -12828,7 +15659,7 @@ export class StorageRepository {
     const a4PrinterName = bSettings.a4PrinterName || 'Standard A4 Laser / Inkjet Printer';
     const directThermalPrint = bSettings.directThermalPrint ?? true;
     const directBarcodePrint = bSettings.directBarcodePrint ?? true;
-    const whatsappBusinessPhone = bSettings.whatsappBusinessPhone !== undefined ? bSettings.whatsappBusinessPhone : (phone || '');
+    const whatsappBusinessPhone = bSettings.whatsappBusinessPhone !== undefined ? bSettings.whatsappBusinessPhone : '';
     const whatsappCustomMessage1 = bSettings.whatsappCustomMessage1 !== undefined ? bSettings.whatsappCustomMessage1 : '';
     const whatsappCustomMessage = bSettings.whatsappCustomMessage !== undefined ? bSettings.whatsappCustomMessage : '';
     const whatsappApiEnabled = bSettings.whatsappApiEnabled ?? false;
@@ -12913,15 +15744,31 @@ export class StorageRepository {
   }
 
   public updateSettings(settings: Partial<StoreSettings>, targetShopId?: string) {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      const barcodePreferenceOnly = Object.keys(settings || {}).every((k) =>
+        ['barcodeLabelWidthMm', 'barcodeLabelHeightMm', 'barcodeLabelPresetId'].includes(k)
+      );
+      if (
+        !perms.isSuperAdmin &&
+        !perms.isAdmin &&
+        !perms.canManageSettings &&
+        !barcodePreferenceOnly
+      ) {
+        return false;
+      }
+    }
     const rawTargetShopId = targetShopId || this.getActiveShopId();
     const shops = this.getAllShopsRaw();
     const fallbackShop: ShopBranch = {
       id: 'branch_1',
-      name: 'Quick Line Phone - Sitra Main Branch',
-      location: 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-      phone: '+973 3458 6629',
-      crNumber: '154823-1',
-      vatNumber: '200014582300002',
+      name: '',
+      location: '',
+      phone: '',
+      email: '',
+      crNumber: '',
+      vatNumber: '',
       active: true,
       isMain: true,
     };
@@ -12932,8 +15779,8 @@ export class StorageRepository {
     if (!targetShop) {
       targetShop = {
         id: resolvedShopId,
-        name: settings.shopName || settings.storeName || `Shop ${resolvedShopId}`,
-        location: settings.address || settings.location || 'Branch Location',
+        name: settings.shopName ?? settings.storeName ?? '',
+        location: settings.address ?? settings.location ?? '',
         phone: settings.phone || '',
         email: settings.email || '',
         crNumber: settings.crNumber || '',
@@ -12955,14 +15802,22 @@ export class StorageRepository {
         ? settings.shopName.trim()
         : settings.storeName !== undefined
         ? settings.storeName.trim()
-        : (existingSettings.shopName || existingSettings.storeName || targetShop.name || '');
+        : (existingSettings.shopName !== undefined
+          ? existingSettings.shopName
+          : existingSettings.storeName !== undefined
+          ? existingSettings.storeName
+          : (targetShop.name || ''));
 
     const cleanAddress =
       settings.address !== undefined
         ? settings.address.trim()
         : settings.location !== undefined
         ? settings.location.trim()
-        : (existingSettings.address || existingSettings.location || targetShop.location || '');
+        : (existingSettings.address !== undefined
+          ? existingSettings.address
+          : existingSettings.location !== undefined
+          ? existingSettings.location
+          : (targetShop.location || ''));
 
     const cleanPhone =
       settings.phone !== undefined
@@ -13401,9 +16256,30 @@ export class StorageRepository {
             ? parsed.held_sales
             : [],
           consignment_stocks: Array.isArray(parsed.consignment_stocks) ? parsed.consignment_stocks : [],
+          consignment_batches: Array.isArray(parsed.consignment_batches) ? parsed.consignment_batches : [],
           consignment_sales: Array.isArray(parsed.consignment_sales) ? parsed.consignment_sales : [],
           consignment_settlements: Array.isArray(parsed.consignment_settlements) ? parsed.consignment_settlements : [],
           consignment_logs: Array.isArray(parsed.consignment_logs) ? parsed.consignment_logs : [],
+          branches: Array.isArray(parsed.branches) && parsed.branches.length > 0 ? parsed.branches : this.state.branches,
+          subscription_plans: sanitizeSubscriptionPlansList(
+            parsed.subscription_plans || this.state.subscription_plans
+          ),
+          custom_roles: Array.isArray(parsed.custom_roles)
+            ? parsed.custom_roles
+                .map((cr: any) => sanitizeCustomRole(cr))
+                .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr))
+            : this.state.custom_roles || [],
+          reminder_templates: Array.isArray(parsed.reminder_templates)
+            ? parsed.reminder_templates
+                .map((rt: any) => sanitizeReminderTemplate(rt))
+                .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt))
+            : this.state.reminder_templates || [],
+          warranty_replacements: Array.isArray(parsed.warranty_replacements)
+            ? parsed.warranty_replacements
+            : this.state.warranty_replacements || [],
+          staff_assignment_logs: Array.isArray(parsed.staff_assignment_logs)
+            ? parsed.staff_assignment_logs
+            : this.state.staff_assignment_logs || [],
         };
         this.persist();
         try {
@@ -13473,6 +16349,48 @@ export class StorageRepository {
       }
       if (Array.isArray(parsed.salesmen)) {
         this.state.salesmen = [...filterOther(this.state.salesmen), ...tagShop(parsed.salesmen)] as Salesman[];
+      }
+      if (Array.isArray(parsed.custom_roles)) {
+        const sanitizedShopRoles = tagShop(parsed.custom_roles)
+          .map((cr: any) => sanitizeCustomRole(cr))
+          .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr));
+        this.state.custom_roles = [...filterOther(this.state.custom_roles), ...sanitizedShopRoles];
+      }
+      if (Array.isArray(parsed.reminder_templates)) {
+        const sanitizedShopTemplates = tagShop(parsed.reminder_templates)
+          .map((rt: any) => sanitizeReminderTemplate(rt))
+          .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt));
+        this.state.reminder_templates = [
+          ...filterOther(this.state.reminder_templates),
+          ...sanitizedShopTemplates,
+        ];
+      }
+      if (Array.isArray(parsed.consignment_stocks)) {
+        this.state.consignment_stocks = [...filterOther(this.state.consignment_stocks), ...tagShop(parsed.consignment_stocks)] as ConsignmentStockItem[];
+      }
+      if (Array.isArray(parsed.consignment_batches)) {
+        this.state.consignment_batches = [...filterOther(this.state.consignment_batches), ...tagShop(parsed.consignment_batches)] as ConsignmentBatch[];
+      }
+      if (Array.isArray(parsed.consignment_sales)) {
+        this.state.consignment_sales = [...filterOther(this.state.consignment_sales), ...tagShop(parsed.consignment_sales)] as ConsignmentSaleLink[];
+      }
+      if (Array.isArray(parsed.consignment_settlements)) {
+        this.state.consignment_settlements = [...filterOther(this.state.consignment_settlements), ...tagShop(parsed.consignment_settlements)] as ConsignmentSettlement[];
+      }
+      if (Array.isArray(parsed.consignment_logs)) {
+        this.state.consignment_logs = [...filterOther(this.state.consignment_logs), ...tagShop(parsed.consignment_logs)] as ConsignmentStockLog[];
+      }
+      if (Array.isArray(parsed.warranty_replacements)) {
+        this.state.warranty_replacements = [
+          ...filterOther(this.state.warranty_replacements),
+          ...tagShop(parsed.warranty_replacements),
+        ] as WarrantyReplacementRecord[];
+      }
+      if (Array.isArray(parsed.staff_assignment_logs)) {
+        this.state.staff_assignment_logs = [
+          ...filterOther(this.state.staff_assignment_logs),
+          ...tagShop(parsed.staff_assignment_logs),
+        ] as StaffAssignmentHistoryEntry[];
       }
       if (parsed.settings && typeof parsed.settings === 'object') {
         this.updateSettings(parsed.settings, shopId);
@@ -13570,7 +16488,7 @@ export class StorageRepository {
         name: 'Super Admin',
         username: 'rasel',
         email: 'gdrasel04@gmail.com',
-        phone: '+973 3998 7412',
+        phone: '',
         role: 'super_admin',
         active: true,
         createdAt: '2024-01-01',
@@ -13584,11 +16502,12 @@ export class StorageRepository {
       : [
           {
             id: 'branch_1',
-            name: 'Quick Line Phone - Sitra Main Branch',
-            location: 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-            phone: '+973 3458 6629',
-            crNumber: '154823-1',
-            vatNumber: '200014582300002',
+            name: '',
+            location: '',
+            phone: '',
+            email: '',
+            crNumber: '',
+            vatNumber: '',
             isMain: true,
             active: true,
             createdAt: '2024-01-01',
@@ -13631,10 +16550,30 @@ export class StorageRepository {
       heldCarts: Array.isArray(recoveryState.heldCarts) ? recoveryState.heldCarts : [],
       held_sales: Array.isArray(recoveryState.held_sales) ? recoveryState.held_sales : [],
       consignment_stocks: Array.isArray(recoveryState.consignment_stocks) ? recoveryState.consignment_stocks : [],
+      consignment_batches: Array.isArray(recoveryState.consignment_batches) ? recoveryState.consignment_batches : [],
       consignment_sales: Array.isArray(recoveryState.consignment_sales) ? recoveryState.consignment_sales : [],
       consignment_settlements: Array.isArray(recoveryState.consignment_settlements) ? recoveryState.consignment_settlements : [],
       consignment_logs: Array.isArray(recoveryState.consignment_logs) ? recoveryState.consignment_logs : [],
       branches: branchesList,
+      subscription_plans: sanitizeSubscriptionPlansList(
+        recoveryState.subscription_plans || this.state.subscription_plans
+      ),
+      custom_roles: Array.isArray(recoveryState.custom_roles)
+        ? recoveryState.custom_roles
+            .map((cr: any) => sanitizeCustomRole(cr))
+            .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr))
+        : [],
+      reminder_templates: Array.isArray(recoveryState.reminder_templates)
+        ? recoveryState.reminder_templates
+            .map((rt: any) => sanitizeReminderTemplate(rt))
+            .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt))
+        : [],
+      warranty_replacements: Array.isArray(recoveryState.warranty_replacements)
+        ? recoveryState.warranty_replacements
+        : [],
+      staff_assignment_logs: Array.isArray(recoveryState.staff_assignment_logs)
+        ? recoveryState.staff_assignment_logs
+        : [],
       activeShopId: recoveryState.activeShopId || this.state.activeShopId || 'branch_1',
     };
 
@@ -14285,7 +17224,16 @@ export class StorageRepository {
     const smShopId = salesman.shopId || this.getActiveShopId() || 'branch_1';
     const hasSales = this.state.sales.some((s) => {
       if (s.salesmanId === id) return true;
-      if (!s.salesmanId && s.salesmanName && s.salesmanName.toLowerCase() === salesman.name.toLowerCase()) {
+      const lowerName = (s.salesmanName || '').trim().toLowerCase();
+      if (
+        !s.salesmanId &&
+        lowerName &&
+        lowerName !== 'not assigned' &&
+        lowerName !== 'owner / admin' &&
+        lowerName !== 'owner' &&
+        lowerName !== 'admin' &&
+        lowerName === salesman.name.trim().toLowerCase()
+      ) {
         return (s.shopId || 'branch_1') === smShopId;
       }
       return false;
@@ -14482,12 +17430,21 @@ export class StorageRepository {
     }
 
     const nameLower = salesman.name.trim().toLowerCase();
+    const smShopId = salesman.shopId || 'branch_1';
     const scopedState = this.getState();
+    const isSentinelStaffLabel = (val?: string) => {
+      const l = (val || '').trim().toLowerCase();
+      return l === 'not assigned' || l === 'owner / admin' || l === 'owner' || l === 'admin';
+    };
     const allSalesmanSales = scopedState.sales.filter(
       (s) =>
         s.status !== 'refunded' &&
         (s.salesmanId === salesmanId ||
-          (!s.salesmanId && s.salesmanName && s.salesmanName.trim().toLowerCase() === nameLower))
+          (!s.salesmanId &&
+            (s.shopId || 'branch_1') === smShopId &&
+            s.salesmanName &&
+            !isSentinelStaffLabel(s.salesmanName) &&
+            s.salesmanName.trim().toLowerCase() === nameLower))
     );
 
     const matchesPeriod = dateFilter
@@ -15464,6 +18421,17 @@ export class StorageRepository {
     affectedAccount?: 'cash' | 'bank';
     error?: string;
   } {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return {
+          success: false,
+          message: 'Access Denied: Record deletion permission is required.',
+          error: 'Unauthorized',
+        };
+      }
+    }
     const activeShopId = this.getActiveShopId();
     const isMainShop = activeShopId === 'branch_1' || activeShopId === 'all' || this.isSuperAdmin();
 
@@ -15673,7 +18641,8 @@ export class StorageRepository {
               const target = this.state.consignment_stocks[idx];
               const nextSettledAmt = Math.max(0, Number(((target.settledAmountTotal || 0) - (sItem.payableAmount || 0)).toFixed(3)));
               const nextSettledQty = Math.max(0, Number(((target.settledQuantity || 0) - (sItem.quantitySettled || 0)).toFixed(2)));
-              const nextPayable = Math.max(0, Number(((target.soldCostTotal || 0) - nextSettledAmt).toFixed(3)));
+              const totalPayableLiability = target.soldPayableTotal ?? target.soldCostTotal ?? 0;
+              const nextPayable = Math.max(0, Number((totalPayableLiability - nextSettledAmt).toFixed(3)));
               this.state.consignment_stocks[idx] = {
                 ...target,
                 settledAmountTotal: nextSettledAmt,
@@ -15889,6 +18858,17 @@ export class StorageRepository {
     message: string;
     error?: string;
   } {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.actions.edit) {
+        return {
+          success: false,
+          message: 'Access Denied: Edit permission is required to modify Cash & Bank transactions.',
+          error: 'Unauthorized',
+        };
+      }
+    }
     const activeShopId = this.getActiveShopId();
     const isMainShop = activeShopId === 'branch_1' || activeShopId === 'all' || this.isSuperAdmin();
 
@@ -16105,6 +19085,21 @@ export class StorageRepository {
     return this.getState().consignment_stocks || [];
   }
 
+  public getConsignmentBatches(): ConsignmentBatch[] {
+    return this.getState().consignment_batches || [];
+  }
+
+  public getConsignmentBatchesForProduct(productId: string, onlyAvailable: boolean = true): ConsignmentBatch[] {
+    const list = (this.getState().consignment_batches || [])
+      .filter((b) => b.productId === productId)
+      .sort((a, b) => {
+        const dA = (a.receivedDate || a.createdAt || '').localeCompare(b.receivedDate || b.createdAt || '');
+        if (dA !== 0) return dA;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      });
+    return onlyAvailable ? list.filter((b) => b.remainingQuantity > 0) : list;
+  }
+
   public getConsignmentSales(): ConsignmentSaleLink[] {
     return this.getState().consignment_sales || [];
   }
@@ -16120,6 +19115,312 @@ export class StorageRepository {
   public getConsignmentStocksForProduct(productId: string, onlyAvailable: boolean = true): ConsignmentStockItem[] {
     const list = (this.getState().consignment_stocks || []).filter((cs) => cs.productId === productId);
     return onlyAvailable ? list.filter((cs) => cs.remainingQuantity > 0) : list;
+  }
+
+  private ensureLegacyConsignmentBatchesMut(consignmentStockId?: string): void {
+    if (!Array.isArray(this.state.consignment_batches)) {
+      this.state.consignment_batches = [];
+    }
+    const candidates = consignmentStockId
+      ? (this.state.consignment_stocks || []).filter((cs) => cs.id === consignmentStockId)
+      : (this.state.consignment_stocks || []);
+
+    candidates.forEach((cs) => {
+      if (!cs || cs.receivedQuantity <= 0) return;
+      const hasBatches = this.state.consignment_batches!.some((b) => b.consignmentStockId === cs.id);
+      if (hasBatches) return;
+
+      const vatCalc = computeConsignmentPurchaseVat({
+        quantity: cs.receivedQuantity,
+        enteredUnitCost: cs.unitCostExclVat ?? cs.supplierCost ?? 0,
+        vatApplicable: cs.vatApplicable === true,
+        vatMode: cs.vatMode || (cs.vatApplicable ? 'exclusive' : 'exempt'),
+        vatRate: cs.vatRate ?? 0,
+      });
+
+      const legacyBatch: ConsignmentBatch = {
+        id: `cbatch_legacy_${cs.id}`,
+        consignmentStockId: cs.id,
+        supplierId: cs.supplierId,
+        supplierName: cs.supplierName,
+        productId: cs.productId,
+        productName: cs.productName,
+        sku: cs.sku,
+        barcode: cs.barcode,
+        initialQuantity: cs.receivedQuantity,
+        remainingQuantity: Math.max(0, Math.min(cs.receivedQuantity, cs.remainingQuantity)),
+        vatApplicable: vatCalc.vatApplicable,
+        vatMode: vatCalc.vatMode,
+        vatRate: vatCalc.vatRate,
+        unitCostExclVat: cs.unitCostExclVat ?? vatCalc.unitCostExclVat,
+        purchaseVatPerUnit: cs.purchaseVatPerUnit ?? vatCalc.purchaseVatPerUnit,
+        unitCostInclVat: cs.unitCostInclVat ?? vatCalc.unitCostInclVat,
+        totalPurchaseExclVat: cs.totalPurchaseExclVat ?? vatCalc.totalPurchaseExclVat,
+        totalPurchaseVat: cs.totalPurchaseVat ?? vatCalc.totalPurchaseVat,
+        totalPurchaseInclVat: cs.totalPurchaseInclVat ?? vatCalc.totalPurchaseInclVat,
+        sellingPrice: cs.sellingPrice,
+        sellingVatApplicable: cs.sellingVatApplicable,
+        sellingVatMode: cs.sellingVatMode,
+        sellingVatRate: cs.sellingVatRate,
+        sellingPriceInclVat: cs.sellingPriceInclVat,
+        receivedDate: cs.receivedDate,
+        periodMonth: cs.periodMonth,
+        referenceNo: `CONS-${(cs.receivedDate || '').replace(/-/g, '')}`,
+        notes: cs.notes,
+        shopId: cs.shopId || 'branch_1',
+        createdAt: cs.createdAt || new Date().toISOString(),
+        updatedAt: cs.updatedAt,
+      };
+      this.state.consignment_batches!.push(legacyBatch);
+    });
+  }
+
+  private recomputeConsignmentStockAggregateMut(consignmentStockId: string): void {
+    const stocks = this.state.consignment_stocks || [];
+    const idx = stocks.findIndex((cs) => cs.id === consignmentStockId);
+    if (idx === -1) return;
+
+    const existing = stocks[idx];
+    const batches = (this.state.consignment_batches || [])
+      .filter((b) => b.consignmentStockId === consignmentStockId)
+      .sort((a, b) => {
+        const dCmp = (a.receivedDate || '').localeCompare(b.receivedDate || '');
+        if (dCmp !== 0) return dCmp;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      });
+
+    const receivedQuantity =
+      batches.length > 0
+        ? batches.reduce((s, b) => s + Math.max(0, Number(b.initialQuantity) || 0), 0)
+        : existing.receivedQuantity;
+    const remainingQuantity =
+      batches.length > 0
+        ? batches.reduce((s, b) => s + Math.max(0, Number(b.remainingQuantity) || 0), 0)
+        : existing.remainingQuantity;
+    const soldQuantity = Math.max(0, receivedQuantity - remainingQuantity);
+
+    const totalPurchaseExclVat =
+      batches.length > 0
+        ? roundBHD(batches.reduce((s, b) => s + (Number(b.totalPurchaseExclVat) || 0), 0))
+        : existing.totalPurchaseExclVat ?? roundBHD((existing.unitCostExclVat ?? existing.supplierCost) * receivedQuantity);
+    const totalPurchaseVat =
+      batches.length > 0
+        ? roundBHD(batches.reduce((s, b) => s + (Number(b.totalPurchaseVat) || 0), 0))
+        : existing.totalPurchaseVat ?? 0;
+    const totalPurchaseInclVat =
+      batches.length > 0
+        ? roundBHD(batches.reduce((s, b) => s + (Number(b.totalPurchaseInclVat) || 0), 0))
+        : existing.totalPurchaseInclVat ?? totalPurchaseExclVat;
+
+    const links = (this.state.consignment_sales || []).filter((l) => l.consignmentStockId === consignmentStockId);
+    const soldCostTotal =
+      links.length > 0
+        ? roundBHD(links.reduce((s, l) => s + (Number(l.soldCostTotal) || 0), 0))
+        : existing.soldCostTotal;
+    const soldPayableTotal =
+      links.length > 0
+        ? roundBHD(links.reduce((s, l) => s + (Number(l.soldPayableTotal ?? l.soldCostTotal) || 0), 0))
+        : existing.soldPayableTotal ?? soldCostTotal;
+    const salesTotal =
+      links.length > 0
+        ? roundBHD(links.reduce((s, l) => s + (Number(l.salesTotal) || 0), 0))
+        : existing.salesTotal;
+    const salesVatTotal =
+      links.length > 0
+        ? roundBHD(links.reduce((s, l) => s + (Number(l.salesVatAmount) || 0), 0))
+        : existing.salesVatTotal ?? 0;
+    const salesTotalInclVat =
+      links.length > 0
+        ? roundBHD(links.reduce((s, l) => s + (Number(l.salesTotalInclVat ?? l.salesTotal) || 0), 0))
+        : existing.salesTotalInclVat ?? salesTotal;
+
+    const consignmentProfit = roundBHD(salesTotal - soldCostTotal);
+    const settledAmountTotal = roundBHD(existing.settledAmountTotal || 0);
+    const supplierPayable = Math.max(0, roundBHD(soldPayableTotal - settledAmountTotal));
+
+    const latestBatch = batches[batches.length - 1];
+    this.state.consignment_stocks[idx] = {
+      ...existing,
+      receivedQuantity,
+      soldQuantity,
+      remainingQuantity,
+      soldCostTotal,
+      soldPayableTotal,
+      salesTotal,
+      salesVatTotal,
+      salesTotalInclVat,
+      consignmentProfit,
+      supplierPayable,
+      totalPurchaseExclVat,
+      totalPurchaseVat,
+      totalPurchaseInclVat,
+      ...(latestBatch
+        ? {
+            supplierCost: latestBatch.unitCostExclVat,
+            unitCostExclVat: latestBatch.unitCostExclVat,
+            purchaseVatPerUnit: latestBatch.purchaseVatPerUnit,
+            unitCostInclVat: latestBatch.unitCostInclVat,
+            vatApplicable: latestBatch.vatApplicable,
+            vatMode: latestBatch.vatMode,
+            vatRate: latestBatch.vatRate,
+            sellingPrice: latestBatch.sellingPrice,
+            sellingVatApplicable: latestBatch.sellingVatApplicable,
+            sellingVatMode: latestBatch.sellingVatMode,
+            sellingVatRate: latestBatch.sellingVatRate,
+            sellingPriceInclVat: latestBatch.sellingPriceInclVat,
+          }
+        : {}),
+    };
+  }
+
+  private consumeConsignmentBatchesFifoMut(
+    consignmentStockId: string,
+    requestedQty: number
+  ): {
+    allocations: StockBatchAllocation[];
+    totalCostExclVat: number;
+    totalPayableInclVat: number;
+    averageUnitCost: number;
+    consumedQty: number;
+  } {
+    this.ensureLegacyConsignmentBatchesMut(consignmentStockId);
+    const orderedIds = (this.state.consignment_batches || [])
+      .filter((b) => b.consignmentStockId === consignmentStockId && b.remainingQuantity > 0)
+      .sort((a, b) => {
+        const dCmp = (a.receivedDate || '').localeCompare(b.receivedDate || '');
+        if (dCmp !== 0) return dCmp;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      })
+      .map((b) => b.id);
+
+    let remainingNeed = Math.max(0, Number(requestedQty) || 0);
+    const allocations: StockBatchAllocation[] = [];
+    let totalCostExclVat = 0;
+    let totalPayableInclVat = 0;
+    let consumedQty = 0;
+
+    for (const batchId of orderedIds) {
+      if (remainingNeed <= 0) break;
+      const bIdx = (this.state.consignment_batches || []).findIndex((b) => b.id === batchId);
+      if (bIdx === -1) continue;
+      const batch = this.state.consignment_batches![bIdx];
+      const avail = Math.max(0, Number(batch.remainingQuantity) || 0);
+      if (avail <= 0) continue;
+
+      const take = Math.min(remainingNeed, avail);
+      const batchCostTotal = roundBHD(take * batch.unitCostExclVat);
+      const batchPayableTotal = roundBHD(take * batch.unitCostInclVat);
+
+      allocations.push({
+        batchId: batch.id,
+        sourceType: 'consignment',
+        referenceNumber: batch.referenceNo || 'CONSIGNMENT',
+        receivedAt: batch.receivedDate,
+        quantity: take,
+        unitCost: batch.unitCostExclVat,
+        totalCost: batchCostTotal,
+        unitVat: batch.purchaseVatPerUnit,
+        unitCostInclVat: batch.unitCostInclVat,
+        vatRate: batch.vatRate,
+      });
+
+      this.state.consignment_batches![bIdx] = {
+        ...batch,
+        remainingQuantity: Math.max(0, avail - take),
+        updatedAt: new Date().toISOString(),
+      };
+
+      totalCostExclVat = roundBHD(totalCostExclVat + batchCostTotal);
+      totalPayableInclVat = roundBHD(totalPayableInclVat + batchPayableTotal);
+      consumedQty += take;
+      remainingNeed -= take;
+    }
+
+    const averageUnitCost =
+      consumedQty > 0 ? Number((totalCostExclVat / consumedQty).toFixed(6)) : 0;
+
+    return {
+      allocations,
+      totalCostExclVat,
+      totalPayableInclVat,
+      averageUnitCost,
+      consumedQty,
+    };
+  }
+
+  private restoreConsignmentBatchesFifoMut(
+    consignmentStockId: string,
+    returnQty: number,
+    allocations?: StockBatchAllocation[]
+  ): StockBatchAllocation[] {
+    this.ensureLegacyConsignmentBatchesMut(consignmentStockId);
+    let remToRestore = Math.max(0, Number(returnQty) || 0);
+    const restoredAllocs: StockBatchAllocation[] = [];
+    if (remToRestore <= 0) return restoredAllocs;
+
+    const batches = this.state.consignment_batches || [];
+
+    // Restore in reverse allocation order (LIFO unwind so remaining units stay strictly FIFO oldest-consumed)
+    if (Array.isArray(allocations) && allocations.length > 0) {
+      for (let i = allocations.length - 1; i >= 0 && remToRestore > 0; i--) {
+        const alloc = allocations[i];
+        const bIdx = batches.findIndex((b) => b.id === alloc.batchId);
+        if (bIdx === -1) continue;
+        const batch = batches[bIdx];
+        const maxHeadroom = Math.max(0, batch.initialQuantity - batch.remainingQuantity);
+        const putBack = Math.min(remToRestore, alloc.quantity || remToRestore, maxHeadroom);
+        if (putBack > 0) {
+          batches[bIdx] = {
+            ...batch,
+            remainingQuantity: batch.remainingQuantity + putBack,
+            updatedAt: new Date().toISOString(),
+          };
+          restoredAllocs.push({
+            ...alloc,
+            quantity: putBack,
+            totalCost: roundBHD(putBack * alloc.unitCost),
+          });
+          remToRestore -= putBack;
+        }
+      }
+    }
+
+    // Fallback: restore onto latest batch(es) with headroom if no allocations matched
+    if (remToRestore > 0) {
+      const candidates = batches
+        .filter((b) => b.consignmentStockId === consignmentStockId && b.remainingQuantity < b.initialQuantity)
+        .sort((a, b) => (b.receivedDate || '').localeCompare(a.receivedDate || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+      for (const cand of candidates) {
+        if (remToRestore <= 0) break;
+        const bIdx = batches.findIndex((b) => b.id === cand.id);
+        if (bIdx === -1) continue;
+        const headroom = Math.max(0, batches[bIdx].initialQuantity - batches[bIdx].remainingQuantity);
+        const putBack = Math.min(remToRestore, headroom);
+        if (putBack > 0) {
+          batches[bIdx] = {
+            ...batches[bIdx],
+            remainingQuantity: batches[bIdx].remainingQuantity + putBack,
+            updatedAt: new Date().toISOString(),
+          };
+          restoredAllocs.push({
+            batchId: cand.id,
+            sourceType: 'consignment',
+            referenceNumber: cand.referenceNo,
+            receivedAt: cand.receivedDate,
+            quantity: putBack,
+            unitCost: cand.unitCostExclVat,
+            totalCost: roundBHD(putBack * cand.unitCostExclVat),
+            unitVat: cand.purchaseVatPerUnit,
+            unitCostInclVat: cand.unitCostInclVat,
+            vatRate: cand.vatRate,
+          });
+          remToRestore -= putBack;
+        }
+      }
+    }
+
+    return restoredAllocs;
   }
 
   public createOrFindConsignmentProduct(params: {
@@ -16254,6 +19555,12 @@ export class StorageRepository {
       quantity: number;
       supplierCost: number;
       sellingPrice: number;
+      vatApplicable?: boolean;
+      vatMode?: ConsignmentVatModeType;
+      vatRate?: number;
+      sellingVatApplicable?: boolean;
+      sellingVatMode?: ConsignmentVatModeType;
+      sellingVatRate?: number;
       warranty?: string;
       sku?: string;
       barcode?: string;
@@ -16297,6 +19604,8 @@ export class StorageRepository {
     const targetShopId = this.isSuperAdmin()
       ? (supplier.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
+    const shopSettings = this.getShopSettings(targetShopId);
+    const shopVatEnabled = shopSettings.vatEnabled !== false;
 
     const validItems = (params.items || []).filter(
       (it) => it.productId && Number(it.quantity) > 0 && Number(it.supplierCost) >= 0 && Number(it.sellingPrice) >= 0
@@ -16315,6 +19624,7 @@ export class StorageRepository {
     const updatedRecords: ConsignmentStockItem[] = [];
 
     if (!Array.isArray(this.state.consignment_stocks)) this.state.consignment_stocks = [];
+    if (!Array.isArray(this.state.consignment_batches)) this.state.consignment_batches = [];
     if (!Array.isArray(this.state.consignment_logs)) this.state.consignment_logs = [];
 
     validItems.forEach((entry, idx) => {
@@ -16324,12 +19634,28 @@ export class StorageRepository {
       if (!product) return;
 
       const qty = Math.max(1, Math.round(Number(entry.quantity) || 0));
-      const supplierCost = Number(Math.max(0, Number(entry.supplierCost) || 0).toFixed(3));
-      const sellingPrice = Number(Math.max(0, Number(entry.sellingPrice) || 0).toFixed(3));
+      const purchaseVat = computeConsignmentPurchaseVat({
+        quantity: qty,
+        enteredUnitCost: Number(entry.supplierCost) || 0,
+        vatApplicable: entry.vatApplicable,
+        vatMode: entry.vatMode,
+        vatRate: entry.vatRate ?? shopSettings.taxRate ?? 10,
+      });
+
+      const sellingVat = computeConsignmentSellingVat({
+        enteredSellingPrice: Number(entry.sellingPrice) || 0,
+        sellingVatApplicable: entry.sellingVatApplicable,
+        sellingVatMode: entry.sellingVatMode,
+        vatRate: entry.sellingVatRate ?? shopSettings.taxRate ?? 10,
+        shopVatEnabled,
+      });
+
+      const supplierCost = purchaseVat.unitCostExclVat;
+      const sellingPrice = sellingVat.sellingPriceExclVat;
       const entryWarranty =
         entry.warranty !== undefined ? entry.warranty.trim() : undefined;
 
-      // Sync warranty/sku/barcode to product catalog if provided and non-conflicting
+      // Sync metadata (never stock!) to product catalog if provided and non-conflicting
       const prodUpdates: Partial<Product> = {};
       if (entryWarranty !== undefined) {
         prodUpdates.warranty = entryWarranty || undefined;
@@ -16356,16 +19682,24 @@ export class StorageRepository {
           (cs.shopId || 'branch_1') === targetShopId
       );
 
+      let parentStockId = '';
+      let isReplenishment = false;
+
       if (existingIdx >= 0) {
+        isReplenishment = true;
         const existing = this.state.consignment_stocks[existingIdx];
         if (!this.isItemAccessible(existing.shopId)) return;
-        const newReceived = existing.receivedQuantity + qty;
-        const newRemaining = Math.max(0, newReceived - existing.soldQuantity);
+        parentStockId = existing.id;
+
+        // Preserve any prior consignment quantities as an immutable historical batch before appending the new batch
+        this.ensureLegacyConsignmentBatchesMut(parentStockId);
+
         const resolvedWarranty =
           entryWarranty !== undefined
             ? entryWarranty || undefined
             : existing.warranty ?? product.warranty;
-        const updatedItem: ConsignmentStockItem = {
+
+        this.state.consignment_stocks[existingIdx] = {
           ...existing,
           supplierName: supplier.companyName,
           productName: product.name,
@@ -16378,44 +19712,18 @@ export class StorageRepository {
             entry.description?.trim() || entry.model?.trim() || existing.description || product.model,
           warranty: resolvedWarranty,
           stockType: 'consignment',
-          receivedQuantity: newReceived,
-          remainingQuantity: newRemaining,
-          supplierCost,
-          sellingPrice,
           receivedDate: dateStr,
           periodMonth,
           shopId: existing.shopId || targetShopId,
           notes: entry.notes || params.notes || existing.notes,
           updatedAt: nowIso,
         };
-        this.state.consignment_stocks[existingIdx] = updatedItem;
-        updatedRecords.push(updatedItem);
-
-        const logEntry: ConsignmentStockLog = {
-          id: `csl_${Date.now()}_${idx}_${Math.floor(Math.random() * 1000)}`,
-          consignmentStockId: updatedItem.id,
-          supplierId: supplier.id,
-          supplierName: supplier.companyName,
-          productId: product.id,
-          productName: product.name,
-          sku: product.sku || product.code,
-          type: 'replenished',
-          quantity: qty,
-          supplierCost,
-          sellingPrice,
-          referenceNo: `REPL-${dateStr.replace(/-/g, '')}`,
-          date: dateStr,
-          periodMonth,
-          shopId: updatedItem.shopId || targetShopId,
-          notes: entry.notes || params.notes || `Replenished +${qty} pcs (Available: ${newRemaining} pcs)`,
-          createdAt: nowIso,
-        };
-        this.state.consignment_logs = [logEntry, ...this.state.consignment_logs];
       } else {
+        parentStockId = generateStableUniqueId('cstock', `${targetShopId}_${supplier.id}_${product.id}_${idx}`);
         const resolvedWarranty =
           entryWarranty !== undefined ? entryWarranty || undefined : product.warranty;
         const newStock: ConsignmentStockItem = {
-          id: `cstock_${Date.now()}_${idx}_${Math.floor(Math.random() * 1000)}`,
+          id: parentStockId,
           supplierId: supplier.id,
           supplierName: supplier.companyName,
           productId: product.id,
@@ -16434,8 +19742,24 @@ export class StorageRepository {
           settledQuantity: 0,
           supplierCost,
           sellingPrice,
+          vatApplicable: purchaseVat.vatApplicable,
+          vatMode: purchaseVat.vatMode,
+          vatRate: purchaseVat.vatRate,
+          unitCostExclVat: purchaseVat.unitCostExclVat,
+          purchaseVatPerUnit: purchaseVat.purchaseVatPerUnit,
+          unitCostInclVat: purchaseVat.unitCostInclVat,
+          totalPurchaseExclVat: purchaseVat.totalPurchaseExclVat,
+          totalPurchaseVat: purchaseVat.totalPurchaseVat,
+          totalPurchaseInclVat: purchaseVat.totalPurchaseInclVat,
+          sellingVatApplicable: sellingVat.vatApplicable,
+          sellingVatMode: sellingVat.vatMode,
+          sellingVatRate: sellingVat.vatRate,
+          sellingPriceInclVat: sellingVat.sellingPriceInclVat,
           soldCostTotal: 0,
+          soldPayableTotal: 0,
           salesTotal: 0,
+          salesVatTotal: 0,
+          salesTotalInclVat: 0,
           consignmentProfit: 0,
           settledAmountTotal: 0,
           supplierPayable: 0,
@@ -16447,29 +19771,88 @@ export class StorageRepository {
           updatedAt: nowIso,
         };
         this.state.consignment_stocks = [newStock, ...this.state.consignment_stocks];
-        updatedRecords.push(newStock);
-
-        const logEntry: ConsignmentStockLog = {
-          id: `csl_${Date.now()}_${idx}_${Math.floor(Math.random() * 1000)}`,
-          consignmentStockId: newStock.id,
-          supplierId: supplier.id,
-          supplierName: supplier.companyName,
-          productId: product.id,
-          productName: product.name,
-          sku: product.sku || product.code,
-          type: 'received',
-          quantity: qty,
-          supplierCost,
-          sellingPrice,
-          referenceNo: `CONS-${dateStr.replace(/-/g, '')}`,
-          date: dateStr,
-          periodMonth,
-          shopId: targetShopId,
-          notes: entry.notes || params.notes || `Initial consignment delivery: ${qty} pcs`,
-          createdAt: nowIso,
-        };
-        this.state.consignment_logs = [logEntry, ...this.state.consignment_logs];
       }
+
+      const refPrefix = isReplenishment ? 'REPL' : 'CONS';
+      const batchRefNo = `${refPrefix}-${dateStr.replace(/-/g, '')}`;
+      const newBatch: ConsignmentBatch = {
+        id: generateStableUniqueId('cbatch', `${parentStockId}_${dateStr}_${idx}`),
+        consignmentStockId: parentStockId,
+        supplierId: supplier.id,
+        supplierName: supplier.companyName,
+        productId: product.id,
+        productName: product.name,
+        sku: entry.sku?.trim() || product.sku || product.code,
+        barcode: entry.barcode?.trim() || product.barcode,
+        initialQuantity: qty,
+        remainingQuantity: qty,
+        vatApplicable: purchaseVat.vatApplicable,
+        vatMode: purchaseVat.vatMode,
+        vatRate: purchaseVat.vatRate,
+        unitCostExclVat: purchaseVat.unitCostExclVat,
+        purchaseVatPerUnit: purchaseVat.purchaseVatPerUnit,
+        unitCostInclVat: purchaseVat.unitCostInclVat,
+        totalPurchaseExclVat: purchaseVat.totalPurchaseExclVat,
+        totalPurchaseVat: purchaseVat.totalPurchaseVat,
+        totalPurchaseInclVat: purchaseVat.totalPurchaseInclVat,
+        sellingPrice,
+        sellingVatApplicable: sellingVat.vatApplicable,
+        sellingVatMode: sellingVat.vatMode,
+        sellingVatRate: sellingVat.vatRate,
+        sellingPriceInclVat: sellingVat.sellingPriceInclVat,
+        receivedDate: dateStr,
+        periodMonth,
+        referenceNo: batchRefNo,
+        notes: entry.notes || params.notes,
+        shopId: targetShopId,
+        createdAt: new Date(Date.now() + idx).toISOString(),
+        updatedAt: new Date(Date.now() + idx).toISOString(),
+      };
+      this.state.consignment_batches!.push(newBatch);
+
+      // Recompute parent stock totals cleanly from immutable batches without overwriting historical batch costs
+      this.recomputeConsignmentStockAggregateMut(parentStockId);
+      const refreshedParent = this.state.consignment_stocks.find((cs) => cs.id === parentStockId);
+      if (refreshedParent) {
+        updatedRecords.push(refreshedParent);
+      }
+
+      const vatNotePart = purchaseVat.vatApplicable
+        ? ` | Cost Excl VAT: ${formatBHD(purchaseVat.unitCostExclVat)} + VAT ${purchaseVat.vatRate}% (${formatBHD(purchaseVat.purchaseVatPerUnit)}) = ${formatBHD(purchaseVat.unitCostInclVat)}/pc`
+        : ' | VAT: Exempt / 0%';
+
+      const logEntry: ConsignmentStockLog = {
+        id: generateStableUniqueId('csl', `${parentStockId}_${newBatch.id}`),
+        consignmentStockId: parentStockId,
+        batchId: newBatch.id,
+        supplierId: supplier.id,
+        supplierName: supplier.companyName,
+        productId: product.id,
+        productName: product.name,
+        sku: product.sku || product.code,
+        type: isReplenishment ? 'replenished' : 'received',
+        quantity: qty,
+        supplierCost,
+        sellingPrice,
+        vatApplicable: purchaseVat.vatApplicable,
+        vatMode: purchaseVat.vatMode,
+        vatRate: purchaseVat.vatRate,
+        unitCostExclVat: purchaseVat.unitCostExclVat,
+        purchaseVatPerUnit: purchaseVat.purchaseVatPerUnit,
+        unitCostInclVat: purchaseVat.unitCostInclVat,
+        totalPurchaseExclVat: purchaseVat.totalPurchaseExclVat,
+        totalPurchaseVat: purchaseVat.totalPurchaseVat,
+        totalPurchaseInclVat: purchaseVat.totalPurchaseInclVat,
+        referenceNo: batchRefNo,
+        date: dateStr,
+        periodMonth,
+        shopId: targetShopId,
+        notes:
+          (entry.notes || params.notes || (isReplenishment ? `Replenished +${qty} pcs` : `Initial consignment delivery: ${qty} pcs`)) +
+          vatNotePart,
+        createdAt: nowIso,
+      };
+      this.state.consignment_logs = [logEntry, ...this.state.consignment_logs!];
     });
 
     this.persist();
@@ -16486,6 +19869,12 @@ export class StorageRepository {
       receivedQuantity?: number;
       supplierCost?: number;
       sellingPrice?: number;
+      vatApplicable?: boolean;
+      vatMode?: ConsignmentVatModeType;
+      vatRate?: number;
+      sellingVatApplicable?: boolean;
+      sellingVatMode?: ConsignmentVatModeType;
+      sellingVatRate?: number;
       receivedDate?: string;
       warranty?: string;
       sku?: string;
@@ -16506,25 +19895,20 @@ export class StorageRepository {
     if (!this.isItemAccessible(existing.shopId)) {
       return { success: false, message: 'Forbidden: Access denied to consignment item from another shop.' };
     }
+    const targetShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    const shopSettings = this.getShopSettings(targetShopId);
+
+    this.ensureLegacyConsignmentBatchesMut(id);
+
     const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 16);
     const newReceived =
       updates.receivedQuantity !== undefined
         ? Math.max(existing.soldQuantity, Math.round(Number(updates.receivedQuantity) || 0))
         : existing.receivedQuantity;
-    const newRemaining = Math.max(0, newReceived - existing.soldQuantity);
-    const newSupplierCost =
-      updates.supplierCost !== undefined
-        ? Number(Math.max(0, Number(updates.supplierCost) || 0).toFixed(3))
-        : existing.supplierCost;
-    const newSellingPrice =
-      updates.sellingPrice !== undefined
-        ? Number(Math.max(0, Number(updates.sellingPrice) || 0).toFixed(3))
-        : existing.sellingPrice;
     const newDate = updates.receivedDate ? updates.receivedDate.split('T')[0].split(' ')[0] : existing.receivedDate;
     const newWarranty =
       updates.warranty !== undefined ? updates.warranty.trim() || undefined : existing.warranty;
 
-    const targetShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
     if (updates.barcode !== undefined) {
       const cleanBarcode = updates.barcode.trim();
       const excludeIds = [existing.id, existing.productId || ''].filter(Boolean);
@@ -16536,7 +19920,7 @@ export class StorageRepository {
       }
     }
 
-    // Sync warranty/sku/barcode to linked Product if edited
+    // Sync warranty/sku/barcode to linked Product if edited (never touch product.stock)
     if (existing.productId) {
       const prod = this.state.products.find((p) => p.id === existing.productId);
       if (prod) {
@@ -16553,45 +19937,117 @@ export class StorageRepository {
       }
     }
 
-    // Update unsettled sale links first if supplierCost changed, then recompute soldCostTotal / profit / payable consistently
-    if (updates.supplierCost !== undefined) {
+    // Adjust the latest batch for quantity or cost/VAT edits while preserving earlier batch costs
+    const itemBatches = (this.state.consignment_batches || [])
+      .filter((b) => b.consignmentStockId === id)
+      .sort((a, b) => (a.receivedDate || '').localeCompare(b.receivedDate || '') || (a.createdAt || '').localeCompare(b.createdAt || ''));
+
+    const latestBatch = itemBatches[itemBatches.length - 1];
+    const resolvedPurchaseVat = computeConsignmentPurchaseVat({
+      quantity: latestBatch ? latestBatch.initialQuantity : newReceived,
+      enteredUnitCost:
+        updates.supplierCost !== undefined
+          ? Number(updates.supplierCost) || 0
+          : latestBatch?.unitCostExclVat ?? existing.unitCostExclVat ?? existing.supplierCost,
+      vatApplicable:
+        updates.vatApplicable !== undefined
+          ? updates.vatApplicable
+          : latestBatch?.vatApplicable ?? Boolean(existing.vatApplicable),
+      vatMode:
+        updates.vatMode !== undefined
+          ? updates.vatMode
+          : latestBatch?.vatMode ?? existing.vatMode ?? 'exempt',
+      vatRate:
+        updates.vatRate !== undefined
+          ? updates.vatRate
+          : latestBatch?.vatRate ?? existing.vatRate ?? shopSettings.taxRate ?? 10,
+    });
+
+    const resolvedSellingVat = computeConsignmentSellingVat({
+      enteredSellingPrice:
+        updates.sellingPrice !== undefined
+          ? Number(updates.sellingPrice) || 0
+          : latestBatch?.sellingPrice ?? existing.sellingPrice,
+      sellingVatApplicable:
+        updates.sellingVatApplicable !== undefined
+          ? updates.sellingVatApplicable
+          : latestBatch?.sellingVatApplicable ?? existing.sellingVatApplicable,
+      sellingVatMode:
+        updates.sellingVatMode !== undefined
+          ? updates.sellingVatMode
+          : latestBatch?.sellingVatMode ?? existing.sellingVatMode,
+      vatRate:
+        updates.sellingVatRate !== undefined
+          ? updates.sellingVatRate
+          : latestBatch?.sellingVatRate ?? existing.sellingVatRate ?? shopSettings.taxRate ?? 10,
+      shopVatEnabled: shopSettings.vatEnabled !== false,
+    });
+
+    if (latestBatch) {
+      const bIdx = this.state.consignment_batches!.findIndex((b) => b.id === latestBatch.id);
+      if (bIdx !== -1) {
+        const qtyDiff = newReceived - existing.receivedQuantity;
+        const nextBatchInitial = Math.max(
+          latestBatch.initialQuantity - latestBatch.remainingQuantity,
+          latestBatch.initialQuantity + qtyDiff
+        );
+        const nextBatchRem = Math.max(0, latestBatch.remainingQuantity + qtyDiff);
+        const recalcBatchVat = computeConsignmentPurchaseVat({
+          quantity: nextBatchInitial,
+          enteredUnitCost:
+            updates.supplierCost !== undefined
+              ? Number(updates.supplierCost) || 0
+              : latestBatch.unitCostExclVat,
+          vatApplicable: resolvedPurchaseVat.vatApplicable,
+          vatMode: resolvedPurchaseVat.vatMode,
+          vatRate: resolvedPurchaseVat.vatRate,
+        });
+        this.state.consignment_batches![bIdx] = {
+          ...latestBatch,
+          initialQuantity: nextBatchInitial,
+          remainingQuantity: nextBatchRem,
+          vatApplicable: recalcBatchVat.vatApplicable,
+          vatMode: recalcBatchVat.vatMode,
+          vatRate: recalcBatchVat.vatRate,
+          unitCostExclVat: recalcBatchVat.unitCostExclVat,
+          purchaseVatPerUnit: recalcBatchVat.purchaseVatPerUnit,
+          unitCostInclVat: recalcBatchVat.unitCostInclVat,
+          totalPurchaseExclVat: recalcBatchVat.totalPurchaseExclVat,
+          totalPurchaseVat: recalcBatchVat.totalPurchaseVat,
+          totalPurchaseInclVat: recalcBatchVat.totalPurchaseInclVat,
+          sellingPrice: resolvedSellingVat.sellingPriceExclVat,
+          sellingVatApplicable: resolvedSellingVat.vatApplicable,
+          sellingVatMode: resolvedSellingVat.vatMode,
+          sellingVatRate: resolvedSellingVat.vatRate,
+          sellingPriceInclVat: resolvedSellingVat.sellingPriceInclVat,
+          receivedDate: newDate,
+          periodMonth: newDate.slice(0, 7),
+          updatedAt: nowIso,
+        };
+      }
+    }
+
+    // Update unsettled sale links ONLY when single-batch cost is edited directly without multiple distinct batches
+    if (
+      itemBatches.length <= 1 &&
+      (updates.supplierCost !== undefined || updates.vatApplicable !== undefined || updates.vatRate !== undefined)
+    ) {
       this.state.consignment_sales = (this.state.consignment_sales || []).map((link) => {
         if (link.consignmentStockId !== id || link.isSettled) return link;
-        const linkCostTotal = Number((newSupplierCost * link.quantity).toFixed(3));
+        const linkCostTotal = roundBHD(resolvedPurchaseVat.unitCostExclVat * link.quantity);
+        const linkPayableTotal = roundBHD(resolvedPurchaseVat.unitCostInclVat * link.quantity);
         return {
           ...link,
-          supplierCost: newSupplierCost,
+          supplierCost: resolvedPurchaseVat.unitCostExclVat,
           soldCostTotal: linkCostTotal,
-          consignmentProfit: Number((link.salesTotal - linkCostTotal).toFixed(3)),
+          soldPayableTotal: linkPayableTotal,
+          consignmentProfit: roundBHD(link.salesTotal - linkCostTotal),
         };
       });
     }
 
-    let newSoldCostTotal = existing.soldCostTotal;
-    if (updates.supplierCost !== undefined && existing.soldQuantity > existing.settledQuantity) {
-      const stockLinks = (this.state.consignment_sales || []).filter((link) => link.consignmentStockId === id);
-      if (stockLinks.length > 0) {
-        newSoldCostTotal = Number(
-          stockLinks.reduce((sum, link) => sum + (link.soldCostTotal || 0), 0).toFixed(3)
-        );
-      } else {
-        const unsettledUnits = existing.soldQuantity - existing.settledQuantity;
-        newSoldCostTotal = Number((existing.settledAmountTotal + unsettledUnits * newSupplierCost).toFixed(3));
-      }
-    }
-    const newProfit = Number((existing.salesTotal - newSoldCostTotal).toFixed(3));
-    const newPayable = Math.max(0, Number((newSoldCostTotal - existing.settledAmountTotal).toFixed(3)));
-
-    const resolvedItemShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
-    const updatedItem: ConsignmentStockItem = {
+    this.state.consignment_stocks[idx] = {
       ...existing,
-      receivedQuantity: newReceived,
-      remainingQuantity: newRemaining,
-      supplierCost: newSupplierCost,
-      sellingPrice: newSellingPrice,
-      soldCostTotal: newSoldCostTotal,
-      consignmentProfit: newProfit,
-      supplierPayable: newPayable,
       receivedDate: newDate,
       periodMonth: newDate.slice(0, 7),
       warranty: newWarranty,
@@ -16605,11 +20061,12 @@ export class StorageRepository {
           ? updates.description.trim() || existing.description
           : existing.description,
       notes: updates.notes !== undefined ? updates.notes : existing.notes,
-      shopId: resolvedItemShopId,
+      shopId: existing.shopId || targetShopId,
       updatedAt: nowIso,
     };
 
-    this.state.consignment_stocks = [...list.slice(0, idx), updatedItem, ...list.slice(idx + 1)];
+    this.recomputeConsignmentStockAggregateMut(id);
+    const updatedItem = this.state.consignment_stocks[idx];
 
     const logEntry: ConsignmentStockLog = {
       id: generateStableUniqueId('csl'),
@@ -16620,13 +20077,19 @@ export class StorageRepository {
       productName: updatedItem.productName,
       sku: updatedItem.sku,
       type: 'adjusted',
-      quantity: newReceived - existing.receivedQuantity,
-      supplierCost: newSupplierCost,
-      sellingPrice: newSellingPrice,
+      quantity: updatedItem.receivedQuantity - existing.receivedQuantity,
+      supplierCost: updatedItem.supplierCost,
+      sellingPrice: updatedItem.sellingPrice,
+      vatApplicable: updatedItem.vatApplicable,
+      vatMode: updatedItem.vatMode,
+      vatRate: updatedItem.vatRate,
+      unitCostExclVat: updatedItem.unitCostExclVat,
+      purchaseVatPerUnit: updatedItem.purchaseVatPerUnit,
+      unitCostInclVat: updatedItem.unitCostInclVat,
       date: newDate,
       periodMonth: newDate.slice(0, 7),
-      shopId: resolvedItemShopId,
-      notes: `Updated consignment item (Received: ${newReceived}, Remaining: ${newRemaining}, Cost: ${formatBHD(newSupplierCost)})`,
+      shopId: updatedItem.shopId || targetShopId,
+      notes: `Updated consignment item (Received: ${updatedItem.receivedQuantity}, Remaining: ${updatedItem.remainingQuantity}, Cost Excl VAT: ${formatBHD(updatedItem.supplierCost)}${updatedItem.vatApplicable ? `, VAT ${updatedItem.vatRate}%: ${formatBHD(updatedItem.purchaseVatPerUnit || 0)}` : ', VAT Exempt'})`,
       createdAt: nowIso,
     };
     this.state.consignment_logs = [logEntry, ...(this.state.consignment_logs || [])];
@@ -16649,6 +20112,7 @@ export class StorageRepository {
     }
 
     const csShopId = existing.shopId || this.getActiveShopId() || 'branch_1';
+    const removedBatches = (this.state.consignment_batches || []).filter((b) => b.consignmentStockId === id);
     const removedLinks = (this.state.consignment_sales || []).filter((link) => link.consignmentStockId === id);
     const removedLogs = (this.state.consignment_logs || []).filter((log) => log.consignmentStockId === id);
     const markers: Array<{ id: string; collection: string; shopId?: string; secondaryKey?: string }> = [
@@ -16659,6 +20123,13 @@ export class StorageRepository {
         secondaryKey: existing.supplierId && existing.productId ? `${csShopId}_${existing.supplierId}_${existing.productId}` : `${csShopId}_${existing.id}`,
       },
     ];
+    for (const batch of removedBatches) {
+      markers.push({
+        id: batch.id,
+        collection: 'consignment_batches',
+        shopId: batch.shopId || csShopId,
+      });
+    }
     for (const link of removedLinks) {
       markers.push({
         id: link.id,
@@ -16678,6 +20149,9 @@ export class StorageRepository {
 
     // Remove only this consignment item and its consignment linkages; never touch normal sales/purchases/inventory
     this.state.consignment_stocks = (this.state.consignment_stocks || []).filter((cs) => cs.id !== id);
+    this.state.consignment_batches = (this.state.consignment_batches || []).filter(
+      (b) => b.consignmentStockId !== id
+    );
     this.state.consignment_sales = (this.state.consignment_sales || []).filter(
       (link) => link.consignmentStockId !== id
     );
@@ -16692,8 +20166,21 @@ export class StorageRepository {
     };
   }
 
-  public recordConsignmentSaleFromInvoice(sale: Sale, item: SaleItem, lineIndex?: number): void {
+  public recordConsignmentSaleFromInvoice(
+    sale: Sale,
+    item: SaleItem,
+    lineIndex?: number
+  ): {
+    link: ConsignmentSaleLink;
+    allocations: StockBatchAllocation[];
+    totalCostExclVat: number;
+    totalPayableInclVat: number;
+    averageUnitCost: number;
+    salesVatAmount: number;
+    salesTotalInclVat: number;
+  } | null {
     if (!Array.isArray(this.state.consignment_stocks)) this.state.consignment_stocks = [];
+    if (!Array.isArray(this.state.consignment_batches)) this.state.consignment_batches = [];
     if (!Array.isArray(this.state.consignment_sales)) this.state.consignment_sales = [];
     if (!Array.isArray(this.state.consignment_logs)) this.state.consignment_logs = [];
 
@@ -16707,12 +20194,12 @@ export class StorageRepository {
           cs.productId === item.productId &&
           (cs.shopId || 'branch_1') === saleShopId)
     );
-    if (targetIdx === -1) return;
+    if (targetIdx === -1) return null;
 
     const target = this.state.consignment_stocks[targetIdx];
 
-    // Duplicate prevention scoped by shop & cart line index (allows same consignment item on multiple lines of one invoice)
-    const alreadyRecorded = this.state.consignment_sales.some((link) => {
+    // Duplicate prevention scoped by shop & cart line index
+    const existingLink = this.state.consignment_sales.find((link) => {
       const sameSale =
         link.saleId === sale.id ||
         (sale.invoiceNumber &&
@@ -16726,44 +20213,88 @@ export class StorageRepository {
       }
       return true;
     });
-    if (alreadyRecorded) return;
+    if (existingLink) {
+      return {
+        link: existingLink,
+        allocations: existingLink.batchAllocations || [],
+        totalCostExclVat: existingLink.soldCostTotal,
+        totalPayableInclVat: existingLink.soldPayableTotal ?? existingLink.soldCostTotal,
+        averageUnitCost: existingLink.supplierCost,
+        salesVatAmount: existingLink.salesVatAmount || 0,
+        salesTotalInclVat: existingLink.salesTotalInclVat ?? existingLink.salesTotal,
+      };
+    }
 
     const qty = Math.max(1, Number(item.quantity) || 1);
-    const unitSupplierCost = Number((item.unitCost ?? target.supplierCost ?? 0).toFixed(3));
-    const lineSoldCost = Number((unitSupplierCost * qty).toFixed(3));
-    const rawLineSalesTotal = Number((item.total ?? (item.unitPrice || target.sellingPrice) * qty).toFixed(3));
+    if (qty > target.remainingQuantity) {
+      throw new Error(
+        `Insufficient consignment stock for "${target.productName}". Requested ${qty} pcs, available ${target.remainingQuantity} pcs.`
+      );
+    }
+
+    // Consume FIFO consignment batches oldest-first
+    const fifoRes = this.consumeConsignmentBatchesFifoMut(target.id, qty);
+    const unitSupplierCost =
+      fifoRes.consumedQty > 0
+        ? fifoRes.averageUnitCost
+        : Number((item.unitCost ?? target.unitCostExclVat ?? target.supplierCost ?? 0).toFixed(3));
+    const lineSoldCost =
+      fifoRes.consumedQty > 0 ? fifoRes.totalCostExclVat : roundBHD(unitSupplierCost * qty);
+    const linePayableTotal =
+      fifoRes.consumedQty > 0
+        ? fifoRes.totalPayableInclVat
+        : roundBHD((target.unitCostInclVat ?? unitSupplierCost) * qty);
+
+    const rawLineSalesTotal = roundBHD(item.total ?? (item.unitPrice || target.sellingPrice) * qty);
     const invoiceDiscount = Number(sale.discount || 0);
     const invoiceSubtotal = Number(sale.subtotal || 0);
     const proratedDiscount =
       invoiceDiscount > 0 && invoiceSubtotal > 0
-        ? Number(((rawLineSalesTotal * invoiceDiscount) / invoiceSubtotal).toFixed(3))
+        ? roundBHD((rawLineSalesTotal * invoiceDiscount) / invoiceSubtotal)
         : 0;
-    const lineSalesTotal = Number(Math.max(0, rawLineSalesTotal - proratedDiscount).toFixed(3));
-    const lineProfit = Number((lineSalesTotal - lineSoldCost).toFixed(3));
+    const lineSalesTotal = roundBHD(Math.max(0, rawLineSalesTotal - proratedDiscount));
 
-    const newSoldQty = target.soldQuantity + qty;
-    const newRemainingQty = Math.max(0, target.receivedQuantity - newSoldQty);
-    const newSoldCostTotal = Number((target.soldCostTotal + lineSoldCost).toFixed(3));
-    const newSalesTotal = Number((target.salesTotal + lineSalesTotal).toFixed(3));
-    const newProfitTotal = Number((newSalesTotal - newSoldCostTotal).toFixed(3));
-    const newSupplierPayable = Math.max(0, Number((newSoldCostTotal - target.settledAmountTotal).toFixed(3)));
+    // Sales Output VAT for this consignment line
+    const shopSettings = this.getShopSettings(saleShopId);
+    const vatEnabled = shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
+    const shopDefaultRate = normalizeVatRatePercent(shopSettings.taxRate ?? 10) || 10;
+    const saleNormalizedRate = normalizeVatRatePercent(sale.taxRate);
+    const lineVatApplicable =
+      vatEnabled &&
+      (item.vatApplicable !== undefined
+        ? item.vatApplicable
+        : target.sellingVatApplicable !== undefined
+        ? target.sellingVatApplicable
+        : (saleNormalizedRate > 0 || Number(sale.taxAmount || 0) > 0.0001 || shopDefaultRate > 0));
+    const lineTaxRate = !lineVatApplicable
+      ? 0
+      : normalizeVatRatePercent(
+          item.taxRate !== undefined
+            ? item.taxRate
+            : target.sellingVatRate !== undefined
+            ? target.sellingVatRate
+            : saleNormalizedRate > 0
+            ? saleNormalizedRate
+            : shopDefaultRate
+        );
+    const vatCalc = computeSaleLineVat({
+      netLineTotal: lineSalesTotal,
+      vatApplicable: lineVatApplicable,
+      taxRate: lineTaxRate,
+    });
+    const salesVatAmount =
+      item.taxAmount !== undefined ? roundBHD(item.taxAmount) : vatCalc.taxAmount;
+    const salesTotalInclVat =
+      item.totalInclVat !== undefined
+        ? roundBHD(item.totalInclVat)
+        : roundBHD(lineSalesTotal + salesVatAmount);
+
+    // Profit compares Excl-VAT Net Revenue minus Excl-VAT FIFO COGS
+    const lineProfit = roundBHD(lineSalesTotal - lineSoldCost);
 
     const saleDateStr = (sale.date || sale.createdAt || new Date().toISOString()).split('T')[0].split(' ')[0];
     const periodMonth = saleDateStr.slice(0, 7);
     const nowIso = sale.date || sale.createdAt || new Date().toISOString().replace('T', ' ').slice(0, 16);
-
-    const updatedStock: ConsignmentStockItem = {
-      ...target,
-      soldQuantity: newSoldQty,
-      remainingQuantity: newRemainingQty,
-      soldCostTotal: newSoldCostTotal,
-      salesTotal: newSalesTotal,
-      consignmentProfit: newProfitTotal,
-      supplierPayable: newSupplierPayable,
-      updatedAt: nowIso,
-    };
-
-    this.state.consignment_stocks[targetIdx] = updatedStock;
 
     const lineKey = lineIndex !== undefined ? lineIndex : 0;
     const saleLink: ConsignmentSaleLink = {
@@ -16779,9 +20310,15 @@ export class StorageRepository {
       sku: target.sku,
       quantity: qty,
       supplierCost: unitSupplierCost,
-      sellingPrice: Number((lineSalesTotal / qty).toFixed(3)),
+      sellingPrice: roundBHD(lineSalesTotal / qty),
       soldCostTotal: lineSoldCost,
+      soldPayableTotal: linePayableTotal,
       salesTotal: lineSalesTotal,
+      vatApplicable: vatCalc.vatApplicable,
+      vatRate: vatCalc.taxRate,
+      salesVatAmount,
+      salesTotalInclVat,
+      batchAllocations: fifoRes.allocations,
       consignmentProfit: lineProfit,
       settledQuantity: 0,
       settledAmount: 0,
@@ -16794,6 +20331,9 @@ export class StorageRepository {
     this.removeDeletion(saleLink.id, 'consignment_sales');
     this.state.consignment_sales = [saleLink, ...this.state.consignment_sales];
 
+    // Recompute parent ConsignmentStockItem aggregates
+    this.recomputeConsignmentStockAggregateMut(target.id);
+
     const logEntry: ConsignmentStockLog = {
       id: generateStableUniqueId('csl'),
       consignmentStockId: target.id,
@@ -16805,15 +20345,30 @@ export class StorageRepository {
       type: 'sold',
       quantity: -qty,
       supplierCost: unitSupplierCost,
-      sellingPrice: Number((lineSalesTotal / qty).toFixed(3)),
+      sellingPrice: roundBHD(lineSalesTotal / qty),
+      vatApplicable: vatCalc.vatApplicable,
+      vatRate: vatCalc.taxRate,
+      salesVatAmount,
+      salesTotalInclVat,
+      batchAllocations: fifoRes.allocations,
       referenceNo: sale.invoiceNumber,
       date: saleDateStr,
       periodMonth,
       shopId: sale.shopId || target.shopId || saleShopId,
-      notes: `Sold ${qty} pcs on Invoice ${sale.invoiceNumber} (Payable: +${formatBHD(lineSoldCost)}, Profit: +${formatBHD(lineProfit)})`,
+      notes: `Sold ${qty} pcs on Invoice ${sale.invoiceNumber} (FIFO COGS: ${formatBHD(lineSoldCost)}, Payable: ${formatBHD(linePayableTotal)}, Output VAT: ${formatBHD(salesVatAmount)}, Profit: +${formatBHD(lineProfit)})`,
       createdAt: nowIso,
     };
     this.state.consignment_logs = [logEntry, ...this.state.consignment_logs];
+
+    return {
+      link: saleLink,
+      allocations: fifoRes.allocations,
+      totalCostExclVat: lineSoldCost,
+      totalPayableInclVat: linePayableTotal,
+      averageUnitCost: unitSupplierCost,
+      salesVatAmount,
+      salesTotalInclVat,
+    };
   }
 
   public reverseConsignmentSalesForInvoice(
@@ -16838,31 +20393,28 @@ export class StorageRepository {
     const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 16);
     const dateStr = nowIso.split(' ')[0];
 
+    // Remove matching links first so recomputeConsignmentStockAggregateMut calculates cleanly from remaining links
+    this.state.consignment_sales = this.state.consignment_sales.filter((link) => !matchesSaleLink(link));
+
     matchingLinks.forEach((link) => {
       const idx = (this.state.consignment_stocks || []).findIndex((cs) => cs.id === link.consignmentStockId);
       if (idx !== -1) {
         const target = this.state.consignment_stocks[idx];
-        const newSoldQty = Math.max(0, target.soldQuantity - link.quantity);
-        const newRemainingQty = Math.max(0, target.receivedQuantity - newSoldQty);
-        const newSoldCost = Math.max(0, Number((target.soldCostTotal - link.soldCostTotal).toFixed(3)));
-        const newSalesTotal = Math.max(0, Number((target.salesTotal - link.salesTotal).toFixed(3)));
-        const newProfit = Number((newSalesTotal - newSoldCost).toFixed(3));
-        // Preserve actual settled cash paid to supplier (settledAmountTotal) so previously settled amounts still count
-        // unless the settlement itself is reversed via Cash & Bank.
-        const keptSettledAmt = target.settledAmountTotal || 0;
-        const newSettledQty = Math.min(newSoldQty, Math.max(0, target.settledQuantity || 0));
-        const newPayable = Math.max(0, Number((newSoldCost - keptSettledAmt).toFixed(3)));
+        const restoredAllocs = this.restoreConsignmentBatchesFifoMut(
+          target.id,
+          link.quantity,
+          link.batchAllocations
+        );
+        this.recomputeConsignmentStockAggregateMut(target.id);
 
+        // Ensure settledQuantity stays bounded by new soldQuantity
+        const updatedTarget = this.state.consignment_stocks[idx];
+        const keptSettledAmt = updatedTarget.settledAmountTotal || 0;
+        const clampedSettledQty = Math.min(updatedTarget.soldQuantity, Math.max(0, updatedTarget.settledQuantity || 0));
         this.state.consignment_stocks[idx] = {
-          ...target,
-          soldQuantity: newSoldQty,
-          remainingQuantity: newRemainingQty,
-          soldCostTotal: newSoldCost,
-          salesTotal: newSalesTotal,
-          consignmentProfit: newProfit,
-          settledQuantity: newSettledQty,
+          ...updatedTarget,
+          settledQuantity: clampedSettledQty,
           settledAmountTotal: keptSettledAmt,
-          supplierPayable: newPayable,
           updatedAt: nowIso,
         };
 
@@ -16878,11 +20430,16 @@ export class StorageRepository {
           quantity: link.quantity,
           supplierCost: link.supplierCost,
           sellingPrice: link.sellingPrice,
+          vatApplicable: link.vatApplicable,
+          vatRate: link.vatRate,
+          salesVatAmount: link.salesVatAmount,
+          salesTotalInclVat: link.salesTotalInclVat,
+          batchAllocations: restoredAllocs.length > 0 ? restoredAllocs : link.batchAllocations,
           referenceNo: link.invoiceNumber,
           date: dateStr,
           periodMonth: dateStr.slice(0, 7),
           shopId: target.shopId || link.shopId || saleShopId || this.getActiveShopId(),
-          notes: `Reversed ${link.quantity} pcs from Invoice ${link.invoiceNumber}`,
+          notes: `Reversed ${link.quantity} pcs from Invoice ${link.invoiceNumber} (FIFO batch stock & VAT restored)`,
           createdAt: nowIso,
         };
         this.state.consignment_logs = [logEntry, ...(this.state.consignment_logs || [])];
@@ -16902,8 +20459,6 @@ export class StorageRepository {
       });
       this.recordDeletions(markers);
     }
-
-    this.state.consignment_sales = this.state.consignment_sales.filter((link) => !matchesSaleLink(link));
   }
 
   public settleConsignmentSupplier(params: {
@@ -16998,10 +20553,11 @@ export class StorageRepository {
 
       const unsettledUnitsForThisItem = Math.max(0, cs.soldQuantity - cs.settledQuantity);
       const isItemFullySettled = Math.abs(payForThisItem - cs.supplierPayable) <= 0.001;
+      const effectiveUnitLiability = cs.unitCostInclVat ?? cs.supplierCost;
       const unitsSettledNow = isItemFullySettled
         ? unsettledUnitsForThisItem
-        : cs.supplierCost > 0
-        ? Number((payForThisItem / cs.supplierCost).toFixed(2))
+        : effectiveUnitLiability > 0
+        ? Number((payForThisItem / effectiveUnitLiability).toFixed(2))
         : unsettledUnitsForThisItem;
 
       totalUnitsSettled += unitsSettledNow;
@@ -17010,7 +20566,8 @@ export class StorageRepository {
         ? cs.soldQuantity
         : Math.min(cs.soldQuantity, Number((cs.settledQuantity + unitsSettledNow).toFixed(2)));
       const newSettledAmount = Number((cs.settledAmountTotal + payForThisItem).toFixed(3));
-      const newPayable = Math.max(0, Number((cs.soldCostTotal - newSettledAmount).toFixed(3)));
+      const totalLiability = cs.soldPayableTotal ?? cs.soldCostTotal ?? 0;
+      const newPayable = Math.max(0, Number((totalLiability - newSettledAmount).toFixed(3)));
 
       settledItemsSummary.push({
         consignmentStockId: cs.id,
@@ -17018,9 +20575,9 @@ export class StorageRepository {
         productName: cs.productName,
         sku: cs.sku,
         quantitySettled: unitsSettledNow,
-        supplierCost: cs.supplierCost,
+        supplierCost: effectiveUnitLiability,
         payableAmount: payForThisItem,
-        remainingStockAfter: cs.remainingQuantity, // Unsold quantity remains in Consignment Stock!
+        remainingStockAfter: cs.remainingQuantity,
       });
 
       // Update corresponding consignment sale links
@@ -17029,21 +20586,23 @@ export class StorageRepository {
         if (link.consignmentStockId !== cs.id || link.isSettled || itemBudgetForLinks <= 0.0001) {
           return link;
         }
-        const linkUnsettledAmt = Math.max(0, Number((link.soldCostTotal - (link.settledAmount || 0)).toFixed(3)));
+        const linkLiability = link.soldPayableTotal ?? link.soldCostTotal;
+        const linkUnsettledAmt = Math.max(0, Number((linkLiability - (link.settledAmount || 0)).toFixed(3)));
         if (linkUnsettledAmt <= 0.0001) {
-          return { ...link, isSettled: true, settledQuantity: link.quantity, settledAmount: link.soldCostTotal };
+          return { ...link, isSettled: true, settledQuantity: link.quantity, settledAmount: linkLiability };
         }
         const applyAmt = Number(Math.min(linkUnsettledAmt, itemBudgetForLinks).toFixed(3));
         itemBudgetForLinks = Number(Math.max(0, itemBudgetForLinks - applyAmt).toFixed(3));
         const nextSettledAmt = Number(((link.settledAmount || 0) + applyAmt).toFixed(3));
-        const fullyPaidLink = Math.abs(nextSettledAmt - link.soldCostTotal) <= 0.001;
+        const fullyPaidLink = Math.abs(nextSettledAmt - linkLiability) <= 0.001;
+        const linkUnitLiability = link.quantity > 0 ? linkLiability / link.quantity : link.supplierCost;
         return {
           ...link,
           settledAmount: nextSettledAmt,
           settledQuantity: fullyPaidLink
             ? link.quantity
-            : link.supplierCost > 0
-            ? Number((nextSettledAmt / link.supplierCost).toFixed(2))
+            : linkUnitLiability > 0
+            ? Number((nextSettledAmt / linkUnitLiability).toFixed(2))
             : link.quantity,
           isSettled: fullyPaidLink,
           settlementIds: [...(link.settlementIds || []), settlementNumber],
@@ -17132,6 +20691,1078 @@ export class StorageRepository {
       success: true,
       message: `Consignment settlement ${settlementNumber} recorded (${formatBHD(actualPayAmount)} paid to ${supplier.companyName}). Unsold consignment stock remains in inventory.`,
       settlement: newSettlement,
+    };
+  }
+
+  // =========================================================================
+  // WARRANTY REPLACEMENT TRACKING & HISTORY SYSTEM
+  // =========================================================================
+
+  public getWarrantyReplacements(shopIdOverride?: string): WarrantyReplacementRecord[] {
+    const all = this.state.warranty_replacements || [];
+    if (this.isSuperAdmin() && (!shopIdOverride || shopIdOverride === 'all')) {
+      return [...all];
+    }
+    const targetShop = shopIdOverride || this.getActiveShopId();
+    return all.filter((wr) => (wr.shopId || 'branch_1') === targetShop);
+  }
+
+  public getWarrantyReplacementsForSale(
+    saleId?: string,
+    invoiceNumber?: string
+  ): WarrantyReplacementRecord[] {
+    if (!saleId && !invoiceNumber) return [];
+    const normInv = (invoiceNumber || '').trim().toUpperCase();
+    return this.getWarrantyReplacements()
+      .filter(
+        (wr) =>
+          (saleId && wr.originalSaleId === saleId) ||
+          (normInv && (wr.originalInvoiceNumber || '').trim().toUpperCase() === normInv)
+      )
+      .sort((a, b) => {
+        if (a.saleItemIndex !== b.saleItemIndex) return a.saleItemIndex - b.saleItemIndex;
+        if (a.replacementNumber !== b.replacementNumber) return a.replacementNumber - b.replacementNumber;
+        return (a.replacementDate || '').localeCompare(b.replacementDate || '');
+      });
+  }
+
+  public getWarrantyReplacementsForItem(
+    saleId: string,
+    saleItemIndex: number
+  ): WarrantyReplacementRecord[] {
+    return this.getWarrantyReplacements()
+      .filter((wr) => wr.originalSaleId === saleId && wr.saleItemIndex === saleItemIndex)
+      .sort((a, b) => {
+        if (a.replacementNumber !== b.replacementNumber) return a.replacementNumber - b.replacementNumber;
+        const cmp = (a.replacementDate || '').localeCompare(b.replacementDate || '');
+        if (cmp !== 0) return cmp;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      });
+  }
+
+  public processWarrantyReplacement(params: {
+    saleId: string;
+    saleItemIndex: number;
+    replacementDate?: string; // YYYY-MM-DD (defaults to Bahrain today)
+    replacedQuantity?: number;
+    newProductId?: string;
+    oldSerialImei?: string;
+    newSerialImei?: string;
+    defectiveDisposition?: DefectiveUnitDisposition;
+    replacementNotes?: string;
+    isAuthorizedException?: boolean;
+    exceptionReason?: string;
+    clientRequestId?: string;
+  }): {
+    success: boolean;
+    error?: string;
+    record?: WarrantyReplacementRecord;
+  } {
+    const activeUser = this.getActiveUser();
+    const perms = this.getUserPermissions(activeUser);
+
+    if (
+      !this.isModuleAllowed('warranty_lookup', activeUser) ||
+      (!perms.isSuperAdmin && !perms.isAdmin && !perms.actions.create && !perms.actions.edit)
+    ) {
+      return {
+        success: false,
+        error: 'Access Denied: You do not have permission to process warranty replacements.',
+      };
+    }
+
+    const sale = (this.state.sales || []).find((s) => s.id === params.saleId);
+    if (!sale || !this.isItemAccessible(sale.shopId)) {
+      return {
+        success: false,
+        error: 'Original invoice not found or belongs to another shop.',
+      };
+    }
+
+    if (sale.status === 'refunded') {
+      return {
+        success: false,
+        error: 'Cannot process warranty replacement on a refunded/voided invoice.',
+      };
+    }
+
+    const itemShopId = sale.shopId || this.getActiveShopId();
+    if (!this.hasFeatureAccess('action.warranty_replacement', itemShopId)) {
+      return {
+        success: false,
+        error: 'Warranty Replacement feature is not enabled for this shop plan.',
+      };
+    }
+
+    const saleItem = sale.items?.[params.saleItemIndex];
+    if (!saleItem) {
+      return {
+        success: false,
+        error: 'Selected invoice item could not be found.',
+      };
+    }
+
+    // Duplicate click / idempotency guard
+    if (params.clientRequestId) {
+      const existingDup = (this.state.warranty_replacements || []).find(
+        (wr) => wr.clientRequestId && wr.clientRequestId === params.clientRequestId
+      );
+      if (existingDup) {
+        return {
+          success: true,
+          record: existingDup,
+        };
+      }
+    }
+
+    const replacedQty = Math.max(1, Math.floor(Number(params.replacedQuantity) || 1));
+    if (replacedQty > (saleItem.quantity || 1)) {
+      return {
+        success: false,
+        error: `Replacement quantity (${replacedQty}) cannot exceed original sold quantity (${saleItem.quantity}).`,
+      };
+    }
+
+    const replacementDate = parseCanonicalIsoDate(
+      params.replacementDate || getBahrainNowDate()
+    );
+    const nowTimePart = (getBahrainNowDateTime().split(' ')[1] || '12:00:00');
+    const replacementDateTime = `${replacementDate} ${nowTimePart}`;
+
+    const rawWarranty = saleItem.warranty?.trim() || sale.warrantyGranted?.trim() || '';
+    const originalSchedule = calculateOriginalWarrantySchedule(
+      rawWarranty,
+      sale.date || sale.createdAt,
+      replacementDate
+    );
+
+    const allowException = Boolean(params.isAuthorizedException);
+    const canOverrideExpired =
+      perms.isSuperAdmin ||
+      perms.isAdmin ||
+      this.hasFeatureAccess('action.warranty_expired_override', itemShopId);
+
+    if (!originalSchedule.hasWarranty) {
+      if (!allowException) {
+        return {
+          success: false,
+          error: 'This item was sold without warranty. Only an authorized admin exception with reason can replace it.',
+        };
+      }
+      if (!canOverrideExpired) {
+        return {
+          success: false,
+          error: 'Access Denied: Expired / No-Warranty exception override requires Admin or plan authorization.',
+        };
+      }
+      if (!(params.exceptionReason || '').trim()) {
+        return {
+          success: false,
+          error: 'Please enter an audit reason for the authorized warranty exception.',
+        };
+      }
+    } else if (originalSchedule.isExpired) {
+      if (!allowException) {
+        return {
+          success: false,
+          error: `Warranty expired on ${formatDisplayDateDMY(originalSchedule.expiryDateStr)}. Normal warranty replacement is blocked.`,
+        };
+      }
+      if (!canOverrideExpired) {
+        return {
+          success: false,
+          error: 'Access Denied: Only authorized Admin / Super Admin with override access can approve expired warranty exceptions.',
+        };
+      }
+      if (!(params.exceptionReason || '').trim()) {
+        return {
+          success: false,
+          error: 'Please enter an audit reason for the authorized expired warranty exception.',
+        };
+      }
+    }
+
+    const oldImeiClean = (params.oldSerialImei || '').trim();
+    const newImeiClean = (params.newSerialImei || '').trim();
+    if (oldImeiClean && newImeiClean && oldImeiClean.toLowerCase() === newImeiClean.toLowerCase()) {
+      return {
+        success: false,
+        error: 'New Replacement Serial / IMEI cannot be the same as the Old Defective Serial / IMEI.',
+      };
+    }
+
+    // Recent identical click protection (5s window)
+    const nowMs = Date.now();
+    const recentIdentical = (this.state.warranty_replacements || []).find((wr) => {
+      if (wr.originalSaleId !== sale.id || wr.saleItemIndex !== params.saleItemIndex) return false;
+      if ((wr.replacementDate || '') !== replacementDate) return false;
+      if ((wr.oldSerialImei || '') !== oldImeiClean || (wr.newSerialImei || '') !== newImeiClean) return false;
+      const createdMs = new Date(wr.createdAt || 0).getTime();
+      return !isNaN(createdMs) && Math.abs(nowMs - createdMs) < 5000;
+    });
+    if (recentIdentical) {
+      return {
+        success: true,
+        record: recentIdentical,
+      };
+    }
+
+    // Resolve New Replacement Product & New Serial/IMEI
+    const newImeiRecord = newImeiClean
+      ? (this.state.product_imei || []).find(
+          (p) =>
+            (p.shopId || 'branch_1') === itemShopId &&
+            ((p.imei1 && p.imei1.toLowerCase() === newImeiClean.toLowerCase()) ||
+              (p.imei2 && p.imei2.toLowerCase() === newImeiClean.toLowerCase()) ||
+              (p.serialNumber && p.serialNumber.toLowerCase() === newImeiClean.toLowerCase()))
+        )
+      : undefined;
+
+    if (newImeiRecord && newImeiRecord.status !== 'in_stock') {
+      return {
+        success: false,
+        error: `Replacement IMEI / Serial "${newImeiClean}" is currently marked as "${newImeiRecord.status}" and is not available in stock.`,
+      };
+    }
+
+    const originalProd = (this.state.products || []).find(
+      (p) =>
+        (p.shopId || 'branch_1') === itemShopId &&
+        (p.id === saleItem.productId ||
+          (saleItem.sku && p.sku && p.sku.toLowerCase() === saleItem.sku.toLowerCase()) ||
+          p.name.toLowerCase() === saleItem.productName.toLowerCase())
+    );
+
+    const replacementProd =
+      (params.newProductId
+        ? (this.state.products || []).find(
+            (p) => p.id === params.newProductId && (p.shopId || 'branch_1') === itemShopId
+          )
+        : undefined) ||
+      (newImeiRecord?.productId
+        ? (this.state.products || []).find(
+            (p) => p.id === newImeiRecord.productId && (p.shopId || 'branch_1') === itemShopId
+          )
+        : undefined) ||
+      originalProd;
+
+    if (replacementProd && (replacementProd.stock || 0) < replacedQty) {
+      return {
+        success: false,
+        error: `Insufficient replacement stock for "${replacementProd.name}". Available: ${replacementProd.stock || 0}, Required: ${replacedQty}.`,
+      };
+    }
+
+    // Sequential numbering & doc number
+    const existingForItem = this.getWarrantyReplacementsForItem(sale.id, params.saleItemIndex);
+    const nextReplacementNumber =
+      existingForItem.reduce((max, r) => Math.max(max, Number(r.replacementNumber) || 0), 0) + 1;
+
+    const shopReplacements = (this.state.warranty_replacements || []).filter(
+      (wr) => (wr.shopId || 'branch_1') === itemShopId
+    );
+    const yearStr = replacementDate.slice(0, 4) || new Date().getFullYear().toString();
+    let seqNum = shopReplacements.length + 1;
+    let docNumber = `WRP-${yearStr}-${String(seqNum).padStart(4, '0')}`;
+    while (shopReplacements.some((wr) => wr.replacementDocumentNumber === docNumber)) {
+      seqNum += 1;
+      docNumber = `WRP-${yearStr}-${String(seqNum).padStart(4, '0')}`;
+    }
+
+    const replacementId = generateStableUniqueId(
+      'wrp',
+      `${itemShopId}_${sale.id}_${params.saleItemIndex}_${nextReplacementNumber}`
+    );
+
+    const disposition: DefectiveUnitDisposition = params.defectiveDisposition || 'damaged_defective';
+    const notesText = (params.replacementNotes || '').trim();
+    const nowIso = new Date().toISOString();
+
+    // Deduct replacement stock (FIFO) WITHOUT touching any financial revenue, VAT, due, or payment tables
+    let unitCostAtReplacement = replacementProd?.costPrice ?? saleItem.unitCost ?? 0;
+    let totalReplacementCost = Number((unitCostAtReplacement * replacedQty).toFixed(3));
+    let batchAllocations: StockBatchAllocation[] | undefined;
+
+    if (replacementProd) {
+      const prevStock = Number(replacementProd.stock) || 0;
+      const newStock = Math.max(0, this.roundQty(prevStock - replacedQty));
+      const fifoRes = this.consumeBatchesFifoMut(
+        replacementProd,
+        replacedQty,
+        newImeiRecord?.purchaseInvoiceNo
+      );
+      if (fifoRes.allocations && fifoRes.allocations.length > 0) {
+        batchAllocations = fifoRes.allocations;
+        unitCostAtReplacement = fifoRes.averageUnitCost;
+        totalReplacementCost = fifoRes.totalCost;
+      }
+
+      this.state.products = this.state.products.map((p) =>
+        p.id === replacementProd.id
+          ? {
+              ...p,
+              stock: newStock,
+              quantity: newStock,
+              stockBatches: fifoRes.updatedBatches,
+              updatedAt: nowIso,
+            }
+          : p
+      );
+
+      // Sync accessory qty if matched by name
+      const acc = this.state.accessories.find(
+        (a) =>
+          (a.shopId || 'branch_1') === itemShopId &&
+          a.name.toLowerCase() === replacementProd.name.toLowerCase()
+      );
+      if (acc) {
+        this.state.accessories = this.state.accessories.map((a) =>
+          a.id === acc.id
+            ? { ...a, stockQty: Math.max(0, a.stockQty - replacedQty), updatedAt: nowIso }
+            : a
+        );
+      }
+
+      this.recordStockMovement({
+        productId: replacementProd.id,
+        productName: replacementProd.name,
+        sku: replacementProd.sku || replacementProd.code || saleItem.sku || '',
+        shopId: itemShopId,
+        movementType: 'warranty_replacement_out',
+        quantity: -replacedQty,
+        previousStock: prevStock,
+        newStock,
+        referenceType: 'warranty_replacement',
+        referenceId: replacementId,
+        referenceNumber: docNumber,
+        imeis: newImeiClean ? [newImeiClean] : undefined,
+        unitCost: unitCostAtReplacement,
+        unitPrice: 0, // Zero sale price: Warranty Replacement creates NO new sale revenue
+        totalValue: totalReplacementCost,
+        batchAllocations,
+        performedById: activeUser.id,
+        performedByName: activeUser.name,
+        notes: `Warranty Replacement Out (${docNumber}) | Orig Inv: ${sale.invoiceNumber} | Customer: ${sale.customerName}${newImeiClean ? ` | New SN/IMEI: ${newImeiClean}` : ''}${notesText ? ` | ${notesText}` : ''}`,
+        createdAt: replacementDateTime,
+      });
+    }
+
+    // Mark new replacement IMEI as issued/sold against original invoice (with soldPrice: 0 so NO financial sale revenue is implied)
+    if (newImeiRecord) {
+      this.state.product_imei = this.state.product_imei.map((pi) =>
+        pi.id === newImeiRecord.id
+          ? {
+              ...pi,
+              status: 'sold',
+              soldInvoiceNo: sale.invoiceNumber,
+              soldCustomerName: sale.customerName,
+              soldCustomerId: sale.customerId || 'cust_walkin',
+              soldDate: replacementDateTime,
+              soldPrice: 0,
+              notes: `${pi.notes ? `${pi.notes} | ` : ''}Warranty Replacement ${docNumber} (#${nextReplacementNumber}) for Original Inv ${sale.invoiceNumber}`,
+              updatedAt: nowIso,
+            }
+          : pi
+      );
+    }
+
+    // Handle returned defective unit & old Serial/IMEI
+    if (oldImeiClean) {
+      const oldImeiRecord = (this.state.product_imei || []).find(
+        (p) =>
+          (p.shopId || 'branch_1') === itemShopId &&
+          ((p.imei1 && p.imei1.toLowerCase() === oldImeiClean.toLowerCase()) ||
+            (p.imei2 && p.imei2.toLowerCase() === oldImeiClean.toLowerCase()) ||
+            (p.serialNumber && p.serialNumber.toLowerCase() === oldImeiClean.toLowerCase()))
+      );
+      if (oldImeiRecord) {
+        this.state.product_imei = this.state.product_imei.map((pi) =>
+          pi.id === oldImeiRecord.id
+            ? {
+                ...pi,
+                status: disposition === 'restock_sellable' ? 'in_stock' : 'defective',
+                notes: `${pi.notes ? `${pi.notes} | ` : ''}${
+                  disposition === 'restock_sellable'
+                    ? `Returned sellable via Warranty Replacement ${docNumber}`
+                    : `Defective returned under Warranty Replacement ${docNumber} (${disposition === 'vendor_claim' ? 'Vendor Claim' : 'Damaged/Defective Quarantine'})`
+                }`,
+                updatedAt: nowIso,
+              }
+            : pi
+        );
+      }
+    }
+
+    // Only increment sellable stock if explicitly marked 'restock_sellable'.
+    // Otherwise ('damaged_defective' / 'vendor_claim'), keep defective unit completely separate from available sellable stock.
+    const latestOrigProd = originalProd
+      ? this.state.products.find((p) => p.id === originalProd.id)
+      : undefined;
+    if (latestOrigProd) {
+      const curOrigStock = Number(latestOrigProd.stock) || 0;
+      if (disposition === 'restock_sellable') {
+        const restockedStock = this.roundQty(curOrigStock + replacedQty);
+        const existingBatches = this.ensureBatchesForMutation(latestOrigProd);
+        const restockCost = latestOrigProd.costPrice ?? saleItem.unitCost ?? 0;
+        const returnBatch: StockBatch = {
+          id: generateStableUniqueId('bat', `${latestOrigProd.id}_wrp_ret_${docNumber}`),
+          productId: latestOrigProd.id,
+          shopId: itemShopId,
+          sourceType: 'return_in',
+          referenceNumber: docNumber,
+          unitCost: restockCost,
+          sellingPrice: latestOrigProd.sellingPrice,
+          initialQuantity: replacedQty,
+          remainingQuantity: replacedQty,
+          receivedAt: replacementDateTime,
+          notes: `Warranty return restocked as sellable (${docNumber})`,
+          createdAt: nowIso,
+        };
+        const updatedBatches = this.sortBatchesFifo([...existingBatches, returnBatch]);
+        this.state.products = this.state.products.map((p) =>
+          p.id === latestOrigProd.id
+            ? {
+                ...p,
+                stock: restockedStock,
+                quantity: restockedStock,
+                stockBatches: updatedBatches,
+                updatedAt: nowIso,
+              }
+            : p
+        );
+        this.recordStockMovement({
+          productId: latestOrigProd.id,
+          productName: latestOrigProd.name,
+          sku: latestOrigProd.sku || latestOrigProd.code || saleItem.sku || '',
+          shopId: itemShopId,
+          movementType: 'warranty_return_restock',
+          quantity: replacedQty,
+          previousStock: curOrigStock,
+          newStock: restockedStock,
+          referenceType: 'warranty_replacement',
+          referenceId: replacementId,
+          referenceNumber: docNumber,
+          imeis: oldImeiClean ? [oldImeiClean] : undefined,
+          unitCost: restockCost,
+          unitPrice: 0,
+          totalValue: Number((restockCost * replacedQty).toFixed(3)),
+          performedById: activeUser.id,
+          performedByName: activeUser.name,
+          notes: `Returned unit restocked to sellable inventory (${docNumber}) | Orig Inv: ${sale.invoiceNumber}`,
+          createdAt: replacementDateTime,
+        });
+      } else {
+        // Defective quarantine audit movement: 0 change to sellable stock count
+        this.recordStockMovement({
+          productId: latestOrigProd.id,
+          productName: latestOrigProd.name,
+          sku: latestOrigProd.sku || latestOrigProd.code || saleItem.sku || '',
+          shopId: itemShopId,
+          movementType: 'warranty_return_defective',
+          quantity: 0,
+          previousStock: curOrigStock,
+          newStock: curOrigStock,
+          referenceType: 'warranty_replacement',
+          referenceId: replacementId,
+          referenceNumber: docNumber,
+          imeis: oldImeiClean ? [oldImeiClean] : undefined,
+          unitCost: 0,
+          unitPrice: 0,
+          totalValue: 0,
+          performedById: activeUser.id,
+          performedByName: activeUser.name,
+          notes: `Defective unit (${replacedQty} pcs) quarantined (${disposition === 'vendor_claim' ? 'Vendor Claim' : 'Damaged / Defective'}) via ${docNumber} — excluded from sellable stock`,
+          createdAt: replacementDateTime,
+        });
+      }
+    }
+
+    const origUnitPrice =
+      typeof saleItem.unitPrice === 'number' && !isNaN(saleItem.unitPrice)
+        ? saleItem.unitPrice
+        : typeof saleItem.sellingPrice === 'number' && !isNaN(saleItem.sellingPrice)
+        ? saleItem.sellingPrice
+        : undefined;
+    const origQty = Math.max(1, Number(saleItem.quantity) || 1);
+    const origLineTotal =
+      typeof saleItem.total === 'number' && !isNaN(saleItem.total)
+        ? saleItem.total
+        : typeof saleItem.totalRevenue === 'number' && !isNaN(saleItem.totalRevenue)
+        ? saleItem.totalRevenue
+        : origUnitPrice !== undefined
+        ? Number((origUnitPrice * origQty - (Number(saleItem.discount) || 0)).toFixed(3))
+        : undefined;
+
+    const originalSaleIso = parseCanonicalIsoDate(sale.date || sale.createdAt);
+    const record: WarrantyReplacementRecord = {
+      id: replacementId,
+      replacementDocumentNumber: docNumber,
+      shopId: itemShopId,
+      originalSaleId: sale.id,
+      originalInvoiceNumber: sale.invoiceNumber,
+      originalSaleDate: originalSaleIso, // Immutable
+      saleItemIndex: params.saleItemIndex,
+      originalProductId: saleItem.productId || originalProd?.id || '',
+      originalProductName: saleItem.productName,
+      originalProductModel: originalProd?.model || undefined,
+      originalProductSku: saleItem.sku || originalProd?.sku || undefined,
+      originalQuantity: saleItem.quantity,
+      originalUnitSellingPrice: origUnitPrice,
+      originalTotalSellingPrice: origLineTotal,
+      originalWarrantyDuration: originalSchedule.hasWarranty
+        ? originalSchedule.durationLabel
+        : rawWarranty || 'No Warranty',
+      originalWarrantyStartDate: originalSchedule.startDateStr || originalSaleIso, // Immutable
+      originalWarrantyExpiryDate: originalSchedule.expiryDateStr || originalSaleIso, // Immutable
+      customerId: sale.customerId,
+      customerName: sale.customerName || 'Walk-in Customer',
+      customerPhone: sale.customerPhone || '',
+      replacementNumber: nextReplacementNumber,
+      replacementDate,
+      replacementDateTime,
+      replacedQuantity: replacedQty,
+      newProductId: replacementProd?.id || saleItem.productId,
+      newProductName: replacementProd?.name || saleItem.productName,
+      newProductModel: replacementProd?.model || originalProd?.model,
+      newProductSku: replacementProd?.sku || saleItem.sku,
+      oldSerialImei: oldImeiClean || undefined,
+      newSerialImei: newImeiClean || undefined,
+      oldSerialImeis: oldImeiClean ? [oldImeiClean] : undefined,
+      newSerialImeis: newImeiClean ? [newImeiClean] : undefined,
+      defectiveDisposition: disposition,
+      replacementNotes: notesText,
+      isAuthorizedException: allowException || undefined,
+      exceptionReason: allowException ? (params.exceptionReason || '').trim() : undefined,
+      remainingDaysAtReplacement: originalSchedule.remainingDays,
+      processedById: activeUser.id,
+      processedByName: activeUser.name,
+      unitCostAtReplacement,
+      totalReplacementCost,
+      batchAllocations,
+      clientRequestId: params.clientRequestId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.warranty_replacements = [
+      record,
+      ...(this.state.warranty_replacements || []),
+    ];
+
+    this.persist();
+    return {
+      success: true,
+      record,
+    };
+  }
+
+  // ==========================================
+  // POST-SALE STAFF / SALESMAN REASSIGNMENT
+  // ==========================================
+
+  public canAssignInvoiceStaff(user?: UserStaff | null): boolean {
+    const actor = user || this.getActiveUser();
+    if (!actor || actor.active === false) return false;
+    if (this.getBlockedShopLicenseForUser(actor)) return false;
+    const perms = this.getUserPermissions(actor);
+    return Boolean(
+      perms.isSuperAdmin ||
+      perms.isAdmin ||
+      perms.canAssignInvoiceStaff ||
+      perms.canEditInvoices
+    );
+  }
+
+  public getStaffAssignmentHistory(
+    saleId?: string,
+    shopId?: string
+  ): StaffAssignmentHistoryEntry[] {
+    const activeShop = shopId || this.getActiveShopId();
+    const isSuperAll = this.isSuperAdmin() && (!activeShop || activeShop === 'all');
+    const targetShop = activeShop || 'branch_1';
+    return (this.state.staff_assignment_logs || [])
+      .filter((entry) => {
+        if (!entry) return false;
+        const entryShop = entry.shopId || 'branch_1';
+        if (!isSuperAll && entryShop !== targetShop) return false;
+        if (saleId && entry.saleId !== saleId && entry.invoiceNumber !== saleId) return false;
+        return true;
+      })
+      .sort((a, b) => (b.changedAt || b.createdAt || '').localeCompare(a.changedAt || a.createdAt || ''));
+  }
+
+  public resolveSaleStaffSelection(
+    sale: Sale | null | undefined,
+    salesmenList?: Salesman[]
+  ): {
+    selectionValue: string;
+    staffType: StaffAssignmentType;
+    staffId: string;
+    staffName: string;
+  } {
+    if (!sale) {
+      return {
+        selectionValue: '__not_assigned__',
+        staffType: 'unassigned',
+        staffId: '__not_assigned__',
+        staffName: 'Not Assigned',
+      };
+    }
+
+    const saleShop = sale.shopId || 'branch_1';
+    const list = (salesmenList || this.state.salesmen || []).filter(
+      (sm) => (sm.shopId || 'branch_1') === saleShop
+    );
+    const rawSmId = (sale.salesmanId || '').trim();
+    const rawSmName = (sale.salesmanName || '').trim();
+    const rawSmNameLower = rawSmName.toLowerCase();
+    const rawCashierId = (sale.cashierId || '').trim();
+    const rawCashierName = (sale.cashierName || '').trim();
+    const rawCashierNameLower = rawCashierName.toLowerCase();
+
+    if (rawSmId === '__not_assigned__' || rawSmNameLower === 'not assigned') {
+      return {
+        selectionValue: '__not_assigned__',
+        staffType: 'unassigned',
+        staffId: '__not_assigned__',
+        staffName: 'Not Assigned',
+      };
+    }
+
+    if (
+      rawSmId === '__owner_admin__' ||
+      rawSmNameLower === 'owner / admin' ||
+      rawSmNameLower === 'owner' ||
+      rawSmNameLower === 'admin'
+    ) {
+      return {
+        selectionValue: '__owner_admin__',
+        staffType: 'owner_admin',
+        staffId: '__owner_admin__',
+        staffName: rawSmName || 'Owner / Admin',
+      };
+    }
+
+    if (rawSmId) {
+      const matched = list.find((sm) => sm.id === rawSmId);
+      return {
+        selectionValue: rawSmId,
+        staffType: 'salesman',
+        staffId: rawSmId,
+        staffName: matched?.name || rawSmName || rawSmId,
+      };
+    }
+
+    // Legacy completed sales that only saved salesmanName without salesmanId
+    if (rawSmName) {
+      const matchedByName = list.find(
+        (sm) => sm.name.trim().toLowerCase() === rawSmNameLower
+      );
+      if (matchedByName) {
+        return {
+          selectionValue: matchedByName.id,
+          staffType: 'legacy',
+          staffId: matchedByName.id,
+          staffName: matchedByName.name,
+        };
+      }
+      return {
+        selectionValue: '__legacy_named__',
+        staffType: 'legacy',
+        staffId: '',
+        staffName: rawSmName,
+      };
+    }
+
+    if (rawCashierId === '__not_assigned__' || rawCashierNameLower === 'not assigned') {
+      return {
+        selectionValue: '__not_assigned__',
+        staffType: 'unassigned',
+        staffId: '__not_assigned__',
+        staffName: 'Not Assigned',
+      };
+    }
+
+    if (
+      rawCashierId === '__owner_admin__' ||
+      rawCashierNameLower === 'owner / admin' ||
+      rawCashierNameLower === 'owner' ||
+      rawCashierNameLower === 'admin'
+    ) {
+      return {
+        selectionValue: '__owner_admin__',
+        staffType: 'owner_admin',
+        staffId: '__owner_admin__',
+        staffName: rawCashierName || 'Owner / Admin',
+      };
+    }
+
+    if (rawCashierName) {
+      const matchedCashier = list.find(
+        (sm) => sm.name.trim().toLowerCase() === rawCashierNameLower
+      );
+      if (matchedCashier) {
+        return {
+          selectionValue: matchedCashier.id,
+          staffType: 'legacy',
+          staffId: matchedCashier.id,
+          staffName: matchedCashier.name,
+        };
+      }
+      return {
+        selectionValue: '__not_assigned__',
+        staffType: 'unassigned',
+        staffId: '__not_assigned__',
+        staffName: rawCashierName,
+      };
+    }
+
+    return {
+      selectionValue: '__not_assigned__',
+      staffType: 'unassigned',
+      staffId: '__not_assigned__',
+      staffName: 'Not Assigned',
+    };
+  }
+
+  /**
+   * Reassigns the Agent / Salesman / Staff on an already completed sale without altering
+   * any financial amounts, item quantities, discounts, VAT, payments, customer dues, profits, or stock.
+   * Dynamically updates salesman sales history, hand-cash attribution, and item-wise profit commission.
+   */
+  public reassignSaleStaff(
+    saleIdOrInvoiceNumber: string,
+    params: {
+      targetType: 'salesman' | 'owner_admin' | 'unassigned';
+      salesmanId?: string;
+      reason?: string;
+      clientRequestId?: string;
+    }
+  ): {
+    success: boolean;
+    error?: string;
+    updatedSale?: Sale;
+    historyEntry?: StaffAssignmentHistoryEntry;
+    noOp?: boolean;
+  } {
+    const actor = this.getActiveUser();
+    if (!this.canAssignInvoiceStaff(actor)) {
+      return {
+        success: false,
+        error: 'Access Denied: Only authorized Admin, Manager, or permitted staff can change invoice staff assignments.',
+      };
+    }
+
+    const reqId = (params.clientRequestId || '').trim();
+    if (reqId) {
+      const existingReq = (this.state.staff_assignment_logs || []).find(
+        (log) => log.clientRequestId && log.clientRequestId === reqId
+      );
+      if (existingReq) {
+        const existingSale = this.state.sales.find((s) => s.id === existingReq.saleId);
+        return {
+          success: true,
+          noOp: true,
+          updatedSale: existingSale,
+          historyEntry: existingReq,
+        };
+      }
+    }
+
+    const saleIdx = this.state.sales.findIndex(
+      (s) => s.id === saleIdOrInvoiceNumber || s.invoiceNumber === saleIdOrInvoiceNumber
+    );
+    const targetSale = saleIdx !== -1 ? this.state.sales[saleIdx] : undefined;
+
+    if (!targetSale) {
+      // Check if it is a virtual repair invoice built from RepairTicket / InvoiceRecord
+      const unifiedMatch = getUnifiedSalesAndRepairInvoices(
+        [],
+        this.state.repairs || [],
+        this.state.invoices || []
+      ).find((s) => s.id === saleIdOrInvoiceNumber || s.invoiceNumber === saleIdOrInvoiceNumber);
+
+      if (!unifiedMatch) {
+        return { success: false, error: 'Completed sale invoice not found.' };
+      }
+
+      const virtualShopId = unifiedMatch.shopId || 'branch_1';
+      if (!this.isItemAccessible(virtualShopId)) {
+        return {
+          success: false,
+          error: 'Forbidden: Cannot reassign staff for an invoice belonging to another shop.',
+        };
+      }
+
+      if (unifiedMatch.status === 'refunded') {
+        return {
+          success: false,
+          error: 'Cannot change staff assignment on a refunded invoice.',
+        };
+      }
+
+      let nextSmId = '';
+      let nextSmName = 'Not Assigned';
+      let nextCashierId = '__not_assigned__';
+      let nextCashierName = 'Not Assigned';
+      let nextIsFieldSale = false;
+      let nextStaffType: 'salesman' | 'owner_admin' | 'unassigned' = 'unassigned';
+
+      if (params.targetType === 'salesman') {
+        const sm = (this.state.salesmen || []).find((m) => m.id === params.salesmanId);
+        if (!sm) {
+          return { success: false, error: 'Selected salesman/staff member was not found.' };
+        }
+        if ((sm.shopId || 'branch_1') !== virtualShopId) {
+          return {
+            success: false,
+            error: 'Forbidden: Cannot assign a staff member from a different shop.',
+          };
+        }
+        nextSmId = sm.id;
+        nextSmName = sm.name;
+        nextCashierId = sm.id;
+        nextCashierName = sm.name;
+        nextIsFieldSale = true;
+        nextStaffType = 'salesman';
+      } else if (params.targetType === 'owner_admin') {
+        nextSmId = '';
+        nextSmName = 'Owner / Admin';
+        nextCashierId = '__owner_admin__';
+        nextCashierName = 'Owner / Admin';
+        nextIsFieldSale = false;
+        nextStaffType = 'owner_admin';
+      }
+
+      const prevInfo = this.resolveSaleStaffSelection(unifiedMatch, this.state.salesmen);
+      const isSame =
+        prevInfo.staffType === nextStaffType &&
+        (nextStaffType !== 'salesman' || prevInfo.staffId === nextSmId);
+      if (isSame) {
+        return { success: true, noOp: true, updatedSale: unifiedMatch };
+      }
+
+      const nowIso = new Date().toISOString();
+      const actorRole = normalizeUserRole(actor.role);
+      const invIdx = (this.state.invoices || []).findIndex(
+        (inv) =>
+          inv.id === unifiedMatch.id ||
+          inv.invoiceNumber === unifiedMatch.invoiceNumber ||
+          (unifiedMatch.repairTicketId && inv.repairTicketId === unifiedMatch.repairTicketId)
+      );
+
+      if (invIdx !== -1) {
+        const existingInv = this.state.invoices[invIdx];
+        this.state.invoices[invIdx] = {
+          ...existingInv,
+          salesmanId: nextSmId,
+          salesmanName: nextSmName,
+          isFieldSale: nextIsFieldSale,
+          cashierName: nextCashierName,
+          createdById: nextCashierId,
+          createdByName: nextCashierName,
+          updatedAt: nowIso,
+        };
+      }
+
+      const historyEntry: StaffAssignmentHistoryEntry = {
+        id: generateStableUniqueId('salog'),
+        shopId: virtualShopId,
+        saleId: unifiedMatch.id,
+        invoiceNumber: unifiedMatch.invoiceNumber,
+        previousStaffId: prevInfo.staffId,
+        previousStaffName: prevInfo.staffName,
+        previousStaffType: prevInfo.staffType,
+        newStaffId: nextStaffType === 'salesman' ? nextSmId : nextCashierId,
+        newStaffName: nextSmName,
+        newStaffType: nextStaffType,
+        changedAt: nowIso,
+        changedAtDisplay: formatDateTime12h(nowIso),
+        changedByUserId: actor.id,
+        changedByUserName: actor.name,
+        changedByUserRole: actorRole,
+        reason: (params.reason || '').trim() || undefined,
+        clientRequestId: reqId || undefined,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      this.state.staff_assignment_logs = [
+        historyEntry,
+        ...(this.state.staff_assignment_logs || []),
+      ];
+
+      this.persist();
+      return {
+        success: true,
+        updatedSale: {
+          ...unifiedMatch,
+          salesmanId: nextSmId,
+          salesmanName: nextSmName,
+          isFieldSale: nextIsFieldSale,
+          cashierId: nextCashierId,
+          cashierName: nextCashierName,
+          staffAssignmentUpdatedAt: nowIso,
+          staffAssignmentUpdatedBy: actor.name,
+          updatedAt: nowIso,
+        },
+        historyEntry,
+      };
+    }
+
+    const saleShopId = targetSale.shopId || 'branch_1';
+    if (!this.isItemAccessible(saleShopId)) {
+      return {
+        success: false,
+        error: 'Forbidden: Cannot reassign staff for an invoice belonging to another shop.',
+      };
+    }
+
+    if (targetSale.status === 'refunded') {
+      return {
+        success: false,
+        error: 'Cannot change staff assignment on a refunded invoice.',
+      };
+    }
+
+    let nextSmId = '';
+    let nextSmName = 'Not Assigned';
+    let nextCashierId = '__not_assigned__';
+    let nextCashierName = 'Not Assigned';
+    let nextIsFieldSale = false;
+    let nextStaffType: 'salesman' | 'owner_admin' | 'unassigned' = 'unassigned';
+
+    if (params.targetType === 'salesman') {
+      const sm = (this.state.salesmen || []).find((m) => m.id === params.salesmanId);
+      if (!sm) {
+        return { success: false, error: 'Selected salesman/staff member was not found.' };
+      }
+      if ((sm.shopId || 'branch_1') !== saleShopId) {
+        return {
+          success: false,
+          error: 'Forbidden: Cannot assign a staff member from a different shop.',
+        };
+      }
+      nextSmId = sm.id;
+      nextSmName = sm.name;
+      nextCashierId = sm.id;
+      nextCashierName = sm.name;
+      nextIsFieldSale = true;
+      nextStaffType = 'salesman';
+    } else if (params.targetType === 'owner_admin') {
+      nextSmId = '';
+      nextSmName = 'Owner / Admin';
+      nextCashierId = '__owner_admin__';
+      nextCashierName = 'Owner / Admin';
+      nextIsFieldSale = false;
+      nextStaffType = 'owner_admin';
+    } else {
+      nextSmId = '';
+      nextSmName = 'Not Assigned';
+      nextCashierId = '__not_assigned__';
+      nextCashierName = 'Not Assigned';
+      nextIsFieldSale = false;
+      nextStaffType = 'unassigned';
+    }
+
+    const prevInfo = this.resolveSaleStaffSelection(targetSale, this.state.salesmen);
+
+    // Prevent redundant no-op duplicate writes when target already matches exact saved staff assignment
+    const alreadyExactMatch =
+      prevInfo.staffType === nextStaffType &&
+      ((nextStaffType === 'salesman' && targetSale.salesmanId === nextSmId && targetSale.isFieldSale === true) ||
+        (nextStaffType === 'owner_admin' && targetSale.salesmanId === '' && targetSale.cashierId === '__owner_admin__') ||
+        (nextStaffType === 'unassigned' && targetSale.salesmanId === '' && targetSale.cashierId === '__not_assigned__'));
+
+    if (alreadyExactMatch) {
+      return {
+        success: true,
+        noOp: true,
+        updatedSale: targetSale,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const actorRole = normalizeUserRole(actor.role);
+
+    // Strictly preserve ALL financial, tax, item, payment, customer due, profit, and date fields unchanged
+    const updatedSale: Sale = {
+      ...targetSale,
+      salesmanId: nextSmId,
+      salesmanName: nextSmName,
+      isFieldSale: nextIsFieldSale,
+      cashierId: nextCashierId,
+      cashierName: nextCashierName,
+      staffAssignmentUpdatedAt: nowIso,
+      staffAssignmentUpdatedBy: actor.name,
+      updatedAt: nowIso,
+    };
+
+    const nextSales = [...this.state.sales];
+    nextSales[saleIdx] = updatedSale;
+    this.state.sales = nextSales;
+
+    // Mirror attribution metadata to linked InvoiceRecord(s) without modifying totals/dates/payments
+    this.state.invoices = (this.state.invoices || []).map((inv) => {
+      const isMatch =
+        inv.referenceId === targetSale.id ||
+        inv.invoiceNumber === targetSale.invoiceNumber;
+      if (!isMatch || (inv.shopId || 'branch_1') !== saleShopId) return inv;
+      return {
+        ...inv,
+        salesmanId: nextSmId,
+        salesmanName: nextSmName,
+        isFieldSale: nextIsFieldSale,
+        cashierName: nextCashierName,
+        updatedAt: nowIso,
+      };
+    });
+
+    const historyEntry: StaffAssignmentHistoryEntry = {
+      id: generateStableUniqueId('salog'),
+      shopId: saleShopId,
+      saleId: targetSale.id,
+      invoiceNumber: targetSale.invoiceNumber,
+      previousStaffId: prevInfo.staffId,
+      previousStaffName: prevInfo.staffName,
+      previousStaffType: prevInfo.staffType,
+      newStaffId: nextStaffType === 'salesman' ? nextSmId : nextCashierId,
+      newStaffName: nextSmName,
+      newStaffType: nextStaffType,
+      changedAt: nowIso,
+      changedAtDisplay: formatDateTime12h(nowIso),
+      changedByUserId: actor.id,
+      changedByUserName: actor.name,
+      changedByUserRole: actorRole,
+      reason: (params.reason || '').trim() || undefined,
+      clientRequestId: reqId || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.staff_assignment_logs = [
+      historyEntry,
+      ...(this.state.staff_assignment_logs || []),
+    ];
+
+    this.persist();
+
+    // Update public QR receipt staff name if invoice was already published
+    if (updatedSale.publicQrId && updatedSale.publicQrToken) {
+      const shopSettings = this.getShopSettings(saleShopId);
+      const branch = (this.state.branches || []).find((b) => b.id === saleShopId);
+      void publishPublicInvoiceForSale({
+        sale: updatedSale,
+        settings: shopSettings,
+        branch,
+        force: true,
+      }).catch(() => {});
+    }
+
+    return {
+      success: true,
+      updatedSale,
+      historyEntry,
     };
   }
 }

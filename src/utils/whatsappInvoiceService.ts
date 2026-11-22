@@ -1,5 +1,5 @@
 import { Sale, PurchaseOrder, RepairTicket, StoreSettings, Customer, Salesman } from '../types';
-import { formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
+import { storage, formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
 import { formatTime12h, getCurrentTime12h, sanitizeCustomerNotes } from './dateUtils';
 import {
   generateInvoicePdfBlob,
@@ -16,15 +16,17 @@ import {
 import {
   getSaleItemDiscountDisplay,
   getInvoiceSummaryMetrics,
+  resolveSaleVatPresentation,
 } from './invoiceDiscountSummary';
+import { normalizeVatRatePercent } from './consignmentVat';
 
 /**
  * Official Shop Test WhatsApp Number (Requirements 14 & 15):
  * Used exclusively when testing the WhatsApp invoice workflow so test messages
  * are NEVER sent to unknown or unrelated people's numbers.
  */
-export const SHOP_TEST_WHATSAPP_NUMBER = '+973 34586629';
-export const SHOP_TEST_WHATSAPP_DIGITS = '97334586629';
+export const SHOP_TEST_WHATSAPP_NUMBER = '';
+export const SHOP_TEST_WHATSAPP_DIGITS = '';
 
 export interface NormalizedWhatsAppPhone {
   isValid: boolean;
@@ -347,7 +349,7 @@ export function formatWhatsAppInvoiceTextMessage(params: {
     transactionType,
     invoiceAmount,
     transactionBalance,
-    firmName = 'Quick Line Phone',
+    firmName = '',
     customMessage1,
     customMessage,
     instagramUrl,
@@ -359,7 +361,7 @@ export function formatWhatsAppInvoiceTextMessage(params: {
     return '';
   }
 
-  const cleanFirm = (firmName || 'Quick Line Phone').trim();
+  const cleanFirm = (firmName || '').trim();
   const cleanCustom1 = (customMessage1 || '').trim();
   const cleanCustom2 = (customMessage || '').trim();
 
@@ -392,9 +394,11 @@ export function formatWhatsAppInvoiceTextMessage(params: {
     `Balance: ${formatBHD(transactionBalance)}`,
     '',
     'Thanks for doing business with us.',
-    'Regards,',
-    cleanFirm
+    'Regards,'
   );
+  if (cleanFirm) {
+    lines.push(cleanFirm);
+  }
 
   // 3. Optional Custom Message 2 after default invoice message (skip cleanly if empty)
   if (cleanCustom2) {
@@ -471,6 +475,15 @@ export function composeWhatsAppInvoiceMessage(params: {
  *
  * When Disabled: returns "" so ONLY the PNG invoice photo is sent.
  */
+export interface WhatsAppFeatureAccessFlags {
+  allowSendInvoice?: boolean;
+  allowNormalText?: boolean;
+  allowCtrlVPng?: boolean;
+  allowPdfImageAttachment?: boolean;
+  allowCustomTemplates?: boolean;
+  allowCloudApi?: boolean;
+}
+
 export function buildWhatsAppInvoiceMessage(params: {
   sale?: Sale | null;
   purchase?: PurchaseOrder | null;
@@ -484,8 +497,23 @@ export function buildWhatsAppInvoiceMessage(params: {
   transactionType?: string;
   invoiceAmount?: number;
   transactionBalance?: number;
+  shopId?: string;
+  featureAccess?: WhatsAppFeatureAccessFlags;
 }): string {
-  const { sale, purchase, repairTicket, settings } = params;
+  const { sale, purchase, repairTicket, settings, shopId, featureAccess } = params;
+  const resolvedShopId =
+    shopId || sale?.shopId || purchase?.shopId || repairTicket?.shopId;
+
+  const canUseNormalText =
+    featureAccess?.allowNormalText !== undefined
+      ? featureAccess.allowNormalText
+      : typeof storage?.hasFeatureAccess === 'function'
+      ? storage.hasFeatureAccess('whatsapp.normal_text', resolvedShopId)
+      : true;
+
+  if (!canUseNormalText) {
+    return '';
+  }
 
   // Persistent shop-specific setting: "WhatsApp Invoice Text Message"
   const isTextEnabled =
@@ -497,16 +525,31 @@ export function buildWhatsAppInvoiceMessage(params: {
     return '';
   }
 
-  const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
-  const firmName = settings?.shopName || settings?.storeName || (isMainShop ? 'Quick Line Phone' : '');
+  const firmName = settings?.shopName || settings?.storeName || '';
 
-  // Extract custom message 1, custom message 2, and optional link fields
-  const customText1 = (settings?.whatsappCustomMessage1 || '').trim();
-  let customText2 = (settings?.whatsappCustomMessage || '').trim();
-  let instaUrl = (settings?.whatsappInstagram !== undefined ? settings.whatsappInstagram : '').trim();
-  let locUrl = (settings?.whatsappLocation !== undefined ? settings.whatsappLocation : '').trim();
+  const canUseCustomTemplates =
+    featureAccess?.allowCustomTemplates !== undefined
+      ? featureAccess.allowCustomTemplates
+      : typeof storage?.hasFeatureAccess === 'function'
+      ? storage.hasFeatureAccess('whatsapp.custom_templates', resolvedShopId)
+      : true;
 
-  if (settings?.whatsappInstagram === undefined && settings?.whatsappLocation === undefined && settings?.whatsappCustomMessage) {
+  // Extract custom message 1, custom message 2, and optional link fields (gated by whatsapp.custom_templates)
+  const customText1 = canUseCustomTemplates ? (settings?.whatsappCustomMessage1 || '').trim() : '';
+  let customText2 = canUseCustomTemplates ? (settings?.whatsappCustomMessage || '').trim() : '';
+  let instaUrl = canUseCustomTemplates
+    ? (settings?.whatsappInstagram !== undefined ? settings.whatsappInstagram : '').trim()
+    : '';
+  let locUrl = canUseCustomTemplates
+    ? (settings?.whatsappLocation !== undefined ? settings.whatsappLocation : '').trim()
+    : '';
+
+  if (
+    canUseCustomTemplates &&
+    settings?.whatsappInstagram === undefined &&
+    settings?.whatsappLocation === undefined &&
+    settings?.whatsappCustomMessage
+  ) {
     const parsed = parseWhatsAppCustomMessageParts(settings.whatsappCustomMessage);
     customText2 = parsed.customText;
     instaUrl = parsed.instaInputValue;
@@ -832,23 +875,23 @@ export async function generateInvoiceImageBlob(params: {
     const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customersList, salesList);
     const isRepairSale = Boolean(isSale && sale && sale.invoiceType === 'repair');
     const staffName = isSale ? resolveInvoiceStaffName(sale, salesmenList) : '';
-    const isMainShop = settings?.shopName?.includes('Quick Line Phone') || !settings?.shopName;
-    const shopName = settings?.shopName || settings?.storeName || (isMainShop ? 'Quick Line Phone' : '');
-    const shopTagline =
-      settings?.tagline || (isMainShop ? 'Mobile Phones, Accessories & Certified Repair Center' : '');
-    const shopAddress = settings?.address || settings?.location || (isMainShop ? 'Kingdom of Bahrain' : '');
-    const shopPhone = settings?.phone || (isMainShop ? '+973 3998 7412' : '');
+    const shopName = settings?.shopName || settings?.storeName || '';
+    const shopTagline = settings?.tagline || '';
+    const shopAddress = settings?.address || settings?.location || '';
+    const shopPhone = settings?.phone || '';
     const shopEmail = (settings?.email || '').trim();
     const shopCr = (settings?.crNumber || '').trim();
-    const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
+    const saleVatPresentation = resolveSaleVatPresentation(sale, settings);
+    const isVatEnabled = isSale
+      ? saleVatPresentation.isVatApplied
+      : settings?.vatEnabled !== false && settings?.enableVat !== false;
     const shopVatNumber = isVatEnabled ? (settings?.vatNumber || '').trim() : '';
-    const rawSavedTaxRate = Number(settings?.taxRate ?? 10);
-    const configuredTaxRate =
-      !isNaN(rawSavedTaxRate) && rawSavedTaxRate > 0
-        ? rawSavedTaxRate < 1
-          ? Number((rawSavedTaxRate * 100).toFixed(2))
-          : rawSavedTaxRate
-        : 10;
+    const baseConfiguredTaxRate = normalizeVatRatePercent(settings?.taxRate ?? 10) || 10;
+    const configuredTaxRate = isSale
+      ? saleVatPresentation.taxRatePercent
+      : isVatEnabled
+      ? baseConfiguredTaxRate
+      : 0;
     const docNumber = (isSale ? sale?.invoiceNumber : repairTicket?.ticketNumber) || 'INV-000';
     const customerName =
       (isSale ? sale?.customerName : repairTicket?.customerName) || 'Walk-in Customer';
@@ -872,12 +915,7 @@ export async function generateInvoiceImageBlob(params: {
     let vatQrMissingNotice: string | null = null;
     if (isVatEnabled && isVatQrOptionEnabledForShop(settings) && isSale && sale) {
       try {
-        const normalizedSaleTaxRate =
-          typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
-            ? sale.taxRate > 0 && sale.taxRate < 1
-              ? Number((sale.taxRate * 100).toFixed(2))
-              : sale.taxRate
-            : configuredTaxRate;
+        const normalizedSaleTaxRate = saleVatPresentation.taxRatePercent;
         const vatRes = await generateVatInvoiceQrResult({
           saleId: sale.id,
           shopId: (sale.shopId || settings?.id || 'branch_1').trim(),
@@ -1048,48 +1086,46 @@ export async function generateInvoiceImageBlob(params: {
           ctx.fillText(line, textStartX, subY + 12);
           subY += 16;
         });
-        ctx.font = '600 10.5px Inter, system-ui, sans-serif';
-        ctx.fillStyle = '#64748b';
-        ctx.fillText(
-          'كويك لاين فون - هواتف ذكية وإكسسوارات ومركز صيانة معتمد',
-          textStartX,
-          subY + 12
-        );
       }
 
       let contactY = y + hPad + brandBlockH + 8;
-      // Location (MapPin) Icon + Address
-      if (!dryRun) {
-        drawCanvasMapPinIcon(ctx, innerLeftX + 6, contactY + 4, 6.2, theme.primaryHex);
-        ctx.fillStyle = '#475569';
-        ctx.font = '400 11.5px Inter, system-ui, sans-serif';
-      }
-      addrLines.forEach((line) => {
+      // Location (MapPin) Icon + Address (only when saved)
+      if (shopAddress && addrLines.length > 0) {
         if (!dryRun) {
-          ctx.fillText(line, innerLeftX + 18, contactY + 8);
+          drawCanvasMapPinIcon(ctx, innerLeftX + 6, contactY + 4, 6.2, theme.primaryHex);
+          ctx.fillStyle = '#475569';
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
         }
-        contactY += 17;
-      });
+        addrLines.forEach((line) => {
+          if (!dryRun) {
+            ctx.fillText(line, innerLeftX + 18, contactY + 8);
+          }
+          contactY += 17;
+        });
+      }
 
       // Phone Icon + Tel + Email Icon + Email
-      if (!dryRun) {
-        drawCanvasPhoneIcon(ctx, innerLeftX + 6, contactY + 4, 5.8, theme.primaryHex);
-        ctx.fillStyle = '#475569';
-        ctx.font = '500 11px monospace';
-        const telStr = `Tel: ${shopPhone}`;
-        ctx.fillText(telStr, innerLeftX + 18, contactY + 8);
-
-        if (shopEmail) {
-          const telW = ctx.measureText(telStr).width;
-          const mailX = innerLeftX + 18 + telW + 18;
-          drawCanvasMailIcon(ctx, mailX + 6, contactY + 4, 5.8, theme.primaryHex);
-          ctx.fillText(`Email: ${shopEmail}`, mailX + 18, contactY + 8);
+      if (shopPhone || shopEmail) {
+        if (!dryRun) {
+          let rowX = innerLeftX;
+          ctx.fillStyle = '#475569';
+          ctx.font = '500 11px monospace';
+          if (shopPhone) {
+            drawCanvasPhoneIcon(ctx, rowX + 6, contactY + 4, 5.8, theme.primaryHex);
+            const telStr = `Tel: ${shopPhone}`;
+            ctx.fillText(telStr, rowX + 18, contactY + 8);
+            rowX += 18 + ctx.measureText(telStr).width + 18;
+          }
+          if (shopEmail) {
+            drawCanvasMailIcon(ctx, rowX + 6, contactY + 4, 5.8, theme.primaryHex);
+            ctx.fillText(`Email: ${shopEmail}`, rowX + 18, contactY + 8);
+          }
         }
+        contactY += 19;
       }
-      contactY += 19;
 
       // CR No & VAT TRN Row
-      if (!dryRun) {
+      if (!dryRun && (shopCr || (isVatEnabled && shopVatNumber))) {
         ctx.strokeStyle = '#e2e8f0';
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -1098,13 +1134,16 @@ export async function generateInvoiceImageBlob(params: {
         ctx.stroke();
 
         ctx.font = '700 11px monospace';
-        ctx.fillStyle = '#1e293b';
-        const crStr = `CR No: ${shopCr}`;
-        ctx.fillText(crStr, innerLeftX, contactY + 11);
+        let regX = innerLeftX;
+        if (shopCr) {
+          ctx.fillStyle = '#1e293b';
+          const crStr = `CR No: ${shopCr}`;
+          ctx.fillText(crStr, regX, contactY + 11);
+          regX += ctx.measureText(crStr).width + 20;
+        }
         if (isVatEnabled && shopVatNumber) {
-          const crW = ctx.measureText(crStr).width;
           ctx.fillStyle = '#1d4ed8';
-          ctx.fillText(`VAT TRN: ${shopVatNumber}`, innerLeftX + crW + 20, contactY + 11);
+          ctx.fillText(`VAT TRN: ${shopVatNumber}`, regX, contactY + 11);
         }
       }
 
@@ -1413,13 +1452,19 @@ export async function generateInvoiceImageBlob(params: {
           }
           y += thH;
 
-          const taxFraction = (configuredTaxRate || 0) / 100;
-
           sale.items.forEach((item) => {
+            const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+            const itemTaxRate =
+              item.vatApplicable === false || item.taxRate === 0
+                ? 0
+                : normalizedItemRate > 0
+                ? normalizedItemRate
+                : configuredTaxRate || 0;
+            const taxFraction = itemTaxRate / 100;
             const unitRate = Number(item.unitPrice) || 0;
             const unitVat = Number((unitRate * taxFraction).toFixed(3));
             const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-            const disp = getSaleItemDiscountDisplay(item, configuredTaxRate);
+            const disp = getSaleItemDiscountDisplay(item, itemTaxRate);
 
             ctx.font = '700 12.5px Inter, system-ui, sans-serif';
             const prodLines = wrapCanvasMultilineText(
@@ -2388,6 +2433,8 @@ export async function executeOneClickWhatsAppSend(params: {
   paymentInfo: { label: string; short: string; arabic: string };
   overridePhone?: string;
   isTestToShop?: boolean;
+  shopId?: string;
+  featureAccess?: WhatsAppFeatureAccessFlags;
 }): Promise<{
   status: 'sent' | 'missing_phone' | 'error';
   record?: WhatsAppDispatchRecord;
@@ -2410,7 +2457,44 @@ export async function executeOneClickWhatsAppSend(params: {
     paymentInfo,
     overridePhone,
     isTestToShop = false,
+    shopId,
+    featureAccess,
   } = params;
+
+  const resolvedShopId =
+    shopId || sale?.shopId || purchase?.shopId || repairTicket?.shopId;
+
+  const checkAccess = (
+    overrideFlag: boolean | undefined,
+    featureKey: string
+  ): boolean => {
+    if (overrideFlag !== undefined) return overrideFlag;
+    if (typeof storage?.hasFeatureAccess === 'function') {
+      return storage.hasFeatureAccess(featureKey, resolvedShopId);
+    }
+    return true;
+  };
+
+  const allowSendInvoice = checkAccess(featureAccess?.allowSendInvoice, 'whatsapp.send_invoice');
+  const allowNormalText = checkAccess(featureAccess?.allowNormalText, 'whatsapp.normal_text');
+  const allowCtrlVPng = checkAccess(featureAccess?.allowCtrlVPng, 'whatsapp.ctrl_v_png');
+  const allowPdfImageAttachment = checkAccess(
+    featureAccess?.allowPdfImageAttachment,
+    'whatsapp.pdf_image_attachment'
+  );
+  const allowCustomTemplates = checkAccess(
+    featureAccess?.allowCustomTemplates,
+    'whatsapp.custom_templates'
+  );
+  const allowCloudApi = checkAccess(featureAccess?.allowCloudApi, 'special.whatsapp_cloud_api');
+
+  if (!allowSendInvoice) {
+    return {
+      status: 'error',
+      errorMessage:
+        'WhatsApp Invoice Sending is disabled on this shop\'s subscription plan or feature overrides.',
+    };
+  }
 
   const isSale = !!sale;
   const isPurchase = !!purchase;
@@ -2447,7 +2531,7 @@ export async function executeOneClickWhatsAppSend(params: {
     '_'
   );
 
-  // Build exact WhatsApp invoice message (returns "" when disabled)
+  // Build exact WhatsApp invoice message (returns "" when disabled or whatsapp.normal_text disabled)
   const whatsappMessage = buildWhatsAppInvoiceMessage({
     sale,
     purchase,
@@ -2458,46 +2542,58 @@ export async function executeOneClickWhatsAppSend(params: {
     invoiceDateTime,
     paymentInfo,
     pdfFilename,
+    shopId: resolvedShopId,
+    featureAccess: {
+      allowNormalText,
+      allowCustomTemplates,
+    },
   });
 
   const cleanMessage = (whatsappMessage || '').trim();
 
-  // Prepare A4 Invoice PDF attachment (Requirements 20, 21, 22)
+  // Prepare A4 Invoice PDF attachment (when whatsapp.pdf_image_attachment or Cloud API is permitted)
   let pdfBlob: Blob | null = null;
-  try {
-    pdfBlob = await generateInvoicePdfBlob({
-      sale,
-      repairTicket,
-      settings,
-      customerInfo,
-      customers: customersList,
-      sales: salesList,
-      salesmen: salesmenList,
-      format: 'a4',
-      thermalRollWidth,
-      invoiceDateTime,
-      paymentInfo,
-    });
-  } catch (err) {
-    console.error('Failed to generate A4 invoice PDF for WhatsApp:', err);
+  if (allowPdfImageAttachment || (allowCloudApi && settings.whatsappApiEnabled)) {
+    try {
+      pdfBlob = await generateInvoicePdfBlob({
+        sale,
+        repairTicket,
+        settings,
+        customerInfo,
+        customers: customersList,
+        sales: salesList,
+        salesmen: salesmenList,
+        format: 'a4',
+        thermalRollWidth,
+        invoiceDateTime,
+        paymentInfo,
+      });
+    } catch (err) {
+      console.error('Failed to generate A4 invoice PDF for WhatsApp:', err);
+    }
   }
 
-  // Also prepare clear Invoice PNG Image attachment fallback (Requirement 5)
-  const imageBlob = await generateInvoiceImageBlob({
-    sale,
-    repairTicket,
-    settings,
-    customerInfo,
-    customersList,
-    salesList,
-    salesmenList,
-    invoiceDateTime,
-    paymentInfo,
-  });
+  // Prepare clear Invoice PNG Image only if Ctrl+V PNG clipboard OR PNG/PDF attachments are enabled
+  const imageBlob =
+    allowCtrlVPng || allowPdfImageAttachment
+      ? await generateInvoiceImageBlob({
+          sale,
+          repairTicket,
+          settings,
+          customerInfo,
+          customersList,
+          salesList,
+          salesmenList,
+          invoiceDateTime,
+          paymentInfo,
+        })
+      : null;
 
-  // Copy clear Invoice PNG image to system clipboard if supported so user can also Ctrl+V paste in WhatsApp
+  // Copy clear Invoice PNG image to system clipboard ONLY when whatsapp.ctrl_v_png is enabled!
+  // Disabling Ctrl+V MUST NEVER affect normal WhatsApp text or invoice PDF/printing.
   let imageCopiedToClipboard = false;
   if (
+    allowCtrlVPng &&
     imageBlob &&
     settings.whatsappCopyImageToClipboard !== false &&
     typeof navigator !== 'undefined' &&
@@ -2516,15 +2612,16 @@ export async function executeOneClickWhatsAppSend(params: {
     }
   }
 
-  // When Disabled: send only the existing invoice PNG photo attachment (no text in URL)
+  // When Disabled: send only the phone target (no text in URL)
   const whatsappUrl = normalized.normalizedPhone
     ? cleanMessage
       ? `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(cleanMessage)}`
       : `whatsapp://send?phone=${normalized.normalizedPhone}`
     : '';
 
-  // Check if Official Meta WhatsApp Business Cloud API direct-send is authorized & enabled (Requirements 8, 9, 10)
+  // Check if Official Meta WhatsApp Business Cloud API direct-send is authorized & enabled
   if (
+    allowCloudApi &&
     settings.whatsappApiEnabled &&
     settings.whatsappPhoneNumberId?.trim() &&
     settings.whatsappAccessToken?.trim() &&
@@ -2567,9 +2664,8 @@ export async function executeOneClickWhatsAppSend(params: {
     }
   }
 
-  // Requirement 5 & 11: Closest supported one-click workflow that opens the exact customer chat
-  // with the prepared message (or empty text when disabled) and automatically prepares/downloads the generated Invoice PDF attachment.
-  if (pdfBlob && settings.whatsappAutoDownloadPdf !== false) {
+  // Auto-download A4 PDF only if attachment permission is enabled (normal WhatsApp chat link still opens!)
+  if (allowPdfImageAttachment && pdfBlob && settings.whatsappAutoDownloadPdf !== false) {
     downloadPdfBlob(pdfBlob, pdfFilename);
   }
 

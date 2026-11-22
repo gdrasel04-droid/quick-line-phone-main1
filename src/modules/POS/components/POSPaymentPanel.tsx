@@ -3,6 +3,10 @@ import { Customer, PaymentMethod, SaleItem } from '../../../types';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import {
+  computeSaleInvoiceTotals,
+} from '../../../utils/invoiceDiscountSummary';
+import { normalizeVatRatePercent, roundBHD } from '../../../utils/consignmentVat';
+import {
   DollarSign,
   CreditCard,
   QrCode,
@@ -99,36 +103,44 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   const [customerSearch, setCustomerSearch] = useState('');
   const [isCustomerDropdownOpen, setIsCustomerDropdownOpen] = useState(false);
 
+  const currentShopId = storage.isSuperAdmin()
+    ? storage.resolveNewItemShopId()
+    : storage.getActiveShopId();
+  const shopSettings = storage.getShopSettings(currentShopId);
+  const vatEnabled = shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
+  const taxRatePercent = vatEnabled
+    ? normalizeVatRatePercent(shopSettings.taxRate ?? 10)
+    : 0;
+
   // Calculations
-  const subtotal = useMemo(() => {
-    return cart.reduce((acc, item) => acc + item.total, 0);
-  }, [cart]);
-
-  const discountValue = useMemo(() => {
-    if (discountType === 'percent') {
-      return (subtotal * discountAmount) / 100;
-    }
-    return Math.min(subtotal, discountAmount);
-  }, [subtotal, discountAmount, discountType]);
-
-  const taxableAmount = Math.max(0, subtotal - discountValue);
-  const vatEnabled = state.settings.vatEnabled !== false;
-  const taxRatePercent = vatEnabled ? (state.settings.taxRate ?? 10) : 0;
-  const taxRate = taxRatePercent / 100;
-  const taxAmount = Number((taxableAmount * taxRate).toFixed(3));
-  const grandTotal = Number((taxableAmount + taxAmount).toFixed(3));
+  const { subtotal, discountValue, taxableAmount, taxAmount, grandTotal } = useMemo(() => {
+    const res = computeSaleInvoiceTotals({
+      items: cart,
+      discountInput: discountAmount,
+      discountType,
+      vatEnabled,
+      defaultTaxRatePercent: taxRatePercent,
+    });
+    return {
+      subtotal: res.subtotal,
+      discountValue: res.discount,
+      taxableAmount: res.taxableAmount,
+      taxAmount: res.taxAmount,
+      grandTotal: res.grandTotal,
+    };
+  }, [cart, discountAmount, discountType, vatEnabled, taxRatePercent]);
 
   // Split payment remainder
-  const splitPart1 = parseFloat(splitAmount1) || 0;
-  const splitPart2 = Math.max(0, Number((grandTotal - splitPart1).toFixed(3)));
+  const splitPart1 = roundBHD(Math.min(grandTotal, Math.max(0, parseFloat(splitAmount1) || 0)));
+  const splitPart2 = roundBHD(Math.max(0, grandTotal - splitPart1));
 
   // Partial payment calculations
-  const partialPaidAmount = Math.min(grandTotal, Math.max(0, parseFloat(partialPaidInput) || 0));
-  const partialDueAmount = Math.max(0, Number((grandTotal - partialPaidAmount).toFixed(3)));
+  const partialPaidAmount = roundBHD(Math.min(grandTotal, Math.max(0, parseFloat(partialPaidInput) || 0)));
+  const partialDueAmount = roundBHD(Math.max(0, grandTotal - partialPaidAmount));
 
   // Cash change calculation
   const tenderedNum = parseFloat(cashTendered) || grandTotal;
-  const changeDue = Math.max(0, Number((tenderedNum - grandTotal).toFixed(3)));
+  const changeDue = roundBHD(Math.max(0, tenderedNum - grandTotal));
 
   // Customer Advance Balance memo & calculations
   const customerAdvanceBalance = selectedCustomer?.advanceBalance || 0;
@@ -142,10 +154,6 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
   }, [useAdvance, customerAdvanceBalance, grandTotal, advanceAmountToUse]);
 
   // Card POS Fee calculations (Shop-specific & applied ONLY when paymentMethod === 'card')
-  const currentShopId = storage.isSuperAdmin()
-    ? storage.resolveNewItemShopId()
-    : storage.getActiveShopId();
-  const shopSettings = storage.getShopSettings(currentShopId);
   const isCardFeeEnabled = Boolean(shopSettings.cardFeeEnabled);
   const cardFeePercentage = shopSettings.cardFeePercentage ?? 2.5;
   const isCardPayment = !isPartialPayment && paymentMethod === 'card';
@@ -310,7 +318,7 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
               {selectedCustomer ? selectedCustomer.name : 'Walk-in Customer (General)'}
             </div>
             <div className="text-[11px] text-slate-500 font-mono">
-              {selectedCustomer?.phone || '+973 General'}
+              {selectedCustomer?.phone || 'Walk-in / General'}
               {selectedCustomer?.cprNumber && ` • CPR: ${selectedCustomer.cprNumber}`}
             </div>
           </div>
@@ -472,9 +480,13 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
           </div>
         </div>
 
-        {/* VAT 10% */}
+        {/* VAT */}
         <div className="flex justify-between text-slate-600">
-          <span>Bahrain VAT (10% NBR):</span>
+          <span>
+            {vatEnabled && taxRatePercent > 0
+              ? `Bahrain VAT (${taxRatePercent}% NBR):`
+              : 'Bahrain VAT (Disabled - 0%):'}
+          </span>
           <span className="font-mono">{formatBHD(taxAmount)}</span>
         </div>
 
@@ -795,9 +807,11 @@ export const POSPaymentPanel: React.FC<POSPaymentPanelProps> = ({
               <QrCode className="w-4 h-4 text-red-600" />
               <span>BenefitPay (Bahrain Fawri+)</span>
             </div>
-            <span className="font-mono font-bold text-red-950 text-xs">
-              +973 3888 7123
-            </span>
+            {state.settings.phone && (
+              <span className="font-mono font-bold text-red-950 text-xs">
+                {state.settings.phone}
+              </span>
+            )}
           </div>
           <input
             type="text"

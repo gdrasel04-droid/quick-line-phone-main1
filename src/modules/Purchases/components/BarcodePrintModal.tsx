@@ -518,7 +518,7 @@ export const BarcodePrintModal: React.FC<BarcodePrintModalProps> = ({
 
   // Automatically use Shop/Store Name saved in Settings (never hardcoded)
   const storeHeaderName =
-    state.settings.shopName || state.settings.storeName || 'Quick Line Phone';
+    state.settings.shopName || state.settings.storeName || '';
 
   // Saved label size from settings
   const initialSavedSize = useMemo(

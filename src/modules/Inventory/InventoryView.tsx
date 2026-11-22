@@ -63,16 +63,47 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onNavigate,
 }) => {
   const { state, storage } = useStorage();
+  const canAdvancedInventory = storage.hasFeatureAccess('special.advanced_inventory');
+  const canBarcodeGen = storage.hasFeatureAccess('module.barcode_generator');
+  const canViewCost = storage.hasSpecialPermission('viewProfitAndCost');
+  const canEditPricesAndStock = storage.hasSpecialPermission('editProductPricesAndStock');
+  const canCreateProduct = storage.hasCrudPermission('create');
+  const canDeleteProduct =
+    storage.hasCrudPermission('delete') ||
+    storage.hasSpecialPermission('deleteInvoicesOrRecords');
+
+  const allowedInventoryTabs = useMemo(() => {
+    const baseTabs: InventoryTabType[] = [
+      'all_products',
+      'mobile_phones',
+      'accessories',
+      'spare_parts',
+      'low_stock',
+      'out_of_stock',
+    ];
+    if (canAdvancedInventory) {
+      baseTabs.push('stock_transfer');
+    }
+    const filtered = baseTabs.filter((t) => storage.isTabAllowed('inventory', t));
+    return filtered.length > 0 ? filtered : (['all_products'] as InventoryTabType[]);
+  }, [storage, canAdvancedInventory, state.users, state.custom_roles]);
 
   // Active navigation view
-  const [activeTab, setActiveTab] = useState<InventoryTabType>(initialTab || 'all_products');
+  const [activeTab, setActiveTab] = useState<InventoryTabType>(() => {
+    if (initialTab && storage.isTabAllowed('inventory', initialTab)) {
+      return initialTab;
+    }
+    return allowedInventoryTabs[0] || 'all_products';
+  });
   const [defaultCategory, setDefaultCategory] = useState<string | undefined>(undefined);
 
   React.useEffect(() => {
-    if (initialTab) {
+    if (initialTab && storage.isTabAllowed('inventory', initialTab)) {
       setActiveTab(initialTab);
+    } else if (!allowedInventoryTabs.includes(activeTab)) {
+      setActiveTab(allowedInventoryTabs[0]);
     }
-  }, [initialTab]);
+  }, [initialTab, allowedInventoryTabs, activeTab, storage]);
 
   // Search and filter states for Products
   const [searchTerm, setSearchTerm] = useState('');
@@ -505,18 +536,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <span>Add Spare Part</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setTransferProduct(null);
-              setTransferModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 font-bold text-xs border border-teal-200 transition-all"
-            title="Transfer items between showcase and warehouse"
-          >
-            <ArrowRightLeft className="w-4 h-4 text-teal-600" />
-            <span>Stock Transfer</span>
-          </button>
+          {canAdvancedInventory && (
+            <button
+              type="button"
+              onClick={() => {
+                setTransferProduct(null);
+                setTransferModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 font-bold text-xs border border-teal-200 transition-all cursor-pointer"
+              title="Transfer items between showcase and warehouse"
+            >
+              <ArrowRightLeft className="w-4 h-4 text-teal-600" />
+              <span>Stock Transfer</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -531,7 +564,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <span>Add Phone (IMEI)</span>
           </button>
 
-          {onNavigate && (
+          {onNavigate && canBarcodeGen && (
             <button
               type="button"
               onClick={() => onNavigate('barcode_generator')}
@@ -543,18 +576,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              setDefaultCategory(undefined);
-              setEditingProduct(null);
-              setProductModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Add Product</span>
-          </button>
+          {canCreateProduct && (
+            <button
+              type="button"
+              onClick={() => {
+                setDefaultCategory(undefined);
+                setEditingProduct(null);
+                setProductModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Product</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -580,15 +615,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </div>
         </div>
 
-        <div className="bg-white p-3.5 rounded-xl border border-slate-200">
-          <div className="text-slate-400 text-xs font-semibold flex items-center gap-1.5">
-            <DollarSign className="w-3.5 h-3.5 text-slate-500" />
-            Stock Value (Cost)
+        {canViewCost && (
+          <div className="bg-white p-3.5 rounded-xl border border-slate-200">
+            <div className="text-slate-400 text-xs font-semibold flex items-center gap-1.5">
+              <DollarSign className="w-3.5 h-3.5 text-slate-500" />
+              Stock Value (Cost)
+            </div>
+            <div className="text-base lg:text-lg font-bold text-slate-900 font-mono mt-1">
+              {formatBHD(totalCostValuation)}
+            </div>
           </div>
-          <div className="text-base lg:text-lg font-bold text-slate-900 font-mono mt-1">
-            {formatBHD(totalCostValuation)}
-          </div>
-        </div>
+        )}
 
         <div className="bg-white p-3.5 rounded-xl border border-slate-200">
           <div className="text-slate-400 text-xs font-semibold flex items-center gap-1.5">
@@ -629,138 +666,152 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {/* Primary Navigation Tabs */}
       <div className="flex items-center gap-1.5 border-b border-slate-200 pb-2 overflow-x-auto">
-        <button
-          type="button"
-          onClick={() => setActiveTab('all_products')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'all_products'
-              ? 'bg-blue-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Boxes className="w-3.5 h-3.5" />
-          <span>All Products</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'all_products' ? 'bg-blue-700 text-blue-100' : 'bg-slate-100 text-slate-600'
+        {allowedInventoryTabs.includes('all_products') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('all_products')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'all_products'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
             }`}
           >
-            {state.products.length}
-          </span>
-        </button>
+            <Boxes className="w-3.5 h-3.5" />
+            <span>All Products</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'all_products' ? 'bg-blue-700 text-blue-100' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {state.products.length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('mobile_phones')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'mobile_phones'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Smartphone className="w-3.5 h-3.5" />
-          <span>Mobile Phones</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'mobile_phones' ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 text-slate-600'
+        {allowedInventoryTabs.includes('mobile_phones') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('mobile_phones')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'mobile_phones'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
             }`}
           >
-            {(state.product_imei || []).length}
-          </span>
-        </button>
+            <Smartphone className="w-3.5 h-3.5" />
+            <span>Mobile Phones</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'mobile_phones' ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {(state.product_imei || []).length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('accessories')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'accessories'
-              ? 'bg-blue-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Headphones className="w-3.5 h-3.5" />
-          <span>Accessories</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'accessories' ? 'bg-blue-700 text-blue-100' : 'bg-slate-100 text-slate-600'
+        {allowedInventoryTabs.includes('accessories') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('accessories')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'accessories'
+                ? 'bg-blue-600 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
             }`}
           >
-            {state.products.filter((p) => p.category === 'accessories').length}
-          </span>
-        </button>
+            <Headphones className="w-3.5 h-3.5" />
+            <span>Accessories</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'accessories' ? 'bg-blue-700 text-blue-100' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {state.products.filter((p) => p.category === 'accessories').length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('spare_parts')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'spare_parts'
-              ? 'bg-purple-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <Wrench className="w-3.5 h-3.5" />
-          <span>Spare Parts</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'spare_parts' ? 'bg-purple-700 text-purple-100' : 'bg-slate-100 text-slate-600'
+        {allowedInventoryTabs.includes('spare_parts') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('spare_parts')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'spare_parts'
+                ? 'bg-purple-600 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
             }`}
           >
-            {state.products.filter(isSparePartProduct).length}
-          </span>
-        </button>
+            <Wrench className="w-3.5 h-3.5" />
+            <span>Spare Parts</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'spare_parts' ? 'bg-purple-700 text-purple-100' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {state.products.filter(isSparePartProduct).length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('low_stock')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'low_stock'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-200'
-          }`}
-        >
-          <AlertTriangle className="w-3.5 h-3.5" />
-          <span>Low Stock</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'low_stock' ? 'bg-amber-700 text-amber-100' : 'bg-amber-100 text-amber-900'
+        {allowedInventoryTabs.includes('low_stock') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('low_stock')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'low_stock'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white text-amber-800 hover:bg-amber-50 border border-amber-200'
             }`}
           >
-            {lowStockCount}
-          </span>
-        </button>
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Low Stock</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'low_stock' ? 'bg-amber-700 text-amber-100' : 'bg-amber-100 text-amber-900'
+              }`}
+            >
+              {lowStockCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('out_of_stock')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
-            activeTab === 'out_of_stock'
-              ? 'bg-rose-600 text-white shadow-sm'
-              : 'bg-white text-rose-800 hover:bg-rose-50 border border-rose-200'
-          }`}
-        >
-          <XCircle className="w-3.5 h-3.5" />
-          <span>Out of Stock</span>
-          <span
-            className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
-              activeTab === 'out_of_stock' ? 'bg-rose-700 text-rose-100' : 'bg-rose-100 text-rose-900'
+        {allowedInventoryTabs.includes('out_of_stock') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('out_of_stock')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
+              activeTab === 'out_of_stock'
+                ? 'bg-rose-600 text-white shadow-sm'
+                : 'bg-white text-rose-800 hover:bg-rose-50 border border-rose-200'
             }`}
           >
-            {outOfStockCount}
-          </span>
-        </button>
+            <XCircle className="w-3.5 h-3.5" />
+            <span>Out of Stock</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'out_of_stock' ? 'bg-rose-700 text-rose-100' : 'bg-rose-100 text-rose-900'
+              }`}
+            >
+              {outOfStockCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveTab('stock_transfer')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-            activeTab === 'stock_transfer'
-              ? 'bg-teal-600 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <ArrowRightLeft className="w-3.5 h-3.5" />
-          <span>Stock Transfer</span>
-        </button>
+        {canAdvancedInventory && allowedInventoryTabs.includes('stock_transfer') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('stock_transfer')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+              activeTab === 'stock_transfer'
+                ? 'bg-teal-600 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            <span>Stock Transfer</span>
+          </button>
+        )}
       </div>
 
       {/* =========================================================================
@@ -849,10 +900,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <th className="p-3">SKU / Code</th>
                     <th className="p-3">Barcode</th>
                     <th className="p-3">Category</th>
-                    <th className="p-3 text-right">Purchase Price</th>
+                    {canViewCost && <th className="p-3 text-right">Purchase Price</th>}
                     <th className="p-3 text-right">Selling Price</th>
                     <th className="p-3 text-center">Quantity</th>
-                    <th className="p-3 text-right">Stock Value</th>
+                    {canViewCost && <th className="p-3 text-right">Stock Value</th>}
                     <th className="p-3 text-center">Min Stock</th>
                     <th className="p-3">Supplier</th>
                     <th className="p-3">Warranty</th>
@@ -907,9 +958,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </td>
 
                         {/* Purchase price */}
-                        <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
-                          {formatBHD(cost)}
-                        </td>
+                        {canViewCost && (
+                          <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                            {formatBHD(cost)}
+                          </td>
+                        )}
 
                         {/* Selling price */}
                         <td className="p-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
@@ -932,9 +985,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         </td>
 
                         {/* Stock Value */}
-                        <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
-                          {p.category === 'services' ? '—' : formatBHD(stockValue)}
-                        </td>
+                        {canViewCost && (
+                          <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
+                            {p.category === 'services' ? '—' : formatBHD(stockValue)}
+                          </td>
+                        )}
 
                         {/* Minimum Stock */}
                         <td className="p-3 text-center font-mono text-slate-600 whitespace-nowrap">
@@ -969,28 +1024,32 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               <History className="w-3 h-3" />
                               <span>History</span>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setAdjustProduct(p);
-                                setAdjustModalOpen(true);
-                              }}
-                              className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors cursor-pointer"
-                              title="Adjust stock quantity"
-                            >
-                              Adjust
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTransferProduct(p);
-                                setTransferModalOpen(true);
-                              }}
-                              className="px-2 py-1 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-lg text-[11px] font-semibold border border-teal-200 transition-colors"
-                              title="Transfer stock location"
-                            >
-                              Transfer
-                            </button>
+                            {canEditPricesAndStock && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAdjustProduct(p);
+                                    setAdjustModalOpen(true);
+                                  }}
+                                  className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors cursor-pointer"
+                                  title="Adjust stock quantity"
+                                >
+                                  Adjust
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTransferProduct(p);
+                                    setTransferModalOpen(true);
+                                  }}
+                                  className="px-2 py-1 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-lg text-[11px] font-semibold border border-teal-200 transition-colors"
+                                  title="Transfer stock location"
+                                >
+                                  Transfer
+                                </button>
+                              </>
+                            )}
                             {onNavigate && (
                               <button
                                 type="button"
@@ -1001,25 +1060,29 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                 <Barcode className="w-3.5 h-3.5" />
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingProduct(p);
-                                setProductModalOpen(true);
-                              }}
-                              className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                              title="Edit product"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteProduct(p)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                              title="Delete product"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            {canEditPricesAndStock && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingProduct(p);
+                                  setProductModalOpen(true);
+                                }}
+                                className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
+                                title="Edit product"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {canDeleteProduct && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteProduct(p)}
+                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                                title="Delete product"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1154,7 +1217,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   <th className="p-3">RAM</th>
                   <th className="p-3">Color</th>
                   <th className="p-3">Condition</th>
-                  <th className="p-3 text-right">Purchase Price</th>
+                  {canViewCost && <th className="p-3 text-right">Purchase Price</th>}
                   <th className="p-3 text-right">Selling Price</th>
                   <th className="p-3 text-center">Status</th>
                   <th className="p-3">Warranty / Supplier</th>
@@ -1217,9 +1280,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       </td>
 
                       {/* Purchase Price */}
-                      <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
-                        {formatBHD(cost)}
-                      </td>
+                      {canViewCost && (
+                        <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                          {formatBHD(cost)}
+                        </td>
+                      )}
 
                       {/* Selling Price */}
                       <td className="p-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
@@ -1245,22 +1310,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <td className="p-3 text-right whitespace-nowrap">
                         <div className="flex items-center justify-end gap-1">
                           {/* Quick Status Toggle */}
-                          <select
-                            value={ph.status}
-                            onChange={(e) =>
-                              storage.updateIMEIPhone(ph.id, {
-                                status: e.target.value as PhoneStatus,
-                              })
-                            }
-                            className="px-2 py-1 text-[11px] font-bold border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none"
-                            title="Update phone status"
-                          >
-                            <option value="in_stock">IN STOCK</option>
-                            <option value="sold">SOLD</option>
-                            <option value="returned">RETURNED</option>
-                            <option value="in_repair">REPAIR</option>
-                            <option value="defective">DEFECTIVE</option>
-                          </select>
+                          {canEditPricesAndStock && (
+                            <select
+                              value={ph.status}
+                              onChange={(e) =>
+                                storage.updateIMEIPhone(ph.id, {
+                                  status: e.target.value as PhoneStatus,
+                                })
+                              }
+                              className="px-2 py-1 text-[11px] font-bold border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none"
+                              title="Update phone status"
+                            >
+                              <option value="in_stock">IN STOCK</option>
+                              <option value="sold">SOLD</option>
+                              <option value="returned">RETURNED</option>
+                              <option value="in_repair">REPAIR</option>
+                              <option value="defective">DEFECTIVE</option>
+                            </select>
+                          )}
 
                           {onNavigate && (
                             <button
@@ -1273,26 +1340,30 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingPhone(ph);
-                              setPhoneModalOpen(true);
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
-                            title="Edit phone details"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canEditPricesAndStock && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingPhone(ph);
+                                setPhoneModalOpen(true);
+                              }}
+                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                              title="Edit phone details"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
 
-                          <button
-                            type="button"
-                            onClick={() => handleDeletePhone(ph)}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                            title="Delete phone record"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {canDeleteProduct && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePhone(ph)}
+                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                              title="Delete phone record"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

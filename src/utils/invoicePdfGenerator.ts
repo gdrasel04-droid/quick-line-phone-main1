@@ -8,12 +8,23 @@ import {
   Product,
   Salesman,
   ConsignmentStockItem,
+  ConsignmentBatch,
   ConsignmentSettlement,
   IMEIPhone,
   PaymentTransaction,
+  WarrantyReplacementRecord,
 } from '../types';
-import { formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
+import { storage, formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
 import { formatTime12h, splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
+import {
+  buildOriginalInvoiceWarrantyRemarks,
+  calculateOriginalWarrantySchedule,
+  formatDisplayDateDMY,
+  formatOriginalInvoiceRemarkLines,
+  formatReplacementPriceBHD,
+  getReplacementOrdinalLabel,
+  resolveOriginalSalePrice,
+} from './warrantyReplacementService';
 import {
   generateVatInvoiceQrResult,
   isVatQrOptionEnabledForShop,
@@ -21,7 +32,9 @@ import {
 import {
   getSaleItemDiscountDisplay,
   getInvoiceSummaryMetrics,
+  resolveSaleVatPresentation,
 } from './invoiceDiscountSummary';
+import { normalizeVatRatePercent } from './consignmentVat';
 
 export type InvoiceThemeOption = 'green' | 'blue' | 'white' | 'slate' | 'classic';
 export type ThermalLogoSizeOption = 'small' | 'medium' | 'large' | 'custom';
@@ -707,6 +720,7 @@ export interface InvoicePdfOptions {
     short: string;
     arabic: string;
   };
+  warrantyReplacements?: WarrantyReplacementRecord[];
 }
 
 /**
@@ -828,9 +842,19 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     thermalRollWidth = '80mm',
     invoiceDateTime: rawDateTime,
     paymentInfo: rawPaymentInfo,
+    warrantyReplacements: explicitWarrantyReplacements,
   } = options;
 
   const isSale = !!sale;
+  const resolvedWarrantyReplacements =
+    explicitWarrantyReplacements ??
+    (isSale && sale ? storage.getWarrantyReplacementsForSale(sale.id, sale.invoiceNumber) : []);
+  const warrantyRemarkGroups = isSale
+    ? buildOriginalInvoiceWarrantyRemarks(sale, resolvedWarrantyReplacements)
+    : [];
+  const warrantyRemarkTextLines = formatOriginalInvoiceRemarkLines(warrantyRemarkGroups).map((l) =>
+    safePdfText(l)
+  );
   const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customers, sales);
   const rawDateStr = (isSale ? sale?.date || sale?.createdAt : repairTicket?.receivedDate || repairTicket?.createdAt) || new Date().toISOString();
   const parsedRawDateTime = splitDateTime12h(String(rawDateStr), '12:00 PM');
@@ -865,28 +889,25 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     safePdfText(isSale ? sale?.customerName : repairTicket?.customerName) || 'Walk-in Customer';
   const customerPhone = safePdfText(isSale ? sale?.customerPhone : repairTicket?.customerPhone);
 
-  const isMainShop = !settings?.shopName || settings?.shopName.includes('Quick Line Phone');
-  const shopName =
-    safePdfText(settings?.shopName || settings?.storeName) || (isMainShop ? 'Quick Line Phone' : '');
-  const shopTagline =
-    safePdfText(settings?.tagline) || (isMainShop ? 'Mobile Phones, Accessories & Certified Repair Center' : '');
-  const shopAddress =
-    safePdfText(settings?.address || settings?.location) || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const shopPhone = safePdfText(settings?.phone) || (isMainShop ? '+973 3998 7412' : '');
+  const shopName = safePdfText(settings?.shopName || settings?.storeName) || '';
+  const shopTagline = safePdfText(settings?.tagline) || '';
+  const shopAddress = safePdfText(settings?.address || settings?.location) || '';
+  const shopPhone = safePdfText(settings?.phone) || '';
   const shopEmail = safePdfText(settings?.email) || '';
   const shopCr = safePdfText(settings?.crNumber) || '';
-  const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
+  const saleVatPresentation = resolveSaleVatPresentation(sale, settings);
+  const isVatEnabled = isSale
+    ? saleVatPresentation.isVatApplied
+    : settings?.vatEnabled !== false && settings?.enableVat !== false;
   const shopVat = isVatEnabled
     ? safePdfText((settings?.vatNumber || '').trim())
     : '';
-  const rawSavedTaxRate = Number(settings?.taxRate ?? 10);
-  const configuredTaxRate =
-    !isNaN(rawSavedTaxRate) && rawSavedTaxRate > 0
-      ? rawSavedTaxRate < 1
-        ? Number((rawSavedTaxRate * 100).toFixed(2))
-        : rawSavedTaxRate
-      : 10;
-  const taxRate = configuredTaxRate;
+  const configuredTaxRate = normalizeVatRatePercent(settings?.taxRate ?? 10) || 10;
+  const taxRate = isSale
+    ? saleVatPresentation.taxRatePercent
+    : isVatEnabled
+    ? configuredTaxRate
+    : 0;
   const footerPolicy = safePdfText(
     (settings?.invoiceFooter ?? settings?.receiptFooterText ?? '').trim()
   );
@@ -899,12 +920,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
   let vatQrMissingNotice: string | null = null;
   if (isVatEnabled && isVatQrOptionEnabledForShop(settings) && isSale && sale) {
     try {
-      const normalizedSaleTaxRate =
-        typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
-          ? sale.taxRate > 0 && sale.taxRate < 1
-            ? Number((sale.taxRate * 100).toFixed(2))
-            : sale.taxRate
-          : taxRate;
+      const normalizedSaleTaxRate = saleVatPresentation.taxRatePercent;
       const vatRes = await generateVatInvoiceQrResult({
         saleId: sale.id,
         shopId: (sale.shopId || settings?.id || 'branch_1').trim(),
@@ -998,49 +1014,63 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       }
 
       // Shop Name
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(thermalRollWidth === '58mm' ? 8.5 : 10);
-      const nameLines: string[] = doc.splitTextToSize(shopName.toUpperCase(), contentW);
-      if (!dryRun) {
-        doc.setTextColor(...theme.primaryTextRgb);
-        doc.text(nameLines, rollW / 2, y + 3, { align: 'center' });
+      if (shopName) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 8.5 : 10);
+        const nameLines: string[] = doc.splitTextToSize(shopName.toUpperCase(), contentW);
+        if (!dryRun) {
+          doc.setTextColor(...theme.primaryTextRgb);
+          doc.text(nameLines, rollW / 2, y + 3, { align: 'center' });
+        }
+        y += nameLines.length * 3.8 + 1;
       }
-      y += nameLines.length * 3.8 + 1;
 
       // Tagline
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.8);
-      const taglineLines: string[] = doc.splitTextToSize(shopTagline, contentW);
-      if (!dryRun) {
-        doc.setTextColor(100, 116, 139);
-        doc.text(taglineLines, rollW / 2, y + 2.5, { align: 'center' });
+      if (shopTagline) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.8);
+        const taglineLines: string[] = doc.splitTextToSize(shopTagline, contentW);
+        if (!dryRun) {
+          doc.setTextColor(100, 116, 139);
+          doc.text(taglineLines, rollW / 2, y + 2.5, { align: 'center' });
+        }
+        y += taglineLines.length * 2.8 + 0.8;
       }
-      y += taglineLines.length * 2.8 + 0.8;
 
       // Address with MapPin Icon
-      const addrLines: string[] = doc.splitTextToSize(shopAddress, contentW - 4);
-      if (!dryRun) {
-        const firstAddrW = doc.getTextWidth(addrLines[0] || shopAddress);
-        const pinX = Math.max(marginX + 1.2, rollW / 2 - firstAddrW / 2 - 1.8);
-        drawPdfMapPinIcon(doc, pinX, y + 1.7, 1.05, [15, 23, 42]);
-        doc.setTextColor(71, 85, 105);
-        doc.text(addrLines, rollW / 2 + 1.0, y + 2.5, { align: 'center' });
+      if (shopAddress) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.8);
+        const addrLines: string[] = doc.splitTextToSize(shopAddress, contentW - 4);
+        if (!dryRun) {
+          const firstAddrW = doc.getTextWidth(addrLines[0] || shopAddress);
+          const pinX = Math.max(marginX + 1.2, rollW / 2 - firstAddrW / 2 - 1.8);
+          drawPdfMapPinIcon(doc, pinX, y + 1.7, 1.05, [15, 23, 42]);
+          doc.setTextColor(71, 85, 105);
+          doc.text(addrLines, rollW / 2 + 1.0, y + 2.5, { align: 'center' });
+        }
+        y += addrLines.length * 2.8 + 0.8;
       }
-      y += addrLines.length * 2.8 + 0.8;
 
       // Phone & Email with Icons
-      const telStr = `Tel: ${shopPhone}`;
-      const telLines: string[] = doc.splitTextToSize(telStr, contentW - 4);
-      if (!dryRun) {
-        const firstTelW = doc.getTextWidth(telLines[0] || telStr);
-        const iconX = Math.max(marginX + 1.2, rollW / 2 - firstTelW / 2 - 1.8);
-        drawPdfPhoneIcon(doc, iconX, y + 1.7, 1.05, [15, 23, 42]);
-        doc.setTextColor(15, 23, 42);
-        doc.text(telLines, rollW / 2 + 1.0, y + 2.5, { align: 'center' });
+      if (shopPhone) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.8);
+        const telStr = `Tel: ${shopPhone}`;
+        const telLines: string[] = doc.splitTextToSize(telStr, contentW - 4);
+        if (!dryRun) {
+          const firstTelW = doc.getTextWidth(telLines[0] || telStr);
+          const iconX = Math.max(marginX + 1.2, rollW / 2 - firstTelW / 2 - 1.8);
+          drawPdfPhoneIcon(doc, iconX, y + 1.7, 1.05, [15, 23, 42]);
+          doc.setTextColor(15, 23, 42);
+          doc.text(telLines, rollW / 2 + 1.0, y + 2.5, { align: 'center' });
+        }
+        y += telLines.length * 2.8 + (shopEmail ? 0.6 : 1);
       }
-      y += telLines.length * 2.8 + (shopEmail ? 0.6 : 1);
 
       if (shopEmail) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.8);
         const emailStr = `Email: ${shopEmail}`;
         const emailLines: string[] = doc.splitTextToSize(emailStr, contentW - 4);
         if (!dryRun) {
@@ -1054,14 +1084,21 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       }
 
       // CR & VAT (Show VAT Registration Number ONLY when VAT is enabled)
-      const crVatStr = isVatEnabled && shopVat ? `CR: ${shopCr}  |  VAT: ${shopVat}` : `CR: ${shopCr}`;
-      const crVatLines: string[] = doc.splitTextToSize(crVatStr, contentW);
-      doc.setFont('helvetica', 'bold');
-      if (!dryRun) {
-        doc.setTextColor(15, 23, 42);
-        doc.text(crVatLines, rollW / 2, y + 2.5, { align: 'center' });
+      const crVatStr = [
+        shopCr ? `CR: ${shopCr}` : '',
+        isVatEnabled && shopVat ? `VAT: ${shopVat}` : '',
+      ]
+        .filter(Boolean)
+        .join('  |  ');
+      if (crVatStr) {
+        const crVatLines: string[] = doc.splitTextToSize(crVatStr, contentW);
+        doc.setFont('helvetica', 'bold');
+        if (!dryRun) {
+          doc.setTextColor(15, 23, 42);
+          doc.text(crVatLines, rollW / 2, y + 2.5, { align: 'center' });
+        }
+        y += crVatLines.length * 2.8 + 1.5;
       }
-      y += crVatLines.length * 2.8 + 1.5;
 
       // Doc Type Pill
       const badgeTitle = isSale
@@ -1157,13 +1194,19 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           }
           y += 1.5;
 
-          const taxFraction = (taxRate || 0) / 100;
-
           sale.items.forEach((item) => {
+            const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+            const itemTaxRate =
+              item.vatApplicable === false || item.taxRate === 0
+                ? 0
+                : normalizedItemRate > 0
+                ? normalizedItemRate
+                : taxRate || 0;
+            const taxFraction = itemTaxRate / 100;
             const unitRate = Number(item.unitPrice) || 0;
             const unitVat = Number((unitRate * taxFraction).toFixed(3));
             const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-            const disp = getSaleItemDiscountDisplay(item, taxRate);
+            const disp = getSaleItemDiscountDisplay(item, itemTaxRate);
 
             const itemFontSize = thermalRollWidth === '58mm' ? 5.2 : 6.0;
             doc.setFont('helvetica', 'bold');
@@ -1447,6 +1490,28 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           }
           y += noteLines.length * 2.6 + 1.5;
         }
+
+        if (warrantyRemarkGroups.length > 0 && warrantyRemarkTextLines.length > 0) {
+          y += 1.5;
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(thermalRollWidth === '58mm' ? 5.6 : 6.1);
+          const wrappedWarrantyLines: string[] = [];
+          warrantyRemarkTextLines.forEach((rawLine) => {
+            if (!rawLine) return;
+            const split = doc.splitTextToSize(rawLine, contentW - 4);
+            wrappedWarrantyLines.push(...split);
+          });
+          const boxH = wrappedWarrantyLines.length * 2.5 + 3.5;
+          if (!dryRun) {
+            doc.setFillColor(245, 243, 255);
+            doc.setDrawColor(167, 139, 250);
+            doc.setLineWidth(0.25);
+            doc.roundedRect(marginX, y, contentW, boxH, 1, 1, 'FD');
+            doc.setTextColor(76, 29, 149);
+            doc.text(wrappedWarrantyLines, marginX + 2, y + 3);
+          }
+          y += boxH + 2;
+        }
       } else if (repairTicket) {
         const fin = getRepairFinancials(repairTicket);
         const statusStr = safePdfText((repairTicket.status || 'received').replace(/_/g, ' ').toUpperCase());
@@ -1728,51 +1793,62 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
   leftY = y + headerPad + topBrandBlockH + 1;
 
   // Address with Location (MapPin) Icon
-  drawPdfMapPinIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.35, theme.primaryRgb);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.8);
-  doc.setTextColor(71, 85, 105);
-  doc.text(addrLines, innerLeftX + 4.2, leftY + 2.8);
-  leftY += addrLines.length * 3.6;
+  if (shopAddress && addrLines.length > 0) {
+    drawPdfMapPinIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.35, theme.primaryRgb);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(71, 85, 105);
+    doc.text(addrLines, innerLeftX + 4.2, leftY + 2.8);
+    leftY += addrLines.length * 3.6;
+  }
 
   // Phone with Phone Icon + Email with Mail Icon
-  drawPdfPhoneIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.3, theme.primaryRgb);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.6);
-  doc.setTextColor(71, 85, 105);
-  const telText = `Tel: ${shopPhone}`;
-  doc.text(telText, innerLeftX + 4.2, leftY + 2.8);
+  if (shopPhone || shopEmail) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.6);
+    doc.setTextColor(71, 85, 105);
+    let emailStartX = innerLeftX;
+    if (shopPhone) {
+      drawPdfPhoneIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.3, theme.primaryRgb);
+      const telText = `Tel: ${shopPhone}`;
+      doc.text(telText, innerLeftX + 4.2, leftY + 2.8);
+      emailStartX = innerLeftX + 4.2 + doc.getTextWidth(telText) + 4.5;
+    }
 
-  if (shopEmail) {
-    const telW = doc.getTextWidth(telText);
-    const emailStartX = innerLeftX + 4.2 + telW + 4.5;
-    if (emailStartX + doc.getTextWidth(`Email: ${shopEmail}`) + 5 <= innerLeftX + leftMaxW) {
-      drawPdfMailIcon(doc, emailStartX + 1.4, leftY + 1.9, 1.25, theme.primaryRgb);
-      doc.text(`Email: ${shopEmail}`, emailStartX + 4.2, leftY + 2.8);
-      leftY += 3.8;
+    if (shopEmail) {
+      if (shopPhone && emailStartX + doc.getTextWidth(`Email: ${shopEmail}`) + 5 <= innerLeftX + leftMaxW) {
+        drawPdfMailIcon(doc, emailStartX + 1.4, leftY + 1.9, 1.25, theme.primaryRgb);
+        doc.text(`Email: ${shopEmail}`, emailStartX + 4.2, leftY + 2.8);
+        leftY += 3.8;
+      } else {
+        if (shopPhone) leftY += 3.6;
+        drawPdfMailIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.25, theme.primaryRgb);
+        doc.text(`Email: ${shopEmail}`, innerLeftX + 4.2, leftY + 2.8);
+        leftY += 3.8;
+      }
     } else {
-      leftY += 3.6;
-      drawPdfMailIcon(doc, innerLeftX + 1.4, leftY + 1.9, 1.25, theme.primaryRgb);
-      doc.text(`Email: ${shopEmail}`, innerLeftX + 4.2, leftY + 2.8);
       leftY += 3.8;
     }
-  } else {
-    leftY += 3.8;
   }
 
   // CR & VAT Row
-  doc.setDrawColor(226, 232, 240);
-  doc.setLineWidth(0.2);
-  doc.line(innerLeftX, leftY + 0.4, innerLeftX + leftMaxW - 6, leftY + 0.4);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.6);
-  doc.setTextColor(30, 41, 59);
-  const crText = `CR No: ${shopCr}`;
-  doc.text(crText, innerLeftX, leftY + 3.5);
-  if (isVatEnabled && shopVat) {
-    const crW = doc.getTextWidth(crText);
-    doc.setTextColor(29, 78, 216);
-    doc.text(`VAT TRN: ${shopVat}`, innerLeftX + crW + 5, leftY + 3.5);
+  if (shopCr || (isVatEnabled && shopVat)) {
+    doc.setDrawColor(226, 232, 240);
+    doc.setLineWidth(0.2);
+    doc.line(innerLeftX, leftY + 0.4, innerLeftX + leftMaxW - 6, leftY + 0.4);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.6);
+    let regX = innerLeftX;
+    if (shopCr) {
+      doc.setTextColor(30, 41, 59);
+      const crText = `CR No: ${shopCr}`;
+      doc.text(crText, regX, leftY + 3.5);
+      regX += doc.getTextWidth(crText) + 5;
+    }
+    if (isVatEnabled && shopVat) {
+      doc.setTextColor(29, 78, 216);
+      doc.text(`VAT TRN: ${shopVat}`, regX, leftY + 3.5);
+    }
   }
 
   // Right Header: Badge, Invoice Meta & Optional QR Code ("Scan To Pay")
@@ -2052,13 +2128,19 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
 
       y = drawTableHeader(y);
 
-      const taxFraction = (taxRate || 0) / 100;
-
       sale.items.forEach((item) => {
+        const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+        const itemTaxRate =
+          item.vatApplicable === false || item.taxRate === 0
+            ? 0
+            : normalizedItemRate > 0
+            ? normalizedItemRate
+            : taxRate || 0;
+        const taxFraction = itemTaxRate / 100;
         const unitRate = Number(item.unitPrice) || 0;
         const unitVat = Number((unitRate * taxFraction).toFixed(3));
         const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-        const disp = getSaleItemDiscountDisplay(item, taxRate);
+        const disp = getSaleItemDiscountDisplay(item, itemTaxRate);
 
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(8);
@@ -2710,6 +2792,37 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     y += 8;
   }
 
+  if (isSale && warrantyRemarkGroups.length > 0 && warrantyRemarkTextLines.length > 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.2);
+    const wrappedA4WarrantyLines: Array<{ text: string; isHeader: boolean }> = [];
+    warrantyRemarkTextLines.forEach((line) => {
+      if (!line) return;
+      const isHeader =
+        line === 'WARRANTY REPLACEMENT HISTORY' || line.startsWith('Replacement History:');
+      const split: string[] = doc.splitTextToSize(line, contentW - 8);
+      split.forEach((s) => wrappedA4WarrantyLines.push({ text: s, isHeader }));
+    });
+    const remarkBoxH = wrappedA4WarrantyLines.length * 3.6 + 7;
+    if (y + remarkBoxH > bottomLimit) {
+      doc.addPage();
+      y = 12;
+    }
+    doc.setFillColor(245, 243, 255);
+    doc.setDrawColor(167, 139, 250);
+    doc.setLineWidth(0.35);
+    doc.roundedRect(marginX, y, contentW, remarkBoxH, 1.8, 1.8, 'FD');
+    let wy = y + 4.8;
+    wrappedA4WarrantyLines.forEach((entry) => {
+      doc.setFont('helvetica', entry.isHeader ? 'bold' : 'normal');
+      doc.setFontSize(entry.isHeader ? 7.8 : 7.1);
+      doc.setTextColor(entry.isHeader ? 76 : 51, entry.isHeader ? 29 : 65, entry.isHeader ? 149 : 85);
+      doc.text(entry.text, marginX + 4, wy);
+      wy += 3.6;
+    });
+    y += remarkBoxH + 4;
+  }
+
   // --- Terms & Conditions, Thank You Banner & Signatures ---
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7);
@@ -2833,6 +2946,541 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       { align: 'center' }
     );
   }
+
+  return doc.output('blob');
+}
+
+export interface WarrantyReplacementPdfOptions {
+  record: WarrantyReplacementRecord;
+  allReplacementsForItem?: WarrantyReplacementRecord[];
+  originalSale?: Sale | null;
+  fallbackSaleItem?: SaleItem | null;
+  settings: StoreSettings;
+  format: 'a4' | 'thermal';
+  thermalRollWidth?: '80mm' | '58mm';
+}
+
+/**
+ * Generates an official Warranty Replacement Customer Document PDF (A4, 80mm, or 58mm)
+ * clearly titled "WARRANTY REPLACEMENT - NO NEW SALE" with complete original dates,
+ * Original Sale Price (reference only), and replacement history.
+ */
+export async function generateWarrantyReplacementPdfBlob(
+  options: WarrantyReplacementPdfOptions
+): Promise<Blob> {
+  const { record, settings, format, thermalRollWidth = '80mm' } = options;
+  const allHistory = [
+    ...(options.allReplacementsForItem && options.allReplacementsForItem.length > 0
+      ? options.allReplacementsForItem
+      : [record]),
+  ].sort((a, b) => {
+    if (a.replacementNumber !== b.replacementNumber) {
+      return a.replacementNumber - b.replacementNumber;
+    }
+    return (a.replacementDate || '').localeCompare(b.replacementDate || '');
+  });
+
+  const resolvedOriginalSale =
+    options.originalSale ||
+    (storage.getState().sales || []).find(
+      (s) =>
+        s.id === record.originalSaleId ||
+        (record.originalInvoiceNumber && s.invoiceNumber === record.originalInvoiceNumber)
+    ) ||
+    null;
+  const currency = (settings?.currency || 'BHD').trim() || 'BHD';
+  const origPrice = resolveOriginalSalePrice(
+    record,
+    resolvedOriginalSale,
+    options.fallbackSaleItem
+  );
+
+  const shopName = safePdfText(settings?.shopName || settings?.storeName) || 'QUICK BILL';
+  const shopAddress = safePdfText(settings?.address || settings?.location);
+  const shopPhone = safePdfText(settings?.phone);
+  const shopCr = safePdfText(settings?.crNumber);
+  const shopVat = safePdfText(settings?.vatNumber);
+
+  const schedule = calculateOriginalWarrantySchedule(
+    record.originalWarrantyDuration,
+    record.originalSaleDate,
+    record.replacementDate
+  );
+
+  const logoUrl = settings?.logoUrl || settings?.logo;
+  const logoPng = logoUrl ? await loadLogoAsPng(logoUrl) : null;
+
+  if (format === 'thermal') {
+    const rollW = thermalRollWidth === '58mm' ? 58 : 80;
+    const marginX = thermalRollWidth === '58mm' ? 2.5 : 3.5;
+    const contentW = rollW - marginX * 2;
+
+    const renderThermalDoc = (doc: jsPDF, dryRun: boolean): number => {
+      let y = 4;
+      if (logoPng) {
+        const aspect = logoPng.width / Math.max(1, logoPng.height);
+        const maxH = thermalRollWidth === '58mm' ? 11 : 14;
+        const logoH = Math.min(maxH, 14);
+        const logoW = Math.min(contentW * 0.7, logoH * aspect);
+        if (!dryRun) {
+          doc.addImage(logoPng.dataUrl, 'PNG', (rollW - logoW) / 2, y, logoW, logoH);
+        }
+        y += logoH + 2;
+      }
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(thermalRollWidth === '58mm' ? 9 : 10.5);
+      const nameLines: string[] = doc.splitTextToSize(shopName.toUpperCase(), contentW);
+      if (!dryRun) {
+        doc.setTextColor(15, 23, 42);
+        doc.text(nameLines, rollW / 2, y + 3, { align: 'center' });
+      }
+      y += nameLines.length * 3.8 + 1;
+
+      if (shopAddress || shopPhone) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.2);
+        const infoTxt = [shopAddress, shopPhone ? `Tel: ${shopPhone}` : ''].filter(Boolean).join(' | ');
+        const infoLines: string[] = doc.splitTextToSize(safePdfText(infoTxt), contentW);
+        if (!dryRun) {
+          doc.setTextColor(71, 85, 105);
+          doc.text(infoLines, rollW / 2, y + 2, { align: 'center' });
+        }
+        y += infoLines.length * 2.7 + 1.5;
+      }
+
+      // Banner: WARRANTY REPLACEMENT - NO NEW SALE
+      if (!dryRun) {
+        doc.setFillColor(76, 29, 149);
+        doc.roundedRect(marginX, y, contentW, 8.5, 1, 1, 'F');
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 6.4 : 7.4);
+        doc.setTextColor(255, 255, 255);
+        doc.text('WARRANTY REPLACEMENT - NO NEW SALE', rollW / 2, y + 3.8, { align: 'center' });
+        doc.setFontSize(6);
+        doc.text(`Doc: ${safePdfText(record.replacementDocumentNumber)}`, rollW / 2, y + 7, { align: 'center' });
+      }
+      y += 11;
+
+      const drawRow = (lbl: string, val: string, bold = false) => {
+        const cleanVal = safePdfText(val) || '-';
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6.5);
+        const lblW = doc.getTextWidth(lbl) + 2;
+        const valW = Math.max(contentW * 0.48, contentW - lblW);
+        doc.setFont('helvetica', bold ? 'bold' : 'normal');
+        const valLines: string[] = doc.splitTextToSize(cleanVal, valW);
+        if (!dryRun) {
+          doc.setFont('helvetica', 'bold');
+          doc.setTextColor(71, 85, 105);
+          doc.text(lbl, marginX, y + 2.4);
+          doc.setFont('helvetica', bold ? 'bold' : 'normal');
+          doc.setTextColor(15, 23, 42);
+          doc.text(valLines, rollW - marginX, y + 2.4, { align: 'right' });
+        }
+        y += Math.max(1, valLines.length) * 2.8 + 0.8;
+      };
+
+      drawRow('Customer:', record.customerName, true);
+      if (record.customerPhone) drawRow('Phone:', record.customerPhone);
+      drawRow('Original Invoice:', record.originalInvoiceNumber, true);
+      drawRow('Original Sale Date:', formatDisplayDateDMY(record.originalSaleDate));
+      drawRow(
+        'Original Product:',
+        origPrice.originalQuantity > 1
+          ? `${record.originalProductName} (x${origPrice.originalQuantity})`
+          : record.originalProductName,
+        true
+      );
+      if (origPrice.unitSellingPrice !== null) {
+        drawRow(
+          origPrice.hasMultipleQty ? 'Orig. Sale Price (Unit):' : 'Original Sale Price:',
+          `${formatReplacementPriceBHD(origPrice.unitSellingPrice, currency)} (Ref Only)`,
+          true
+        );
+        if (origPrice.hasMultipleQty && origPrice.totalSellingAmount !== null) {
+          drawRow(
+            `Orig. Sale Total (x${origPrice.originalQuantity}):`,
+            `${formatReplacementPriceBHD(origPrice.totalSellingAmount, currency)} (Ref Only)`,
+            true
+          );
+        }
+      }
+      drawRow('Original Warranty:', record.originalWarrantyDuration);
+      drawRow('Warranty Start Date:', formatDisplayDateDMY(record.originalWarrantyStartDate));
+      drawRow('Orig. Warranty Expiry:', formatDisplayDateDMY(record.originalWarrantyExpiryDate), true);
+
+      y += 1;
+      if (!dryRun) {
+        doc.setDrawColor(0, 0, 0);
+        doc.line(marginX, y, rollW - marginX, y);
+      }
+      y += 2;
+
+      drawRow('Replacement Date:', formatDisplayDateDMY(record.replacementDate), true);
+      drawRow(
+        'Replacement Count:',
+        `${getReplacementOrdinalLabel(record.replacementNumber)} (${allHistory.length} Total)`,
+        true
+      );
+      drawRow(
+        'Remaining Warranty:',
+        schedule.isExpired ? 'Expired (Admin Exception)' : schedule.remainingLabel,
+        true
+      );
+      drawRow('Replacement Item:', `${record.newProductName} (x${record.replacedQuantity})`, true);
+      if (record.oldSerialImei) drawRow('Old Defective SN/IMEI:', record.oldSerialImei);
+      if (record.newSerialImei) drawRow('New SN/IMEI:', record.newSerialImei, true);
+      drawRow('Sale Charge:', `0.000 ${currency} (NO NEW SALE)`, true);
+      drawRow('Processed By:', record.processedByName);
+
+      if (record.replacementNotes) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 5.8 : 6.2);
+        const noteLines: string[] = doc.splitTextToSize(
+          `Notes: ${safePdfText(record.replacementNotes)}`,
+          contentW
+        );
+        if (!dryRun) {
+          doc.setTextColor(15, 23, 42);
+          doc.text(noteLines, marginX, y + 2.4);
+        }
+        y += noteLines.length * 2.6 + 1.5;
+      }
+
+      if (record.isAuthorizedException && record.exceptionReason) {
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(6);
+        const excLines: string[] = doc.splitTextToSize(
+          `Admin Exception Reason: ${safePdfText(record.exceptionReason)}`,
+          contentW
+        );
+        if (!dryRun) {
+          doc.setTextColor(15, 23, 42);
+          doc.text(excLines, marginX, y + 2.4);
+        }
+        y += excLines.length * 2.5 + 1.5;
+      }
+
+      // Chronological History Box
+      y += 1.5;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(thermalRollWidth === '58mm' ? 6 : 6.4);
+      if (!dryRun) {
+        doc.setTextColor(0, 0, 0);
+        doc.text('REPLACEMENT HISTORY:', marginX, y + 2.5);
+      }
+      y += 3.8;
+      allHistory.forEach((h) => {
+        const line = `* ${getReplacementOrdinalLabel(h.replacementNumber)} Replacement: ${formatDisplayDateDMY(h.replacementDate)}${
+          h.oldSerialImei || h.newSerialImei
+            ? ` (${safePdfText(h.oldSerialImei || '-')} -> ${safePdfText(h.newSerialImei || '-')})`
+            : ''
+        }`;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(thermalRollWidth === '58mm' ? 5.6 : 6);
+        const hLines: string[] = doc.splitTextToSize(line, contentW);
+        if (!dryRun) {
+          doc.setTextColor(15, 23, 42);
+          doc.text(hLines, marginX, y + 2.2);
+        }
+        y += hLines.length * 2.5 + 0.6;
+      });
+
+      y += 2;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(thermalRollWidth === '58mm' ? 5.4 : 5.7);
+      const disclaimer: string[] = doc.splitTextToSize(
+        'WARRANTY REPLACEMENT - NO NEW SALE. Original Sale Price shown for reference only (zero new charge). Remaining warranty runs until Original Warranty Expiry Date.',
+        contentW
+      );
+      if (!dryRun) {
+        doc.setTextColor(15, 23, 42);
+        doc.text(disclaimer, rollW / 2, y + 2.2, { align: 'center' });
+      }
+      y += disclaimer.length * 2.4 + 4;
+      return y;
+    };
+
+    const mDoc = new jsPDF({ unit: 'mm', format: [rollW, 200] });
+    const h = Math.max(85, Math.ceil(renderThermalDoc(mDoc, true)));
+    const tDoc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [rollW, h] });
+    renderThermalDoc(tDoc, false);
+    return tDoc.output('blob');
+  }
+
+  // A4 Warranty Replacement Document
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const pageW = 210;
+  const pageH = 297;
+  const marginX = 12;
+  const contentW = pageW - marginX * 2;
+  let y = 12;
+
+  // Header Banner
+  doc.setFillColor(245, 243, 255);
+  doc.setDrawColor(167, 139, 250);
+  doc.setLineWidth(0.4);
+  doc.roundedRect(marginX, y, contentW, 28, 2, 2, 'FD');
+
+  let textStartX = marginX + 5;
+  if (logoPng) {
+    const aspect = logoPng.width / Math.max(1, logoPng.height);
+    const lh = 16;
+    const lw = Math.min(34, lh * aspect);
+    doc.addImage(logoPng.dataUrl, 'PNG', marginX + 4, y + 6, lw, lh);
+    textStartX = marginX + lw + 8;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.setTextColor(15, 23, 42);
+  doc.text(shopName, textStartX, y + 9);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(71, 85, 105);
+  if (shopAddress) doc.text(shopAddress, textStartX, y + 14.5);
+  const metaLine = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVat ? `VAT TRN: ${shopVat}` : '',
+  ]
+    .filter(Boolean)
+    .join('  |  ');
+  if (metaLine) doc.text(metaLine, textStartX, y + 19.5);
+
+  // Right Document Title Pill
+  doc.setFillColor(76, 29, 149);
+  doc.roundedRect(pageW - marginX - 78, y + 4, 74, 20, 1.8, 1.8, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(255, 255, 255);
+  doc.text('WARRANTY REPLACEMENT', pageW - marginX - 41, y + 10.5, { align: 'center' });
+  doc.setFontSize(7.5);
+  doc.text('NO NEW SALE / ZERO CHARGE', pageW - marginX - 41, y + 15.2, { align: 'center' });
+  doc.setFontSize(8.2);
+  doc.text(safePdfText(record.replacementDocumentNumber), pageW - marginX - 41, y + 20.5, {
+    align: 'center',
+  });
+
+  y += 35;
+
+  // Two Side-by-Side Cards: Customer & Original Invoice vs Current Replacement Details
+  const colW = (contentW - 6) / 2;
+  const drawCard = (x: number, title: string, rows: Array<[string, string]>) => {
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(203, 213, 225);
+    doc.setLineWidth(0.3);
+    const cardH = 12 + rows.length * 6.5;
+    doc.roundedRect(x, y, colW, cardH, 2, 2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(76, 29, 149);
+    doc.text(title, x + 4, y + 6.5);
+    let cy = y + 12.5;
+    rows.forEach(([k, v]) => {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(k, x + 4, cy);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(15, 23, 42);
+      const safeV = safePdfText(v) || '-';
+      const vLines = doc.splitTextToSize(safeV, colW * 0.52);
+      doc.text(vLines[0] || '-', x + colW - 4, cy, { align: 'right' });
+      cy += 6.5;
+    });
+    return cardH;
+  };
+
+  const leftRows: Array<[string, string]> = [
+    ['Customer Name:', record.customerName],
+    ['Customer Phone:', record.customerPhone || 'N/A'],
+    ['Original Invoice No:', record.originalInvoiceNumber],
+    ['Original Sale Date:', formatDisplayDateDMY(record.originalSaleDate)],
+    ['Original Product:', `${record.originalProductName} (Qty: ${origPrice.originalQuantity})`],
+  ];
+  if (origPrice.unitSellingPrice !== null) {
+    leftRows.push([
+      origPrice.hasMultipleQty ? 'Original Sale Price (Unit):' : 'Original Sale Price:',
+      `${formatReplacementPriceBHD(origPrice.unitSellingPrice, currency)} (Ref Only)`,
+    ]);
+    if (origPrice.hasMultipleQty && origPrice.totalSellingAmount !== null) {
+      leftRows.push([
+        `Original Sale Total (x${origPrice.originalQuantity}):`,
+        `${formatReplacementPriceBHD(origPrice.totalSellingAmount, currency)} (Ref Only)`,
+      ]);
+    }
+  }
+  const hLeft = drawCard(marginX, 'CUSTOMER & ORIGINAL SALE', leftRows);
+
+  const hRight = drawCard(marginX + colW + 6, 'IMMUTABLE ORIGINAL WARRANTY & CLAIM', [
+    ['Original Warranty:', record.originalWarrantyDuration],
+    ['Original Start Date:', formatDisplayDateDMY(record.originalWarrantyStartDate)],
+    ['Original Expiry Date:', formatDisplayDateDMY(record.originalWarrantyExpiryDate)],
+    ['Replacement Date:', formatDisplayDateDMY(record.replacementDate)],
+    [
+      'Replacement Count:',
+      `${getReplacementOrdinalLabel(record.replacementNumber)} (${allHistory.length} Total)`,
+    ],
+    [
+      'Remaining Warranty:',
+      schedule.isExpired ? 'Expired (Admin Exception)' : schedule.remainingLabel,
+    ],
+  ]);
+
+  y += Math.max(hLeft, hRight) + 6;
+
+  // Replacement Item Exchange Table Box
+  doc.setFillColor(238, 242, 255);
+  doc.setDrawColor(165, 180, 252);
+  doc.roundedRect(marginX, y, contentW, 38, 2, 2, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.8);
+  doc.setTextColor(49, 46, 129);
+  doc.text('REPLACEMENT UNIT & SERIAL / IMEI EXCHANGE DETAILS', marginX + 4, y + 6.5);
+
+  const drawExchangeLine = (ry: number, label: string, val: string) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(71, 85, 105);
+    doc.text(label, marginX + 4, ry);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(15, 23, 42);
+    doc.text(safePdfText(val) || 'N/A', marginX + 62, ry);
+  };
+
+  drawExchangeLine(y + 13, 'Replacement Product Issued:', `${record.newProductName} (Qty: ${record.replacedQuantity})`);
+  drawExchangeLine(y + 19, 'Old Defective Serial / IMEI:', record.oldSerialImei || 'N/A');
+  drawExchangeLine(y + 25, 'New Replacement Serial / IMEI:', record.newSerialImei || 'N/A');
+  drawExchangeLine(y + 31, 'Staff Processed By:', `${record.processedByName}`);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(5, 150, 105);
+  doc.text(`Sale Charge: 0.000 ${currency} (NO NEW SALE)`, pageW - marginX - 4, y + 31, { align: 'right' });
+
+  y += 44;
+
+  if (record.replacementNotes) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    const nLines: string[] = doc.splitTextToSize(safePdfText(record.replacementNotes), contentW - 8);
+    const nBoxH = nLines.length * 4 + 9;
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(marginX, y, contentW, nBoxH, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(51, 65, 85);
+    doc.text('Replacement Reason / Notes:', marginX + 4, y + 5.5);
+    doc.setFont('helvetica', 'normal');
+    doc.text(nLines, marginX + 4, y + 10.2);
+    y += nBoxH + 5;
+  }
+
+  if (record.isAuthorizedException && record.exceptionReason) {
+    doc.setFillColor(255, 251, 235);
+    doc.setDrawColor(252, 211, 77);
+    const excLines: string[] = doc.splitTextToSize(
+      `Authorized Expired/No-Warranty Exception Reason: ${safePdfText(record.exceptionReason)}`,
+      contentW - 8
+    );
+    const excH = excLines.length * 4 + 6;
+    doc.roundedRect(marginX, y, contentW, excH, 1.5, 1.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(146, 64, 14);
+    doc.text(excLines, marginX + 4, y + 5.5);
+    y += excH + 5;
+  }
+
+  // Chronological Replacement History Table
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(76, 29, 149);
+  doc.text(`COMPLETE REPLACEMENT HISTORY FOR THIS ITEM (${allHistory.length} ${allHistory.length === 1 ? 'Time' : 'Times'})`, marginX, y + 4);
+  y += 7;
+
+  doc.setFillColor(76, 29, 149);
+  doc.rect(marginX, y, contentW, 7, 'F');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(255, 255, 255);
+  doc.text('#', marginX + 3, y + 4.8);
+  doc.text('Doc Ref', marginX + 18, y + 4.8);
+  doc.text('Replacement Date', marginX + 52, y + 4.8);
+  doc.text('Old -> New Serial / IMEI', marginX + 90, y + 4.8);
+  doc.text('Staff', pageW - marginX - 3, y + 4.8, { align: 'right' });
+  y += 7;
+
+  allHistory.forEach((h, i) => {
+    if (i % 2 === 1) {
+      doc.setFillColor(248, 250, 252);
+      doc.rect(marginX, y, contentW, 7.5, 'F');
+    }
+    doc.setDrawColor(226, 232, 240);
+    doc.line(marginX, y + 7.5, pageW - marginX, y + 7.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${getReplacementOrdinalLabel(h.replacementNumber)}`, marginX + 3, y + 5);
+    doc.setFont('helvetica', 'normal');
+    doc.text(safePdfText(h.replacementDocumentNumber), marginX + 18, y + 5);
+    doc.text(formatDisplayDateDMY(h.replacementDate), marginX + 52, y + 5);
+    doc.text(
+      safePdfText(`${h.oldSerialImei || '-'} -> ${h.newSerialImei || '-'}`),
+      marginX + 90,
+      y + 5
+    );
+    doc.text(safePdfText(h.processedByName || 'Staff'), pageW - marginX - 3, y + 5, {
+      align: 'right',
+    });
+    y += 7.5;
+  });
+
+  y += 8;
+
+  // Warranty Continuity Notice
+  doc.setFillColor(236, 253, 245);
+  doc.setDrawColor(167, 243, 208);
+  doc.roundedRect(marginX, y, contentW, 13, 1.8, 1.8, 'FD');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.5);
+  doc.setTextColor(6, 95, 70);
+  doc.text(
+    `WARRANTY REPLACEMENT - NO NEW SALE: Remaining original warranty remains anchored to Original Sale Date (${formatDisplayDateDMY(
+      record.originalSaleDate
+    )}) and expires on ${formatDisplayDateDMY(record.originalWarrantyExpiryDate)}. Replacement does NOT reset or extend warranty.`,
+    marginX + 4,
+    y + 5,
+    { maxWidth: contentW - 8 }
+  );
+
+  y += 22;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(148, 163, 184);
+  doc.text('AUTHORIZED SHOP SIGNATORY & STAMP', marginX, y);
+  doc.text('CUSTOMER ACKNOWLEDGEMENT SIGNATURE', pageW - marginX, y, { align: 'right' });
+  y += 12;
+  doc.setDrawColor(203, 213, 225);
+  doc.line(marginX, y, marginX + 75, y);
+  doc.line(pageW - marginX - 75, y, pageW - marginX, y);
+  y += 4;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.2);
+  doc.setTextColor(71, 85, 105);
+  doc.text(shopName, marginX, y);
+  doc.text(safePdfText(record.customerName), pageW - marginX, y, { align: 'right' });
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  doc.setTextColor(148, 163, 184);
+  doc.text(
+    `${shopName}  •  ${safePdfText(record.replacementDocumentNumber)}  •  WARRANTY REPLACEMENT - NO NEW SALE`,
+    pageW / 2,
+    pageH - 7,
+    { align: 'center' }
+  );
 
   return doc.output('blob');
 }
@@ -3361,12 +4009,9 @@ export async function generateDetailedReportPdfBlob(params: {
   const contentW = pageW - marginX * 2; // 194mm printable width
   const bottomLimit = pageH - 13;
 
-  const isMainShop = !settings?.shopName || settings?.shopName.includes('Quick Line Phone');
-  const shopName =
-    safePdfText(settings?.shopName || settings?.storeName) || (isMainShop ? 'Quick Line Phone' : '');
-  const shopAddress =
-    safePdfText(settings?.address || settings?.location) || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const shopPhone = safePdfText(settings?.phone) || (isMainShop ? '+973 3998 7412' : '');
+  const shopName = safePdfText(settings?.shopName || settings?.storeName) || '';
+  const shopAddress = safePdfText(settings?.address || settings?.location) || '';
+  const shopPhone = safePdfText(settings?.phone) || '';
   const shopEmail = safePdfText(settings?.email) || '';
   const shopCr = safePdfText(settings?.crNumber) || '';
   const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
@@ -3396,17 +4041,22 @@ export async function generateDetailedReportPdfBlob(params: {
   doc.setFontSize(7.8);
   doc.setTextColor(71, 85, 105);
   doc.text('Retail POS Sales & Invoices Accounting Ledger', textStartX, y + 9);
-  doc.text(
-    `${shopAddress} • Tel: ${shopPhone}${shopEmail ? ` • ${shopEmail}` : ''}`,
-    marginX,
-    y + 15
-  );
-  doc.setFont('helvetica', 'bold');
-  doc.text(
-    isVatEnabled && shopVat ? `CR: ${shopCr}   •   VAT ID: ${shopVat}` : `CR: ${shopCr}`,
-    marginX,
-    y + 19.5
-  );
+  const contactParts = [
+    shopAddress,
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopEmail,
+  ].filter(Boolean);
+  if (contactParts.length > 0) {
+    doc.text(contactParts.join(' • '), marginX, y + 15);
+  }
+  const regParts = [
+    shopCr ? `CR: ${shopCr}` : '',
+    isVatEnabled && shopVat ? `VAT ID: ${shopVat}` : '',
+  ].filter(Boolean);
+  if (regParts.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(regParts.join('   •   '), marginX, y + 19.5);
+  }
 
   // Right report badge
   doc.setFillColor(15, 23, 42);
@@ -3995,6 +4645,7 @@ export async function generateConsignmentPdfBlob(params: {
   supplierName: string;
   periodLabel: string;
   stocks: ConsignmentStockItem[];
+  batches?: ConsignmentBatch[];
   settlements?: ConsignmentSettlement[];
   settings: StoreSettings;
 }): Promise<Blob> {
@@ -4003,6 +4654,7 @@ export async function generateConsignmentPdfBlob(params: {
     supplierName,
     periodLabel,
     stocks,
+    batches = [],
     settlements = [],
     settings,
   } = params;
@@ -4019,14 +4671,10 @@ export async function generateConsignmentPdfBlob(params: {
   const contentW = pageW - marginX * 2; // 194mm
   const bottomLimit = pageH - 14;
 
-  const isMainShop = !settings?.shopName || settings?.shopName.includes('Quick Line Phone');
-  const shopName =
-    safePdfText(settings?.shopName || settings?.storeName) || (isMainShop ? 'Quick Line Phone' : '');
-  const shopTagline =
-    safePdfText(settings?.tagline) || (isMainShop ? 'Mobile Phones, Accessories & Certified Repair Center' : '');
-  const shopAddress =
-    safePdfText(settings?.address || settings?.location) || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const shopPhone = safePdfText(settings?.phone) || (isMainShop ? '+973 3998 7412' : '');
+  const shopName = safePdfText(settings?.shopName || settings?.storeName) || '';
+  const shopTagline = safePdfText(settings?.tagline) || '';
+  const shopAddress = safePdfText(settings?.address || settings?.location) || '';
+  const shopPhone = safePdfText(settings?.phone) || '';
   const shopEmail = safePdfText(settings?.email) || '';
   const shopCr = safePdfText(settings?.crNumber) || '';
   const isVatEnabled = settings?.vatEnabled !== false && settings?.enableVat !== false;
@@ -4045,12 +4693,30 @@ export async function generateConsignmentPdfBlob(params: {
     ' ' +
     now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true });
 
-  // Calculate Summary Totals
+  // Calculate Summary Totals (including Consignment Purchase VAT & Sales VAT)
   const totalReceivedQty = stocks.reduce((s, c) => s + (Number(c.receivedQuantity) || 0), 0);
   const totalSoldQty = stocks.reduce((s, c) => s + (Number(c.soldQuantity) || 0), 0);
   const totalRemainingQty = stocks.reduce((s, c) => s + (Number(c.remainingQuantity) || 0), 0);
+  const totalPurchaseExclVat = Number(
+    stocks
+      .reduce(
+        (s, c) =>
+          s +
+          (typeof c.totalPurchaseExclVat === 'number'
+            ? c.totalPurchaseExclVat
+            : (Number(c.supplierCost) || 0) * (Number(c.receivedQuantity) || 0)),
+        0
+      )
+      .toFixed(3)
+  );
+  const totalPurchaseVat = Number(
+    stocks.reduce((s, c) => s + (Number(c.totalPurchaseVat) || 0), 0).toFixed(3)
+  );
   const totalSalesAmount = Number(
     stocks.reduce((s, c) => s + (Number(c.salesTotal) || 0), 0).toFixed(3)
+  );
+  const totalSalesVat = Number(
+    stocks.reduce((s, c) => s + (Number(c.salesVatTotal) || 0), 0).toFixed(3)
   );
   const totalSupplierCost = Number(
     stocks.reduce((s, c) => s + (Number(c.soldCostTotal) || 0), 0).toFixed(3)
@@ -4084,18 +4750,25 @@ export async function generateConsignmentPdfBlob(params: {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(71, 85, 105);
-  doc.text(shopTagline, textStartX, y + 8.8);
-  doc.text(
-    `${shopAddress} • Tel: ${shopPhone}${shopEmail ? ` • ${shopEmail}` : ''}`,
-    marginX,
-    y + 14.5
-  );
-  doc.setFont('helvetica', 'bold');
-  doc.text(
-    isVatEnabled && shopVat ? `CR: ${shopCr}   •   VAT ID: ${shopVat}` : `CR: ${shopCr}`,
-    marginX,
-    y + 18.8
-  );
+  if (shopTagline) {
+    doc.text(shopTagline, textStartX, y + 8.8);
+  }
+  const contactParts = [
+    shopAddress,
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopEmail,
+  ].filter(Boolean);
+  if (contactParts.length > 0) {
+    doc.text(contactParts.join(' • '), marginX, y + 14.5);
+  }
+  const regParts = [
+    shopCr ? `CR: ${shopCr}` : '',
+    isVatEnabled && shopVat ? `VAT ID: ${shopVat}` : '',
+  ].filter(Boolean);
+  if (regParts.length > 0) {
+    doc.setFont('helvetica', 'bold');
+    doc.text(regParts.join('   •   '), marginX, y + 18.8);
+  }
 
   // Right Header Badge
   doc.setFillColor(180, 83, 9); // Amber 700
@@ -4128,20 +4801,24 @@ export async function generateConsignmentPdfBlob(params: {
   doc.line(marginX, y, pageW - marginX, y);
   y += 3.5;
 
-  // Summary Totals Cards (2 rows of 4 cards for crystal-clear readability)
+  // Summary Totals Cards (3 rows of 4 cards covering Qty, Cost, VAT, Profit & Payable)
   doc.setFillColor(255, 251, 235);
   doc.setDrawColor(253, 230, 138);
-  doc.roundedRect(marginX, y, contentW, 24, 1.8, 1.8, 'FD');
+  doc.roundedRect(marginX, y, contentW, 35, 1.8, 1.8, 'FD');
 
   const summaryItems = [
     { label: 'QTY RECEIVED', val: `${totalReceivedQty} pcs` },
     { label: 'QTY SOLD', val: `${totalSoldQty} pcs` },
     { label: 'QTY REMAINING', val: `${totalRemainingQty} pcs` },
-    { label: 'TOTAL SALES AMT', val: formatBHD(totalSalesAmount) },
-    { label: 'TOTAL SUPPLIER COST', val: formatBHD(totalSupplierCost) },
-    { label: 'TOTAL PROFIT', val: formatBHD(totalProfit) },
+    { label: 'PURCHASE EXCL VAT', val: formatBHD(totalPurchaseExclVat) },
+    { label: 'PURCHASE INPUT VAT', val: formatBHD(totalPurchaseVat) },
+    { label: 'NET SALES (EXCL VAT)', val: formatBHD(totalSalesAmount) },
+    { label: 'SALES OUTPUT VAT', val: formatBHD(totalSalesVat) },
+    { label: 'SOLD FIFO COST', val: formatBHD(totalSupplierCost) },
+    { label: 'TOTAL FIFO PROFIT', val: formatBHD(totalProfit) },
     { label: 'SETTLED / PAID', val: formatBHD(totalSettledAmount) },
-    { label: 'REMAINING PAYABLE', val: formatBHD(totalRemainingPayable) },
+    { label: 'PAYABLE (INCL VAT)', val: formatBHD(totalRemainingPayable) },
+    { label: 'CONSIGNMENT LINES', val: `${stocks.length} line(s)` },
   ];
 
   const cardColW = contentW / 4;
@@ -4149,25 +4826,27 @@ export async function generateConsignmentPdfBlob(params: {
     const colIdx = idx % 4;
     const rowIdx = Math.floor(idx / 4);
     const cx = marginX + colIdx * cardColW + cardColW / 2;
-    const cy = y + rowIdx * 11.5;
+    const cy = y + rowIdx * 11.2;
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.8);
+    doc.setFontSize(5.6);
     doc.setTextColor(120, 113, 108);
-    doc.text(item.label, cx, cy + 4.5, { align: 'center' });
+    doc.text(item.label, cx, cy + 4.3, { align: 'center' });
 
-    doc.setFontSize(7.8);
-    if (item.label === 'TOTAL PROFIT') {
+    doc.setFontSize(7.6);
+    if (item.label === 'TOTAL FIFO PROFIT') {
       doc.setTextColor(5, 150, 105);
-    } else if (item.label === 'REMAINING PAYABLE') {
+    } else if (item.label === 'PAYABLE (INCL VAT)') {
       doc.setTextColor(225, 29, 72);
+    } else if (item.label === 'PURCHASE INPUT VAT' || item.label === 'SALES OUTPUT VAT') {
+      doc.setTextColor(37, 99, 235);
     } else {
       doc.setTextColor(15, 23, 42);
     }
-    doc.text(item.val, cx, cy + 9.2, { align: 'center' });
+    doc.text(item.val, cx, cy + 9.0, { align: 'center' });
   });
 
-  y += 27.5;
+  y += 38.5;
 
   // Table Columns Configuration (Total width = 194mm)
   interface ConsCol {
@@ -4236,6 +4915,14 @@ export async function generateConsignmentPdfBlob(params: {
       const codeParts: string[] = [];
       if (cs.sku) codeParts.push(`SKU: ${safePdfText(cs.sku)}`);
       if (cs.barcode) codeParts.push(`BC: ${safePdfText(cs.barcode)}`);
+      const vatBadge = cs.vatApplicable
+        ? `Purch VAT ${cs.vatRate || 10}% (${formatBHD(cs.totalPurchaseVat || 0)})`
+        : 'Purch VAT Exempt (0%)';
+      codeParts.push(vatBadge);
+      const itemBatches = batches.filter((b) => b.consignmentStockId === cs.id);
+      if (itemBatches.length > 1) {
+        codeParts.push(`${itemBatches.length} FIFO batches`);
+      }
       const itemFullText =
         codeParts.length > 0
           ? `${safePdfText(cs.productName)}\n${codeParts.join(' | ')}`

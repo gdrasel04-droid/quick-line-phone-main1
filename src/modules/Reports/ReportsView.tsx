@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   BarChart3,
   Calendar,
@@ -54,9 +54,40 @@ export type ActiveReportTab =
   | 'imei';
 
 export const ReportsView: React.FC = () => {
-  const { state } = useStorage();
+  const { state, storage } = useStorage();
+  const canAdvancedReports = storage.hasFeatureAccess('special.advanced_reports');
+  const canViewProfitAndCost = storage.hasSpecialPermission('viewProfitAndCost');
+  const canProfitAnalysis =
+    storage.hasFeatureAccess('special.profit_analysis') && canViewProfitAndCost;
+  const canExportCsv =
+    canAdvancedReports || storage.hasFeatureAccess('action.bulk_catalog_export');
 
-  const [activeReport, setActiveReport] = useState<ActiveReportTab>('analytics');
+  const allowedReportTabs = useMemo(() => {
+    const allTabs: ActiveReportTab[] = [
+      ...(canAdvancedReports ? (['analytics'] as ActiveReportTab[]) : []),
+      'sales',
+      'purchases',
+      'inventory',
+      'customer_due',
+      'supplier_due',
+      'repairs',
+      'imei',
+    ];
+    const filtered = allTabs.filter((t) => storage.isTabAllowed('reports', t));
+    return filtered.length > 0
+      ? filtered
+      : ([canAdvancedReports ? 'analytics' : 'sales'] as ActiveReportTab[]);
+  }, [canAdvancedReports, storage, state.users, state.custom_roles]);
+
+  const [activeReport, setActiveReport] = useState<ActiveReportTab>(
+    allowedReportTabs[0] || (canAdvancedReports ? 'analytics' : 'sales')
+  );
+
+  useEffect(() => {
+    if (!allowedReportTabs.includes(activeReport)) {
+      setActiveReport(allowedReportTabs[0]);
+    }
+  }, [allowedReportTabs, activeReport]);
   const [dateFilter, setDateFilter] = useState<ReportDateFilter>('this_month');
   const [dateBasis, setDateBasis] = useState<'accounting_date' | 'sale_date'>('accounting_date');
   const [customStartDate, setCustomStartDate] = useState<string>('');
@@ -171,9 +202,14 @@ export const ReportsView: React.FC = () => {
     thisYearStr,
   ]);
 
+  const activePosSales = useMemo(
+    () => filteredPosSales.filter((s) => s.status !== 'refunded'),
+    [filteredPosSales]
+  );
+
   // Card Settlement & Bank Deposit Metrics for the active period
   const cardSettlementMetrics = useMemo(() => {
-    const cardSales = filteredPosSales.filter((s) => s.paymentMethod === 'card');
+    const cardSales = activePosSales.filter((s) => s.paymentMethod === 'card');
     const totalGross = Number(
       cardSales.reduce((acc, s) => acc + (s.grossSaleAmount ?? s.grandTotal), 0).toFixed(3)
     );
@@ -195,7 +231,7 @@ export const ReportsView: React.FC = () => {
       totalFees,
       expectedSettlement,
     };
-  }, [filteredPosSales]);
+  }, [activePosSales]);
 
   const completedRepairsInPeriod = useMemo(() => {
     const seen = new Set<string>();
@@ -318,8 +354,8 @@ export const ReportsView: React.FC = () => {
 
   // 4. Core Financial Calculations for the SAME period (Sales + Completed/Received Repairs & P&L)
   // Shop Total Sales includes full normal sales + ONLY consignment profit (never full consignment sale amount)
-  const productSalesRevenue = filteredPosSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
-  const productSalesCost = filteredPosSales.reduce((acc, s) => acc + getSaleCost(s), 0);
+  const productSalesRevenue = activePosSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  const productSalesCost = activePosSales.reduce((acc, s) => acc + getSaleCost(s), 0);
 
   const repairRevenue = completedRepairsInPeriod.reduce(
     (acc, r) => acc + getRepairFinancials(r).repairRevenue,
@@ -351,11 +387,11 @@ export const ReportsView: React.FC = () => {
       services: { count: 0, revenue: 0 },
     };
 
-    filteredPosSales.forEach((s) => {
+    activePosSales.forEach((s) => {
       s.items.forEach((item) => {
         const cat = item.category || 'accessories';
         if (!map[cat]) map[cat] = { count: 0, revenue: 0 };
-        const qty = item.quantity || 1;
+        const qty = item.quantity || 0;
         const isCons = item.stockType === 'consignment' || Boolean(item.consignmentStockId);
         const recognizedRev = isCons
           ? Math.max(0, (item.total || 0) - (item.unitCost || 0) * qty)
@@ -372,7 +408,7 @@ export const ReportsView: React.FC = () => {
     });
 
     return map;
-  }, [filteredPosSales, completedRepairsInPeriod]);
+  }, [activePosSales, completedRepairsInPeriod]);
 
   // 6. Payment methods breakdown for filtered sales
   const paymentStats = useMemo(() => {
@@ -383,9 +419,11 @@ export const ReportsView: React.FC = () => {
       customer_credit: 0,
       customer_advance: 0,
     };
-    filteredSales.forEach((s) => {
-      map[s.paymentMethod] = (map[s.paymentMethod] || 0) + s.paidAmount;
-    });
+    filteredSales
+      .filter((s) => s.status !== 'refunded')
+      .forEach((s) => {
+        map[s.paymentMethod] = (map[s.paymentMethod] || 0) + s.paidAmount;
+      });
     return map;
   }, [filteredSales]);
 
@@ -425,11 +463,14 @@ export const ReportsView: React.FC = () => {
     let filename = '';
 
     if (activeReport === 'sales' || activeReport === 'analytics') {
-      headers = 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Cost,Profit,Paid,Due\n';
+      headers = canViewProfitAndCost
+        ? 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Cost,Profit,Paid,Due\n'
+        : 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Paid,Due\n';
       rows = filteredSales
-        .map(
-          (s) =>
-            `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${getSaleCost(s)}","${getSaleProfit(s)}","${s.paidAmount}","${s.dueAmount}"`
+        .map((s) =>
+          canViewProfitAndCost
+            ? `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${getSaleCost(s)}","${getSaleProfit(s)}","${s.paidAmount}","${s.dueAmount}"`
+            : `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${s.paidAmount}","${s.dueAmount}"`
         )
         .join('\n');
       filename = `quick_line_sales_analytics_${dateBasis}_${fileSuffix}.csv`;
@@ -505,17 +546,23 @@ export const ReportsView: React.FC = () => {
         .join('\n');
       filename = `quick_line_repairs_report_${fileSuffix}.csv`;
     } else if (activeReport === 'imei') {
-      headers = 'IMEI 1,IMEI 2,Serial Number,Brand,Model,Storage,Color,Condition,Status,Supplier,Purchase Date,Purchase Cost (BHD),Sold Customer,Sold Invoice,Sold Date,Sold Price (BHD)\n';
+      headers = canViewProfitAndCost
+        ? 'IMEI 1,IMEI 2,Serial Number,Brand,Model,Storage,Color,Condition,Status,Supplier,Purchase Date,Purchase Cost (BHD),Sold Customer,Sold Invoice,Sold Date,Sold Price (BHD)\n'
+        : 'IMEI 1,IMEI 2,Serial Number,Brand,Model,Storage,Color,Condition,Status,Supplier,Purchase Date,Sold Customer,Sold Invoice,Sold Date,Sold Price (BHD)\n';
       rows = imeiRecords
         .map((item) => {
           const cost = item.purchasePrice ?? item.purchaseCost ?? item.costPrice ?? 0;
           const price = item.soldPrice ?? item.sellingPrice ?? 0;
-          return `"${item.imei1}","${item.imei2 || ''}","${item.serialNumber || ''}","${item.brand}","${item.model}","${item.storage || ''}","${item.color || ''}","${item.condition || ''}","${item.status}","${item.supplier || ''}","${item.purchaseDate || ''}","${cost.toFixed(3)}","${item.soldCustomerName || ''}","${item.soldInvoiceNo || ''}","${item.soldDate || ''}","${price.toFixed(3)}"`;
+          return canViewProfitAndCost
+            ? `"${item.imei1}","${item.imei2 || ''}","${item.serialNumber || ''}","${item.brand}","${item.model}","${item.storage || ''}","${item.color || ''}","${item.condition || ''}","${item.status}","${item.supplier || ''}","${item.purchaseDate || ''}","${cost.toFixed(3)}","${item.soldCustomerName || ''}","${item.soldInvoiceNo || ''}","${item.soldDate || ''}","${price.toFixed(3)}"`
+            : `"${item.imei1}","${item.imei2 || ''}","${item.serialNumber || ''}","${item.brand}","${item.model}","${item.storage || ''}","${item.color || ''}","${item.condition || ''}","${item.status}","${item.supplier || ''}","${item.purchaseDate || ''}","${item.soldCustomerName || ''}","${item.soldInvoiceNo || ''}","${item.soldDate || ''}","${price.toFixed(3)}"`;
         })
         .join('\n');
       filename = `quick_line_imei_audit_report_${fileSuffix}.csv`;
     } else {
-      headers = 'Product Name,SKU,Barcode,Category,Stock Units,Reorder Level,Cost Price (BHD),Selling Price (BHD),Total Cost Value (BHD),Total Retail Value (BHD),Status\n';
+      headers = canViewProfitAndCost
+        ? 'Product Name,SKU,Barcode,Category,Stock Units,Reorder Level,Cost Price (BHD),Selling Price (BHD),Total Cost Value (BHD),Total Retail Value (BHD),Status\n'
+        : 'Product Name,SKU,Barcode,Category,Stock Units,Reorder Level,Selling Price (BHD),Total Retail Value (BHD),Status\n';
       rows = (state.products || [])
         .map((p) => {
           const stock = p.stock ?? p.quantity ?? 0;
@@ -524,7 +571,9 @@ export const ReportsView: React.FC = () => {
           const isOut = stock <= 0;
           const isLow = stock > 0 && stock <= (p.minimumStock ?? p.reorderLevel ?? 5);
           const status = isOut ? 'Out of Stock' : isLow ? 'Low Stock' : 'In Stock';
-          return `"${p.name}","${p.sku || ''}","${p.barcode || ''}","${p.category || ''}","${stock}","${p.minimumStock ?? p.reorderLevel ?? 5}","${cost}","${selling}","${(cost * stock).toFixed(3)}","${(selling * stock).toFixed(3)}","${status}"`;
+          return canViewProfitAndCost
+            ? `"${p.name}","${p.sku || ''}","${p.barcode || ''}","${p.category || ''}","${stock}","${p.minimumStock ?? p.reorderLevel ?? 5}","${cost}","${selling}","${(cost * stock).toFixed(3)}","${(selling * stock).toFixed(3)}","${status}"`
+            : `"${p.name}","${p.sku || ''}","${p.barcode || ''}","${p.category || ''}","${stock}","${p.minimumStock ?? p.reorderLevel ?? 5}","${selling}","${(selling * stock).toFixed(3)}","${status}"`;
         })
         .join('\n');
       filename = `quick_line_inventory_valuation.csv`;
@@ -610,181 +659,199 @@ export const ReportsView: React.FC = () => {
             <span>Print / Save PDF</span>
           </button>
 
-          <button
-            type="button"
-            onClick={exportCSV}
-            className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs"
-            title={`Download CSV for ${
-              activeReport === 'analytics'
-                ? 'analytics and sales'
-                : activeReport === 'sales'
-                ? 'sales'
-                : activeReport === 'purchases'
-                ? 'purchases'
-                : activeReport === 'inventory'
-                ? 'inventory'
-                : activeReport === 'customer_due'
-                ? 'customer due'
-                : activeReport === 'supplier_due'
-                ? 'supplier due'
-                : activeReport === 'repairs'
-                ? 'repairs'
-                : 'IMEI records'
-            }`}
-          >
-            <Download className="w-3.5 h-3.5 text-blue-600" />
-            <span>
-              Export{' '}
-              {activeReport === 'analytics'
-                ? 'Analytics'
-                : activeReport === 'sales'
-                ? 'Sales'
-                : activeReport === 'purchases'
-                ? 'Purchases'
-                : activeReport === 'inventory'
-                ? 'Stock'
-                : activeReport === 'customer_due'
-                ? 'Customer Due'
-                : activeReport === 'supplier_due'
-                ? 'Supplier Due'
-                : activeReport === 'repairs'
-                ? 'Repairs'
-                : 'IMEI'}{' '}
-              CSV
-            </span>
-          </button>
+          {canExportCsv && (
+            <button
+              type="button"
+              onClick={exportCSV}
+              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs"
+              title={`Download CSV for ${
+                activeReport === 'analytics'
+                  ? 'analytics and sales'
+                  : activeReport === 'sales'
+                  ? 'sales'
+                  : activeReport === 'purchases'
+                  ? 'purchases'
+                  : activeReport === 'inventory'
+                  ? 'inventory'
+                  : activeReport === 'customer_due'
+                  ? 'customer due'
+                  : activeReport === 'supplier_due'
+                  ? 'supplier due'
+                  : activeReport === 'repairs'
+                  ? 'repairs'
+                  : 'IMEI records'
+              }`}
+            >
+              <Download className="w-3.5 h-3.5 text-blue-600" />
+              <span>
+                Export{' '}
+                {activeReport === 'analytics'
+                  ? 'Analytics'
+                  : activeReport === 'sales'
+                  ? 'Sales'
+                  : activeReport === 'purchases'
+                  ? 'Purchases'
+                  : activeReport === 'inventory'
+                  ? 'Stock'
+                  : activeReport === 'customer_due'
+                  ? 'Customer Due'
+                  : activeReport === 'supplier_due'
+                  ? 'Supplier Due'
+                  : activeReport === 'repairs'
+                  ? 'Repairs'
+                  : 'IMEI'}{' '}
+                CSV
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
       {/* Report Module Switcher Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-2xl border border-slate-200 w-fit">
-        <button
-          type="button"
-          onClick={() => setActiveReport('analytics')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'analytics'
-              ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <BarChart3 className="w-4 h-4 text-cyan-600" />
-          <span>Analytics &amp; Charts</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-cyan-50 text-cyan-700 font-bold">
-            6 Charts
-          </span>
-        </button>
+        {canAdvancedReports && allowedReportTabs.includes('analytics') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('analytics')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'analytics'
+                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4 text-cyan-600" />
+            <span>Analytics &amp; Charts</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-cyan-50 text-cyan-700 font-bold">
+              6 Charts
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('sales')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'sales'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <TrendingUp className="w-4 h-4 text-blue-600" />
-          <span>Sales &amp; P&amp;L Report</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700">
-            {filteredSales.length}
-          </span>
-        </button>
+        {allowedReportTabs.includes('sales') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('sales')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'sales'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <TrendingUp className="w-4 h-4 text-blue-600" />
+            <span>Sales &amp; P&amp;L Report</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700">
+              {filteredSales.length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('purchases')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'purchases'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <ShoppingBag className="w-4 h-4 text-purple-600" />
-          <span>Purchase Report</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-purple-50 text-purple-700">
-            {filteredPurchases.length}
-          </span>
-        </button>
+        {allowedReportTabs.includes('purchases') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('purchases')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'purchases'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <ShoppingBag className="w-4 h-4 text-purple-600" />
+            <span>Purchase Report</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-purple-50 text-purple-700">
+              {filteredPurchases.length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('inventory')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'inventory'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Package className="w-4 h-4 text-indigo-600" />
-          <span>Inventory Report</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-slate-200 text-slate-700">
-            {state.products.length}
-          </span>
-        </button>
+        {allowedReportTabs.includes('inventory') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('inventory')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'inventory'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Package className="w-4 h-4 text-indigo-600" />
+            <span>Inventory Report</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-slate-200 text-slate-700">
+              {state.products.length}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('customer_due')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'customer_due'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Users className="w-4 h-4 text-rose-600" />
-          <span>Customer Due</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-rose-50 text-rose-700 font-bold">
-            {customersWithDueCount}
-          </span>
-        </button>
+        {allowedReportTabs.includes('customer_due') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('customer_due')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'customer_due'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Users className="w-4 h-4 text-rose-600" />
+            <span>Customer Due</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-rose-50 text-rose-700 font-bold">
+              {customersWithDueCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('supplier_due')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'supplier_due'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Truck className="w-4 h-4 text-amber-600" />
-          <span>Supplier Due</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-50 text-amber-700 font-bold">
-            {suppliersWithDueCount}
-          </span>
-        </button>
+        {allowedReportTabs.includes('supplier_due') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('supplier_due')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'supplier_due'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Truck className="w-4 h-4 text-amber-600" />
+            <span>Supplier Due</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-50 text-amber-700 font-bold">
+              {suppliersWithDueCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('repairs')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'repairs'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Wrench className="w-4 h-4 text-blue-600" />
-          <span>Repair Report</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700 font-bold">
-            {periodRepairsCount}
-          </span>
-        </button>
+        {allowedReportTabs.includes('repairs') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('repairs')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'repairs'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Wrench className="w-4 h-4 text-blue-600" />
+            <span>Repair Report</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700 font-bold">
+              {periodRepairsCount}
+            </span>
+          </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => setActiveReport('imei')}
-          className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-            activeReport === 'imei'
-              ? 'bg-white text-slate-900 shadow-xs'
-              : 'text-slate-600 hover:text-slate-900'
-          }`}
-        >
-          <Smartphone className="w-4 h-4 text-emerald-600" />
-          <span>IMEI Report</span>
-          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-50 text-emerald-700 font-bold">
-            {imeiRecords.length}
-          </span>
-        </button>
+        {allowedReportTabs.includes('imei') && (
+          <button
+            type="button"
+            onClick={() => setActiveReport('imei')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
+              activeReport === 'imei'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Smartphone className="w-4 h-4 text-emerald-600" />
+            <span>IMEI Report</span>
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-50 text-emerald-700 font-bold">
+              {imeiRecords.length}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* Custom Date Range Picker Banner (shows when Custom Range is active) */}
@@ -961,45 +1028,51 @@ export const ReportsView: React.FC = () => {
             </div>
 
             {/* Cost of Goods Sold */}
-            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-              <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Cost of Goods Sold (COGS)</div>
-              <div className="text-2xl font-black text-slate-700 font-mono mt-1">
-                {formatBHD(totalCost)}
+            {canViewProfitAndCost && (
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+                <div className="text-xs font-bold text-slate-400 uppercase tracking-wider">Cost of Goods Sold (COGS)</div>
+                <div className="text-2xl font-black text-slate-700 font-mono mt-1">
+                  {formatBHD(totalCost)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">Direct product cost for period orders</div>
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">Direct product cost for period orders</div>
-            </div>
+            )}
 
-            {/* Gross Profit */}
-            <div className="bg-white p-4 rounded-2xl border border-emerald-200 bg-emerald-50/20 shadow-xs">
-              <div className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
-                Gross Profit (Margin: {grossMargin}%)
-              </div>
-              <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
-                {formatBHD(grossProfit)}
-              </div>
-              <div className="text-[11px] text-emerald-800 mt-1">Period revenue minus direct product costs</div>
-            </div>
+            {canProfitAnalysis && (
+              <>
+                {/* Gross Profit */}
+                <div className="bg-white p-4 rounded-2xl border border-emerald-200 bg-emerald-50/20 shadow-xs">
+                  <div className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
+                    Gross Profit (Margin: {grossMargin}%)
+                  </div>
+                  <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
+                    {formatBHD(grossProfit)}
+                  </div>
+                  <div className="text-[11px] text-emerald-800 mt-1">Period revenue minus direct product costs</div>
+                </div>
 
-            {/* Net Profit (Gross Profit - SAME period expenses) */}
-            <div className={`p-4 rounded-2xl border shadow-xs ${
-              netProfit >= 0 ? 'bg-blue-50/20 border-blue-200' : 'bg-rose-50/20 border-rose-200'
-            }`}>
-              <div className={`text-xs font-bold uppercase tracking-wider ${
-                netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
-              }`}>
-                Net Profit (After Period Expenses)
-              </div>
-              <div className={`text-2xl font-black font-mono mt-1 ${
-                netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'
-              }`}>
-                {formatBHD(netProfit)}
-              </div>
-              <div className={`text-[11px] mt-1 ${
-                netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
-              }`}>
-                Minus {formatBHD(periodExpenses)} in shop expenses ({filteredExpenses.length} record{filteredExpenses.length === 1 ? '' : 's'})
-              </div>
-            </div>
+                {/* Net Profit (Gross Profit - SAME period expenses) */}
+                <div className={`p-4 rounded-2xl border shadow-xs ${
+                  netProfit >= 0 ? 'bg-blue-50/20 border-blue-200' : 'bg-rose-50/20 border-rose-200'
+                }`}>
+                  <div className={`text-xs font-bold uppercase tracking-wider ${
+                    netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
+                  }`}>
+                    Net Profit (After Period Expenses)
+                  </div>
+                  <div className={`text-2xl font-black font-mono mt-1 ${
+                    netProfit >= 0 ? 'text-blue-700' : 'text-rose-700'
+                  }`}>
+                    {formatBHD(netProfit)}
+                  </div>
+                  <div className={`text-[11px] mt-1 ${
+                    netProfit >= 0 ? 'text-blue-800' : 'text-rose-800'
+                  }`}>
+                    Minus {formatBHD(periodExpenses)} in shop expenses ({filteredExpenses.length} record{filteredExpenses.length === 1 ? '' : 's'})
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Consignment Sales, Cost, Profit, Stock & Supplier Payable Breakdown (Separated from Normal Purchases/Shop Stock) */}
@@ -1021,22 +1094,26 @@ export const ReportsView: React.FC = () => {
                   {formatBHD(consignmentMetrics.periodConsignmentSales)}
                 </div>
               </div>
-              <div className="bg-white p-3 rounded-xl border border-amber-200/80">
-                <div className="text-[10px] font-bold uppercase text-slate-400">
-                  Consignment Supplier Cost
+              {canViewProfitAndCost && (
+                <div className="bg-white p-3 rounded-xl border border-amber-200/80">
+                  <div className="text-[10px] font-bold uppercase text-slate-400">
+                    Consignment Supplier Cost
+                  </div>
+                  <div className="text-base font-black text-slate-800 font-mono mt-0.5">
+                    {formatBHD(consignmentMetrics.periodConsignmentSupplierCost)}
+                  </div>
                 </div>
-                <div className="text-base font-black text-slate-800 font-mono mt-0.5">
-                  {formatBHD(consignmentMetrics.periodConsignmentSupplierCost)}
+              )}
+              {canProfitAnalysis && (
+                <div className="bg-white p-3 rounded-xl border border-emerald-200">
+                  <div className="text-[10px] font-bold uppercase text-emerald-700">
+                    Consignment Profit
+                  </div>
+                  <div className="text-base font-black text-emerald-600 font-mono mt-0.5">
+                    {formatBHD(consignmentMetrics.periodConsignmentProfit)}
+                  </div>
                 </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-emerald-200">
-                <div className="text-[10px] font-bold uppercase text-emerald-700">
-                  Consignment Profit
-                </div>
-                <div className="text-base font-black text-emerald-600 font-mono mt-0.5">
-                  {formatBHD(consignmentMetrics.periodConsignmentProfit)}
-                </div>
-              </div>
+              )}
               <div className="bg-white p-3 rounded-xl border border-amber-200/80">
                 <div className="text-[10px] font-bold uppercase text-amber-700">
                   Consignment Stock (Unsold)

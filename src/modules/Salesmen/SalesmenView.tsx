@@ -105,20 +105,22 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
 
   // Salesman Form state
   const [formName, setFormName] = useState('');
-  const [formPhone, setFormPhone] = useState('+973 ');
+  const [formPhone, setFormPhone] = useState('');
   const [formEmail, setFormEmail] = useState('');
   const [formNationalId, setFormNationalId] = useState('');
   const [formMonthlySalary, setFormMonthlySalary] = useState('');
   const [formCommissionType, setFormCommissionType] = useState<StaffCommissionType>('none');
   const [formCommissionRate, setFormCommissionRate] = useState('');
-  const [formProfitBlockSize, setFormProfitBlockSize] = useState('5.000');
-  const [formCommissionPerBlock, setFormCommissionPerBlock] = useState('0.500');
-  const [formOpeningBalance, setFormOpeningBalance] = useState('0.000');
+  const [formProfitBlockSize, setFormProfitBlockSize] = useState('');
+  const [formCommissionPerBlock, setFormCommissionPerBlock] = useState('');
+  const [formOpeningBalance, setFormOpeningBalance] = useState('');
   const [formNotes, setFormNotes] = useState('');
   const [formActive, setFormActive] = useState(true);
 
   // Main Top-level View Mode: Field Sales Ledger vs Monthly Salary & Commission Report
+  const canSalesmenCommissions = storage.hasFeatureAccess('special.salesmen_commissions');
   const [activeMainTab, setActiveMainTab] = useState<'field_sales' | 'salary_commission'>('field_sales');
+  const effectiveMainTab = canSalesmenCommissions ? activeMainTab : 'field_sales';
 
   // Monthly Salary + Commission Report States
   const currentMonthStr = useMemo(() => {
@@ -168,13 +170,15 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
     setSelectedMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
   };
 
-  // Check admin authorization: admins, managers, and super_admin can correct/edit handovers
-  const isAdmin =
+  const permissions = storage.getUserPermissions(activeUser);
+  const canEditHandovers =
+    !activeUser || permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.edit;
+  const canDeleteHandover =
     !activeUser ||
-    activeUser.role === 'admin' ||
-    activeUser.role === 'manager' ||
-    activeUser.role === 'super_admin' ||
-    storage.isSuperAdmin(activeUser);
+    permissions.isSuperAdmin ||
+    permissions.isAdmin ||
+    permissions.canDeleteRecords;
+  const canViewProfitAndCost = permissions.canViewProfitAndCost;
 
   const salesmenList = state.salesmen || [];
 
@@ -297,7 +301,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
     setSettlePaidAmount(row.commissionPaid);
     setSettleUnpaidAmount(row.commissionUnpaid);
     const localTodayStr = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    setSettlePayAmount(row.commissionUnpaid > 0 ? String(row.commissionUnpaid.toFixed(3)) : '0.000');
+    setSettlePayAmount(row.commissionUnpaid > 0 ? String(row.commissionUnpaid.toFixed(3)) : '');
     setSettlePaymentDate(localTodayStr);
     setSettleNotes('');
     setSettleModalOpen(true);
@@ -388,12 +392,12 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
 
     return {
       shopName:
-        shopSettings?.storeName || shopSettings?.shopName || currentShop?.name || 'QUICK LINE PHONE',
+        shopSettings?.storeName || shopSettings?.shopName || currentShop?.name || '',
       shopLocation:
-        shopSettings?.address || shopSettings?.location || currentShop?.location || 'Sitra Industrial Area, Bahrain',
-      shopPhone: shopSettings?.phone || currentShop?.phone || '+973 3458 6629',
-      shopCr: shopSettings?.crNumber || currentShop?.crNumber || '154823-1',
-      shopVatNumber: shopSettings?.vatNumber || currentShop?.vatNumber || '200014582300002',
+        shopSettings?.address || shopSettings?.location || currentShop?.location || '',
+      shopPhone: shopSettings?.phone || currentShop?.phone || '',
+      shopCr: shopSettings?.crNumber || currentShop?.crNumber || '',
+      shopVatNumber: shopSettings?.vatNumber || currentShop?.vatNumber || '',
       logoUrl: shopSettings?.logoUrl || shopSettings?.logo,
     };
   };
@@ -482,15 +486,15 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
   const openAddModal = () => {
     setEditingSalesman(null);
     setFormName('');
-    setFormPhone('+973 ');
+    setFormPhone('');
     setFormEmail('');
     setFormNationalId('');
     setFormMonthlySalary('');
     setFormCommissionType('none');
     setFormCommissionRate('');
-    setFormProfitBlockSize('5.000');
-    setFormCommissionPerBlock('0.500');
-    setFormOpeningBalance('0.000');
+    setFormProfitBlockSize('');
+    setFormCommissionPerBlock('');
+    setFormOpeningBalance('');
     setFormNotes('');
     setFormActive(true);
     setAddModalOpen(true);
@@ -499,7 +503,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
   const openEditModal = (sm: Salesman) => {
     setEditingSalesman(sm);
     setFormName(sm.name);
-    setFormPhone(sm.phone || '+973 ');
+    setFormPhone(sm.phone || '');
     setFormEmail(sm.email || '');
     setFormNationalId(sm.nationalId || '');
     setFormMonthlySalary(sm.monthlySalary !== undefined && sm.monthlySalary > 0 ? String(sm.monthlySalary) : '');
@@ -508,10 +512,10 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
       sm.commissionType || (sm.commissionRate && sm.commissionRate > 0 ? 'percentage' : 'none');
     setFormCommissionType(resolvedType);
     setFormCommissionRate(sm.commissionRate !== undefined ? String(sm.commissionRate) : '');
-    setFormProfitBlockSize(sm.profitBlockSize !== undefined ? String(sm.profitBlockSize) : '5.000');
-    setFormCommissionPerBlock(sm.commissionPerBlock !== undefined ? String(sm.commissionPerBlock) : '0.500');
+    setFormProfitBlockSize(sm.profitBlockSize !== undefined ? String(sm.profitBlockSize) : '');
+    setFormCommissionPerBlock(sm.commissionPerBlock !== undefined ? String(sm.commissionPerBlock) : '');
 
-    setFormOpeningBalance(sm.openingBalance !== undefined ? String(sm.openingBalance) : '0.000');
+    setFormOpeningBalance(sm.openingBalance !== undefined ? String(sm.openingBalance) : '');
     setFormNotes(sm.notes || '');
     setFormActive(sm.active);
     setAddModalOpen(true);
@@ -695,10 +699,10 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
     }
   };
 
-  // Open Handover edit modal (Admin only)
+  // Open Handover edit modal
   const openEditHandoverModal = (salesmanId: string, handover: CashHandover) => {
-    if (!isAdmin) {
-      showFeedback('error', 'Only Administrators can edit or correct Cash Handover records.');
+    if (!canEditHandovers) {
+      showFeedback('error', 'Permission Denied: Your role cannot edit Cash Handover records.');
       return;
     }
     setEditingHandoverSalesmanId(salesmanId);
@@ -750,10 +754,10 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
     }
   };
 
-  // Delete Handover record (Admin only)
+  // Delete Handover record
   const handleDeleteHandover = (salesmanId: string, handover: CashHandover) => {
-    if (!isAdmin) {
-      showFeedback('error', 'Only Administrators can delete Cash Handover records.');
+    if (!canDeleteHandover) {
+      showFeedback('error', 'Permission Denied: Your role cannot delete Cash Handover records.');
       return;
     }
     setPendingDeleteAction({ type: 'handover', salesmanId, handover });
@@ -980,7 +984,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
             id="tab-field-sales-ledger"
             onClick={() => setActiveMainTab('field_sales')}
             className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-              activeMainTab === 'field_sales'
+              effectiveMainTab === 'field_sales'
                 ? 'bg-indigo-600 text-white shadow-xs'
                 : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
             }`}
@@ -989,22 +993,24 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
             <span>Field Sales &amp; Hand Cash Ledger</span>
           </button>
 
-          <button
-            type="button"
-            id="tab-salary-commission-report"
-            onClick={() => setActiveMainTab('salary_commission')}
-            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-              activeMainTab === 'salary_commission'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <Coins className="w-4 h-4" />
-            <span>Monthly Salary &amp; Commission Report</span>
-          </button>
+          {canSalesmenCommissions && (
+            <button
+              type="button"
+              id="tab-salary-commission-report"
+              onClick={() => setActiveMainTab('salary_commission')}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                effectiveMainTab === 'salary_commission'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Coins className="w-4 h-4" />
+              <span>Monthly Salary &amp; Commission Report</span>
+            </button>
+          )}
         </div>
 
-        {activeMainTab === 'salary_commission' && (
+        {effectiveMainTab === 'salary_commission' && (
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -1031,7 +1037,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
         )}
       </div>
 
-      {activeMainTab === 'field_sales' ? (
+      {effectiveMainTab === 'field_sales' ? (
         <>
           {/* Cash Synchronization Banner: Main Shop Cash vs Salesmen Hand Cash */}
       <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white rounded-3xl p-5 shadow-lg border border-slate-800">
@@ -1412,15 +1418,17 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
 
                   {/* Profit & Commission Performance (Strictly from actual profit, never sales) */}
                   <div className="p-2.5 rounded-xl border bg-gradient-to-r from-emerald-50/70 to-teal-50/70 border-emerald-200/90 space-y-1">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1">
-                        <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
-                        Actual Gross Profit:
-                      </span>
-                      <span className="font-mono font-black text-emerald-800 text-xs">
-                        {formatBHD(stats.grossProfit)}
-                      </span>
-                    </div>
+                    {canViewProfitAndCost && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1">
+                          <TrendingUp className="w-3.5 h-3.5 text-emerald-600" />
+                          Actual Gross Profit:
+                        </span>
+                        <span className="font-mono font-black text-emerald-800 text-xs">
+                          {formatBHD(stats.grossProfit)}
+                        </span>
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between pt-1 border-t border-emerald-200/60">
                       <span className="text-[11px] font-bold text-teal-950 flex items-center gap-1">
@@ -1782,9 +1790,11 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
                           <div className="text-slate-800 font-semibold">
                             Sales: {formatBHD(row.stats.totalSales)}
                           </div>
-                          <div className="text-emerald-700 font-bold text-[11px]">
-                            Profit: {formatBHD(row.stats.grossProfit)}
-                          </div>
+                          {canViewProfitAndCost && (
+                            <div className="text-emerald-700 font-bold text-[11px]">
+                              Profit: {formatBHD(row.stats.grossProfit)}
+                            </div>
+                          )}
                         </td>
 
                         {/* Earned Commission */}
@@ -2010,15 +2020,17 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
               </div>
 
               {/* 5. Actual Gross Profit */}
-              <div className="bg-white p-2.5 rounded-xl border border-teal-200 bg-teal-50/20 shadow-2xs">
-                <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
-                  Actual Gross Profit
-                </span>
-                <span className="text-sm font-black text-teal-700 font-mono mt-0.5 block">
-                  {formatBHD(filteredHistoryMetrics.grossProfit)}
-                </span>
-                <span className="text-[10px] text-teal-600 mt-0.5 block">Sales − COGS</span>
-              </div>
+              {canViewProfitAndCost && (
+                <div className="bg-white p-2.5 rounded-xl border border-teal-200 bg-teal-50/20 shadow-2xs">
+                  <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
+                    Actual Gross Profit
+                  </span>
+                  <span className="text-sm font-black text-teal-700 font-mono mt-0.5 block">
+                    {formatBHD(filteredHistoryMetrics.grossProfit)}
+                  </span>
+                  <span className="text-[10px] text-teal-600 mt-0.5 block">Sales − COGS</span>
+                </div>
+              )}
 
               {/* 6. Earned Profit Commission */}
               <div className="bg-white p-2.5 rounded-xl border border-purple-200 bg-purple-50/20 shadow-2xs">
@@ -2151,10 +2163,10 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
               </div>
 
               <div className="text-[11px] text-slate-400">
-                {isAdmin ? (
+                {canEditHandovers || canDeleteHandover ? (
                   <span className="text-emerald-700 font-semibold flex items-center gap-1">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Admin Mode: Editing Allowed
+                    Authorized Editing Allowed
                   </span>
                 ) : (
                   <span className="text-slate-400">View Only</span>
@@ -2187,8 +2199,8 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
                             <th className="py-2.5 px-3 text-right">Total Sale</th>
                             <th className="py-2.5 px-3 text-right">Paid</th>
                             <th className="py-2.5 px-3 text-right">Due</th>
-                            <th className="py-2.5 px-3 text-right">Cost (COGS)</th>
-                            <th className="py-2.5 px-3 text-right">Gross Profit</th>
+                            {canViewProfitAndCost && <th className="py-2.5 px-3 text-right">Cost (COGS)</th>}
+                            {canViewProfitAndCost && <th className="py-2.5 px-3 text-right">Gross Profit</th>}
                             <th className="py-2.5 px-3 text-center">Payment</th>
                             <th className="py-2.5 px-3 text-center">Receipt</th>
                           </tr>
@@ -2236,14 +2248,18 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
                                     <span className="text-slate-400">0.000 BD</span>
                                   )}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono text-slate-600 whitespace-nowrap">
-                                  {formatBHD(cost)}
-                                </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
-                                  <span className={profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                                    {formatBHD(profit)}
-                                  </span>
-                                </td>
+                                {canViewProfitAndCost && (
+                                  <td className="py-2.5 px-3 text-right font-mono text-slate-600 whitespace-nowrap">
+                                    {formatBHD(cost)}
+                                  </td>
+                                )}
+                                {canViewProfitAndCost && (
+                                  <td className="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap">
+                                    <span className={profit >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                                      {formatBHD(profit)}
+                                    </span>
+                                  </td>
+                                )}
                                 <td className="py-2.5 px-3 text-center whitespace-nowrap">
                                   <span className="text-[10px] uppercase font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded">
                                     {sale.paymentMethod}
@@ -2310,7 +2326,9 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
                             <th className="py-2.5 px-3 text-right">Handover Amount</th>
                             <th className="py-2.5 px-3">Received By (Staff)</th>
                             <th className="py-2.5 px-3">Notes / Reference</th>
-                            {isAdmin && <th className="py-2.5 px-3 text-center">Admin Correction</th>}
+                            {(canEditHandovers || canDeleteHandover) && (
+                              <th className="py-2.5 px-3 text-center">Correction</th>
+                            )}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 font-normal">
@@ -2336,25 +2354,29 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({ onPrintSale, onOpenN
                                   </span>
                                 )}
                               </td>
-                              {isAdmin && (
+                              {(canEditHandovers || canDeleteHandover) && (
                                 <td className="py-2.5 px-3 text-center whitespace-nowrap">
                                   <div className="flex items-center justify-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => openEditHandoverModal(selectedSalesmanForHistory.id, handover)}
-                                      className="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded-lg cursor-pointer"
-                                      title="Admin: Edit/Correct Handover Record"
-                                    >
-                                      <Edit2 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteHandover(selectedSalesmanForHistory.id, handover)}
-                                      className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                      title="Admin: Delete Handover Record"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
+                                    {canEditHandovers && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditHandoverModal(selectedSalesmanForHistory.id, handover)}
+                                        className="p-1.5 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                                        title="Edit/Correct Handover Record"
+                                      >
+                                        <Edit2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    {canDeleteHandover && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteHandover(selectedSalesmanForHistory.id, handover)}
+                                        className="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                        title="Delete Handover Record"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                 </td>
                               )}

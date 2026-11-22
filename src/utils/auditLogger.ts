@@ -9,11 +9,46 @@ import {
   StockMovement,
   ShopBranch,
   UserStaff,
+  StaffAssignmentHistoryEntry,
 } from '../types';
 import { formatBHD } from '../services/storage';
 import { formatDateTime12h } from './dateUtils';
+import { idbStorage } from '../services/idbStorage';
 
 const AUDIT_LOGS_STORAGE_KEY = 'qlp_audit_logs_v1';
+let cachedIdbLogs: AuditLogEntry[] = [];
+let auditHydrated = false;
+
+export async function hydrateAuditLogsFromIndexedDB(): Promise<void> {
+  if (auditHydrated) return;
+  auditHydrated = true;
+  try {
+    const idbLogs = await idbStorage.loadAuditLogs();
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(AUDIT_LOGS_STORAGE_KEY) : null;
+    const lsLogs: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
+    const seen = new Set<string>();
+    const merged: AuditLogEntry[] = [];
+    for (const entry of [...lsLogs, ...idbLogs]) {
+      if (entry?.id && !seen.has(entry.id)) {
+        seen.add(entry.id);
+        merged.push(entry);
+      }
+    }
+    merged.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    cachedIdbLogs = merged.slice(0, 2000);
+    if (merged.length > idbLogs.length) {
+      await idbStorage.saveAuditLogs(cachedIdbLogs);
+    }
+  } catch {
+    // ignore hydration issues
+  }
+}
+
+if (typeof window !== 'undefined') {
+  setTimeout(() => {
+    void hydrateAuditLogsFromIndexedDB();
+  }, 150);
+}
 
 /**
  * Persists an explicit audit entry into browser storage.
@@ -33,35 +68,55 @@ export function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp' |
   };
 
   try {
-    const raw = localStorage.getItem(AUDIT_LOGS_STORAGE_KEY);
-    const list: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
-    // Keep last 100 explicit logs to avoid exceeding browser localStorage 5MB quota
-    const updated = [newLog, ...list].slice(0, 100);
-    try {
-      localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
-    } catch {
-      // If quota exceeded, aggressively compact to latest 30 logs
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(AUDIT_LOGS_STORAGE_KEY) : null;
+    const lsList: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
+    const mergedMap = new Map<string, AuditLogEntry>();
+    [newLog, ...lsList, ...cachedIdbLogs].forEach((item) => {
+      if (item?.id && !mergedMap.has(item.id)) {
+        mergedMap.set(item.id, item);
+      }
+    });
+    const fullList = Array.from(mergedMap.values()).slice(0, 2000);
+    cachedIdbLogs = fullList;
+
+    if (typeof localStorage !== 'undefined') {
+      // Keep last 100 explicit logs in localStorage to avoid 5MB quota overflow
+      const updated = fullList.slice(0, 100);
       try {
-        localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify([newLog, ...list].slice(0, 30)));
+        localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
       } catch {
-        // ignore
+        try {
+          localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(fullList.slice(0, 30)));
+        } catch {
+          // ignore
+        }
       }
     }
+
+    // Persist full 2000-entry trail in IndexedDB
+    void idbStorage.saveAuditLogs(fullList);
   } catch (err) {
-    console.warn('Failed to save audit log to localStorage', err);
+    console.warn('Failed to save audit log to local storage', err);
   }
 
   return newLog;
 }
 
 /**
- * Retrieves explicit audit logs from storage.
+ * Retrieves explicit audit logs from storage (IndexedDB cache merged with localStorage).
  */
 export function getExplicitAuditLogs(targetShopId?: string): AuditLogEntry[] {
   try {
-    const raw = localStorage.getItem(AUDIT_LOGS_STORAGE_KEY);
-    if (!raw) return [];
-    const list: AuditLogEntry[] = JSON.parse(raw);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(AUDIT_LOGS_STORAGE_KEY) : null;
+    const lsList: AuditLogEntry[] = raw ? JSON.parse(raw) : [];
+    const seen = new Set<string>();
+    const list: AuditLogEntry[] = [];
+    for (const item of [...lsList, ...cachedIdbLogs]) {
+      if (item?.id && !seen.has(item.id)) {
+        seen.add(item.id);
+        list.push(item);
+      }
+    }
     if (!targetShopId || targetShopId === 'all') return list;
     return list.filter((l) => l.shopId === targetShopId || (!l.shopId && targetShopId === 'branch_1'));
   } catch {
@@ -79,6 +134,7 @@ export function getSynthesizedAuditLogs(params: {
   purchases?: PurchaseOrder[];
   payments?: PaymentTransaction[];
   stockMovements?: StockMovement[];
+  staffAssignmentLogs?: StaffAssignmentHistoryEntry[];
   shopId?: string;
   branches?: ShopBranch[];
   users?: UserStaff[];
@@ -88,6 +144,7 @@ export function getSynthesizedAuditLogs(params: {
     purchases = [],
     payments = [],
     stockMovements = [],
+    staffAssignmentLogs = [],
     shopId = 'all',
     branches = [],
     users = [],
@@ -97,7 +154,6 @@ export function getSynthesizedAuditLogs(params: {
   branches.forEach((b) => {
     shopNameMap.set(b.id, b.name);
   });
-  shopNameMap.set('branch_1', 'Main Shop (Exhibition Rd)');
 
   const userNameMap = new Map<string, { name: string; role: string }>();
   users.forEach((u) => {
@@ -105,7 +161,7 @@ export function getSynthesizedAuditLogs(params: {
   });
 
   const getShopName = (sId?: string) => {
-    if (!sId || sId === 'branch_1') return 'Main Shop';
+    if (!sId || sId === 'branch_1') return shopNameMap.get('branch_1') || 'Main Shop';
     return shopNameMap.get(sId) || `Shop (${sId})`;
   };
 
@@ -261,13 +317,44 @@ export function getSynthesizedAuditLogs(params: {
     });
   });
 
+  // 6. Synthesized logs from Post-Sale Staff Reassignments
+  const staffReassignLogs: AuditLogEntry[] = [];
+  staffAssignmentLogs.filter((sal) => matchesShop(sal.shopId)).forEach((sal) => {
+    const cDate = sal.changedAt || sal.createdAt || new Date().toISOString();
+    staffReassignLogs.push({
+      id: `syn_salog_${sal.id}`,
+      timestamp: cDate.includes('T') ? cDate : `${cDate}T12:00:00Z`,
+      dateTime: sal.changedAtDisplay || formatDateTime12h(cDate),
+      userId: sal.changedByUserId,
+      userName: sal.changedByUserName || 'Admin / Manager',
+      userRole: sal.changedByUserRole || 'admin',
+      shopId: sal.shopId || 'branch_1',
+      shopName: getShopName(sal.shopId),
+      action: 'invoice_edited',
+      actionLabel: 'Staff Reassigned',
+      actionCategory: 'sales',
+      reference: sal.invoiceNumber,
+      referenceId: sal.saleId,
+      details: `Staff / Salesman changed on ${sal.invoiceNumber}: "${sal.previousStaffName}" -> "${sal.newStaffName}"${sal.reason ? ` (Reason: ${sal.reason})` : ''}`,
+      metadata: {
+        previousStaffId: sal.previousStaffId,
+        previousStaffName: sal.previousStaffName,
+        newStaffId: sal.newStaffId,
+        newStaffName: sal.newStaffName,
+        reason: sal.reason,
+      },
+    });
+  });
+
   // Combine all, avoid duplicates by id or reference + action
-  const combined = [...explicitLogs, ...salesLogs, ...purchasesLogs, ...paymentLogs, ...stockLogs];
+  const combined = [...explicitLogs, ...salesLogs, ...purchasesLogs, ...paymentLogs, ...stockLogs, ...staffReassignLogs];
   const seen = new Set<string>();
   const deduplicated: AuditLogEntry[] = [];
 
   for (const item of combined) {
-    const key = `${item.action}_${item.reference}_${item.timestamp.slice(0, 16)}`;
+    const key = item.id.startsWith('syn_salog_')
+      ? item.id
+      : `${item.action}_${item.reference}_${item.timestamp.slice(0, 16)}`;
     if (!seen.has(key) && !seen.has(item.id)) {
       seen.add(key);
       seen.add(item.id);
@@ -371,7 +458,7 @@ export async function generateAuditLogsPdfBlob(params: {
     doc.setFontSize(8);
     doc.setTextColor(203, 213, 225);
     doc.text(
-      `Period: ${periodLabel}   |   Filter: ${categoryFilter.toUpperCase()}${searchFilter ? ` (${searchFilter})` : ''}   |   CR: ${shopCr || '89421-3'}   |   Records: ${logs.length}`,
+      `Period: ${periodLabel}   |   Filter: ${categoryFilter.toUpperCase()}${searchFilter ? ` (${searchFilter})` : ''}${shopCr ? `   |   CR: ${shopCr}` : ''}   |   Records: ${logs.length}`,
       marginX + 4,
       y + 12
     );

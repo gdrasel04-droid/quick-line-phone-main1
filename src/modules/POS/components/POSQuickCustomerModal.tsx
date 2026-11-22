@@ -18,13 +18,13 @@ export const POSQuickCustomerModal: React.FC<POSQuickCustomerModalProps> = ({
 }) => {
   const { state, storage } = useStorage();
   const [name, setName] = useState('');
-  const [phone, setPhone] = useState('+973 ');
+  const [phone, setPhone] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setName('');
-      setPhone('+973 ');
+      setPhone('');
       setError(null);
     }
   }, [isOpen]);
@@ -63,7 +63,7 @@ export const POSQuickCustomerModal: React.FC<POSQuickCustomerModalProps> = ({
       return;
     }
 
-    if (!cleanPhone || cleanPhone === '+973' || localDigits.length < 6) {
+    if (!cleanPhone || localDigits.length < 6) {
       setError('A valid Mobile Number is required.');
       return;
     }
@@ -77,7 +77,7 @@ export const POSQuickCustomerModal: React.FC<POSQuickCustomerModalProps> = ({
     const created = storage.addCustomer({
       name: resolvedName,
       phone: cleanPhone,
-      address: 'Bahrain',
+      address: '',
     });
 
     onCustomerCreated(created);

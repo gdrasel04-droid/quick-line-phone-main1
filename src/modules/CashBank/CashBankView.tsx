@@ -40,10 +40,10 @@ interface CashBankViewProps {
 }
 
 export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) => {
-  const { storage, activeUser } = useStorage();
+  const { storage, state, activeUser } = useStorage();
 
-  const summary = useMemo(() => storage.getCashAndBankSummary(), [storage]);
-  const allTransactions = useMemo(() => storage.getCashAndBankTransactions(), [storage]);
+  const summary = useMemo(() => storage.getCashAndBankSummary(), [storage, state]);
+  const allTransactions = useMemo(() => storage.getCashAndBankTransactions(), [storage, state]);
   const salesmen = storage.getSalesmen();
 
   // Filters
@@ -85,13 +85,20 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
 
-  const isAdmin = activeUser?.role === 'admin' || activeUser?.role === 'manager';
+  const permissions = storage.getUserPermissions(activeUser);
+  const canEditCashBank = permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.edit;
+  const canDeleteCashBank = permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
+  const canEditOpeningBalances =
+    permissions.isSuperAdmin ||
+    permissions.isAdmin ||
+    permissions.canManageSettings ||
+    permissions.actions.edit;
 
   // Open Edit Modal
   const handleOpenEdit = (tx: CashBankTransaction, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Admin or Manager can edit Cash & Bank transactions.');
+    if (!canEditCashBank) {
+      setPermissionNotice('Access Denied: Your assigned role does not have permission to edit Cash & Bank transactions.');
       setTimeout(() => setPermissionNotice(''), 4000);
       return;
     }
@@ -109,8 +116,8 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   // Save Edit Transaction
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) {
-      setEditError('Access Denied: Only Admin or Manager can edit Cash & Bank transactions.');
+    if (!canEditCashBank) {
+      setEditError('Access Denied: Your assigned role does not have permission to edit Cash & Bank transactions.');
       return;
     }
     if (!txToEdit) return;
@@ -146,8 +153,8 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   // Open Delete Confirmation Modal
   const handleOpenDelete = (tx: CashBankTransaction, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (!isAdmin) {
-      setPermissionNotice('Access Denied: Only Admin or Manager can delete Cash & Bank transactions.');
+    if (!canDeleteCashBank) {
+      setPermissionNotice('Access Denied: Your assigned role does not have permission to delete Cash & Bank transactions.');
       setTimeout(() => setPermissionNotice(''), 4000);
       return;
     }
@@ -158,8 +165,8 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
 
   // Confirm Delete Transaction
   const handleConfirmDelete = () => {
-    if (!isAdmin) {
-      setDeleteError('Access Denied: Only Admin or Manager can delete Cash & Bank transactions.');
+    if (!canDeleteCashBank) {
+      setDeleteError('Access Denied: Your assigned role does not have permission to delete Cash & Bank transactions.');
       return;
     }
     if (!txToDelete) return;
@@ -193,8 +200,8 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   // Save opening balances
   const handleSaveOpeningBalances = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAdmin) {
-      setOpeningBalanceError('Access Denied: Only Admin or Manager can modify Opening Balances.');
+    if (!canEditOpeningBalances) {
+      setOpeningBalanceError('Access Denied: Your assigned role cannot modify Opening Balances.');
       return;
     }
 
@@ -328,7 +335,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
           <button
             onClick={handleOpenOpeningModal}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs"
-            title={isAdmin ? 'Configure Cash & Bank Opening Balances' : 'Admin only'}
+            title={canEditOpeningBalances ? 'Configure Cash & Bank Opening Balances' : 'Edit permission required'}
           >
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
             <span>Set Opening Balances</span>
@@ -876,9 +883,9 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                           <button
                             type="button"
                             onClick={(e) => handleOpenEdit(tx, e)}
-                            title={isAdmin ? 'Edit transaction details & balances' : 'Admin privilege required'}
+                            title={canEditCashBank ? 'Edit transaction details & balances' : 'Edit permission required'}
                             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                              isAdmin
+                              canEditCashBank
                                 ? 'bg-blue-50 text-blue-700 hover:bg-blue-100 hover:text-blue-900 border border-blue-200/80 shadow-2xs'
                                 : 'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed opacity-60'
                             }`}
@@ -889,9 +896,9 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                           <button
                             type="button"
                             onClick={(e) => handleOpenDelete(tx, e)}
-                            title={isAdmin ? 'Delete & reverse transaction' : 'Admin privilege required'}
+                            title={canDeleteCashBank ? 'Delete & reverse transaction' : 'Delete permission required'}
                             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                              isAdmin
+                              canDeleteCashBank
                                 ? 'bg-rose-50 text-rose-700 hover:bg-rose-100 hover:text-rose-900 border border-rose-200/80 shadow-2xs'
                                 : 'bg-gray-100 text-gray-400 border border-gray-200 cursor-not-allowed opacity-60'
                             }`}
@@ -931,11 +938,11 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
               </div>
             </div>
 
-            {!isAdmin && (
+            {!canEditOpeningBalances && (
               <div className="mb-4 p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 <span>
-                  Admin Privilege Required: Only logged-in Administrators or Managers can set or alter Opening Balances.
+                  Permission Required: Your assigned role does not allow setting or altering Opening Balances.
                 </span>
               </div>
             )}
@@ -964,7 +971,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                     type="number"
                     step="0.001"
                     min="0"
-                    disabled={!isAdmin}
+                    disabled={!canEditOpeningBalances}
                     value={inputCashOpening}
                     onChange={(e) => setInputCashOpening(e.target.value)}
                     placeholder="0.000"
@@ -984,7 +991,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                     type="number"
                     step="0.001"
                     min="0"
-                    disabled={!isAdmin}
+                    disabled={!canEditOpeningBalances}
                     value={inputBankOpening}
                     onChange={(e) => setInputBankOpening(e.target.value)}
                     placeholder="0.000"
@@ -1015,7 +1022,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                 </button>
                 <button
                   type="submit"
-                  disabled={!isAdmin}
+                  disabled={!canEditOpeningBalances}
                   className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-xs transition disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5"
                 >
                   <ShieldCheck className="w-4 h-4" />
@@ -1113,13 +1120,13 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                     setSelectedTx(null);
                     handleOpenEdit(tx);
                   }}
-                  disabled={!isAdmin}
+                  disabled={!canEditCashBank}
                   className={`px-3 py-1.5 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition ${
-                    isAdmin
+                    canEditCashBank
                       ? 'bg-blue-600 text-white hover:bg-blue-700 shadow-2xs'
                       : 'bg-gray-100 text-gray-400 cursor-not-allowed'
                   }`}
-                  title={isAdmin ? 'Edit transaction' : 'Admin only'}
+                  title={canEditCashBank ? 'Edit transaction' : 'Edit permission required'}
                 >
                   <Edit2 className="w-3.5 h-3.5" />
                   <span>Edit Transaction</span>
@@ -1131,13 +1138,13 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                     setSelectedTx(null);
                     handleOpenDelete(tx);
                   }}
-                  disabled={!isAdmin}
+                  disabled={!canDeleteCashBank}
                   className={`px-3 py-1.5 text-xs font-semibold rounded-lg flex items-center gap-1.5 transition ${
-                    isAdmin
+                    canDeleteCashBank
                       ? 'bg-rose-600 text-white hover:bg-rose-700 shadow-2xs'
                       : 'bg-gray-100 text-gray-400 cursor-not-allowed'
                   }`}
-                  title={isAdmin ? 'Delete transaction' : 'Admin only'}
+                  title={canDeleteCashBank ? 'Delete transaction' : 'Delete permission required'}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>Delete Transaction</span>
@@ -1298,7 +1305,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
               <button
                 type="button"
                 onClick={handleConfirmDelete}
-                disabled={isDeleting || !isAdmin}
+                disabled={isDeleting || !canDeleteCashBank}
                 className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-xs transition disabled:opacity-50 flex items-center gap-1.5"
               >
                 <Trash2 className="w-4 h-4" />
@@ -1470,7 +1477,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                 </button>
                 <button
                   type="submit"
-                  disabled={!isAdmin}
+                  disabled={!canEditCashBank}
                   className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs transition flex items-center gap-1.5"
                 >
                   <Check className="w-4 h-4" />

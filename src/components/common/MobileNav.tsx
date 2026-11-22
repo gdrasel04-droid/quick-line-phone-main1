@@ -27,6 +27,8 @@ import {
   Calculator,
   ClipboardCheck,
   HandCoins,
+  BellRing,
+  Zap,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -59,11 +61,13 @@ export const MobileNav: React.FC<MobileNavProps> = ({
     { id: 'imei', label: '4. Mobile IMEI Tracking', icon: Smartphone, group: 'Stock & Devices' },
     { id: 'accessories', label: '5. Accessories Stock', icon: Headphones, group: 'Stock & Devices' },
     { id: 'purchases', label: '6. Purchase Orders', icon: Truck, group: 'Stock & Devices' },
+    { id: 'quick_purchase', label: 'Quick Purchase', icon: Zap, group: 'Stock & Devices' },
     { id: 'consignment', label: 'Consignment Stock', icon: Handshake, group: 'Stock & Devices' },
     { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode, group: 'Stock & Devices' },
     { id: 'price_stock_checker', label: 'Price & IMEI Checker', icon: Tag, group: 'Stock & Devices' },
     { id: 'item_history_adjustment', label: 'Item History & Adjustments', icon: History, group: 'Stock & Devices' },
     { id: 'customers', label: '7. Customers', icon: Users, group: 'CRM & Services' },
+    { id: 'reminder_hub', label: 'Reminder Message Hub', icon: BellRing, group: 'CRM & Services' },
     { id: 'suppliers', label: '8. Suppliers', icon: Building2, group: 'CRM & Services' },
     { id: 'repairs', label: '9. Repair Management', icon: Wrench, group: 'CRM & Services' },
     { id: 'warranty_lookup', label: 'Warranty Lookup', icon: ShieldCheck, group: 'CRM & Services' },

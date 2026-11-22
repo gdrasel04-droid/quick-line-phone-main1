@@ -1,16 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import './firebase';
-import './services/syncService';
+import { syncService } from './services/syncService';
 import { ModuleId, Sale, RepairTicket, HeldCart } from './types';
 import { useStorage } from './hooks/useStorage';
 import { useFirebaseAuth } from './hooks/useFirebaseAuth';
 import { isModuleAllowedForUser, getDefaultModuleForUser } from './services/storage';
+import {
+  clearLastBlockedLicenseInfo,
+  isSuperAdminEmail,
+} from './services/authService';
 import {
   getActivePasscodeConfig,
   isPasscodeSessionUnlocked,
   clearPasscodeSessionUnlock,
 } from './services/passcodeService';
 import { LoginPage } from './components/auth/LoginPage';
+import { LicenseExpiredScreen } from './components/auth/LicenseExpiredScreen';
 import { PasscodeLockScreen } from './components/common/PasscodeLockScreen';
 import { Sidebar } from './components/common/Sidebar';
 import { Header } from './components/common/Header';
@@ -26,6 +31,7 @@ import { InventoryView } from './modules/Inventory/InventoryView';
 import { IMEIView } from './modules/IMEI/IMEIView';
 import { AccessoriesView } from './modules/Accessories/AccessoriesView';
 import { PurchasesView } from './modules/Purchases/PurchasesView';
+import { QuickPurchaseView } from './modules/QuickPurchase/QuickPurchaseView';
 import { CustomersView } from './modules/Customers/CustomersView';
 import { SuppliersView } from './modules/Suppliers/SuppliersView';
 import { RepairsView } from './modules/Repairs/RepairsView';
@@ -45,6 +51,7 @@ import { WarrantyLookupView } from './modules/WarrantyLookup/WarrantyLookupView'
 import { PriceStockCheckerView } from './modules/PriceStockChecker/PriceStockCheckerView';
 import { VATReportView } from './modules/VATReport/VATReportView';
 import { OwnerHandoverView } from './modules/OwnerHandover/OwnerHandoverView';
+import { ReminderMessageHubView } from './modules/ReminderHub/ReminderMessageHubView';
 
 import { CheckCircle2, X } from 'lucide-react';
 
@@ -69,6 +76,17 @@ export default function AuthenticatedApp() {
   const { user, isAuthenticated, loading, logout } = useFirebaseAuth();
   const permissions = storage.getUserPermissions(activeUser);
 
+  const isSuperUser =
+    permissions.isSuperAdmin ||
+    activeUser?.role === 'super_admin' ||
+    isSuperAdminEmail(activeUser?.email) ||
+    isSuperAdminEmail(user?.email);
+
+  const blockedLicenseInfo =
+    isAuthenticated && !isSuperUser
+      ? storage.getBlockedShopLicenseForUser(activeUser)
+      : null;
+
   // Optional 4-Digit App Passcode Protection
   const activeShopId = storage.getActiveShopId();
   const passcodeConfig = getActivePasscodeConfig(activeUser, activeShopId);
@@ -76,6 +94,15 @@ export default function AuthenticatedApp() {
     if (!passcodeConfig.isConfigured) return false;
     return !isPasscodeSessionUnlocked(passcodeConfig.targetId);
   });
+
+  // Verify authoritative server shop license & clock on session boot/refresh for non-super-admins
+  useEffect(() => {
+    if (!isAuthenticated || isSuperUser) return;
+    const targetShopId = activeUser?.shopId || activeShopId;
+    if (targetShopId && targetShopId !== 'all' && (typeof navigator === 'undefined' || navigator.onLine)) {
+      void syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
+    }
+  }, [isAuthenticated, isSuperUser, activeUser?.shopId, activeShopId]);
 
   // Keep passcode lock synchronized with user / shop changes
   useEffect(() => {
@@ -87,26 +114,27 @@ export default function AuthenticatedApp() {
     }
   }, [passcodeConfig.isConfigured, passcodeConfig.targetId, state.activeUserId, state.activeShopId]);
 
-  // Automatically sign out if an account or its assigned shop is deactivated
+  // Automatically sign out ONLY if user account itself or shop is explicitly deactivated (not license expiry/suspension, which shows LicenseExpiredScreen)
   useEffect(() => {
-    if (activeUser && isAuthenticated) {
-      const isSuper =
-        permissions.isSuperAdmin ||
-        activeUser.role === 'super_admin' ||
-        (activeUser.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com';
-      if (!isSuper && (activeUser.active === false || storage.isUserShopDeactivated(activeUser))) {
+    if (activeUser && isAuthenticated && !isSuperUser) {
+      if (activeUser.active === false) {
+        logout();
+        return;
+      }
+      const lic = storage.getBlockedShopLicenseForUser(activeUser);
+      if (lic && lic.blockReason === 'deactivated') {
         logout();
       }
     }
-  }, [activeUser, state.branches, isAuthenticated, permissions.isSuperAdmin, logout, storage]);
+  }, [activeUser, state.branches, isAuthenticated, isSuperUser, logout, storage]);
 
-  // Sync current module with allowed roles
+  // Sync current module with allowed roles and shop subscription plan/overrides
   useEffect(() => {
     if (activeUser && !isModuleAllowedForUser(activeUser, currentModule)) {
       const defaultMod = getDefaultModuleForUser(activeUser);
       setCurrentModule(defaultMod);
     }
-  }, [state.activeUserId, activeUser?.id, activeUser?.role]);
+  }, [state.activeUserId, activeUser?.id, activeUser?.role, activeUser?.customRoleId, state.custom_roles, state.branches, state.subscription_plans]);
 
   const navigateToModule = (mod: ModuleId, tabOrId?: string) => {
     if (activeUser && !isModuleAllowedForUser(activeUser, mod)) {
@@ -156,6 +184,7 @@ export default function AuthenticatedApp() {
 
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
+      if (blockedLicenseInfo) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
 
       const keyLower = (e.key || '').toLowerCase();
@@ -198,6 +227,11 @@ export default function AuthenticatedApp() {
           return;
         }
         if (globalNewSaleOpen) {
+          return;
+        }
+        const targetShopId = activeUser?.shopId || activeShopId;
+        if (!storage.hasFeatureAccess('whatsapp.send_invoice', targetShopId)) {
+          showToast('WhatsApp Invoice Sending is not enabled on this shop\'s current plan.');
           return;
         }
         const targetSale = lastCompletedSale || state.sales?.[0] || null;
@@ -344,6 +378,8 @@ export default function AuthenticatedApp() {
         );
       case 'purchases':
         return <PurchasesView onOpenNewPurchase={handleOpenNewPurchase} />;
+      case 'quick_purchase':
+        return <QuickPurchaseView />;
       case 'consignment':
         return <ConsignmentView />;
       case 'customers':
@@ -448,6 +484,8 @@ export default function AuthenticatedApp() {
         );
       case 'owner_handover':
         return <OwnerHandoverView onNavigate={(mod) => navigateToModule(mod as ModuleId)} />;
+      case 'reminder_hub':
+        return <ReminderMessageHubView />;
       default:
         return (
           <DashboardView
@@ -473,6 +511,25 @@ export default function AuthenticatedApp() {
 
   if (!isAuthenticated || !user) {
     return <LoginPage />;
+  }
+
+  if (blockedLicenseInfo) {
+    return (
+      <LicenseExpiredScreen
+        licenseInfo={blockedLicenseInfo}
+        mode="session"
+        onCheckStatus={async () => {
+          await syncService.fetchShopFromCloud(blockedLicenseInfo.shopId, { fromServer: true });
+          const next = storage.getShopLicenseInfo(blockedLicenseInfo.shopId);
+          return !next.isBlocked;
+        }}
+        onSignOut={() => {
+          clearPasscodeSessionUnlock();
+          clearLastBlockedLicenseInfo();
+          logout();
+        }}
+      />
+    );
   }
 
   if (

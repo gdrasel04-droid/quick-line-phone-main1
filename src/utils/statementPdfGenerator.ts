@@ -106,10 +106,10 @@ export async function generateCustomerStatementPdf(
 ): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area, Kingdom of Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     customer,
     fromDate,
@@ -179,17 +179,22 @@ export async function generateCustomerStatementPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text((shopName || 'QUICK LINE PHONE').toUpperCase(), shopInfoX, y + 8);
+  doc.text((shopName || '').toUpperCase(), shopInfoX, y + 8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
-  doc.text(
-    `Tel: ${shopPhone}   |   CR: ${shopCr}   |   VAT TRN: ${shopVatNumber}`,
-    shopInfoX,
-    y + 18.5
-  );
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
+  }
+  const metaParts = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), shopInfoX, y + (shopLocation ? 18.5 : 13.5));
+  }
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(7);
   doc.setTextColor(148, 163, 184);
@@ -766,10 +771,10 @@ export async function generateSupplierStatementPdf(
 ): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area, Kingdom of Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     supplier,
     fromDate,
@@ -839,17 +844,22 @@ export async function generateSupplierStatementPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text((shopName || 'QUICK LINE PHONE').toUpperCase(), shopInfoX, y + 8);
+  doc.text((shopName || '').toUpperCase(), shopInfoX, y + 8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
-  doc.text(
-    `Tel: ${shopPhone}   |   CR: ${shopCr}   |   VAT TRN: ${shopVatNumber}`,
-    shopInfoX,
-    y + 18.5
-  );
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
+  }
+  const metaParts = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), shopInfoX, y + (shopLocation ? 18.5 : 13.5));
+  }
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(7);
   doc.setTextColor(148, 163, 184);
@@ -1284,15 +1294,24 @@ export interface ItemTransactionStatementPdfParams {
     purchasePrice: number | null;
     stock: number;
     stockValue: number;
+    ownershipLabel?: string;
+    shopOwnedStock?: number;
+    consignmentStock?: number;
   };
   batches?: Array<{
     id?: string;
     sourceType: string;
+    ownershipType?: 'shop_owned' | 'consignment';
+    supplierName?: string;
     referenceNumber?: string;
     receivedAt: string;
     unitCost: number;
     initialQuantity: number;
     remainingQuantity: number;
+    vatApplicable?: boolean;
+    vatRate?: number;
+    purchaseVatPerUnit?: number;
+    totalPurchaseVat?: number;
     notes?: string;
   }>;
   entries: Array<{
@@ -1315,6 +1334,10 @@ export interface ItemTransactionStatementPdfParams {
     stockAfter?: number;
     notes?: string;
     operator?: string;
+    ownershipType?: 'shop_owned' | 'consignment';
+    vatApplicable?: boolean;
+    vatRate?: number;
+    vatAmount?: number;
   }>;
   summary: {
     totalSalesQty: number;
@@ -1332,12 +1355,19 @@ export interface ItemTransactionStatementPdfParams {
     totalPurchasesQty: number;
     totalPurchasesCount: number;
     totalPurchasesAmount: number;
+    totalPurchaseExclVat?: number;
+    totalPurchaseVat?: number;
+    totalPurchaseInclVat?: number;
+    salesVatTotal?: number;
     totalAdjustmentsCount: number;
     totalAdjustmentsInQty: number;
     totalAdjustmentsOutQty: number;
     totalReturnsQty: number;
     totalReturnsAmount?: number;
     currentStock: number;
+    shopOwnedRemainingQty?: number;
+    consignmentRemainingQty?: number;
+    itemOwnership?: 'shop_owned' | 'consignment' | 'mixed';
     currentStockValue: number;
   };
   generatedByName?: string;
@@ -1349,10 +1379,10 @@ export async function generateItemTransactionStatementPdf(
 ): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area, Kingdom of Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     product,
     batches = [],
@@ -1467,17 +1497,22 @@ export async function generateItemTransactionStatementPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text((shopName || 'QUICK LINE PHONE').toUpperCase(), shopInfoX, y + 8);
+  doc.text((shopName || '').toUpperCase(), shopInfoX, y + 8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
-  doc.text(
-    `Tel: ${shopPhone}   |   CR: ${shopCr}   |   VAT TRN: ${shopVatNumber}`,
-    shopInfoX,
-    y + 18.2
-  );
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
+  }
+  const metaParts = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), shopInfoX, y + (shopLocation ? 18.2 : 13.5));
+  }
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(7);
   doc.setTextColor(148, 163, 184);
@@ -1515,8 +1550,20 @@ export async function generateItemTransactionStatementPdf(
 
   y += headerCardH + 3;
 
+  const ownershipTag =
+    product.ownershipLabel ||
+    (summary.itemOwnership === 'mixed'
+      ? 'Mixed (Shop-Owned + Consignment)'
+      : summary.itemOwnership === 'consignment'
+      ? 'Consignment'
+      : 'Shop-Owned');
+  const shopOwnedQty = summary.shopOwnedRemainingQty ?? product.shopOwnedStock ?? product.stock ?? 0;
+  const consignmentQty = summary.consignmentRemainingQty ?? product.consignmentStock ?? 0;
+  const purchaseVatTotal = Number((summary.totalPurchaseVat || 0).toFixed(3));
+  const salesVatTotal = Number((summary.salesVatTotal || 0).toFixed(3));
+
   // 2. ITEM INFORMATION CARD
-  const itemCardH = 18;
+  const itemCardH = 19.5;
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
@@ -1525,8 +1572,8 @@ export async function generateItemTransactionStatementPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
   doc.setTextColor(15, 23, 42);
-  const truncatedItemName = product.name.length > 74 ? `${product.name.slice(0, 74)}...` : product.name;
-  doc.text(truncatedItemName, marginX + 4, y + 6.2);
+  const truncatedItemName = product.name.length > 68 ? `${product.name.slice(0, 68)}...` : product.name;
+  doc.text(`${truncatedItemName}  [${ownershipTag}]`, marginX + 4, y + 6.2);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.4);
@@ -1534,35 +1581,39 @@ export async function generateItemTransactionStatementPdf(
   doc.text(
     `Barcode: ${product.barcode || 'N/A'}    |    SKU: ${product.sku || 'N/A'}    |    Category: ${product.category || 'General'}    |    Unit: ${unitLabel}`,
     marginX + 4,
-    y + 11.2
+    y + 11.4
   );
   doc.setFontSize(7);
   doc.setTextColor(100, 116, 139);
   doc.text(
-    `Scope: ${filterLabel}    |    Prepared By: ${generatedByName}`,
+    `Scope: ${filterLabel}    |    Purchase VAT: ${formatBHD(purchaseVatTotal)}    |    Sales VAT: ${formatBHD(salesVatTotal)}`,
     marginX + 4,
-    y + 15.6
+    y + 16.0
   );
 
   // Right block in Item Info Card
-  const infoRightX = marginX + contentW - 86;
+  const infoRightX = marginX + contentW - 88;
   doc.setDrawColor(226, 232, 240);
   doc.line(infoRightX - 4, y + 2.5, infoRightX - 4, y + itemCardH - 2.5);
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.5);
+  doc.setFontSize(7.3);
   doc.setTextColor(15, 118, 110);
-  doc.text('CURRENT STOCK:', infoRightX, y + 6.5);
-  doc.setFontSize(9.5);
-  doc.text(`${currentStockQty} ${unitLabel}`, marginX + contentW - 4, y + 6.5, { align: 'right' });
+  doc.text('REMAINING STOCK:', infoRightX, y + 6.2);
+  doc.setFontSize(8.5);
+  const stockSplitLabel =
+    summary.itemOwnership === 'mixed' || consignmentQty > 0
+      ? `Shop: ${shopOwnedQty} | Consign: ${consignmentQty}`
+      : `${currentStockQty} ${unitLabel}`;
+  doc.text(stockSplitLabel, marginX + contentW - 4, y + 6.2, { align: 'right' });
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7);
+  doc.setFontSize(6.8);
   doc.setTextColor(71, 85, 105);
-  doc.text('Report Date & Time (Bahrain UTC+3):', infoRightX, y + 11.5);
+  doc.text(`Prepared By: ${generatedByName}`, infoRightX, y + 11.4);
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(15, 23, 42);
-  doc.text(reportTimestamp, infoRightX, y + 15.6);
+  doc.text(reportTimestamp, infoRightX, y + 16.0);
 
   y += itemCardH + 3;
 
@@ -1779,7 +1830,13 @@ export async function generateItemTransactionStatementPdf(
 
   if (batches.length > 0) {
     batches.forEach((b, bIdx) => {
-      const noteText = b.notes || '-';
+      const vatNote =
+        b.ownershipType === 'consignment'
+          ? b.vatApplicable
+            ? `VAT ${b.vatRate ?? 10}% (${formatBHD(b.totalPurchaseVat ?? 0)})`
+            : 'VAT Exempt'
+          : '';
+      const noteText = [b.supplierName, vatNote, b.notes].filter(Boolean).join(' • ') || '-';
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(6.1);
       const noteLines = doc.splitTextToSize(noteText, bCols.notes.w - 4) as string[];
@@ -1796,7 +1853,9 @@ export async function generateItemTransactionStatementPdf(
       doc.rect(marginX, y, contentW, rowH, 'S');
 
       const srcLabel =
-        b.sourceType === 'purchase'
+        b.ownershipType === 'consignment' || b.sourceType === 'consignment'
+          ? 'Consignment'
+          : b.sourceType === 'purchase'
           ? 'Purchase'
           : b.sourceType === 'adjustment_in'
           ? 'Stock Increase (+)'
@@ -1813,7 +1872,11 @@ export async function generateItemTransactionStatementPdf(
       doc.text((b.receivedAt || '-').slice(0, 16), bCols.date.x + 2, y + 4);
 
       doc.setFont('helvetica', 'bold');
-      doc.setTextColor(30, 64, 175);
+      if (srcLabel === 'Consignment') {
+        doc.setTextColor(109, 40, 217);
+      } else {
+        doc.setTextColor(30, 64, 175);
+      }
       doc.text(srcLabel, bCols.source.x + 2, y + 4);
 
       doc.setFont('helvetica', 'normal');
@@ -1952,7 +2015,11 @@ export async function generateItemTransactionStatementPdf(
         (entry.transactionTypeLabel || '').toLowerCase().includes('opening'));
 
     let displayTypeLabel = entry.transactionTypeLabel || entry.transactionType;
-    if (entry.transactionType === 'purchase') {
+    if (entry.ownershipType === 'consignment') {
+      displayTypeLabel = entry.isRefunded && entry.transactionType === 'pos_sale'
+        ? 'Consign Sale (Refunded)'
+        : entry.transactionTypeLabel || displayTypeLabel;
+    } else if (entry.transactionType === 'purchase') {
       displayTypeLabel = 'Purchase';
     } else if (entry.transactionType === 'pos_sale') {
       displayTypeLabel = entry.isRefunded ? 'Sale (Refunded)' : 'Sale';
@@ -1964,7 +2031,7 @@ export async function generateItemTransactionStatementPdf(
       displayTypeLabel = 'Return / Refund';
     }
 
-    // Build clear detail text (Party / Reason / Restored or FIFO Batch)
+    // Build clear detail text (Party / Reason / Restored or FIFO Batch / VAT)
     const detailParts: string[] = [];
     if (entry.transactionType === 'stock_adjustment_in' || entry.transactionType === 'stock_adjustment_out') {
       if (entry.notes && entry.notes.trim()) {
@@ -1990,6 +2057,9 @@ export async function generateItemTransactionStatementPdf(
         detailParts.push(`FIFO: ${entry.batchSummary}`);
       } else if (entry.notes && entry.notes.trim() && !entry.notes.includes('Sold via POS')) {
         detailParts.push(entry.notes.trim());
+      }
+      if (typeof entry.vatAmount === 'number' && entry.vatAmount > 0) {
+        detailParts.push(`VAT (${entry.vatRate ?? 10}%): ${entry.vatAmount.toFixed(3)}`);
       }
     }
     const detailText = detailParts.join(' | ') || 'N/A';

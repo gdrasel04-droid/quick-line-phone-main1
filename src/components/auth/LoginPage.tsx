@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   LogIn,
   Mail,
@@ -11,12 +11,17 @@ import {
   CheckCircle2,
   ArrowLeft,
   Loader2,
+  WifiOff,
 } from 'lucide-react';
 import {
   loginWithEmailAndPassword,
   sendFirebasePasswordReset,
   getLastAuthError,
+  getLastBlockedLicenseInfo,
+  clearLastBlockedLicenseInfo,
 } from '../../services/authService';
+import { ResolvedShopLicenseInfo } from '../../utils/shopLicense';
+import { LicenseExpiredScreen } from './LicenseExpiredScreen';
 
 interface LoginPageProps {
   onLoginSuccess?: () => void;
@@ -29,16 +34,36 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState(() => getLastAuthError() || '');
   const [successMessage, setSuccessMessage] = useState('');
+  const [blockedLicense, setBlockedLicense] = useState<ResolvedShopLicenseInfo | null>(
+    () => getLastBlockedLicenseInfo()
+  );
 
   // Password reset mode
   const [viewMode, setViewMode] = useState<'login' | 'forgot_password'>('login');
   const [resetEmail, setResetEmail] = useState('');
   const [isResetting, setIsResetting] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
     setSuccessMessage('');
+    clearLastBlockedLicenseInfo();
+    setBlockedLicense(null);
 
     const cleanEmail = email.trim();
     if (!cleanEmail) {
@@ -53,6 +78,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     setIsSubmitting(true);
     try {
       const res = await loginWithEmailAndPassword(cleanEmail, password);
+      if (res.blockedLicense) {
+        setBlockedLicense(res.blockedLicense);
+        return;
+      }
       if (!res.success) {
         setErrorMessage(res.error || 'Authentication failed. Please verify your credentials.');
       } else {
@@ -93,6 +122,20 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     }
   };
 
+  if (blockedLicense) {
+    return (
+      <LicenseExpiredScreen
+        licenseInfo={blockedLicense}
+        mode="login"
+        onBackToLogin={() => {
+          clearLastBlockedLicenseInfo();
+          setBlockedLicense(null);
+          setErrorMessage('');
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-12 sm:px-6 lg:px-8 selection:bg-blue-600 selection:text-white relative overflow-hidden">
       {/* Background ambient lighting */}
@@ -127,6 +170,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     Enter your registered email and password to access your shop.
                   </p>
                 </div>
+
+                {!isOnline && (
+                  <div className="mb-5 p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                    <WifiOff className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">
+                      <strong>Offline Mode:</strong> Previously signed-in sessions launch automatically. Saved staff accounts on this device can sign in offline.
+                    </span>
+                  </div>
+                )}
 
                 {/* Error Banner */}
                 {errorMessage && (

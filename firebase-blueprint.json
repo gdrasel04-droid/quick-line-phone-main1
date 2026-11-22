@@ -28,6 +28,18 @@
           "type": "string",
           "enum": ["super_admin", "admin", "manager", "cashier", "technician", "salesman"]
         },
+        "rolePresetId": {
+          "type": ["string", "null"],
+          "maxLength": 60
+        },
+        "customRoleId": {
+          "type": ["string", "null"],
+          "maxLength": 128
+        },
+        "customRoleName": {
+          "type": ["string", "null"],
+          "maxLength": 120
+        },
         "phone": {
           "type": "string",
           "maxLength": 50
@@ -44,7 +56,7 @@
     },
     "ShopBranch": {
       "title": "ShopBranch",
-      "description": "Multi-shop branch location entity with contact and registration info",
+      "description": "Multi-shop branch location entity with contact, registration, and license management info",
       "type": "object",
       "properties": {
         "id": {
@@ -59,7 +71,6 @@
         },
         "location": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 200
         },
         "phone": {
@@ -79,18 +90,148 @@
           "type": "string",
           "maxLength": 50
         },
+        "adminEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "adminName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "logo": {
+          "type": "string",
+          "maxLength": 350000
+        },
+        "logoUrl": {
+          "type": "string",
+          "maxLength": 350000
+        },
         "isMain": {
           "type": "boolean"
         },
         "active": {
           "type": "boolean"
+        },
+        "licenseType": {
+          "type": "string",
+          "enum": ["1_month", "6_months", "1_year", "unlimited", "custom_days", "custom_dates"]
+        },
+        "licenseStartDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "licenseExpiryDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "licenseDurationDays": {
+          "type": "number"
+        },
+        "licenseExpiresAtMs": {
+          "type": "number"
+        },
+        "licenseStatusOverride": {
+          "type": "string",
+          "enum": ["active", "suspended"]
+        },
+        "licenseUpdatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "licenseUpdatedBy": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "licenseNotes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "subscriptionPlanId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "featureOverrides": {
+          "type": "object"
+        },
+        "subscriptionUpdatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "subscriptionUpdatedBy": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "staffLimitType": {
+          "type": "string",
+          "enum": ["1", "2", "5", "10", "unlimited", "custom"]
+        },
+        "maxStaffLimit": {
+          "type": ["number", "null"]
+        },
+        "staffLimitUpdatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "staffLimitUpdatedBy": {
+          "type": "string",
+          "maxLength": 200
         }
       },
       "required": ["id", "name", "location", "active"]
     },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Editable subscription tier (Silver, Gold, Platinum, or Custom Plan) with feature access percentage and explicit feature permission map",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "tierType": {
+          "type": "string",
+          "enum": ["system", "custom"]
+        },
+        "featureAccessPercentage": {
+          "type": "number"
+        },
+        "features": {
+          "type": "object"
+        },
+        "autoEnableNewFeatures": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": ["id", "name", "tierType", "featureAccessPercentage", "features"]
+    },
     "StoreSyncSnapshot": {
       "title": "StoreSyncSnapshot",
-      "description": "Cloud-synced store state snapshot or module document",
+      "description": "Cloud-synced store state snapshot, sharded v2 manifest, or sub-1MB shard document",
       "type": "object",
       "properties": {
         "id": {
@@ -110,6 +251,13 @@
         "updatedByEmail": {
           "type": "string",
           "maxLength": 200
+        },
+        "payload": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 60
         }
       },
       "required": ["id", "ownerId"]
@@ -478,6 +626,27 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CustomRole": {
+      "title": "CustomRole",
+      "description": "Shop-isolated reusable custom staff role with granular module, tab, CRUD action, and special permissions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "basePresetId": { "type": "string", "maxLength": 60 },
+        "allowedModules": { "type": "array" },
+        "allowedTabs": { "type": "object" },
+        "actions": { "type": "object" },
+        "special": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "maxLength": 60 },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "updatedBy": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id", "shopId", "name", "allowedModules", "actions", "special"]
     }
   },
   "firestore": {
@@ -488,6 +657,14 @@
     "/shops/{shopId}": {
       "schema": { "$ref": "#/entities/ShopBranch" },
       "description": "Multi-shop branches and store configurations"
+    },
+    "/subscription_plans/{planId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPlan" },
+      "description": "Global subscription plans (Silver, Gold, Platinum, Custom) managed strictly by Super Admin"
+    },
+    "/custom_roles/{roleId}": {
+      "schema": { "$ref": "#/entities/CustomRole" },
+      "description": "Shop-isolated custom staff roles and permission matrices"
     },
     "/store_sync/{docId}": {
       "schema": { "$ref": "#/entities/StoreSyncSnapshot" },

@@ -26,6 +26,13 @@ export type PeriodFilter = 'all' | 'today' | 'this_week' | 'this_month' | 'custo
 
 export const ExpensesView: React.FC = () => {
   const { state, storage, activeUser } = useStorage();
+  const permissions = storage.getUserPermissions(activeUser);
+  const canCreateExpense =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.create;
+  const canEditExpense =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.edit;
+  const canDeleteExpense =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -63,6 +70,7 @@ export const ExpensesView: React.FC = () => {
   const deletingExpenseRef = React.useRef(false);
 
   const handleConfirmDeleteExpense = () => {
+    if (!canDeleteExpense) return;
     if (!expenseToDelete || isDeletingExpense || deletingExpenseRef.current) return;
     deletingExpenseRef.current = true;
     setIsDeletingExpense(true);
@@ -208,6 +216,7 @@ export const ExpensesView: React.FC = () => {
 
   const handleAddExpense = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCreateExpense) return;
     if (!title.trim()) return;
 
     const amountNum = parseFloat(amount) || 0;
@@ -234,6 +243,7 @@ export const ExpensesView: React.FC = () => {
   };
 
   const handleOpenEditModal = (expense: ExpenseItem) => {
+    if (!canEditExpense) return;
     setEditingExpense(expense);
     setEditCategory(expense.category);
     setEditTitle(expense.title);
@@ -247,6 +257,7 @@ export const ExpensesView: React.FC = () => {
 
   const handleSaveEditExpense = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditExpense) return;
     if (!editingExpense) return;
     if (!editTitle.trim()) return;
 
@@ -276,7 +287,7 @@ export const ExpensesView: React.FC = () => {
             Shop Expenses &amp; Overhead Costs
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Record Sitra shop rent, electricity (EWA), staff salaries, utilities and consumables
+            Record shop rent, electricity (EWA), staff salaries, utilities and consumables
           </p>
         </div>
 
@@ -291,14 +302,16 @@ export const ExpensesView: React.FC = () => {
             <span>Print Expense Statement</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setAddModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-sm transition-all"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Record Expense</span>
-          </button>
+          {canCreateExpense && (
+            <button
+              type="button"
+              onClick={() => setAddModalOpen(true)}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-sm transition-all"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Record Expense</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -550,22 +563,26 @@ export const ExpensesView: React.FC = () => {
                       >
                         <Printer className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEditModal(expense)}
-                        className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition-colors"
-                        title="Edit Expense"
-                      >
-                        <Edit2 className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setExpenseToDelete(expense)}
-                        className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
-                        title="Delete Expense"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canEditExpense && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditModal(expense)}
+                          className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition-colors"
+                          title="Edit Expense"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {canDeleteExpense && (
+                        <button
+                          type="button"
+                          onClick={() => setExpenseToDelete(expense)}
+                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
+                          title="Delete Expense"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>

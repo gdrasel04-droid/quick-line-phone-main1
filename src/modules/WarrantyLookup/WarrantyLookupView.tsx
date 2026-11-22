@@ -23,11 +23,21 @@ import {
   ChevronRight,
   Info,
   CheckCircle2,
+  History,
+  Repeat,
 } from 'lucide-react';
-import { Sale, SaleItem, Product, ModuleId } from '../../types';
+import { Sale, SaleItem, Product, ModuleId, WarrantyReplacementRecord } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
+import {
+  buildItemReplacementSummary,
+  buildOriginalInvoiceWarrantyRemarks,
+  calculateOriginalWarrantySchedule,
+  formatDisplayDateDMY,
+  getReplacementOrdinalLabel,
+} from '../../utils/warrantyReplacementService';
+import { WarrantyReplacementModal } from './components/WarrantyReplacementModal';
 
 interface WarrantyLookupViewProps {
   onPrintInvoice: (sale: Sale) => void;
@@ -51,119 +61,23 @@ export interface WarrantyCalculation {
 
 export function calculateItemWarranty(
   rawWarranty: string | undefined | null,
-  saleDateStr: string | undefined | null
+  saleDateStr: string | undefined | null,
+  referenceDateStr?: string | null
 ): WarrantyCalculation {
-  const cleanWarranty = (rawWarranty || '').trim();
-  const lower = cleanWarranty.toLowerCase();
-
-  // If blank or explicitly without warranty
-  if (
-    !cleanWarranty ||
-    lower === 'no warranty' ||
-    lower === 'none' ||
-    lower === 'n/a' ||
-    lower === 'na' ||
-    lower === 'no' ||
-    lower === 'without warranty' ||
-    lower.startsWith('no warranty') ||
-    lower === '0 days' ||
-    lower === '0 months'
-  ) {
-    const validSaleDate = saleDateStr ? new Date(saleDateStr) : new Date();
-    const safeSaleDate = isNaN(validSaleDate.getTime()) ? new Date() : validSaleDate;
-    const startStr = safeSaleDate.toISOString().slice(0, 10);
-    const today = new Date();
-    const todayZero = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-    const startZero = new Date(safeSaleDate.getFullYear(), safeSaleDate.getMonth(), safeSaleDate.getDate());
-    const elapsedDays = Math.max(0, Math.floor((todayZero.getTime() - startZero.getTime()) / (1000 * 60 * 60 * 24)));
-
-    return {
-      hasWarranty: false,
-      warrantyText: 'NO WARRANTY — This item was sold without warranty.',
-      totalDurationDays: 0,
-      durationLabel: 'No Warranty',
-      startDateStr: startStr,
-      expiryDateStr: '',
-      elapsedDays,
-      remainingDays: 0,
-      isExpired: true,
-      isExpiringSoon: false,
-      status: 'no_warranty',
-      percentElapsed: 100,
-    };
-  }
-
-  // Parse duration
-  let durationDays = 30; // sensible fallback
-  let durationLabel = cleanWarranty;
-
-  const yearMatch = lower.match(/(\d+)\s*(?:year|yr|y)s?/);
-  const monthMatch = lower.match(/(\d+)\s*(?:month|mo|m)s?/);
-  const weekMatch = lower.match(/(\d+)\s*(?:week|wk|w)s?/);
-  const dayMatch = lower.match(/(\d+)\s*(?:day|d)s?/);
-
-  if (yearMatch) {
-    const years = parseInt(yearMatch[1], 10);
-    durationDays = years * 365;
-    durationLabel = `${years} ${years === 1 ? 'Year' : 'Years'}`;
-  } else if (monthMatch) {
-    const months = parseInt(monthMatch[1], 10);
-    durationDays = Math.round(months * 30.4375);
-    durationLabel = `${months} ${months === 1 ? 'Month' : 'Months'}`;
-  } else if (weekMatch) {
-    const weeks = parseInt(weekMatch[1], 10);
-    durationDays = weeks * 7;
-    durationLabel = `${weeks} ${weeks === 1 ? 'Week' : 'Weeks'}`;
-  } else if (dayMatch) {
-    const days = parseInt(dayMatch[1], 10);
-    durationDays = days;
-    durationLabel = `${days} ${days === 1 ? 'Day' : 'Days'}`;
-  } else if (lower.includes('lifetime')) {
-    durationDays = 36500;
-    durationLabel = 'Lifetime Warranty';
-  }
-
-  const validSaleDate = saleDateStr ? new Date(saleDateStr) : new Date();
-  const safeSaleDate = isNaN(validSaleDate.getTime()) ? new Date() : validSaleDate;
-  const expiryDateObj = new Date(safeSaleDate.getTime() + durationDays * 24 * 60 * 60 * 1000);
-
-  const today = new Date();
-  const todayZero = new Date(today.getFullYear(), today.getMonth(), today.getDate());
-  const startZero = new Date(safeSaleDate.getFullYear(), safeSaleDate.getMonth(), safeSaleDate.getDate());
-  const expiryZero = new Date(expiryDateObj.getFullYear(), expiryDateObj.getMonth(), expiryDateObj.getDate());
-
-  const elapsedMs = todayZero.getTime() - startZero.getTime();
-  const elapsedDays = Math.max(0, Math.floor(elapsedMs / (1000 * 60 * 60 * 24)));
-
-  const remainingMs = expiryZero.getTime() - todayZero.getTime();
-  const remainingDays = Math.ceil(remainingMs / (1000 * 60 * 60 * 24));
-
-  const isExpired = remainingDays < 0;
-  const isExpiringSoon = remainingDays >= 0 && remainingDays <= 30;
-
-  const status: 'active' | 'expiring_soon' | 'expired' = isExpired
-    ? 'expired'
-    : isExpiringSoon
-    ? 'expiring_soon'
-    : 'active';
-
-  const percentElapsed = durationDays > 0
-    ? Math.min(100, Math.max(0, Math.round((elapsedDays / durationDays) * 100)))
-    : 100;
-
+  const res = calculateOriginalWarrantySchedule(rawWarranty, saleDateStr, referenceDateStr);
   return {
-    hasWarranty: true,
-    warrantyText: cleanWarranty,
-    totalDurationDays: durationDays,
-    durationLabel,
-    startDateStr: safeSaleDate.toISOString().slice(0, 10),
-    expiryDateStr: expiryDateObj.toISOString().slice(0, 10),
-    elapsedDays,
-    remainingDays,
-    isExpired,
-    isExpiringSoon,
-    status,
-    percentElapsed,
+    hasWarranty: res.hasWarranty,
+    warrantyText: res.warrantyText,
+    totalDurationDays: res.totalDurationDays,
+    durationLabel: res.durationLabel,
+    startDateStr: res.startDateStr,
+    expiryDateStr: res.expiryDateStr,
+    elapsedDays: res.elapsedDays,
+    remainingDays: res.remainingDays,
+    isExpired: res.isExpired,
+    isExpiringSoon: res.isExpiringSoon,
+    status: res.status,
+    percentElapsed: res.percentElapsed,
   };
 }
 
@@ -178,6 +92,11 @@ interface WarrantyRecord {
   customerName: string;
   customerPhone?: string;
   invoiceNumber: string;
+  replacements: WarrantyReplacementRecord[];
+  replacementCount: number;
+  latestReplacementDate: string | null;
+  allOldImeis: string[];
+  allNewImeis: string[];
 }
 
 export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
@@ -186,11 +105,26 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
 }) => {
   const { state, storage } = useStorage();
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'expiring_soon' | 'expired' | 'no_warranty'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'active' | 'expiring_soon' | 'expired' | 'no_warranty' | 'replaced'
+  >('all');
   const [copiedImei, setCopiedImei] = useState<string | null>(null);
   const [selectedPreviewSale, setSelectedPreviewSale] = useState<Sale | null>(null);
   const [downloadingSaleId, setDownloadingSaleId] = useState<string | null>(null);
+  const [replacementModalState, setReplacementModalState] = useState<{
+    mode: 'process' | 'document';
+    sale: Sale;
+    saleItem: SaleItem;
+    saleItemIndex: number;
+    record?: WarrantyReplacementRecord | null;
+  } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const activeUser = storage.getActiveUser();
+  const perms = storage.getUserPermissions(activeUser);
+  const canProcessReplacement =
+    storage.hasFeatureAccess('action.warranty_replacement') &&
+    (perms.isSuperAdmin || perms.isAdmin || perms.actions.create || perms.actions.edit);
 
   // Flatten all items from sales accessible to this shop
   const allWarrantyRecords = useMemo(() => {
@@ -207,6 +141,8 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
         // Priority: warranty assigned on item at time of sale, then sale warrantyGranted
         const rawWarranty = item.warranty?.trim() || sale.warrantyGranted?.trim() || '';
         const calculation = calculateItemWarranty(rawWarranty, sale.date || sale.createdAt);
+        const itemReplacements = storage.getWarrantyReplacementsForItem(sale.id, idx);
+        const repSummary = buildItemReplacementSummary(item, sale, itemReplacements);
 
         const matchedProduct = (state.products || []).find((p) => p.id === item.productId);
 
@@ -221,13 +157,18 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
           customerName: sale.customerName || 'Walk-in Customer',
           customerPhone: sale.customerPhone || '',
           invoiceNumber: sale.invoiceNumber || 'INV-000',
+          replacements: repSummary.entries,
+          replacementCount: repSummary.replacementCount,
+          latestReplacementDate: repSummary.latestReplacementDate,
+          allOldImeis: repSummary.allOldImeis,
+          allNewImeis: repSummary.allNewImeis,
         });
       });
     });
 
     // Sort by sale date descending (most recent first)
     return records.sort((a, b) => b.saleDate.localeCompare(a.saleDate));
-  }, [state.sales, state.products, storage]);
+  }, [state.sales, state.products, state.warranty_replacements, storage]);
 
   // Overall KPI counts
   const kpiCounts = useMemo(() => {
@@ -235,8 +176,14 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
     let expiringSoon = 0;
     let expired = 0;
     let noWarranty = 0;
+    let replacedItems = 0;
+    let totalReplacementsLogged = 0;
 
     allWarrantyRecords.forEach((rec) => {
+      if (rec.replacementCount > 0) {
+        replacedItems++;
+        totalReplacementsLogged += rec.replacementCount;
+      }
       if (!rec.warranty.hasWarranty) {
         noWarranty++;
       } else if (rec.warranty.status === 'active') {
@@ -255,6 +202,8 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
       expiringSoon,
       expired,
       noWarranty,
+      replacedItems,
+      totalReplacementsLogged,
     };
   }, [allWarrantyRecords]);
 
@@ -265,7 +214,9 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
     return allWarrantyRecords.filter((rec) => {
       // Status tab filter
       if (statusFilter !== 'all') {
-        if (statusFilter === 'no_warranty') {
+        if (statusFilter === 'replaced') {
+          if (rec.replacementCount <= 0) return false;
+        } else if (statusFilter === 'no_warranty') {
           if (rec.warranty.hasWarranty) return false;
         } else if (rec.warranty.status !== statusFilter) {
           return false;
@@ -276,32 +227,46 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
       // - Customer name
       // - Customer mobile number
       // - Invoice number
-      // - Item / product name
+      // - Item / product name & model
       // - Barcode / SKU
-      // - IMEI / Serial number
+      // - Original IMEIs + Old & New Replacement Serial/IMEIs + Replacement Document No
       if (!q) return true;
 
       const custNameMatch = rec.customerName.toLowerCase().includes(q);
       const custPhoneMatch = (rec.customerPhone || '').replace(/\s+/g, '').includes(q.replace(/\s+/g, ''));
       const invoiceMatch = rec.invoiceNumber.toLowerCase().includes(q);
       const itemNameMatch = (rec.item.productName || '').toLowerCase().includes(q);
+      const modelMatch = (rec.product?.model || '').toLowerCase().includes(q);
       const skuMatch = (rec.item.sku || '').toLowerCase().includes(q);
       const barcodeMatch = (rec.item.barcode || '').toLowerCase().includes(q);
       const warrantyMatch = (rec.item.warranty || '').toLowerCase().includes(q);
 
-      // Check serialized IMEIs
+      // Check original serialized IMEIs
       const imeis = rec.item.imeiNumbers || (rec.item.imei ? [rec.item.imei] : []);
       const imeiMatch = imeis.some((im) => im.toLowerCase().includes(q));
+
+      // Check old & new replacement IMEIs / Document # / Notes
+      const repImeiMatch =
+        rec.allOldImeis.some((im) => im.toLowerCase().includes(q)) ||
+        rec.allNewImeis.some((im) => im.toLowerCase().includes(q)) ||
+        rec.replacements.some(
+          (r) =>
+            (r.replacementDocumentNumber || '').toLowerCase().includes(q) ||
+            (r.newProductName || '').toLowerCase().includes(q) ||
+            (r.replacementNotes || '').toLowerCase().includes(q)
+        );
 
       return (
         custNameMatch ||
         custPhoneMatch ||
         invoiceMatch ||
         itemNameMatch ||
+        modelMatch ||
         skuMatch ||
         barcodeMatch ||
         warrantyMatch ||
-        imeiMatch
+        imeiMatch ||
+        repImeiMatch
       );
     });
   }, [allWarrantyRecords, searchQuery, statusFilter]);
@@ -339,7 +304,7 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
       return;
     }
 
-    const shopName = state.settings.shopName || state.settings.storeName || 'Quick Line Phone';
+    const shopName = state.settings.shopName || state.settings.storeName || '';
     let warrantyStatusText = '';
     if (!rec.warranty.hasWarranty) {
       warrantyStatusText = 'Status: Sold Without Warranty';
@@ -569,6 +534,7 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
               { id: 'active', label: 'Valid / Active' },
               { id: 'expiring_soon', label: 'Expiring Soon (≤30d)' },
               { id: 'expired', label: 'Expired' },
+              { id: 'replaced', label: `Replaced (${kpiCounts.replacedItems})` },
               { id: 'no_warranty', label: 'No Warranty' },
             ].map((tab) => (
               <button
@@ -722,7 +688,86 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                           Cashier: {rec.sale.cashierName}
                         </span>
                       )}
+                      {rec.replacementCount > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-violet-100 text-violet-900 border border-violet-300 text-[11px] font-bold">
+                          <Repeat className="w-3 h-3 text-violet-700" />
+                          Replaced {rec.replacementCount} {rec.replacementCount === 1 ? 'Time' : 'Times'}
+                          {rec.latestReplacementDate && ` • Latest: ${formatDisplayDateDMY(rec.latestReplacementDate)}`}
+                        </span>
+                      )}
                     </div>
+
+                    {/* Chronological Warranty Replacement History Timeline for this item */}
+                    {rec.replacements.length > 0 && (
+                      <div className="mt-2 p-3 rounded-xl bg-violet-50/75 border border-violet-200 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-black text-violet-950 uppercase tracking-wide">
+                          <span className="flex items-center gap-1.5">
+                            <History className="w-3.5 h-3.5 text-violet-700" />
+                            Warranty Replacement History ({rec.replacementCount}{' '}
+                            {rec.replacementCount === 1 ? 'Time' : 'Times'})
+                          </span>
+                          <span className="text-[10px] font-bold text-violet-700 normal-case">
+                            Original Warranty Dates Locked
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          {rec.replacements.map((rep) => (
+                            <div
+                              key={rep.id}
+                              className="flex flex-wrap items-center justify-between gap-2 bg-white/90 px-2.5 py-1.5 rounded-lg border border-violet-100 text-[11px]"
+                            >
+                              <div className="space-y-0.5 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-black text-violet-900">
+                                    {getReplacementOrdinalLabel(rep.replacementNumber)} Replacement:
+                                  </span>
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {formatDisplayDateDMY(rep.replacementDate)}
+                                  </span>
+                                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-violet-100 text-violet-800">
+                                    {rep.replacementDocumentNumber}
+                                  </span>
+                                  {rep.isAuthorizedException && (
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                                      Authorized Exception
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10.5px] text-slate-600 flex flex-wrap items-center gap-x-3">
+                                  {(rep.oldSerialImei || rep.newSerialImei) && (
+                                    <span className="font-mono">
+                                      SN/IMEI: <strong>{rep.oldSerialImei || '-'}</strong> →{' '}
+                                      <strong className="text-indigo-800">{rep.newSerialImei || '-'}</strong>
+                                    </span>
+                                  )}
+                                  <span>By: {rep.processedByName}</span>
+                                  {rep.replacementNotes && (
+                                    <span className="italic truncate max-w-xs" title={rep.replacementNotes}>
+                                      "{rep.replacementNotes}"
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReplacementModalState({
+                                    mode: 'document',
+                                    sale: rec.sale,
+                                    saleItem: rec.item,
+                                    saleItemIndex: rec.itemIndex,
+                                    record: rep,
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-violet-700 hover:bg-violet-800 text-white text-[10.5px] font-bold shrink-0 cursor-pointer"
+                              >
+                                Replacement Doc
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Right Column: Warranty Assessment */}
@@ -768,6 +813,8 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                               <span className={rec.warranty.status === 'expiring_soon' ? 'text-amber-700' : 'text-emerald-700'}>
                                 {rec.warranty.remainingDays} days left
                               </span>
+                            ) : rec.warranty.remainingDays === 0 ? (
+                              <span className="text-amber-700">Expires Today</span>
                             ) : (
                               <span className="text-rose-700">
                                 Expired {Math.abs(rec.warranty.remainingDays)}d ago
@@ -801,14 +848,41 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                           </div>
                         </div>
 
-                        {/* Expiry Date */}
-                        <div className="text-xs text-slate-600 flex items-center justify-between pt-1 border-t border-slate-200">
-                          <span className="text-slate-400 font-medium">Expires On:</span>
-                          <strong className="text-slate-900 font-mono font-bold">
-                            {rec.warranty.expiryDateStr}
-                          </strong>
+                        {/* Original Start & Expiry Dates */}
+                        <div className="text-xs text-slate-600 space-y-0.5 pt-1 border-t border-slate-200">
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400 font-medium">Original Start:</span>
+                            <strong className="text-slate-800 font-mono">
+                              {formatDisplayDateDMY(rec.warranty.startDateStr)}
+                            </strong>
+                          </div>
+                          <div className="flex items-center justify-between">
+                            <span className="text-slate-400 font-medium">Original Expiry:</span>
+                            <strong className="text-slate-900 font-mono font-bold">
+                              {formatDisplayDateDMY(rec.warranty.expiryDateStr)}
+                            </strong>
+                          </div>
                         </div>
                       </>
+                    )}
+
+                    {/* Warranty Replacement Action Button */}
+                    {canProcessReplacement && !isRefunded && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReplacementModalState({
+                            mode: 'process',
+                            sale: rec.sale,
+                            saleItem: rec.item,
+                            saleItemIndex: rec.itemIndex,
+                          })
+                        }
+                        className="w-full px-3 py-2 text-xs font-black text-white bg-violet-700 hover:bg-violet-800 rounded-xl shadow-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Repeat className="w-3.5 h-3.5" />
+                        <span>Process Warranty Replacement</span>
+                      </button>
                     )}
 
                     {/* Action Buttons Row */}
@@ -991,6 +1065,59 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                   </strong>
                 </div>
               </div>
+
+              {/* Warranty Replacement History Remark on Original Invoice */}
+              {(() => {
+                const saleReps = storage.getWarrantyReplacementsForSale(
+                  selectedPreviewSale.id,
+                  selectedPreviewSale.invoiceNumber
+                );
+                const remarkGroups = buildOriginalInvoiceWarrantyRemarks(
+                  selectedPreviewSale,
+                  saleReps,
+                  state.products
+                );
+                if (remarkGroups.length === 0) return null;
+                return (
+                  <div className="p-3.5 rounded-xl border border-violet-300 bg-violet-50/75 space-y-2 text-xs">
+                    {remarkGroups.map((g) => (
+                      <div key={g.saleItemIndex} className="space-y-1 border-b last:border-b-0 border-violet-200 pb-2 last:pb-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-black text-violet-950 uppercase text-[11px]">
+                            WARRANTY REPLACEMENT HISTORY
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-violet-100 text-violet-900 font-bold text-[10px]">
+                            Replacement Count: {g.replacementCount} {g.replacementCount === 1 ? 'Time' : 'Times'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-slate-700">
+                          <div>Original Sale Date: <strong>{g.originalSaleDateDisplay}</strong></div>
+                          <div>Original Invoice: <strong className="font-mono">{g.originalInvoiceNumber}</strong></div>
+                          <div>Product: <strong>{g.productName}</strong></div>
+                          <div>Warranty: <strong>{g.warrantyDuration}</strong></div>
+                          <div className="col-span-2">
+                            Original Warranty Expiry: <strong className="font-mono text-violet-900">{g.originalWarrantyExpiryDateDisplay}</strong>
+                          </div>
+                        </div>
+                        <div className="pt-1 space-y-0.5 text-[11px] text-slate-800">
+                          <div className="font-bold text-slate-700 text-[10.5px]">Replacement History:</div>
+                          {g.entries.map((entry) => (
+                            <div key={entry.replacementDocumentNumber} className="pl-2">
+                              • <strong>{entry.ordinalLabel} Replacement:</strong> {entry.replacementDateDisplay}{' '}
+                              <span className="font-mono text-[10px] text-violet-800">[{entry.replacementDocumentNumber}]</span>
+                              {(entry.oldSerialImei || entry.newSerialImei) && (
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {' '}• {entry.oldSerialImei || '-'} → {entry.newSerialImei || '-'}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Modal Footer with Actions */}
@@ -1029,6 +1156,18 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Warranty Replacement Processing / Customer Replacement Document Modal */}
+      {replacementModalState && (
+        <WarrantyReplacementModal
+          mode={replacementModalState.mode}
+          sale={replacementModalState.sale}
+          saleItem={replacementModalState.saleItem}
+          saleItemIndex={replacementModalState.saleItemIndex}
+          initialRecord={replacementModalState.record}
+          onClose={() => setReplacementModalState(null)}
+        />
       )}
     </div>
   );

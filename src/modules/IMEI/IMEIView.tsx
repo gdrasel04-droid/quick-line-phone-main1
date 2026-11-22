@@ -36,18 +36,16 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
   // User role & permissions
   const activeUser = storage.getActiveUser();
   const permissions = getRolePermissionsForUser(activeUser);
+  const canViewCost = permissions.canViewProfitAndCost;
   const canEdit =
+    permissions.isSuperAdmin ||
     permissions.isAdmin ||
-    permissions.canManageStockAndPurchases ||
-    activeUser.role === 'admin' ||
-    activeUser.role === 'manager' ||
-    permissions.isSuperAdmin;
+    permissions.canEditProductPricesAndStock ||
+    permissions.actions?.edit;
   const canDelete =
+    permissions.isSuperAdmin ||
     permissions.isAdmin ||
-    permissions.canDeleteRecords ||
-    activeUser.role === 'admin' ||
-    activeUser.role === 'manager' ||
-    permissions.isSuperAdmin;
+    permissions.canDeleteRecords;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('in_stock');
@@ -77,10 +75,10 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
   };
 
   // Add form fields
-  const [brand, setBrand] = useState('Apple');
+  const [brand, setBrand] = useState('');
   const [model, setModel] = useState('');
-  const [color, setColor] = useState('Natural Titanium');
-  const [storageCap, setStorageCap] = useState('256GB');
+  const [color, setColor] = useState('');
+  const [storageCap, setStorageCap] = useState('');
   const [imei1, setImei1] = useState('');
   const [imei2, setImei2] = useState('');
   const [serialNumber, setSerialNumber] = useState('');
@@ -89,15 +87,15 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
   const [purchaseCost, setPurchaseCost] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
   const [supplierId, setSupplierId] = useState('');
-  const [warrantyPeriod, setWarrantyPeriod] = useState('1 Year Official Warranty');
+  const [warrantyPeriod, setWarrantyPeriod] = useState('');
   const [notes, setNotes] = useState('');
   const [addErrorMessage, setAddErrorMessage] = useState<string | null>(null);
 
   // Edit form fields
-  const [editBrand, setEditBrand] = useState('Apple');
+  const [editBrand, setEditBrand] = useState('');
   const [editModel, setEditModel] = useState('');
   const [editColor, setEditColor] = useState('');
-  const [editStorageCap, setEditStorageCap] = useState('256GB');
+  const [editStorageCap, setEditStorageCap] = useState('');
   const [editImei1, setEditImei1] = useState('');
   const [editImei2, setEditImei2] = useState('');
   const [editSerialNumber, setEditSerialNumber] = useState('');
@@ -152,10 +150,10 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
 
   const handleStartEdit = (phone: IMEIPhone) => {
     setEditingPhone(phone);
-    setEditBrand(phone.brand || 'Apple');
+    setEditBrand(phone.brand || '');
     setEditModel(phone.model || '');
     setEditColor(phone.color || '');
-    setEditStorageCap(phone.storage || '256GB');
+    setEditStorageCap(phone.storage || '');
     setEditCondition(phone.condition || 'new');
     setEditStatus(phone.status || 'in_stock');
     setEditImei1(phone.imei1 || '');
@@ -165,7 +163,7 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
     setEditPurchaseCost(String(phone.purchaseCost ?? phone.purchasePrice ?? ''));
     setEditSellingPrice(String(phone.sellingPrice ?? ''));
     setEditSupplierId(phone.supplierId || '');
-    setEditWarrantyPeriod(phone.warrantyPeriod || phone.warranty || '1 Year Official Warranty');
+    setEditWarrantyPeriod(phone.warrantyPeriod || phone.warranty || '');
     setEditNotes(phone.notes || '');
     setEditErrorMessage(null);
   };
@@ -411,6 +409,11 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
 
     setAddModalOpen(false);
     // Reset
+    setBrand('');
+    setColor('');
+    setStorageCap('');
+    setWarrantyPeriod('');
+    setSupplierId('');
     setImei1('');
     setImei2('');
     setSerialNumber('');
@@ -441,7 +444,7 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
             Mobile Phone IMEI Management
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Individual device serial tracking, warranty ledger, and history for Sitra inventory
+            Individual device serial tracking, warranty ledger, and inventory history
           </p>
         </div>
 
@@ -550,7 +553,7 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                 <th className="p-3">Device Model &amp; Specs</th>
                 <th className="p-3 font-mono">IMEI 1 &amp; IMEI 2</th>
                 <th className="p-3">Condition</th>
-                <th className="p-3 text-right">Cost</th>
+                {canViewCost && <th className="p-3 text-right">Cost</th>}
                 <th className="p-3 text-right">Sell Price</th>
                 <th className="p-3 text-center">Status</th>
                 <th className="p-3">Supplier / Sold To</th>
@@ -594,9 +597,11 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                       </span>
                     </td>
 
-                    <td className="p-3 text-right font-mono text-slate-600">
-                      {formatBHD(phone.purchaseCost)}
-                    </td>
+                    {canViewCost && (
+                      <td className="p-3 text-right font-mono text-slate-600">
+                        {formatBHD(phone.purchaseCost)}
+                      </td>
+                    )}
 
                     <td className="p-3 text-right font-mono font-bold text-slate-900">
                       {formatBHD(phone.sellingPrice)}
@@ -723,10 +728,12 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                     Brand *
                   </label>
                   <select
+                    required
                     value={brand}
                     onChange={(e) => setBrand(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold"
                   >
+                    <option value="">Select Brand...</option>
                     <option value="Apple">Apple</option>
                     <option value="Samsung">Samsung</option>
                     <option value="Xiaomi">Xiaomi</option>
@@ -789,6 +796,7 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                     onChange={(e) => setStorageCap(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
                   >
+                    <option value="">Select Storage...</option>
                     <option value="64GB">64GB</option>
                     <option value="128GB">128GB</option>
                     <option value="256GB">256GB</option>
@@ -1122,10 +1130,12 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                     Brand *
                   </label>
                   <select
+                    required
                     value={editBrand}
                     onChange={(e) => setEditBrand(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold"
                   >
+                    <option value="">Select Brand...</option>
                     <option value="Apple">Apple</option>
                     <option value="Samsung">Samsung</option>
                     <option value="Xiaomi">Xiaomi</option>
@@ -1189,6 +1199,7 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                     onChange={(e) => setEditStorageCap(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
                   >
+                    <option value="">Select Storage...</option>
                     <option value="64GB">64GB</option>
                     <option value="128GB">128GB</option>
                     <option value="256GB">256GB</option>

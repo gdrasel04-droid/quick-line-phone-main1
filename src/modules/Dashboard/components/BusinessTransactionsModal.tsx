@@ -4460,16 +4460,20 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                 {/* Store Header */}
                 <div className="text-center pb-3 border-b border-slate-200">
                   <h3 className="text-base font-black text-slate-900 tracking-tight">
-                    QUICK LINE PHONE
+                    {state.settings.shopName || state.settings.storeName || ''}
                   </h3>
-                  <p className="text-[11px] text-slate-500 font-medium">
-                    Sitra Main Branch • Commercial Avenue, Kingdom of Bahrain
-                  </p>
-                  <div className="flex items-center justify-center gap-3 text-[10px] text-slate-400 mt-0.5 font-mono">
-                    <span>CR: 154823-1</span>
-                    <span>•</span>
-                    <span>VAT: 200014582300002</span>
-                  </div>
+                  {(state.settings.address || state.settings.location) && (
+                    <p className="text-[11px] text-slate-500 font-medium">
+                      {state.settings.address || state.settings.location}
+                    </p>
+                  )}
+                  {(state.settings.crNumber || state.settings.vatNumber) && (
+                    <div className="flex items-center justify-center gap-3 text-[10px] text-slate-400 mt-0.5 font-mono">
+                      {state.settings.crNumber && <span>CR: {state.settings.crNumber}</span>}
+                      {state.settings.crNumber && state.settings.vatNumber && <span>•</span>}
+                      {state.settings.vatNumber && <span>VAT: {state.settings.vatNumber}</span>}
+                    </div>
+                  )}
                 </div>
 
                 {/* Doc Meta & Customer Info Grid */}
@@ -4693,16 +4697,20 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                 {/* Store Info */}
                 <div className="text-center pb-3 border-b border-slate-200">
                   <h3 className="text-base font-black text-slate-900 tracking-tight">
-                    QUICK LINE PHONE
+                    {state.settings.shopName || state.settings.storeName || ''}
                   </h3>
-                  <p className="text-[11px] text-slate-500 font-medium">
-                    Sitra Main Branch • Bahrain Commercial Avenue
-                  </p>
-                  <div className="flex items-center justify-center gap-3 text-[10px] text-slate-400 mt-0.5 font-mono">
-                    <span>CR: 154823-1</span>
-                    <span>•</span>
-                    <span>VAT: 200014582300002</span>
-                  </div>
+                  {(state.settings.address || state.settings.location) && (
+                    <p className="text-[11px] text-slate-500 font-medium">
+                      {state.settings.address || state.settings.location}
+                    </p>
+                  )}
+                  {(state.settings.crNumber || state.settings.vatNumber) && (
+                    <div className="flex items-center justify-center gap-3 text-[10px] text-slate-400 mt-0.5 font-mono">
+                      {state.settings.crNumber && <span>CR: {state.settings.crNumber}</span>}
+                      {state.settings.crNumber && state.settings.vatNumber && <span>•</span>}
+                      {state.settings.vatNumber && <span>VAT: {state.settings.vatNumber}</span>}
+                    </div>
+                  )}
                 </div>
 
                 {/* Amount Highlight Banner */}

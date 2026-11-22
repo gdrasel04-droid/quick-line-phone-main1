@@ -108,19 +108,43 @@ service cloud.firestore {
       );
     }
 
+    // Server-side License Enforcement (Super Admin bypasses license lock; legacy shops without licenseExpiresAtMs remain compatible)
+    function isShopDataLicensed(shopData) {
+      return shopData.active == true &&
+        (!('licenseStatusOverride' in shopData) || shopData.licenseStatusOverride != 'suspended') &&
+        (
+          !('licenseExpiresAtMs' in shopData) ||
+          shopData.licenseExpiresAtMs == null ||
+          (('licenseType' in shopData) && shopData.licenseType == 'unlimited') ||
+          request.time.toMillis() <= shopData.licenseExpiresAtMs
+        );
+    }
+
+    function isShopLicenseValid(targetShopId) {
+      return !exists(/databases/$(database)/documents/shops/$(targetShopId)) ||
+        isShopDataLicensed(get(/databases/$(database)/documents/shops/$(targetShopId)).data);
+    }
+
     // ----------------------------------------------------
     // Validation Blueprints
     // ----------------------------------------------------
 
     function isValidUserAccount(data) {
       return data.keys().hasAll(['id', 'name', 'email', 'role', 'active']) &&
-        data.keys().hasOnly(['id', 'name', 'username', 'email', 'role', 'phone', 'password', 'pin', 'active', 'avatarColor', 'shopId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'username', 'email', 'role',
+          'rolePresetId', 'customRoleId', 'customRoleName',
+          'phone', 'password', 'pin', 'active', 'avatarColor', 'shopId', 'createdAt', 'updatedAt'
+        ]) &&
         data.id is string && isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
         data.role in ['super_admin', 'admin', 'manager', 'cashier', 'technician', 'salesman'] &&
         data.active is bool &&
         (!('username' in data) || (data.username is string && data.username.size() <= 100)) &&
+        (!('rolePresetId' in data) || data.rolePresetId == null || (data.rolePresetId is string && data.rolePresetId.size() <= 60)) &&
+        (!('customRoleId' in data) || data.customRoleId == null || (data.customRoleId is string && data.customRoleId.size() <= 128)) &&
+        (!('customRoleName' in data) || data.customRoleName == null || (data.customRoleName is string && data.customRoleName.size() <= 120)) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 50)) &&
         (!('password' in data) || (data.password is string && data.password.size() <= 200)) &&
         (!('pin' in data) || (data.pin is string && data.pin.size() <= 20)) &&
@@ -132,19 +156,93 @@ service cloud.firestore {
 
     function isValidShopBranch(data) {
       return data.keys().hasAll(['id', 'name', 'location', 'active']) &&
-        data.keys().hasOnly(['id', 'name', 'location', 'phone', 'email', 'crNumber', 'vatNumber', 'isMain', 'active', 'createdAt', 'updatedAt', 'settings']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'location', 'phone', 'email', 'crNumber', 'vatNumber',
+          'adminEmail', 'adminName', 'logo', 'logoUrl',
+          'isMain', 'active', 'createdAt', 'updatedAt', 'settings',
+          'licenseType', 'licenseStartDate', 'licenseExpiryDate',
+          'licenseDurationDays', 'licenseExpiresAtMs', 'licenseStatusOverride',
+          'licenseUpdatedAt', 'licenseUpdatedBy', 'licenseNotes',
+          'subscriptionPlanId', 'featureOverrides', 'subscriptionUpdatedAt', 'subscriptionUpdatedBy',
+          'staffLimitType', 'maxStaffLimit', 'staffLimitUpdatedAt', 'staffLimitUpdatedBy'
+        ]) &&
         data.id is string && isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
-        data.location is string && data.location.size() >= 1 && data.location.size() <= 200 &&
+        data.location is string && data.location.size() <= 200 &&
         data.active is bool &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 50)) &&
         (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
         (!('crNumber' in data) || (data.crNumber is string && data.crNumber.size() <= 50)) &&
         (!('vatNumber' in data) || (data.vatNumber is string && data.vatNumber.size() <= 50)) &&
+        (!('adminEmail' in data) || (data.adminEmail is string && data.adminEmail.size() <= 200)) &&
+        (!('adminName' in data) || (data.adminName is string && data.adminName.size() <= 120)) &&
+        (!('logo' in data) || (data.logo is string && data.logo.size() <= 350000)) &&
+        (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 350000)) &&
         (!('isMain' in data) || data.isMain is bool) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60)) &&
-        (!('settings' in data) || data.settings is map);
+        (!('settings' in data) || data.settings is map) &&
+        (!('licenseType' in data) || data.licenseType in ['1_month', '6_months', '1_year', 'unlimited', 'custom_days', 'custom_dates']) &&
+        (!('licenseStartDate' in data) || data.licenseStartDate == null || (data.licenseStartDate is string && data.licenseStartDate.size() <= 30)) &&
+        (!('licenseExpiryDate' in data) || data.licenseExpiryDate == null || (data.licenseExpiryDate is string && data.licenseExpiryDate.size() <= 30)) &&
+        (!('licenseDurationDays' in data) || data.licenseDurationDays == null || (data.licenseDurationDays is number && data.licenseDurationDays >= 0)) &&
+        (!('licenseExpiresAtMs' in data) || data.licenseExpiresAtMs == null || data.licenseExpiresAtMs is number) &&
+        (!('licenseStatusOverride' in data) || data.licenseStatusOverride in ['active', 'suspended']) &&
+        (!('licenseUpdatedAt' in data) || (data.licenseUpdatedAt is string && data.licenseUpdatedAt.size() <= 60)) &&
+        (!('licenseUpdatedBy' in data) || (data.licenseUpdatedBy is string && data.licenseUpdatedBy.size() <= 200)) &&
+        (!('licenseNotes' in data) || (data.licenseNotes is string && data.licenseNotes.size() <= 500)) &&
+        (!('subscriptionPlanId' in data) || (data.subscriptionPlanId is string && data.subscriptionPlanId.size() <= 128)) &&
+        (!('featureOverrides' in data) || (data.featureOverrides is map && data.featureOverrides.size() <= 200)) &&
+        (!('subscriptionUpdatedAt' in data) || (data.subscriptionUpdatedAt is string && data.subscriptionUpdatedAt.size() <= 60)) &&
+        (!('subscriptionUpdatedBy' in data) || (data.subscriptionUpdatedBy is string && data.subscriptionUpdatedBy.size() <= 200)) &&
+        (!('staffLimitType' in data) || data.staffLimitType in ['1', '2', '5', '10', 'unlimited', 'custom']) &&
+        (!('maxStaffLimit' in data) || data.maxStaffLimit == null || (data.maxStaffLimit is number && data.maxStaffLimit >= 1)) &&
+        (!('staffLimitUpdatedAt' in data) || (data.staffLimitUpdatedAt is string && data.staffLimitUpdatedAt.size() <= 60)) &&
+        (!('staffLimitUpdatedBy' in data) || (data.staffLimitUpdatedBy is string && data.staffLimitUpdatedBy.size() <= 200));
+    }
+
+    function isValidSubscriptionPlan(data) {
+      return data.keys().hasAll(['id', 'name', 'tierType', 'featureAccessPercentage', 'features']) &&
+        data.keys().hasOnly([
+          'id', 'name', 'description', 'tierType', 'featureAccessPercentage',
+          'features', 'autoEnableNewFeatures', 'sortOrder', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.id is string && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.tierType in ['system', 'custom'] &&
+        data.featureAccessPercentage is number &&
+        data.featureAccessPercentage >= 1 &&
+        data.featureAccessPercentage <= 100 &&
+        data.features is map &&
+        data.features.size() <= 300 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        (!('autoEnableNewFeatures' in data) || data.autoEnableNewFeatures is bool) &&
+        (!('sortOrder' in data) || data.sortOrder is number) &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
+    }
+
+    function isValidCustomRole(data) {
+      return data.keys().hasAll(['id', 'shopId', 'name', 'allowedModules', 'actions', 'special']) &&
+        data.keys().hasOnly([
+          'id', 'shopId', 'name', 'description', 'basePresetId',
+          'allowedModules', 'allowedTabs', 'actions', 'special',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.id is string && isValidId(data.id) &&
+        data.shopId is string && isValidId(data.shopId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 300)) &&
+        (!('basePresetId' in data) || (data.basePresetId is string && data.basePresetId.size() <= 60)) &&
+        data.allowedModules is list && data.allowedModules.size() <= 50 &&
+        (!('allowedTabs' in data) || (data.allowedTabs is map && data.allowedTabs.size() <= 50)) &&
+        data.actions is map &&
+        data.special is map &&
+        (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60)) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 200)) &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 200));
     }
 
     function isValidStoreSyncSnapshot(data) {
@@ -265,11 +363,33 @@ service cloud.firestore {
       // Super Admin creates and deletes shops
       allow create: if isSuperAdmin() && isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == shopId;
       
-      // Super Admin can update any shop; Shop Admin can update their shop settings but cannot alter main branch flag
+      // Super Admin can update any shop; Shop Admin can update their active/licensed shop settings
+      // but cannot alter main branch flag, active flag, or any license field.
       allow update: if isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == existing().id && (
         isSuperAdmin() || (
           isShopAdmin(shopId) &&
-          (!('isMain' in incoming()) || incoming().isMain == existing().isMain)
+          isShopLicenseValid(shopId) &&
+          !incoming().diff(existing()).affectedKeys().hasAny([
+            'isMain',
+            'active',
+            'licenseType',
+            'licenseStartDate',
+            'licenseExpiryDate',
+            'licenseDurationDays',
+            'licenseExpiresAtMs',
+            'licenseStatusOverride',
+            'licenseUpdatedAt',
+            'licenseUpdatedBy',
+            'licenseNotes',
+            'subscriptionPlanId',
+            'featureOverrides',
+            'subscriptionUpdatedAt',
+            'subscriptionUpdatedBy',
+            'staffLimitType',
+            'maxStaffLimit',
+            'staffLimitUpdatedAt',
+            'staffLimitUpdatedBy'
+          ])
         )
       );
       
@@ -277,17 +397,59 @@ service cloud.firestore {
 
       // Scoped Subcollections per Shop (Products, Sales, Repairs, etc.)
       match /{subcollection}/{docId} {
-        allow read: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
+        allow get: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && canAccessShop(shopId) && (isSuperAdmin() || isShopLicenseValid(shopId));
+        allow list: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
         
         allow create, update: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (
-          isSuperAdmin() ||
-          isShopManager(shopId) ||
-          (isCashier(shopId) && subcollection == 'sales') ||
-          (isTechnician(shopId) && subcollection == 'repairs')
+          isSuperAdmin() || (
+            isShopLicenseValid(shopId) && (
+              isShopManager(shopId) ||
+              (isCashier(shopId) && subcollection == 'sales') ||
+              (isTechnician(shopId) && subcollection == 'repairs')
+            )
+          )
         );
         
-        allow delete: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (isSuperAdmin() || isShopAdmin(shopId));
+        allow delete: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (
+          isSuperAdmin() || (isShopAdmin(shopId) && isShopLicenseValid(shopId))
+        );
       }
+    }
+
+    // Subscription Plans (Silver, Gold, Platinum, Custom Plans — writable ONLY by Super Admin)
+    match /subscription_plans/{planId} {
+      allow get: if isVerifiedUser() && isValidId(planId);
+      allow list: if isVerifiedUser();
+      allow create: if isSuperAdmin() && isValidId(planId) && isValidSubscriptionPlan(incoming()) && incoming().id == planId;
+      allow update: if isSuperAdmin() && isValidId(planId) && isValidSubscriptionPlan(incoming()) && incoming().id == existing().id;
+      allow delete: if isSuperAdmin() && isValidId(planId) && !(planId in ['silver', 'gold', 'platinum']);
+    }
+
+    // Shop-Isolated Custom Staff Roles
+    match /custom_roles/{roleId} {
+      allow get: if isVerifiedUser() && isValidId(roleId) && (
+        resource == null ||
+        isSuperAdmin() ||
+        canAccessShop(existing().shopId)
+      );
+      allow list: if isVerifiedUser() && (
+        isSuperAdmin() ||
+        resource.data.shopId == getUserShopId()
+      );
+      allow create: if isVerifiedUser() && isValidId(roleId) && isValidCustomRole(incoming()) && incoming().id == roleId && (
+        isSuperAdmin() ||
+        (isShopAdmin(incoming().shopId) && isShopLicenseValid(incoming().shopId))
+      );
+      allow update: if isVerifiedUser() && isValidId(roleId) && isValidCustomRole(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().shopId == existing().shopId && (
+          isSuperAdmin() ||
+          (isShopAdmin(existing().shopId) && isShopLicenseValid(existing().shopId))
+        );
+      allow delete: if isVerifiedUser() && isValidId(roleId) && (
+        isSuperAdmin() ||
+        (isShopAdmin(existing().shopId) && isShopLicenseValid(existing().shopId))
+      );
     }
 
     // Users & Staff Management
@@ -337,45 +499,61 @@ service cloud.firestore {
       );
     }
 
-    // Store Sync Snapshots (Cloud Persistence)
+    function isGlobalSyncDocId(docId) {
+      return docId == 'snapshot_all' || docId == 'manifest_all' || docId.matches('^shard_all_.*');
+    }
+
+    // Store Sync Snapshots, Sharded Manifests & Shards (Cloud Persistence)
     match /store_sync/{docId} {
-      // Global snapshot (snapshot_all): STRICTLY Super Admin only!
-      // Shop snapshot (snapshot_{shopId}): Super Admin OR staff of that specific shop!
+      // Global sync docs (snapshot_all, manifest_all, shard_all_*): STRICTLY Super Admin only!
+      // Shop sync docs (snapshot_{shopId}, manifest_{shopId}, shard_{shopId}_*): Super Admin OR authorized staff of an active/licensed shop!
       allow get: if isVerifiedUser() && isValidId(docId) && (
-        resource == null ||
-        isSuperAdmin() ||
-        (docId != 'snapshot_all' && ('shopId' in existing()) && canAccessShop(existing().shopId))
+        isSuperAdmin() || (
+          !isGlobalSyncDocId(docId) && (
+            resource == null ||
+            (('shopId' in existing()) && existing().shopId != 'all' && canAccessShop(existing().shopId) && isShopLicenseValid(existing().shopId))
+          )
+        )
       );
       
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
-        (resource.data.id != 'snapshot_all' && ('shopId' in resource.data) && resource.data.shopId == getUserShopId())
+        (!isGlobalSyncDocId(resource.data.id) && ('shopId' in resource.data) && resource.data.shopId == getUserShopId())
       );
       
       allow create: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) && incoming().id == docId && (
-        (docId == 'snapshot_all' && isSuperAdmin()) ||
-        (docId != 'snapshot_all' && ('shopId' in incoming()) && canAccessShop(incoming().shopId))
+        isSuperAdmin() ||
+        (!isGlobalSyncDocId(docId) && ('shopId' in incoming()) && incoming().shopId != 'all' && canAccessShop(incoming().shopId) && isShopLicenseValid(incoming().shopId))
       );
       
       allow update: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) &&
         incoming().id == existing().id && (
-          (docId == 'snapshot_all' && isSuperAdmin()) ||
-          (docId != 'snapshot_all' && ('shopId' in existing()) && canAccessShop(existing().shopId))
+          isSuperAdmin() ||
+          (!isGlobalSyncDocId(docId) && ('shopId' in existing()) && existing().shopId != 'all' && incoming().shopId == existing().shopId && canAccessShop(existing().shopId) && isShopLicenseValid(existing().shopId))
         );
       
-      allow delete: if isValidId(docId) && (
+      allow delete: if isVerifiedUser() && isValidId(docId) && (
         isSuperAdmin() || (
-          docId != 'snapshot_all' &&
+          !isGlobalSyncDocId(docId) &&
           ('shopId' in existing()) &&
-          isShopAdmin(existing().shopId)
+          existing().shopId != 'all' &&
+          isShopLicenseValid(existing().shopId) && (
+            isShopAdmin(existing().shopId) ||
+            (docId.matches('^shard_.*') && canAccessShop(existing().shopId))
+          )
         )
       );
     }
 
     // Atomic Sequence Counters (Concurrent invoice reservation per shop)
     match /store_sequences/{docId} {
-      allow get, list: if isVerifiedUser() && isValidId(docId) && (
+      allow get: if isVerifiedUser() && isValidId(docId) && (
         resource == null ||
+        isSuperAdmin() ||
+        (('shopId' in resource.data) && canAccessShop(resource.data.shopId) && isShopLicenseValid(resource.data.shopId))
+      );
+
+      allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
         (('shopId' in resource.data) && canAccessShop(resource.data.shopId))
       );
@@ -383,7 +561,8 @@ service cloud.firestore {
       allow create, update: if isVerifiedUser() && isValidId(docId) && (
         isSuperAdmin() || (
           ('shopId' in incoming()) &&
-          canAccessShop(incoming().shopId)
+          canAccessShop(incoming().shopId) &&
+          isShopLicenseValid(incoming().shopId)
         )
       );
     }
@@ -395,12 +574,13 @@ service cloud.firestore {
       allow get: if isValidId(publicInvoiceId);
       allow list: if false;
 
-      // Only verified, shop-authorized staff can publish or update public invoice snapshots for their own shop
+      // Only verified, licensed shop-authorized staff (or Super Admin) can publish or update public invoice snapshots
       allow create: if isVerifiedUser() &&
         isValidId(publicInvoiceId) &&
         isValidPublicInvoice(incoming()) &&
         incoming().id == publicInvoiceId &&
-        canAccessShop(incoming().shopId);
+        canAccessShop(incoming().shopId) &&
+        (isSuperAdmin() || isShopLicenseValid(incoming().shopId));
 
       allow update: if isVerifiedUser() &&
         isValidId(publicInvoiceId) &&
@@ -409,11 +589,12 @@ service cloud.firestore {
         incoming().shopId == existing().shopId &&
         incoming().saleId == existing().saleId &&
         incoming().createdAt == existing().createdAt &&
-        canAccessShop(existing().shopId);
+        canAccessShop(existing().shopId) &&
+        (isSuperAdmin() || isShopLicenseValid(existing().shopId));
 
       allow delete: if isValidId(publicInvoiceId) && (
         isSuperAdmin() ||
-        isShopAdmin(existing().shopId)
+        (isShopAdmin(existing().shopId) && isShopLicenseValid(existing().shopId))
       );
     }
 

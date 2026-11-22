@@ -76,10 +76,10 @@ async function loadLogoAsPng(
 export async function generateOwnerHandoverPdf(params: OwnerHandoverPdfParams): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     fromDate,
     toDate,
@@ -170,13 +170,22 @@ export async function generateOwnerHandoverPdf(params: OwnerHandoverPdfParams): 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text(shopName.toUpperCase(), textStartX, y + 8.5);
+  doc.text((shopName || '').toUpperCase(), textStartX, y + 8.5);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Location: ${shopLocation}`, textStartX, y + 14.5);
-  doc.text(`CR: ${shopCr}   |   VAT: ${shopVatNumber}   |   Tel: ${shopPhone}`, textStartX, y + 20);
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, textStartX, y + 14.5);
+  }
+  const metaParts = [
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT: ${shopVatNumber}` : '',
+    shopPhone ? `Tel: ${shopPhone}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), textStartX, y + (shopLocation ? 20 : 14.5));
+  }
 
   // Statement badge top right (wide box with generous vertical line spacing to prevent text collision)
   const badgeW = 60;

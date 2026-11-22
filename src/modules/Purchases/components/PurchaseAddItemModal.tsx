@@ -45,6 +45,7 @@ interface PurchaseAddItemModalProps {
   editingItem?: PurchaseFormItem | null;
   editingIndex?: number;
   existingItemsBarcodes?: { barcode: string; rowIndex: number }[];
+  allowEmptySellingPrice?: boolean;
 }
 
 export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
@@ -54,6 +55,7 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
   editingItem,
   editingIndex,
   existingItemsBarcodes = [],
+  allowEmptySellingPrice = false,
 }) => {
   const { state, storage } = useStorage();
 
@@ -69,7 +71,7 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
   const [itemCode, setItemCode] = useState(''); // Item Code / SKU
   const [barcode, setBarcode] = useState(''); // Barcode / Assign Code
   const [description, setDescription] = useState(''); // Description
-  const [warranty, setWarranty] = useState('1 Year Warranty'); // Warranty
+  const [warranty, setWarranty] = useState(''); // Warranty
   const [costPrice, setCostPrice] = useState<string>(''); // Pricing: Purchase Cost
   const [sellingPrice, setSellingPrice] = useState<string>(''); // Pricing: Selling Price
   const [quantity, setQuantity] = useState<number>(1); // Stock: Purchase Quantity
@@ -118,7 +120,7 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
           )
         );
         setDescription('');
-        setWarranty('1 Year Warranty');
+        setWarranty('');
         setCostPrice('');
         setSellingPrice('');
         setQuantity(1);
@@ -269,7 +271,13 @@ export const PurchaseAddItemModal: React.FC<PurchaseAddItemModalProps> = ({
       return;
     }
 
-    const priceNum = parseFloat(sellingPrice) || Number((costNum * 1.25).toFixed(3));
+    const parsedSelling = parseFloat(sellingPrice);
+    const priceNum =
+      !isNaN(parsedSelling) && parsedSelling > 0
+        ? parsedSelling
+        : allowEmptySellingPrice
+        ? 0
+        : Number((costNum * 1.25).toFixed(3));
 
     if (quantity < 1) {
       setValidationError('Purchase quantity must be at least 1.');

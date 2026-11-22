@@ -86,13 +86,17 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   const isSuperAdmin = storage.isSuperAdmin();
 
   // Role permissions check for Stock Management
-  const permissions = getRolePermissionsForUser(activeUser);
-  const canManageStock =
-    permissions.isAdmin ||
-    permissions.canManageStockAndPurchases ||
-    activeUser.role === 'admin' ||
-    activeUser.role === 'manager' ||
-    permissions.isSuperAdmin;
+  const permissions = storage.getUserPermissions(activeUser);
+  const canViewCostAndProfit = permissions.canViewProfitAndCost;
+  const canEditPricesAndStock =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.canEditProductPricesAndStock;
+  const canEditTx = permissions.isSuperAdmin || permissions.isAdmin || permissions.actions?.edit;
+  const canDeleteItemOrTx =
+    permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
+  const canCreateItem = storage.hasFeatureAccess('action.inventory_add_edit');
+  const canAdjustTab = storage.isTabAllowed('item_history_adjustment', 'stock_adjustment');
+  const canHistoryTab = storage.isTabAllowed('item_history_adjustment', 'movement_history');
+  const canManageStock = canEditPricesAndStock && canAdjustTab;
 
   // Combine props and global state for resilient transaction lookup
   const effectiveSales = useMemo(() => {
@@ -110,6 +114,52 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   }, [propsPurchases, state.purchases]);
 
   const effectiveMovements = movements || state.stock_movements || [];
+  const effectiveConsignmentStocks = state.consignment_stocks || [];
+  const effectiveConsignmentBatches = state.consignment_batches || [];
+  const effectiveConsignmentSales = state.consignment_sales || [];
+  const effectiveConsignmentLogs = state.consignment_logs || [];
+
+  // Map consignment presence & supplier names per product for list badges and search
+  const productConsignmentMeta = useMemo(() => {
+    const map = new Map<
+      string,
+      { hasConsignment: boolean; remainingQty: number; receivedQty: number; suppliers: string[] }
+    >();
+    const ensure = (pid: string) => {
+      let cur = map.get(pid);
+      if (!cur) {
+        cur = { hasConsignment: false, remainingQty: 0, receivedQty: 0, suppliers: [] };
+        map.set(pid, cur);
+      }
+      return cur;
+    };
+
+    effectiveConsignmentStocks.forEach((cs) => {
+      if (!cs.productId) return;
+      const cur = ensure(cs.productId);
+      cur.hasConsignment = true;
+      cur.receivedQty += Number(cs.receivedQuantity) || 0;
+      const rem =
+        typeof cs.remainingQuantity === 'number'
+          ? cs.remainingQuantity
+          : Math.max(0, (cs.receivedQuantity || 0) - (cs.soldQuantity || 0) + (cs.returnedQuantity || 0));
+      cur.remainingQty += Math.max(0, rem);
+      if (cs.supplierName && !cur.suppliers.includes(cs.supplierName)) {
+        cur.suppliers.push(cs.supplierName);
+      }
+    });
+
+    effectiveConsignmentBatches.forEach((b) => {
+      if (!b.productId) return;
+      const cur = ensure(b.productId);
+      cur.hasConsignment = true;
+      if (b.supplierName && !cur.suppliers.includes(b.supplierName)) {
+        cur.suppliers.push(b.supplierName);
+      }
+    });
+
+    return map;
+  }, [effectiveConsignmentStocks, effectiveConsignmentBatches]);
 
   // Active sub-tab under top bar: PRODUCTS, SERVICES, CATEGORY, UNITS
   const [activeSubTab, setActiveSubTab] = useState<'PRODUCTS' | 'SERVICES' | 'CATEGORY' | 'UNITS'>('PRODUCTS');
@@ -172,7 +222,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     return products.find((p) => p.id === internalSelectedId) || products[0];
   }, [products, internalSelectedId]);
 
-  // Filter products for the left column based on subTab and itemSearchTerm
+  // Filter products for the left column based on subTab and itemSearchTerm (including consignment keywords & suppliers)
   const filteredProducts = useMemo(() => {
     return products.filter((p) => {
       // Sub-tab filter
@@ -183,12 +233,17 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
       // Text search
       if (!itemSearchTerm.trim()) return true;
-      const q = itemSearchTerm.toLowerCase();
+      const q = itemSearchTerm.toLowerCase().trim();
       const code = (p.sku || p.barcode || '').toLowerCase();
       const name = (p.name || '').toLowerCase();
-      return code.includes(q) || name.includes(q);
+      const consMeta = productConsignmentMeta.get(p.id);
+      const matchesConsignmentTag = consMeta?.hasConsignment && 'consignment'.includes(q);
+      const matchesConsignmentSupplier = consMeta?.suppliers.some((s) =>
+        s.toLowerCase().includes(q)
+      );
+      return code.includes(q) || name.includes(q) || Boolean(matchesConsignmentTag) || Boolean(matchesConsignmentSupplier);
     });
-  }, [products, activeSubTab, itemSearchTerm]);
+  }, [products, activeSubTab, itemSearchTerm, productConsignmentMeta]);
 
   // Toast notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -230,7 +285,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   const [newItemCategory, setNewItemCategory] = useState('accessories');
   const [newItemCostPrice, setNewItemCostPrice] = useState('');
   const [newItemSellingPrice, setNewItemSellingPrice] = useState('');
-  const [newItemStock, setNewItemStock] = useState('0');
+  const [newItemStock, setNewItemStock] = useState('');
   const [quickAddError, setQuickAddError] = useState<string | null>(null);
 
   // 4. Product Edit Modal (Triggered from Left Column 3-dots "View/Edit")
@@ -242,7 +297,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   const [editProdCategory, setEditProdCategory] = useState('');
   const [editProdCostPrice, setEditProdCostPrice] = useState('');
   const [editProdSellingPrice, setEditProdSellingPrice] = useState('');
-  const [editProdMinStock, setEditProdMinStock] = useState('2');
+  const [editProdMinStock, setEditProdMinStock] = useState('');
   const [editProdWarranty, setEditProdWarranty] = useState('');
   const [editProdError, setEditProdError] = useState<string | null>(null);
 
@@ -269,7 +324,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     setNewItemCategory('accessories');
     setNewItemCostPrice('');
     setNewItemSellingPrice('');
-    setNewItemStock('0');
+    setNewItemStock('');
     setQuickAddError(null);
     setIsQuickAddModalOpen(true);
   };
@@ -300,7 +355,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     if (!target) return;
 
     if (!canManageStock) {
-      setAdjFormError('Access Denied: Only Admin and Manager roles have permission to adjust inventory stock.');
+      setAdjFormError('Access Denied: You do not have permission to adjust inventory stock.');
       return;
     }
 
@@ -419,7 +474,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     setNewItemBarcode('');
     setNewItemCostPrice('');
     setNewItemSellingPrice('');
-    setNewItemStock('0');
+    setNewItemStock('');
     setQuickAddError(null);
     setInternalSelectedId(newProd.id);
   };
@@ -462,7 +517,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       return;
     }
 
-    const cost = parseFloat(editProdCostPrice) || 0;
+    const cost = canViewCostAndProfit
+      ? parseFloat(editProdCostPrice) || 0
+      : (editingProductItem.costPrice ?? editingProductItem.purchasePrice ?? 0);
     const sell = parseFloat(editProdSellingPrice) || 0;
     const minStock = parseInt(editProdMinStock, 10) || 2;
 
@@ -495,8 +552,8 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
   const handleConfirmDeleteProduct = () => {
     if (!productToDelete || isConfirmingDelete || deletingGuardRef.current) return;
-    if (!permissions.isAdmin && activeUser.role !== 'admin' && activeUser.role !== 'manager') {
-      showToast('Access Denied: Only Admin and Manager roles can delete items.');
+    if (!canDeleteItemOrTx) {
+      showToast('Access Denied: You do not have permission to delete items.');
       setProductToDelete(null);
       return;
     }
@@ -531,6 +588,10 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       movements: effectiveMovements,
       sales: effectiveSales,
       purchases: effectivePurchases,
+      consignmentStocks: effectiveConsignmentStocks,
+      consignmentBatches: effectiveConsignmentBatches,
+      consignmentSales: effectiveConsignmentSales,
+      consignmentLogs: effectiveConsignmentLogs,
       currentShopId,
       isSuperAdmin,
     });
@@ -540,11 +601,15 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     effectiveMovements,
     effectiveSales,
     effectivePurchases,
+    effectiveConsignmentStocks,
+    effectiveConsignmentBatches,
+    effectiveConsignmentSales,
+    effectiveConsignmentLogs,
     currentShopId,
     isSuperAdmin,
   ]);
 
-  // Multi-tier purchase pricing analysis across historical purchases and stock additions
+  // Multi-tier purchase pricing analysis across historical purchases and stock additions (shop-owned & consignment)
   const purchaseTierInfo = useMemo(() => {
     if (!selectedProduct) return null;
     const incomingEntries = allHistoryEntries.filter(
@@ -686,14 +751,8 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
   };
 
   const handleDeleteTransaction = (entry: ItemTransactionHistoryEntry) => {
-    const isAdminOrManager =
-      permissions.isAdmin ||
-      activeUser.role === 'admin' ||
-      activeUser.role === 'manager' ||
-      activeUser.role === 'super_admin';
-
-    if (!isAdminOrManager) {
-      showToast('Access Denied: Only Administrator or Manager can delete transaction records.');
+    if (!canDeleteItemOrTx) {
+      showToast('Access Denied: You do not have permission to delete transaction records.');
       return;
     }
 
@@ -841,6 +900,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
   // Helper for transaction type label
   const getDisplayType = (entry: ItemTransactionHistoryEntry): string => {
+    if (entry.ownershipType === 'consignment') {
+      return entry.transactionTypeLabel || 'Consignment';
+    }
     if (entry.transactionType === 'pos_sale') return 'PoS Sale';
     if (entry.transactionType === 'stock_adjustment_in') return 'Add Adjustment (+)';
     if (entry.transactionType === 'stock_adjustment_out') return 'Reduce Adjustment (-)';
@@ -850,20 +912,67 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     return entry.transactionTypeLabel;
   };
 
-  // Active & historical FIFO cost batches for the selected product
+  // Active & historical FIFO cost batches for the selected product (Shop-Owned + Consignment separated by ownershipType)
   const productBatches = useMemo(() => {
     if (!selectedProduct) return [];
     return storage.getProductBatches(selectedProduct.id);
   }, [selectedProduct, state.products, storage]);
 
-  // Full summary of item's performance (Total Purchased, Sold, Profit, Adjustments, Returns, Batch Valuation)
+  const consignmentProductBatches = useMemo(() => {
+    if (!selectedProduct) return [];
+    return storage.getConsignmentBatchesForProduct(selectedProduct.id, false);
+  }, [selectedProduct, state.consignment_batches, storage]);
+
+  const combinedFifoBatches = useMemo(() => {
+    const shopList = productBatches.map((b) => ({
+      id: b.id,
+      ownershipType: 'shop_owned' as const,
+      sourceType: b.sourceType,
+      supplierName: undefined as string | undefined,
+      referenceNumber: b.referenceNumber,
+      receivedAt: b.receivedAt,
+      unitCost: b.unitCost,
+      initialQuantity: b.initialQuantity,
+      remainingQuantity: b.remainingQuantity,
+      vatApplicable: false,
+      vatRate: 0,
+      purchaseVatPerUnit: 0,
+      totalPurchaseVat: 0,
+      notes: b.notes,
+    }));
+
+    const consList = consignmentProductBatches.map((b) => ({
+      id: b.id,
+      ownershipType: 'consignment' as const,
+      sourceType: 'consignment',
+      supplierName: b.supplierName,
+      referenceNumber: b.referenceNo || b.id.slice(-8).toUpperCase(),
+      receivedAt: b.receivedDate || b.createdAt,
+      unitCost: b.unitCostExclVat,
+      initialQuantity: b.initialQuantity,
+      remainingQuantity: b.remainingQuantity,
+      vatApplicable: b.vatApplicable,
+      vatRate: b.vatRate,
+      purchaseVatPerUnit: b.purchaseVatPerUnit,
+      totalPurchaseVat: b.totalPurchaseVat,
+      notes: b.notes,
+    }));
+
+    return [...shopList, ...consList].sort(
+      (a, b) => new Date(a.receivedAt || 0).getTime() - new Date(b.receivedAt || 0).getTime()
+    );
+  }, [productBatches, consignmentProductBatches]);
+
+  // Full summary of item's performance (Total Purchased, Sold, Profit, Purchase/Sales VAT, Separated Stock)
   const itemSummary = useMemo(() => {
     return computeItemHistorySummary({
       product: selectedProduct,
       entries: filteredEntries,
       activeBatches: productBatches,
+      consignmentStocks: effectiveConsignmentStocks,
+      consignmentBatches: consignmentProductBatches,
     });
-  }, [filteredEntries, selectedProduct, productBatches]);
+  }, [filteredEntries, selectedProduct, productBatches, effectiveConsignmentStocks, consignmentProductBatches]);
 
   // Export Item Statement PDF (A4 Ledger)
   const handleExportPDF = async () => {
@@ -875,16 +984,23 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     setIsGeneratingPdf(true);
     try {
       const activeShop = storage.getActiveShop();
-      const shopName = state.settings.shopName || state.settings.storeName || activeShop.name || 'QUICK LINE PHONE';
-      const shopLocation = state.settings.location || state.settings.address || activeShop.location || 'Sitra Industrial Area, Kingdom of Bahrain';
-      const shopPhone = state.settings.phone || activeShop.phone || '+973 3458 6629';
-      const shopCr = state.settings.crNumber || activeShop.crNumber || '154823-1';
-      const shopVatNumber = state.settings.vatNumber || activeShop.vatNumber || '200014582300002';
+      const shopName = state.settings.shopName || state.settings.storeName || activeShop.name || '';
+      const shopLocation = state.settings.location || state.settings.address || activeShop.location || '';
+      const shopPhone = state.settings.phone || activeShop.phone || '';
+      const shopCr = state.settings.crNumber || activeShop.crNumber || '';
+      const shopVatNumber = state.settings.vatNumber || activeShop.vatNumber || '';
       const logoUrl = state.settings.logoUrl || activeShop.logoUrl;
 
       const filterDescription = tableTxSearch.trim() || topTxSearch.trim()
         ? `Filtered: "${tableTxSearch.trim() || topTxSearch.trim()}" (${filteredEntries.length} entries)`
         : `Complete Transaction History (${filteredEntries.length} entries)`;
+
+      const ownershipLabel =
+        itemSummary.itemOwnership === 'mixed'
+          ? 'Mixed (Shop-Owned + Consignment)'
+          : itemSummary.itemOwnership === 'consignment'
+          ? 'Consignment'
+          : 'Shop-Owned';
 
       await downloadItemTransactionStatementPdf({
         shopName,
@@ -902,20 +1018,31 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
           brand: selectedProduct.brand || 'General',
           unit: selectedProduct.unit || 'pcs',
           sellingPrice: itemSummary.currentSellingPrice,
-          purchasePrice: itemSummary.currentUnitCost,
-          stock: selectedProduct.stock,
-          stockValue: itemSummary.currentStockValue,
+          purchasePrice: canViewCostAndProfit ? itemSummary.currentUnitCost : null,
+          stock: itemSummary.currentStock,
+          stockValue: canViewCostAndProfit ? itemSummary.currentStockValue : 0,
+          ownershipLabel,
+          shopOwnedStock: itemSummary.shopOwnedRemainingQty,
+          consignmentStock: itemSummary.consignmentRemainingQty,
         },
-        batches: productBatches.map((b) => ({
-          id: b.id,
-          sourceType: b.sourceType,
-          referenceNumber: b.referenceNumber,
-          receivedAt: formatBahrainDateTime(b.receivedAt),
-          unitCost: b.unitCost,
-          initialQuantity: b.initialQuantity,
-          remainingQuantity: b.remainingQuantity,
-          notes: b.notes,
-        })),
+        batches: canViewCostAndProfit
+          ? combinedFifoBatches.map((b) => ({
+              id: b.id,
+              ownershipType: b.ownershipType,
+              sourceType: b.sourceType,
+              supplierName: b.supplierName,
+              referenceNumber: b.referenceNumber,
+              receivedAt: formatBahrainDateTime(b.receivedAt),
+              unitCost: b.unitCost,
+              initialQuantity: b.initialQuantity,
+              remainingQuantity: b.remainingQuantity,
+              vatApplicable: b.vatApplicable,
+              vatRate: b.vatRate,
+              purchaseVatPerUnit: b.purchaseVatPerUnit,
+              totalPurchaseVat: b.totalPurchaseVat,
+              notes: b.notes,
+            }))
+          : [],
         entries: filteredEntries.map((e) => ({
           dateTime: formatBahrainDateTime(e.dateTime),
           transactionTypeLabel: getDisplayType(e),
@@ -924,26 +1051,46 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
           party: e.party || (e.transactionType === 'pos_sale' ? 'Walk-in Customer' : 'N/A'),
           quantity: e.quantity,
           stockChange: e.stockChange,
-          price: e.salePrice ?? e.costPrice,
-          costPrice: e.costPrice,
+          price: e.salePrice ?? (canViewCostAndProfit ? e.costPrice : undefined),
+          costPrice: canViewCostAndProfit ? e.costPrice : undefined,
           salePrice: e.salePrice,
-          profit: e.profit,
+          profit: canViewCostAndProfit ? e.profit : undefined,
           total:
             e.transactionType === 'pos_sale' && e.totalRevenue !== undefined
               ? e.totalRevenue
-              : e.totalCost,
-          totalCost: e.totalCost,
+              : canViewCostAndProfit
+              ? e.totalCost
+              : undefined,
+          totalCost: canViewCostAndProfit ? e.totalCost : undefined,
           totalRevenue: e.totalRevenue,
           isRefunded: e.isRefunded,
           batchSummary:
-            e.batchAllocations && e.batchAllocations.length > 0
+            canViewCostAndProfit && e.batchAllocations && e.batchAllocations.length > 0
               ? e.batchAllocations.map((b) => `${b.quantity}x ${formatBHD(b.unitCost)}`).join(' + ')
               : undefined,
           stockAfter: e.stockAfter,
           notes: e.notes,
           operator: e.operator,
+          ownershipType: e.ownershipType,
+          vatApplicable: e.vatApplicable,
+          vatRate: e.vatRate,
+          vatAmount: e.vatAmount,
         })),
-        summary: itemSummary,
+        summary: canViewCostAndProfit
+          ? itemSummary
+          : {
+              ...itemSummary,
+              currentUnitCost: null,
+              expectedProfitPerPiece: null,
+              expectedProfitMargin: null,
+              currentStockValue: 0,
+              totalPurchaseExclVat: 0,
+              totalPurchaseVat: 0,
+              totalPurchaseInclVat: 0,
+              totalCogs: 0,
+              totalProfit: 0,
+              profitPerPiece: 0,
+            },
         generatedByName: activeUser.name,
         filterLabel: filterDescription,
       });
@@ -957,7 +1104,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     }
   };
 
-  // Export to Excel / CSV with Item Details & Summary Header (English Only)
+  // Export to Excel / CSV with Item Details, Ownership, VAT, & Summary Header (English Only)
   const handleExportCSV = () => {
     if (!selectedProduct) {
       showToast('Please select an item first.');
@@ -981,23 +1128,41 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
         ? `${itemSummary.expectedProfitMargin.toFixed(2)}%`
         : 'N/A';
     const stockVal = itemSummary.currentStockValue;
+    const ownershipLabel =
+      itemSummary.itemOwnership === 'mixed'
+        ? 'Mixed (Shop-Owned + Consignment)'
+        : itemSummary.itemOwnership === 'consignment'
+        ? 'Consignment'
+        : 'Shop-Owned';
 
     // Section 1: Item Metadata Header Block
     const metaLines = [
       `"QUICK BILL POS - ITEM TRANSACTION & STOCK LEDGER STATEMENT"`,
       `"Shop Name:","${(shopName || '').replace(/"/g, '""')}","Generated Date (UTC+3):","${getBahrainNowDateTimeFull()}","Generated By:","${(activeUser.name || '').replace(/"/g, '""')}"`,
-      `"Item Name:","${(selectedProduct.name || '').replace(/"/g, '""')}","SKU / Code:","${(selectedProduct.sku || selectedProduct.code || 'N/A').replace(/"/g, '""')}","Barcode:","${(selectedProduct.barcode || 'N/A').replace(/"/g, '""')}"`,
+      `"Item Name:","${(selectedProduct.name || '').replace(/"/g, '""')}","Ownership:","${ownershipLabel}","SKU / Code:","${(selectedProduct.sku || selectedProduct.code || 'N/A').replace(/"/g, '""')}","Barcode:","${(selectedProduct.barcode || 'N/A').replace(/"/g, '""')}"`,
       `"Category:","${String(selectedProduct.category || 'General').replace(/"/g, '""')}","Brand:","${(selectedProduct.brand || 'General').replace(/"/g, '""')}","Unit:","${selectedProduct.unit || 'pcs'}"`,
-      `"Sale Price (BHD):",${sellPrice !== null ? sellPrice.toFixed(3) : '"N/A"'},"Current Purchase Cost (BHD):",${costPrice !== null ? costPrice.toFixed(3) : '"N/A"'},"Expected Profit / Pc (BHD):",${expProfitStr === 'N/A' ? '"N/A"' : expProfitStr},"Expected Profit Margin:","${expMarginStr}"`,
-      `"Current Stock:",${selectedProduct.stock},"FIFO Batch Stock Value (BHD):",${stockVal.toFixed(3)}`,
+      canViewCostAndProfit
+        ? `"Sale Price Excl. VAT (BHD):",${sellPrice !== null ? sellPrice.toFixed(3) : '"N/A"'},"Current Cost Excl. VAT (BHD):",${costPrice !== null ? costPrice.toFixed(3) : '"N/A"'},"Expected Profit / Pc (BHD):",${expProfitStr === 'N/A' ? '"N/A"' : expProfitStr},"Expected Profit Margin:","${expMarginStr}"`
+        : `"Sale Price Excl. VAT (BHD):",${sellPrice !== null ? sellPrice.toFixed(3) : '"N/A"'}`,
+      canViewCostAndProfit
+        ? `"Shop-Owned Stock:",${itemSummary.shopOwnedRemainingQty},"Consignment Stock:",${itemSummary.consignmentRemainingQty},"Combined Remaining:",${itemSummary.remainingQty},"FIFO Batch Stock Value Excl. VAT (BHD):",${stockVal.toFixed(3)}`
+        : `"Shop-Owned Stock:",${itemSummary.shopOwnedRemainingQty},"Consignment Stock:",${itemSummary.consignmentRemainingQty},"Combined Remaining:",${itemSummary.remainingQty}`,
       `""`,
       // Section 2: Summary Totals
       `"SUMMARY METRICS"`,
-      `"Gross Sold Qty (Pcs):",${itemSummary.grossSalesQty},"Returned Qty (Pcs):",${itemSummary.totalReturnsQty},"Net Sold Quantity (Pcs):",${itemSummary.totalSalesQty},"Gross Sales (BHD):",${itemSummary.grossSalesAmount.toFixed(3)},"Refund Amount (BHD):",${itemSummary.totalReturnsAmount.toFixed(3)},"Net Sales Revenue (BHD):",${itemSummary.totalSalesAmount.toFixed(3)}`,
-      `"Total COGS (BHD):",${itemSummary.totalCogs.toFixed(3)},"Realized FIFO Profit (BHD):",${itemSummary.totalProfit.toFixed(3)},"Realized Profit Per Sold Piece (BHD):",${itemSummary.profitPerPiece.toFixed(3)}`,
-      `"Total Purchased Quantity (Pcs):",${itemSummary.totalPurchasesQty},"Total Purchase Bills:",${itemSummary.totalPurchasesCount},"Total Purchase Cost (BHD):",${itemSummary.totalPurchasesAmount.toFixed(3)}`,
+      `"Gross Sold Qty (Pcs):",${itemSummary.grossSalesQty},"Returned Qty (Pcs):",${itemSummary.totalReturnsQty},"Net Sold Quantity (Pcs):",${itemSummary.totalSalesQty},"Gross Sales Excl. VAT (BHD):",${itemSummary.grossSalesAmount.toFixed(3)},"Refund Amount (BHD):",${itemSummary.totalReturnsAmount.toFixed(3)},"Net Sales Excl. VAT (BHD):",${itemSummary.totalSalesAmount.toFixed(3)},"Sales Output VAT (BHD):",${itemSummary.salesVatTotal.toFixed(3)}`,
+      ...(canViewCostAndProfit
+        ? [
+            `"Total COGS (BHD):",${itemSummary.totalCogs.toFixed(3)},"Realized FIFO Profit (BHD):",${itemSummary.totalProfit.toFixed(3)},"Realized Profit Per Sold Piece (BHD):",${itemSummary.profitPerPiece.toFixed(3)}`,
+            `"Total Received/Purchased Qty (Pcs):",${itemSummary.totalPurchasesQty},"Total Bills/Receipts:",${itemSummary.totalPurchasesCount},"Purchase Excl. VAT (BHD):",${itemSummary.totalPurchaseExclVat.toFixed(3)},"Purchase Input VAT (BHD):",${itemSummary.totalPurchaseVat.toFixed(3)},"Purchase Incl. VAT (BHD):",${itemSummary.totalPurchaseInclVat.toFixed(3)}`,
+          ]
+        : [
+            `"Total Received/Purchased Qty (Pcs):",${itemSummary.totalPurchasesQty},"Total Bills/Receipts:",${itemSummary.totalPurchasesCount}`,
+          ]),
       `"Total Stock Adjustments:",${itemSummary.totalAdjustmentsCount},"Stock Added (+):",${itemSummary.totalAdjustmentsInQty},"Stock Reduced (-):",${itemSummary.totalAdjustmentsOutQty}`,
-      `"Closing Balance (Pcs):",${itemSummary.currentStock},"Closing Batch Valuation (BHD):",${itemSummary.currentStockValue.toFixed(3)}`,
+      canViewCostAndProfit
+        ? `"Closing Balance (Pcs):",${itemSummary.currentStock},"Closing Batch Valuation (BHD):",${itemSummary.currentStockValue.toFixed(3)}`
+        : `"Closing Balance (Pcs):",${itemSummary.currentStock}`,
       `""`,
       `"TRANSACTION HISTORY LEDGER"`,
     ];
@@ -1006,13 +1171,15 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     const headers = [
       '#',
       'Date & Time',
+      'Ownership',
       'Transaction Type',
       'Invoice / Ref No',
       'Party / Customer / Supplier',
       'Quantity Change',
-      'Unit Cost (BHD)',
-      'Sale Price (BHD)',
-      'Profit (BHD)',
+      ...(canViewCostAndProfit ? ['Unit Cost Excl (BHD)'] : []),
+      'Sale Price Excl (BHD)',
+      'VAT (BHD)',
+      ...(canViewCostAndProfit ? ['Profit (BHD)'] : []),
       'Stock Before',
       'Stock After',
       'Status',
@@ -1028,7 +1195,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       const qtyStr = isPos ? `+${e.quantity}` : isNeg ? `-${e.quantity}` : `${e.quantity}`;
       const costStr = typeof e.costPrice === 'number' ? e.costPrice.toFixed(3) : '';
       const saleStr = typeof e.salePrice === 'number' ? e.salePrice.toFixed(3) : '';
+      const vatStr = typeof e.vatAmount === 'number' ? e.vatAmount.toFixed(3) : '0.000';
       const profitStr = typeof e.profit === 'number' ? e.profit.toFixed(3) : '';
+      const ownStr = e.ownershipType === 'consignment' ? 'Consignment' : 'Shop-Owned';
       const statusStr = e.isRefunded
         ? 'Refunded'
         : e.transactionType === 'pos_sale' || e.transactionType === 'purchase'
@@ -1038,13 +1207,15 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       return [
         idx + 1,
         `"${formatBahrainDateTime(e.dateTime) || ''}"`,
+        `"${ownStr}"`,
         `"${typeLabel}"`,
         `"${(e.referenceNumber || '').replace(/"/g, '""')}"`,
         `"${(e.party || 'Walk-in Customer').replace(/"/g, '""')}"`,
         `"${qtyStr}"`,
-        costStr,
+        ...(canViewCostAndProfit ? [costStr] : []),
         saleStr,
-        profitStr,
+        vatStr,
+        ...(canViewCostAndProfit ? [profitStr] : []),
         e.stockBefore ?? '',
         e.stockAfter ?? '',
         `"${statusStr}"`,
@@ -1072,6 +1243,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
   // Helper for indicator dot color
   const getDotColor = (entry: ItemTransactionHistoryEntry): string => {
+    if (entry.ownershipType === 'consignment' && entry.transactionType === 'purchase') {
+      return 'bg-[#9333ea]'; // Purple for consignment receipt
+    }
     if (entry.transactionType === 'pos_sale') return 'bg-[#22c55e]'; // Green
     if (
       entry.transactionType === 'stock_adjustment_in' ||
@@ -1096,6 +1270,9 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
       if (sale?.status === 'partial_due') return 'Partial Due';
       return 'Paid';
     }
+    if (entry.sourceType === 'consignment' && entry.transactionType === 'purchase') {
+      return 'Consignment';
+    }
     if (entry.transactionType === 'purchase') {
       const po = effectivePurchases.find(
         (p) =>
@@ -1117,11 +1294,11 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     return 'Paid';
   };
 
-  // Calculate stock metrics for selected product
-  const stockQuantity = selectedProduct ? selectedProduct.stock : 0;
-  const purchasePriceVal = selectedProduct
-    ? (selectedProduct.purchasePrice ?? selectedProduct.costPrice ?? 0)
-    : 0;
+  // Calculate separated stock metrics for selected product
+  const shopOwnedStockQty = itemSummary.shopOwnedRemainingQty;
+  const consignmentStockQty = itemSummary.consignmentRemainingQty;
+  const stockQuantity = itemSummary.currentStock;
+  const purchasePriceVal = itemSummary.currentUnitCost ?? 0;
   const stockValueVal = itemSummary.currentStockValue;
 
   return (
@@ -1182,14 +1359,16 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
           </button>
 
           {/* + Icon Button (Quick Add Item) */}
-          <button
-            type="button"
-            onClick={handleOpenQuickAddModal}
-            className="w-7 h-7 rounded-full bg-[#e8f0fe] hover:bg-[#d2e3fc] text-[#1967d2] flex items-center justify-center transition-colors cursor-pointer"
-            title="Quick Add Item"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+          {canCreateItem && canEditPricesAndStock && (
+            <button
+              type="button"
+              onClick={handleOpenQuickAddModal}
+              className="w-7 h-7 rounded-full bg-[#e8f0fe] hover:bg-[#d2e3fc] text-[#1967d2] flex items-center justify-center transition-colors cursor-pointer"
+              title="Quick Add Item"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          )}
 
           {/* Print Icon Button */}
           <button
@@ -1285,35 +1464,39 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
             </div>
 
             {/* Amber + Add Item Button with Split Dropdown Arrow */}
-            <div className="inline-flex rounded-md shadow-xs">
-              <button
-                type="button"
-                onClick={handleOpenQuickAddModal}
-                className="flex items-center gap-1 px-2.5 py-1.5 bg-[#f2994a] hover:bg-[#e08838] text-white text-xs font-bold rounded-l-md transition-colors cursor-pointer"
-                title="Add New Item"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Item</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleOpenQuickAddModal}
-                className="px-1.5 py-1.5 bg-[#e08838] hover:bg-[#c97528] text-white text-xs rounded-r-md transition-colors cursor-pointer border-l border-amber-600/30"
-                title="More Item Options"
-              >
-                <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            {canCreateItem && canEditPricesAndStock && (
+              <>
+                <div className="inline-flex rounded-md shadow-xs">
+                  <button
+                    type="button"
+                    onClick={handleOpenQuickAddModal}
+                    className="flex items-center gap-1 px-2.5 py-1.5 bg-[#f2994a] hover:bg-[#e08838] text-white text-xs font-bold rounded-l-md transition-colors cursor-pointer"
+                    title="Add New Item"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Item</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleOpenQuickAddModal}
+                    className="px-1.5 py-1.5 bg-[#e08838] hover:bg-[#c97528] text-white text-xs rounded-r-md transition-colors cursor-pointer border-l border-amber-600/30"
+                    title="More Item Options"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
-            {/* Three Dots Menu for Header */}
-            <button
-              type="button"
-              onClick={handleOpenQuickAddModal}
-              className="p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-100 cursor-pointer"
-              title="Add Item"
-            >
-              <MoreVertical className="w-4 h-4" />
-            </button>
+                {/* Three Dots Menu for Header */}
+                <button
+                  type="button"
+                  onClick={handleOpenQuickAddModal}
+                  className="p-1 text-slate-400 hover:text-slate-600 rounded-md hover:bg-slate-100 cursor-pointer"
+                  title="Add Item"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+              </>
+            )}
           </div>
 
           {/* Left Column Table Subheader: ITEM (with red filter) | QUANTITY */}
@@ -1329,7 +1512,11 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 max-h-[680px]">
             {filteredProducts.map((p) => {
               const isSelected = selectedProduct?.id === p.id;
-              const isZero = p.stock === 0;
+              const consMeta = productConsignmentMeta.get(p.id);
+              const consRem = consMeta?.remainingQty || 0;
+              const hasCons = Boolean(consMeta?.hasConsignment);
+              const isMixed = hasCons && (p.stock > 0 || (p.stockBatches && p.stockBatches.length > 0));
+              const isZero = p.stock === 0 && consRem === 0;
               const isMenuOpen = activeItemMenuId === p.id;
 
               return (
@@ -1342,10 +1529,23 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                       : 'hover:bg-slate-50 text-slate-700'
                   }`}
                 >
-                  {/* Item Name (Primary) & SKU/Code (Secondary) */}
+                  {/* Item Name (Primary), Ownership Badge & SKU/Code (Secondary) */}
                   <div className="flex-1 min-w-0 pr-2">
-                    <div className="truncate font-semibold text-slate-900" title={p.name}>
-                      {p.name}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="truncate font-semibold text-slate-900" title={p.name}>
+                        {p.name}
+                      </span>
+                      {hasCons && (
+                        <span
+                          className={`shrink-0 px-1.5 py-0.2 rounded text-[9px] font-bold uppercase ${
+                            isMixed
+                              ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                              : 'bg-purple-100 text-purple-800 border border-purple-200'
+                          }`}
+                        >
+                          {isMixed ? 'Mixed' : 'Consign'}
+                        </span>
+                      )}
                     </div>
                     <div className="flex items-center gap-1.5 text-[10px] text-slate-400 truncate">
                       {p.sku ? (
@@ -1361,15 +1561,37 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                     </div>
                   </div>
 
-                  {/* Quantity & 3-Dots Menu (Matches Image 1) */}
-                  <div className="flex items-center gap-3 shrink-0" data-dropdown-container>
-                    <span
-                      className={`font-mono font-bold text-xs ${
-                        isZero ? 'text-red-400' : 'text-emerald-600'
-                      }`}
-                    >
-                      {p.stock}
-                    </span>
+                  {/* Separated Quantity (Shop-Owned vs Consignment) & 3-Dots Menu */}
+                  <div className="flex items-center gap-2 shrink-0" data-dropdown-container>
+                    <div className="text-right font-mono leading-tight">
+                      {hasCons && p.stock === 0 ? (
+                        <span
+                          className={`font-bold text-xs ${
+                            consRem === 0 ? 'text-red-400' : 'text-purple-700'
+                          }`}
+                          title="Consignment stock (Shop-Owned stock is 0)"
+                        >
+                          C:{consRem}
+                        </span>
+                      ) : hasCons ? (
+                        <div className="flex flex-col items-end">
+                          <span className={`font-bold text-xs ${isZero ? 'text-red-400' : 'text-emerald-600'}`}>
+                            S:{p.stock}
+                          </span>
+                          <span className="text-[10px] font-bold text-purple-700">
+                            C:{consRem}
+                          </span>
+                        </div>
+                      ) : (
+                        <span
+                          className={`font-bold text-xs ${
+                            isZero ? 'text-red-400' : 'text-emerald-600'
+                          }`}
+                        >
+                          {p.stock}
+                        </span>
+                      )}
+                    </div>
 
                     <div className="relative">
                       <button
@@ -1389,31 +1611,35 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                       {/* Dropdown Menu (View/Edit, Delete) matching Image 1 */}
                       {isMenuOpen && (
                         <div className="absolute right-0 top-7 z-40 bg-white rounded-lg shadow-xl border border-slate-200 py-1 w-32 text-xs divide-y divide-slate-100 animate-in fade-in zoom-in-95">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setActiveItemMenuId(null);
-                              handleOpenEditProduct(p);
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Eye className="w-3.5 h-3.5 text-slate-400" />
-                            <span>View/Edit</span>
-                          </button>
+                          {canEditPricesAndStock && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveItemMenuId(null);
+                                handleOpenEditProduct(p);
+                              }}
+                              className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5 text-slate-400" />
+                              <span>View/Edit</span>
+                            </button>
+                          )}
 
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setActiveItemMenuId(null);
-                              setProductToDelete(p);
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                            <span>Delete</span>
-                          </button>
+                          {canDeleteItemOrTx && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveItemMenuId(null);
+                                setProductToDelete(p);
+                              }}
+                              className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 font-medium flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                              <span>Delete</span>
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1444,6 +1670,21 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                     <h2 className="text-lg font-bold text-slate-900 tracking-tight" title={selectedProduct.name}>
                       {selectedProduct.name}
                     </h2>
+                    <span
+                      className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${
+                        itemSummary.itemOwnership === 'mixed'
+                          ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                          : itemSummary.itemOwnership === 'consignment'
+                          ? 'bg-purple-100 text-purple-800 border-purple-200'
+                          : 'bg-slate-100 text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      {itemSummary.itemOwnership === 'mixed'
+                        ? 'Mixed (Shop-Owned + Consignment)'
+                        : itemSummary.itemOwnership === 'consignment'
+                        ? 'Consignment'
+                        : 'Shop-Owned'}
+                    </span>
                     <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
                       BARCODE: {selectedProduct.barcode || 'N/A'}
                     </span>
@@ -1452,24 +1693,28 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                         SKU: {selectedProduct.sku}
                       </span>
                     )}
-                    <span
-                      onClick={() => handleOpenEditProduct(selectedProduct)}
-                      className="text-slate-400 hover:text-slate-700 cursor-pointer p-0.5 hover:bg-slate-100 rounded transition-colors"
-                      title="View / Edit Item Details"
-                    >
-                      <ArrowUpRight className="w-4 h-4" />
-                    </span>
+                    {canEditPricesAndStock && (
+                      <span
+                        onClick={() => handleOpenEditProduct(selectedProduct)}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer p-0.5 hover:bg-slate-100 rounded transition-colors"
+                        title="View / Edit Item Details"
+                      >
+                        <ArrowUpRight className="w-4 h-4" />
+                      </span>
+                    )}
                   </div>
 
                   {/* ADJUST ITEM Vibrant Blue Button (Always targets the selected product with Reduce Stock OFF by default) */}
-                  <button
-                    type="button"
-                    onClick={() => openAdjustmentModal(selectedProduct, 'add')}
-                    className="flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#1976d2] hover:bg-[#1565c0] text-white text-xs font-bold uppercase tracking-wider transition-colors shadow-xs cursor-pointer shrink-0"
-                  >
-                    <Sliders className="w-3.5 h-3.5" />
-                    <span>ADJUST ITEM</span>
-                  </button>
+                  {canManageStock && (
+                    <button
+                      type="button"
+                      onClick={() => openAdjustmentModal(selectedProduct, 'add')}
+                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#1976d2] hover:bg-[#1565c0] text-white text-xs font-bold uppercase tracking-wider transition-colors shadow-xs cursor-pointer shrink-0"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>ADJUST ITEM</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Second Row: Pricing, Expected Profit & Valuation Grid */}
@@ -1486,105 +1731,138 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                           <span className="text-slate-400 font-normal">(excl)</span>
                         )}
                       </span>
-                      <span className="text-slate-300">|</span>
-                      <span>
-                        LATEST PURCHASE COST:{' '}
-                        <span className="text-[#00897b] font-mono font-bold">
-                          {itemSummary.currentUnitCost !== null ? formatBHD(itemSummary.currentUnitCost) : 'N/A'}
-                        </span>{' '}
-                        {itemSummary.currentUnitCost !== null && (
-                          <span className="text-slate-400 font-normal">(excl)</span>
-                        )}
-                      </span>
+                      {canViewCostAndProfit && (
+                        <>
+                          <span className="text-slate-300">|</span>
+                          <span>
+                            LATEST PURCHASE COST:{' '}
+                            <span className="text-[#00897b] font-mono font-bold">
+                              {itemSummary.currentUnitCost !== null ? formatBHD(itemSummary.currentUnitCost) : 'N/A'}
+                            </span>{' '}
+                            {itemSummary.currentUnitCost !== null && (
+                              <span className="text-slate-400 font-normal">(excl)</span>
+                            )}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     {/* Expected Profit Strip (Visible even before first sale, strictly separate from Realized FIFO Profit) */}
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium ${
-                          itemSummary.expectedProfitPerPiece === null
-                            ? 'bg-slate-50 border-slate-200 text-slate-600'
-                            : itemSummary.expectedProfitPerPiece >= 0
-                            ? 'bg-violet-50 border-violet-200 text-violet-900'
-                            : 'bg-rose-50 border-rose-200 text-rose-900'
-                        }`}
-                        title="Pre-sale estimate = Current Selling Price - Current Purchase Cost (separate from actual FIFO realized profit)"
-                      >
-                        <span className="font-bold uppercase tracking-wide text-[10px]">Expected Profit:</span>
-                        <span className="font-mono font-bold">
-                          {itemSummary.expectedProfitPerPiece !== null
-                            ? `${formatBHD(itemSummary.expectedProfitPerPiece)} / pc`
-                            : 'N/A'}
-                        </span>
-                        <span className="text-slate-400">•</span>
-                        <span className="font-mono font-bold">
-                          Margin: {itemSummary.expectedProfitMargin !== null ? `${itemSummary.expectedProfitMargin.toFixed(2)}%` : 'N/A'}
-                        </span>
-                      </span>
-
-                      {/* Display multi-tier purchase cost badge if product has different purchase prices over time */}
-                      {purchaseTierInfo && purchaseTierInfo.hasMultipleCosts && (
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[11px] text-slate-500 font-medium">Historical Costs:</span>
-                          {purchaseTierInfo.distinctCosts.map((c, idx) => (
-                            <span
-                              key={idx}
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${
-                                c === purchasePriceVal
-                                  ? 'bg-blue-50 text-blue-800 border-blue-200'
-                                  : 'bg-slate-100 text-slate-700 border-slate-200'
-                              }`}
-                              title={`Batch cost: ${formatBHD(c)} (Preserved for transaction history & FIFO profit)`}
-                            >
-                              {formatBHD(c)}
-                            </span>
-                          ))}
-                          <span
-                            className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"
-                            title="FIFO batches retain exact original purchase costs for profit calculations."
-                          >
-                            FIFO Batches Active
+                    {canViewCostAndProfit && (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+                            itemSummary.expectedProfitPerPiece === null
+                              ? 'bg-slate-50 border-slate-200 text-slate-600'
+                              : itemSummary.expectedProfitPerPiece >= 0
+                              ? 'bg-violet-50 border-violet-200 text-violet-900'
+                              : 'bg-rose-50 border-rose-200 text-rose-900'
+                          }`}
+                          title="Pre-sale estimate = Current Selling Price - Current Purchase Cost (separate from actual FIFO realized profit)"
+                        >
+                          <span className="font-bold uppercase tracking-wide text-[10px]">Expected Profit:</span>
+                          <span className="font-mono font-bold">
+                            {itemSummary.expectedProfitPerPiece !== null
+                              ? `${formatBHD(itemSummary.expectedProfitPerPiece)} / pc`
+                              : 'N/A'}
                           </span>
-                        </div>
-                      )}
-                    </div>
+                          <span className="text-slate-400">•</span>
+                          <span className="font-mono font-bold">
+                            Margin: {itemSummary.expectedProfitMargin !== null ? `${itemSummary.expectedProfitMargin.toFixed(2)}%` : 'N/A'}
+                          </span>
+                        </span>
+
+                        {/* Display multi-tier purchase cost badge if product has different purchase prices over time */}
+                        {purchaseTierInfo && purchaseTierInfo.hasMultipleCosts && (
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[11px] text-slate-500 font-medium">Historical Costs:</span>
+                            {purchaseTierInfo.distinctCosts.map((c, idx) => (
+                              <span
+                                key={idx}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                                  c === purchasePriceVal
+                                    ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                                }`}
+                                title={`Batch cost: ${formatBHD(c)} (Preserved for transaction history & FIFO profit)`}
+                              >
+                                {formatBHD(c)}
+                              </span>
+                            ))}
+                            <span
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200"
+                              title="FIFO batches retain exact original purchase costs for profit calculations."
+                            >
+                              FIFO Batches Active
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
-                  {/* Right: Stock Quantity & FIFO Batch Valuation */}
+                  {/* Right: Separated Shop-Owned vs Consignment Stock & FIFO Batch Valuation */}
                   <div className="space-y-1 sm:text-right">
-                    <div className="text-slate-700 font-bold">
-                      CURRENT STOCK:{' '}
-                      <span className="font-mono">{stockQuantity} {selectedProduct.unit || 'pcs'}</span>
-                    </div>
-                    <div className="text-slate-700 font-bold">
-                      BATCH VALUATION:{' '}
-                      <span className="text-[#00897b] font-mono font-bold">
-                        {formatBHD(stockValueVal)}
-                      </span>
-                    </div>
+                    {itemSummary.itemOwnership === 'shop_owned' ? (
+                      <div className="text-slate-700 font-bold">
+                        SHOP-OWNED STOCK:{' '}
+                        <span className="font-mono">{shopOwnedStockQty} {selectedProduct.unit || 'pcs'}</span>
+                      </div>
+                    ) : (
+                      <div className="flex items-center sm:justify-end gap-2 flex-wrap font-bold text-xs">
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                          Shop-Owned: <span className="font-mono">{shopOwnedStockQty}</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-purple-100 text-purple-800 border border-purple-200">
+                          Consignment: <span className="font-mono">{consignmentStockQty}</span>
+                        </span>
+                      </div>
+                    )}
+                    {canViewCostAndProfit && (
+                      <div className="text-slate-700 font-bold">
+                        BATCH VALUATION:{' '}
+                        <span className="text-[#00897b] font-mono font-bold">
+                          {formatBHD(stockValueVal)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* Compact 7-Metric Ledger Summary Strip (5 existing + Profit & Return/Refund) */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-1">
+                {/* Compact 7-Metric Ledger Summary Strip (including Purchase VAT & Sales VAT breakdown) */}
+                <div className={`grid grid-cols-2 sm:grid-cols-4 ${canViewCostAndProfit ? 'lg:grid-cols-7' : 'lg:grid-cols-5'} gap-2 pt-1`}>
                   <div className="px-2.5 py-2 rounded-lg bg-blue-50/70 border border-blue-100">
-                    <div className="text-[10px] font-bold uppercase text-blue-700">Purchased</div>
+                    <div className="text-[10px] font-bold uppercase text-blue-700">Purchased / Recv</div>
                     <div className="font-mono font-bold text-slate-900 text-xs mt-0.5">
                       {itemSummary.totalPurchasesQty} {selectedProduct.unit || 'pcs'}
                     </div>
-                    <div className="text-[10px] font-mono text-blue-700">
-                      {formatBHD(itemSummary.totalPurchasesAmount)} ({itemSummary.totalPurchasesCount})
-                    </div>
+                    {canViewCostAndProfit && (
+                      <>
+                        <div className="text-[10px] font-mono text-blue-700">
+                          {formatBHD(itemSummary.totalPurchaseExclVat)} ({itemSummary.totalPurchasesCount})
+                        </div>
+                        {itemSummary.totalPurchaseVat > 0 && (
+                          <div className="text-[9px] font-mono text-blue-800 font-semibold">
+                            VAT: +{formatBHD(itemSummary.totalPurchaseVat)}
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
 
                   <div className="px-2.5 py-2 rounded-lg bg-emerald-50/70 border border-emerald-100">
-                    <div className="text-[10px] font-bold uppercase text-emerald-700">Sold</div>
+                    <div className="text-[10px] font-bold uppercase text-emerald-700">Sold (Net)</div>
                     <div className="font-mono font-bold text-slate-900 text-xs mt-0.5">
                       {itemSummary.totalSalesQty} {selectedProduct.unit || 'pcs'}
                     </div>
                     <div className="text-[10px] font-mono text-emerald-700">
                       Rev: {formatBHD(itemSummary.totalSalesAmount)}
                     </div>
+                    {itemSummary.salesVatTotal > 0 && (
+                      <div className="text-[9px] font-mono text-emerald-800 font-semibold">
+                        VAT: {formatBHD(itemSummary.salesVatTotal)}
+                      </div>
+                    )}
                   </div>
 
                   <div className="px-2.5 py-2 rounded-lg bg-amber-50/70 border border-amber-200">
@@ -1602,40 +1880,46 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                     <div className="font-mono font-bold text-slate-900 text-xs mt-0.5">
                       {itemSummary.remainingQty} {selectedProduct.unit || 'pcs'}
                     </div>
-                    <div className="text-[10px] font-mono text-teal-700">
-                      Val: {formatBHD(itemSummary.currentStockValue)}
-                    </div>
+                    {canViewCostAndProfit && (
+                      <div className="text-[10px] font-mono text-teal-700">
+                        Val: {formatBHD(itemSummary.currentStockValue)}
+                      </div>
+                    )}
                   </div>
 
-                  <div className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200">
-                    <div className="text-[10px] font-bold uppercase text-slate-600">Realized Profit</div>
-                    <div
-                      className={`font-mono font-bold text-xs mt-0.5 ${
-                        itemSummary.totalProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                      }`}
-                    >
-                      {formatBHD(itemSummary.totalProfit)}
+                  {canViewCostAndProfit && (
+                    <div className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200">
+                      <div className="text-[10px] font-bold uppercase text-slate-600">Realized Profit</div>
+                      <div
+                        className={`font-mono font-bold text-xs mt-0.5 ${
+                          itemSummary.totalProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {formatBHD(itemSummary.totalProfit)}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        COGS: {formatBHD(itemSummary.totalCogs)}
+                      </div>
                     </div>
-                    <div className="text-[10px] font-mono text-slate-500">
-                      COGS: {formatBHD(itemSummary.totalCogs)}
-                    </div>
-                  </div>
+                  )}
 
                   {/* Box 6: Profit (Profit/pc + Total Realized FIFO Profit excluding refunds/returns) */}
-                  <div className="px-2.5 py-2 rounded-lg bg-indigo-50/70 border border-indigo-200">
-                    <div className="text-[10px] font-bold uppercase text-indigo-800">Profit</div>
-                    <div
-                      className={`font-mono font-bold text-xs mt-0.5 ${
-                        itemSummary.profitPerPiece >= 0 ? 'text-indigo-900' : 'text-rose-700'
-                      }`}
-                      title="Profit per sold piece (Total realized FIFO profit / Net sold qty)"
-                    >
-                      {formatBHD(itemSummary.profitPerPiece)} / pc
+                  {canViewCostAndProfit && (
+                    <div className="px-2.5 py-2 rounded-lg bg-indigo-50/70 border border-indigo-200">
+                      <div className="text-[10px] font-bold uppercase text-indigo-800">Profit</div>
+                      <div
+                        className={`font-mono font-bold text-xs mt-0.5 ${
+                          itemSummary.profitPerPiece >= 0 ? 'text-indigo-900' : 'text-rose-700'
+                        }`}
+                        title="Profit per sold piece (Total realized FIFO profit / Net sold qty)"
+                      >
+                        {formatBHD(itemSummary.profitPerPiece)} / pc
+                      </div>
+                      <div className="text-[10px] font-mono text-indigo-700">
+                        Total: {formatBHD(itemSummary.totalProfit)}
+                      </div>
                     </div>
-                    <div className="text-[10px] font-mono text-indigo-700">
-                      Total: {formatBHD(itemSummary.totalProfit)}
-                    </div>
-                  </div>
+                  )}
 
                   {/* Box 7: Return / Refund (Returned qty + Refund amount across partial & full returns) */}
                   <div className="px-2.5 py-2 rounded-lg bg-rose-50/70 border border-rose-200">
@@ -1649,8 +1933,8 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                   </div>
                 </div>
 
-                {/* FIFO Cost Batches Panel */}
-                {productBatches.length > 0 && (
+                {/* FIFO Cost Batches Panel (Shop-Owned & Consignment Batches) */}
+                {canViewCostAndProfit && combinedFifoBatches.length > 0 && (
                   <div className="bg-slate-50/80 rounded-lg border border-slate-200 p-2.5">
                     <div className="flex items-center justify-between mb-1.5">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
@@ -1658,34 +1942,42 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                         <span>Cost Batches (FIFO Allocation Order)</span>
                       </span>
                       <span className="text-[10px] font-mono text-slate-500">
-                        {productBatches.filter((b) => b.remainingQuantity > 0).length} active / {productBatches.length} total
+                        {combinedFifoBatches.filter((b) => b.remainingQuantity > 0).length} active / {combinedFifoBatches.length} total
                       </span>
                     </div>
                     <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-                      {productBatches.map((b, bIdx) => {
+                      {combinedFifoBatches.map((b, bIdx) => {
                         const isActive = b.remainingQuantity > 0;
-                        const srcLabel =
-                          b.sourceType === 'purchase'
-                            ? 'PO'
-                            : b.sourceType === 'adjustment_in'
-                            ? 'ADJ+'
-                            : b.sourceType === 'return_in'
-                            ? 'RET+'
-                            : 'OPEN';
+                        const isCons = b.ownershipType === 'consignment';
+                        const srcLabel = isCons
+                          ? 'CONSIGN'
+                          : b.sourceType === 'purchase'
+                          ? 'PO'
+                          : b.sourceType === 'adjustment_in'
+                          ? 'ADJ+'
+                          : b.sourceType === 'return_in'
+                          ? 'RET+'
+                          : 'OPEN';
                         return (
                           <div
                             key={b.id}
                             className={`shrink-0 px-2.5 py-1.5 rounded-md border text-[11px] font-mono ${
                               isActive
-                                ? 'bg-white border-blue-200 text-slate-800 shadow-2xs'
+                                ? isCons
+                                  ? 'bg-purple-50/60 border-purple-200 text-slate-800 shadow-2xs'
+                                  : 'bg-white border-blue-200 text-slate-800 shadow-2xs'
                                 : 'bg-slate-100/70 border-slate-200 text-slate-400'
                             }`}
-                            title={`${srcLabel} ${b.referenceNumber || ''} • Received: ${b.receivedAt} • ${b.notes || ''}`}
+                            title={`${srcLabel} ${b.referenceNumber || ''} • Received: ${b.receivedAt}${b.supplierName ? ` • ${b.supplierName}` : ''}${b.notes ? ` • ${b.notes}` : ''}`}
                           >
                             <div className="flex items-center gap-1.5">
                               <span
                                 className={`text-[9px] font-bold px-1 py-0.2 rounded ${
-                                  isActive ? 'bg-blue-100 text-blue-800' : 'bg-slate-200 text-slate-500'
+                                  isActive
+                                    ? isCons
+                                      ? 'bg-purple-100 text-purple-800'
+                                      : 'bg-blue-100 text-blue-800'
+                                    : 'bg-slate-200 text-slate-500'
                                 }`}
                               >
                                 #{bIdx + 1} {srcLabel}
@@ -1697,9 +1989,21 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                               <span className={isActive ? 'text-emerald-700 font-bold' : ''}>
                                 {formatBHD(b.unitCost)}
                               </span>
+                              {isCons && (
+                                <span
+                                  className={`text-[9px] px-1 rounded ${
+                                    b.vatApplicable
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : 'bg-slate-200 text-slate-600'
+                                  }`}
+                                >
+                                  {b.vatApplicable ? `+${b.vatRate}% VAT` : 'Exempt'}
+                                </span>
+                              )}
                             </div>
-                            <div className="text-[9px] text-slate-400 mt-0.5 truncate max-w-[180px]">
-                              {(b.receivedAt || '').slice(0, 10)} {b.referenceNumber ? `• ${b.referenceNumber}` : ''}
+                            <div className="text-[9px] text-slate-500 mt-0.5 truncate max-w-[210px]">
+                              {(b.receivedAt || '').slice(0, 10)}
+                              {b.supplierName ? ` • ${b.supplierName}` : b.referenceNumber ? ` • ${b.referenceNumber}` : ''}
                             </div>
                           </div>
                         );
@@ -1756,6 +2060,11 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                 </div>
 
                 {/* Transactions Table Container with Responsive Horizontal Overflow Protection */}
+                {!canHistoryTab ? (
+                  <div className="p-10 text-center text-xs text-slate-400">
+                    Transaction movement history is restricted for your role.
+                  </div>
+                ) : (
                 <div className="w-full flex-1 overflow-x-auto min-h-[350px]">
                   <table className="w-full min-w-[960px] text-left border-collapse text-xs">
                     <thead>
@@ -1785,15 +2094,19 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                         <th className="py-2.5 px-3 text-center whitespace-nowrap min-w-[85px]">
                           QTY (+/-)
                         </th>
-                        <th className="py-2.5 px-3 text-right whitespace-nowrap min-w-[95px]">
-                          UNIT COST
-                        </th>
+                        {canViewCostAndProfit && (
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap min-w-[95px]">
+                            UNIT COST
+                          </th>
+                        )}
                         <th className="py-2.5 px-3 text-right whitespace-nowrap min-w-[95px]">
                           SALE PRICE
                         </th>
-                        <th className="py-2.5 px-3 text-right whitespace-nowrap min-w-[95px]">
-                          PROFIT
-                        </th>
+                        {canViewCostAndProfit && (
+                          <th className="py-2.5 px-3 text-right whitespace-nowrap min-w-[95px]">
+                            PROFIT
+                          </th>
+                        )}
                         <th className="py-2.5 px-3 text-center whitespace-nowrap min-w-[70px]">
                           BAL
                         </th>
@@ -1833,7 +2146,14 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
                             {/* TYPE */}
                             <td className="py-3 px-3 font-medium text-slate-800 whitespace-nowrap">
-                              {displayType}
+                              <div className="flex items-center gap-1.5">
+                                <span>{displayType}</span>
+                                {entry.ownershipType === 'consignment' && (
+                                  <span className="px-1 py-0.2 rounded text-[9px] font-bold uppercase bg-purple-100 text-purple-800 border border-purple-200">
+                                    Consign
+                                  </span>
+                                )}
+                              </div>
                             </td>
 
                             {/* INVOICE/REF. NO */}
@@ -1883,51 +2203,74 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                             </td>
 
                             {/* UNIT COST */}
-                            <td className="py-3 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                            {canViewCostAndProfit && (
+                              <td className="py-3 px-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                                <div>
+                                  {typeof entry.costPrice === 'number'
+                                    ? formatBHD(entry.costPrice)
+                                    : '—'}
+                                </div>
+                                {entry.transactionType === 'purchase' && entry.ownershipType === 'consignment' && (
+                                  <div className={`text-[9px] font-mono ${entry.vatApplicable ? 'text-blue-700' : 'text-slate-400'}`}>
+                                    {entry.vatApplicable
+                                      ? `VAT ${entry.vatRate ?? 10}%: +${formatBHD(entry.vatAmount ?? 0)}`
+                                      : 'VAT Exempt'}
+                                  </div>
+                                )}
+                                {entry.batchAllocations && entry.batchAllocations.length > 1 && (
+                                  <div
+                                    className="text-[9px] text-slate-400 font-mono truncate max-w-[125px] ml-auto"
+                                    title={entry.batchAllocations
+                                      .map((b) => `${b.quantity} × ${b.unitCost.toFixed(3)}`)
+                                      .join(' + ')}
+                                  >
+                                    {entry.batchAllocations
+                                      .map((b) => `${b.quantity}×${b.unitCost.toFixed(3)}`)
+                                      .join('+')}
+                                  </div>
+                                )}
+                              </td>
+                            )}
+
+                            {/* SALE PRICE */}
+                            <td className="py-3 px-3 text-right font-mono text-slate-800 whitespace-nowrap">
                               <div>
-                                {typeof entry.costPrice === 'number'
-                                  ? formatBHD(entry.costPrice)
+                                {typeof entry.salePrice === 'number'
+                                  ? formatBHD(entry.salePrice)
                                   : '—'}
                               </div>
-                              {entry.batchAllocations && entry.batchAllocations.length > 1 && (
-                                <div
-                                  className="text-[9px] text-slate-400 font-mono truncate max-w-[125px] ml-auto"
-                                  title={entry.batchAllocations
-                                    .map((b) => `${b.quantity} × ${b.unitCost.toFixed(3)}`)
-                                    .join(' + ')}
-                                >
-                                  {entry.batchAllocations
-                                    .map((b) => `${b.quantity}×${b.unitCost.toFixed(3)}`)
-                                    .join('+')}
+                              {entry.transactionType === 'pos_sale' && typeof entry.vatAmount === 'number' && entry.vatAmount > 0 && (
+                                <div className="text-[9px] font-mono text-emerald-700">
+                                  VAT {entry.vatRate ?? 10}%: +{formatBHD(entry.vatAmount)}
+                                </div>
+                              )}
+                              {entry.transactionType === 'pos_sale' && entry.vatApplicable === false && (
+                                <div className="text-[9px] font-mono text-slate-400">
+                                  Exempt
                                 </div>
                               )}
                             </td>
 
-                            {/* SALE PRICE */}
-                            <td className="py-3 px-3 text-right font-mono text-slate-800 whitespace-nowrap">
-                              {typeof entry.salePrice === 'number'
-                                ? formatBHD(entry.salePrice)
-                                : '—'}
-                            </td>
-
                             {/* PROFIT */}
-                            <td className="py-3 px-3 text-right font-mono font-bold whitespace-nowrap">
-                              {typeof entry.profit === 'number' ? (
-                                <span
-                                  className={
-                                    entry.isRefunded
-                                      ? 'line-through text-slate-400'
-                                      : entry.profit >= 0
-                                      ? 'text-emerald-700'
-                                      : 'text-rose-700'
-                                  }
-                                >
-                                  {formatBHD(entry.profit)}
-                                </span>
-                              ) : (
-                                <span className="text-slate-300 font-normal">—</span>
-                              )}
-                            </td>
+                            {canViewCostAndProfit && (
+                              <td className="py-3 px-3 text-right font-mono font-bold whitespace-nowrap">
+                                {typeof entry.profit === 'number' ? (
+                                  <span
+                                    className={
+                                      entry.isRefunded
+                                        ? 'line-through text-slate-400'
+                                        : entry.profit >= 0
+                                        ? 'text-emerald-700'
+                                        : 'text-rose-700'
+                                    }
+                                  >
+                                    {formatBHD(entry.profit)}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-300 font-normal">—</span>
+                                )}
+                              </td>
+                            )}
 
                             {/* BAL (STOCK AFTER) */}
                             <td className="py-3 px-3 text-center font-mono font-semibold text-teal-700 whitespace-nowrap">
@@ -1971,10 +2314,10 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                                       }}
                                       className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer text-blue-700"
                                     >
-                                      <span>View/Edit</span>
+                                      <span>{canEditTx ? 'View/Edit' : 'View Details'}</span>
                                     </button>
 
-                                    {(entry.transactionType === 'pos_sale' ||
+                                    {canEditTx && (entry.transactionType === 'pos_sale' ||
                                       entry.sourceType === 'sale' ||
                                       Boolean(
                                         effectiveSales.find(
@@ -1997,17 +2340,19 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                                       </button>
                                     )}
 
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleDeleteTransaction(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-600 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Delete</span>
-                                    </button>
+                                    {canDeleteItemOrTx && (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setActiveTxMenuId(null);
+                                          handleDeleteTransaction(entry);
+                                        }}
+                                        className="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-600 font-medium flex items-center gap-1.5 cursor-pointer"
+                                      >
+                                        <span>Delete</span>
+                                      </button>
+                                    )}
                                   </div>
 
                                   <div className="py-0.5">
@@ -2107,7 +2452,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
 
                       {filteredEntries.length === 0 && (
                         <tr>
-                          <td colSpan={12} className="py-12 text-center text-slate-400 text-xs">
+                          <td colSpan={canViewCostAndProfit ? 12 : 10} className="py-12 text-center text-slate-400 text-xs">
                             No transactions recorded for this item yet. Use "+ Add Sale", "+ Add Purchase", or "ADJUST ITEM" to generate records.
                           </td>
                         </tr>
@@ -2115,6 +2460,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                     </tbody>
                   </table>
                 </div>
+                )}
               </div>
             </>
           ) : (
@@ -2259,25 +2605,27 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                   </div>
 
                   {/* 2. Unit Cost (Purchase Price / Batch Cost) */}
-                  <div>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.001"
-                      value={adjAtPrice}
-                      onChange={(e) => setAdjAtPrice(e.target.value)}
-                      disabled={adjType === 'reduce'}
-                      placeholder="Unit Cost (New Batch)"
-                      className={`w-full px-3 py-2 border border-slate-300 rounded-md text-xs font-mono font-medium placeholder-slate-400 text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500 ${
-                        adjType === 'reduce' ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : ''
-                      }`}
-                    />
-                    <div className="text-[10px] text-slate-500 mt-1">
-                      {adjType === 'add'
-                        ? 'New batch unit cost • Old batches unchanged'
-                        : 'FIFO batch cost applied automatically'}
+                  {canViewCostAndProfit && (
+                    <div>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.001"
+                        value={adjAtPrice}
+                        onChange={(e) => setAdjAtPrice(e.target.value)}
+                        disabled={adjType === 'reduce'}
+                        placeholder="Unit Cost (New Batch)"
+                        className={`w-full px-3 py-2 border border-slate-300 rounded-md text-xs font-mono font-medium placeholder-slate-400 text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500 ${
+                          adjType === 'reduce' ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : ''
+                        }`}
+                      />
+                      <div className="text-[10px] text-slate-500 mt-1">
+                        {adjType === 'add'
+                          ? 'New batch unit cost • Old batches unchanged'
+                          : 'FIFO batch cost applied automatically'}
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   {/* 3. Unit Sale Price */}
                   <div>
@@ -2437,8 +2785,12 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                     <tr className="bg-slate-100/60 text-[10px] font-bold text-slate-500 uppercase border-b border-slate-200">
                       <th className="p-2.5">Item Description</th>
                       <th className="p-2.5 text-center">Qty Added</th>
-                      <th className="p-2.5 text-right">Unit Cost Price</th>
-                      <th className="p-2.5 text-right">Line Total</th>
+                      {canViewCostAndProfit && (
+                        <>
+                          <th className="p-2.5 text-right">Unit Cost Price</th>
+                          <th className="p-2.5 text-right">Line Total</th>
+                        </>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -2453,10 +2805,14 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                           )}
                         </td>
                         <td className="p-2.5 text-center font-mono font-bold">{it.quantity}</td>
-                        <td className="p-2.5 text-right font-mono text-slate-800">{formatBHD(it.costPrice)}</td>
-                        <td className="p-2.5 text-right font-mono font-bold text-slate-900">
-                          {formatBHD(it.total)}
-                        </td>
+                        {canViewCostAndProfit && (
+                          <>
+                            <td className="p-2.5 text-right font-mono text-slate-800">{formatBHD(it.costPrice)}</td>
+                            <td className="p-2.5 text-right font-mono font-bold text-slate-900">
+                              {formatBHD(it.total)}
+                            </td>
+                          </>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -2465,20 +2821,22 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
             </div>
 
             {/* Totals Summary */}
-            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 text-xs mb-4">
-              <div className="flex justify-between text-slate-600">
-                <span>Subtotal:</span>
-                <span className="font-mono">{formatBHD(selectedPurchaseForView.subtotal)}</span>
+            {canViewCostAndProfit && (
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 space-y-1.5 text-xs mb-4">
+                <div className="flex justify-between text-slate-600">
+                  <span>Subtotal:</span>
+                  <span className="font-mono">{formatBHD(selectedPurchaseForView.subtotal)}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Bahrain VAT (10%):</span>
+                  <span className="font-mono">{formatBHD(selectedPurchaseForView.taxAmount)}</span>
+                </div>
+                <div className="flex justify-between font-bold text-sm text-slate-900 pt-1 border-t border-slate-200">
+                  <span>Grand Total:</span>
+                  <span className="font-mono text-blue-700">{formatBHD(selectedPurchaseForView.grandTotal)}</span>
+                </div>
               </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Bahrain VAT (10%):</span>
-                <span className="font-mono">{formatBHD(selectedPurchaseForView.taxAmount)}</span>
-              </div>
-              <div className="flex justify-between font-bold text-sm text-slate-900 pt-1 border-t border-slate-200">
-                <span>Grand Total:</span>
-                <span className="font-mono text-blue-700">{formatBHD(selectedPurchaseForView.grandTotal)}</span>
-              </div>
-            </div>
+            )}
 
             {/* Footer Buttons */}
             <div className="flex items-center justify-between pt-3 border-t border-slate-100">
@@ -2733,20 +3091,22 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Cost Price (BHD):
-                  </label>
-                  <input
-                    type="number"
-                    step="0.001"
-                    min="0"
-                    value={editProdCostPrice}
-                    onChange={(e) => setEditProdCostPrice(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:outline-none"
-                  />
-                </div>
+              <div className={`grid ${canViewCostAndProfit ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
+                {canViewCostAndProfit && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Cost Price (BHD):
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={editProdCostPrice}
+                      onChange={(e) => setEditProdCostPrice(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:outline-none"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Sale Price (BHD):
@@ -3306,21 +3666,23 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Cost Price (BHD):
-                  </label>
-                  <input
-                    type="number"
-                    step="0.001"
-                    min="0"
-                    value={newItemCostPrice}
-                    onChange={(e) => setNewItemCostPrice(e.target.value)}
-                    placeholder="0.400"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:outline-none"
-                  />
-                </div>
+              <div className={`grid ${canViewCostAndProfit ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
+                {canViewCostAndProfit && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Cost Price (BHD):
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={newItemCostPrice}
+                      onChange={(e) => setNewItemCostPrice(e.target.value)}
+                      placeholder="0.400"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:outline-none"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Sale Price (BHD):
@@ -3461,11 +3823,11 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                       Adjustment Pricing &amp; Batch Valuation
                     </span>
                     <span className="text-xs font-mono font-bold text-blue-900 bg-white px-2 py-0.5 rounded border border-blue-200 shadow-2xs">
-                      Qty: {adjQty} | Cost: {formatBHD(adjCost)} | Sale: {formatBHD(adjSale)}
+                      Qty: {adjQty}{canViewCostAndProfit ? ` | Cost: ${formatBHD(adjCost)}` : ''} | Sale: {formatBHD(adjSale)}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className={`grid ${canViewCostAndProfit ? 'grid-cols-3' : 'grid-cols-2'} gap-2 text-center`}>
                     <div className="p-2.5 bg-white rounded-lg border border-blue-100">
                       <div className="text-[10px] text-slate-400 font-medium uppercase">Quantity</div>
                       <div className="font-mono font-bold text-slate-900 text-sm mt-0.5">
@@ -3474,13 +3836,15 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                       <div className="text-[9px] text-slate-400 mt-0.5">Units Adjusted</div>
                     </div>
 
-                    <div className="p-2.5 bg-white rounded-lg border border-blue-100">
-                      <div className="text-[10px] text-slate-400 font-medium uppercase">Unit Cost (Purchase)</div>
-                      <div className="font-mono font-bold text-emerald-700 text-sm mt-0.5">
-                        {formatBHD(adjCost)}
+                    {canViewCostAndProfit && (
+                      <div className="p-2.5 bg-white rounded-lg border border-blue-100">
+                        <div className="text-[10px] text-slate-400 font-medium uppercase">Unit Cost (Purchase)</div>
+                        <div className="font-mono font-bold text-emerald-700 text-sm mt-0.5">
+                          {formatBHD(adjCost)}
+                        </div>
+                        <div className="text-[9px] text-slate-400 mt-0.5">Batch Purchase Cost</div>
                       </div>
-                      <div className="text-[9px] text-slate-400 mt-0.5">Batch Purchase Cost</div>
-                    </div>
+                    )}
 
                     <div className="p-2.5 bg-white rounded-lg border border-blue-100">
                       <div className="text-[10px] text-slate-400 font-medium uppercase">Unit Sale Price</div>
@@ -3492,11 +3856,13 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 pt-1 border-t border-blue-100 text-[11px] px-1 text-slate-700">
-                    <div>
-                      <span className="text-slate-500">Total Batch Cost: </span>
-                      <span className="font-mono font-bold text-emerald-800">{formatBHD(totalCostVal)}</span>
-                    </div>
-                    <div className="text-right">
+                    {canViewCostAndProfit && (
+                      <div>
+                        <span className="text-slate-500">Total Batch Cost: </span>
+                        <span className="font-mono font-bold text-emerald-800">{formatBHD(totalCostVal)}</span>
+                      </div>
+                    )}
+                    <div className={canViewCostAndProfit ? 'text-right' : ''}>
                       <span className="text-slate-500">Total Sale Value: </span>
                       <span className="font-mono font-bold text-blue-800">{formatBHD(totalSaleVal)}</span>
                     </div>

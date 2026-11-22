@@ -5,6 +5,7 @@ export type ModuleId =
   | 'imei'
   | 'accessories'
   | 'purchases'
+  | 'quick_purchase'
   | 'consignment'
   | 'customers'
   | 'suppliers'
@@ -24,7 +25,8 @@ export type ModuleId =
   | 'item_history_adjustment'
   | 'vat_report'
   | 'audit_log'
-  | 'owner_handover';
+  | 'owner_handover'
+  | 'reminder_hub';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
@@ -33,12 +35,15 @@ export type ProductCategory = 'phones' | 'accessories' | 'spare_parts' | 'servic
 
 export interface StockBatchAllocation {
   batchId: string;
-  sourceType?: 'purchase' | 'adjustment_in' | 'opening' | 'return_in';
+  sourceType?: 'purchase' | 'adjustment_in' | 'opening' | 'return_in' | 'consignment';
   referenceNumber?: string;
   receivedAt?: string;
   quantity: number;
   unitCost: number;
   totalCost: number;
+  unitVat?: number;
+  unitCostInclVat?: number;
+  vatRate?: number;
 }
 
 export interface StockBatch {
@@ -207,14 +212,40 @@ export interface AccessoryItem {
 }
 
 // 5. purchases table
+export interface AttachedBillMeta {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  uploadedAt: string;
+  previewDataUrl?: string; // Lightweight <=120KB preview thumbnail for cloud sync safety; full file kept in IndexedDB
+  extractedSupplierName?: string | null;
+  extractedBillNumber?: string | null;
+  extractedBillDate?: string | null;
+}
+
 export interface PurchaseOrder {
   id: string;
   purchaseNumber: string; // e.g. PO-2026-0012
   supplierInvoiceNo: string;
+  poNumber?: string;
   supplierId: string;
   supplierName: string;
   supplier?: string; // alias
   date: string;
+  dueDate?: string;
+  paymentTerms?: string;
+  currency?: string;
+  vatPricingMode?: 'exclusive' | 'inclusive';
+  discountAmount?: number;
+  shippingCost?: number;
+  adjustmentAmount?: number;
+  transportName?: string;
+  deliveryLocation?: string;
+  vehicleNumber?: string;
+  deliveryDate?: string;
+  attachedBill?: AttachedBillMeta | null;
+  createdVia?: 'purchase_invoice' | 'quick_purchase';
   items: PurchaseItem[];
   subtotal: number;
   taxAmount: number;
@@ -241,12 +272,17 @@ export interface PurchaseItem {
   productName?: string; // alias
   sku?: string;
   barcode?: string;
+  batchNo?: string;
   model?: string;
   category: ProductCategory | string;
+  unit?: string;
   costPrice: number;
   purchasePrice?: number; // alias
   unitPrice?: number;
   sellingPrice?: number;
+  allowZeroSellingPrice?: boolean;
+  lineDiscount?: number;
+  vatRate?: number;
   quantity: number;
   receivedQuantity?: number;
   total: number;
@@ -254,6 +290,7 @@ export interface PurchaseItem {
   warranty?: string;
   shopId?: string;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 // 7. sales table
@@ -327,6 +364,8 @@ export interface Sale {
   shopId?: string;
   publicQrId?: string; // Stable unguessable public receipt ID for QR verification link
   publicQrToken?: string; // Secret verification token scoped to this specific invoice
+  staffAssignmentUpdatedAt?: string;
+  staffAssignmentUpdatedBy?: string;
   updatedAt?: string;
 }
 
@@ -405,6 +444,13 @@ export interface SaleItem {
   consignmentStockId?: string;
   consignmentSupplierId?: string;
   consignmentSupplierName?: string;
+  consignmentSupplierPayable?: number;
+  vatApplicable?: boolean;
+  taxRate?: number;
+  taxableAmount?: number;
+  taxAmount?: number;
+  totalInclVat?: number;
+  sellingVatMode?: 'exclusive' | 'inclusive' | 'exempt';
   returnStatus?: 'returned' | 'refunded' | null;
   isRefunded?: boolean;
   isReturned?: boolean;
@@ -488,6 +534,9 @@ export interface CreditNoteItem {
   total: number;
   imei?: string;
   returnToStock?: boolean;
+  stockType?: StockSourceType;
+  consignmentStockId?: string;
+  consignmentSupplierId?: string;
 }
 
 export interface CreditNote {
@@ -839,6 +888,21 @@ export type UserRole =
   | 'technician'
   | 'salesman';
 
+export type ShopLicenseType =
+  | '1_month'
+  | '6_months'
+  | '1_year'
+  | 'unlimited'
+  | 'custom_days'
+  | 'custom_dates';
+
+export type ShopLicenseStatus =
+  | 'active'
+  | 'expiring_soon'
+  | 'expired'
+  | 'unlimited'
+  | 'suspended';
+
 export interface ShopBranch {
   id: string;
   name: string;
@@ -857,6 +921,68 @@ export interface ShopBranch {
   adminEmail?: string;
   adminName?: string;
   adminPassword?: string;
+  // Shop License & Expiry Management (Additive)
+  licenseType?: ShopLicenseType;
+  licenseStartDate?: string | null; // YYYY-MM-DD (Asia/Bahrain)
+  licenseExpiryDate?: string | null; // YYYY-MM-DD (Asia/Bahrain) or null for unlimited
+  licenseDurationDays?: number | null; // Total days or null for unlimited
+  licenseExpiresAtMs?: number | null; // UTC epoch ms at 23:59:59.999 Asia/Bahrain on expiry date
+  licenseStatusOverride?: 'active' | 'suspended';
+  licenseUpdatedAt?: string;
+  licenseUpdatedBy?: string;
+  licenseNotes?: string;
+  // Subscription Plan & Custom Feature Overrides (Part 2 - Additive)
+  subscriptionPlanId?: string; // 'silver' | 'gold' | 'platinum' | custom plan id
+  featureOverrides?: Record<string, ShopFeatureOverrideEntry>;
+  subscriptionUpdatedAt?: string;
+  subscriptionUpdatedBy?: string;
+  // Staff Account Limits (Part 3 - Additive)
+  staffLimitType?: StaffLimitType;
+  maxStaffLimit?: number | null; // null or undefined means unlimited for legacy shops unless configured
+  staffLimitUpdatedAt?: string;
+  staffLimitUpdatedBy?: string;
+}
+
+export type StaffLimitType = '1' | '2' | '5' | '10' | 'unlimited' | 'custom';
+
+export type StaffRolePresetId =
+  | 'shop_manager'
+  | 'cashier_pos'
+  | 'salesman_field'
+  | 'repair_technician'
+  | 'inventory_purchase_clerk'
+  | 'accounts_audit'
+  | 'custom';
+
+export interface RoleCrudPermissions {
+  view: boolean;
+  create: boolean;
+  edit: boolean;
+  delete: boolean;
+}
+
+export interface RoleSpecialPermissions {
+  viewProfitAndCost: boolean;
+  editProductPricesAndStock: boolean;
+  deleteInvoicesOrRecords: boolean;
+  modifyShopSettings: boolean;
+  exportRestoreBackups: boolean;
+}
+
+export interface CustomRole {
+  id: string;
+  shopId: string;
+  name: string;
+  description?: string;
+  basePresetId?: StaffRolePresetId;
+  allowedModules: ModuleId[];
+  allowedTabs: Partial<Record<ModuleId, string[]>>;
+  actions: RoleCrudPermissions;
+  special: RoleSpecialPermissions;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
 }
 
 export interface UserStaff {
@@ -871,6 +997,9 @@ export interface UserStaff {
   active: boolean;
   avatarColor?: string;
   shopId?: string; // Assigned shop branch for tenant isolation
+  rolePresetId?: StaffRolePresetId;
+  customRoleId?: string | null;
+  customRoleName?: string | null;
   passcodeEnabled?: boolean; // Optional 4-digit app passcode protection
   passcodeHash?: string; // Salted SHA-256 hash (never plain text)
   passcodeSalt?: string; // Cryptographic salt
@@ -961,7 +1090,10 @@ export type MovementType =
   | 'repair_out'
   | 'repair_in'
   | 'transfer'
-  | 'damaged_out';
+  | 'damaged_out'
+  | 'warranty_replacement_out'
+  | 'warranty_return_defective'
+  | 'warranty_return_restock';
 
 export interface StockMovement {
   id: string;
@@ -984,7 +1116,8 @@ export interface StockMovement {
     | 'adjustment'
     | 'manual'
     | 'manual_adjustment'
-    | 'refund';
+    | 'refund'
+    | 'warranty_replacement';
   referenceId?: string; // e.g. PO-2026-0012, QLP-INV-2026-0045, REP-2026-1042
   referenceNumber?: string;
   imeiNumbers?: string[]; // Serial/IMEI numbers moved if phone
@@ -1217,6 +1350,42 @@ export interface CashBankSummary {
 // CONSIGNMENT MODULE TYPES
 // ==========================================
 
+export type ConsignmentVatModeType = 'exclusive' | 'inclusive' | 'exempt';
+
+export interface ConsignmentBatch {
+  id: string;
+  consignmentStockId: string;
+  supplierId: string;
+  supplierName: string;
+  productId: string;
+  productName: string;
+  sku?: string;
+  barcode?: string;
+  initialQuantity: number;
+  remainingQuantity: number;
+  vatApplicable: boolean;
+  vatMode: ConsignmentVatModeType;
+  vatRate: number;
+  unitCostExclVat: number;
+  purchaseVatPerUnit: number;
+  unitCostInclVat: number;
+  totalPurchaseExclVat: number;
+  totalPurchaseVat: number;
+  totalPurchaseInclVat: number;
+  sellingPrice: number; // Selling price excl. VAT
+  sellingVatApplicable?: boolean;
+  sellingVatMode?: ConsignmentVatModeType;
+  sellingVatRate?: number;
+  sellingPriceInclVat?: number;
+  receivedDate: string; // YYYY-MM-DD
+  periodMonth: string; // YYYY-MM
+  referenceNo?: string;
+  notes?: string;
+  shopId?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface ConsignmentStockItem {
   id: string;
   supplierId: string;
@@ -1237,13 +1406,29 @@ export interface ConsignmentStockItem {
   soldQuantity: number;
   remainingQuantity: number;
   settledQuantity: number;
-  supplierCost: number; // Supplier cost per unit (BHD)
-  sellingPrice: number; // Selling price per unit (BHD)
-  soldCostTotal: number; // Supplier cost of sold units
-  salesTotal: number; // Total sales revenue of sold units
-  consignmentProfit: number; // salesTotal - soldCostTotal
+  supplierCost: number; // Latest/active supplier cost per unit excl. VAT (BHD)
+  sellingPrice: number; // Selling price per unit excl. VAT (BHD)
+  vatApplicable?: boolean;
+  vatMode?: ConsignmentVatModeType;
+  vatRate?: number;
+  unitCostExclVat?: number;
+  purchaseVatPerUnit?: number;
+  unitCostInclVat?: number;
+  totalPurchaseExclVat?: number;
+  totalPurchaseVat?: number;
+  totalPurchaseInclVat?: number;
+  sellingVatApplicable?: boolean;
+  sellingVatMode?: ConsignmentVatModeType;
+  sellingVatRate?: number;
+  sellingPriceInclVat?: number;
+  soldCostTotal: number; // FIFO COGS excl. VAT of sold units
+  soldPayableTotal?: number; // Total supplier payable incurred on sold units (incl. supplier VAT if charged)
+  salesTotal: number; // Total net sales excl. VAT of sold units
+  salesVatTotal?: number; // Total Output VAT collected on sold consignment units
+  salesTotalInclVat?: number; // Total gross sales incl. VAT of sold consignment units
+  consignmentProfit: number; // salesTotal (excl. VAT) - soldCostTotal (excl. VAT)
   settledAmountTotal: number; // Total supplier payable already settled/paid
-  supplierPayable: number; // Current unsettled payable to supplier = soldCostTotal - settledAmountTotal
+  supplierPayable: number; // Current unsettled payable to supplier = (soldPayableTotal ?? soldCostTotal) - settledAmountTotal
   receivedDate: string; // YYYY-MM-DD
   periodMonth: string; // YYYY-MM
   notes?: string;
@@ -1264,10 +1449,16 @@ export interface ConsignmentSaleLink {
   productName: string;
   sku?: string;
   quantity: number;
-  supplierCost: number;
-  sellingPrice: number;
-  soldCostTotal: number;
-  salesTotal: number;
+  supplierCost: number; // Weighted average FIFO cost excl. VAT
+  sellingPrice: number; // Weighted selling price excl. VAT
+  soldCostTotal: number; // Total FIFO COGS excl. VAT
+  soldPayableTotal?: number; // Total supplier payable incl. purchase VAT
+  salesTotal: number; // Net sales excl. VAT
+  vatApplicable?: boolean;
+  vatRate?: number;
+  salesVatAmount?: number; // Output VAT charged on sale line
+  salesTotalInclVat?: number; // Gross sales incl. VAT
+  batchAllocations?: StockBatchAllocation[];
   consignmentProfit: number;
   settledQuantity: number;
   settledAmount: number;
@@ -1287,6 +1478,7 @@ export interface ConsignmentSettlementItem {
   quantitySettled: number;
   supplierCost: number;
   payableAmount: number;
+  purchaseVatAmount?: number;
   remainingStockAfter: number;
 }
 
@@ -1313,6 +1505,7 @@ export interface ConsignmentSettlement {
 export interface ConsignmentStockLog {
   id: string;
   consignmentStockId: string;
+  batchId?: string;
   supplierId: string;
   supplierName: string;
   productId: string;
@@ -1320,8 +1513,20 @@ export interface ConsignmentStockLog {
   sku?: string;
   type: 'received' | 'replenished' | 'adjusted' | 'sold' | 'sale_reversed' | 'settled';
   quantity: number;
-  supplierCost: number;
-  sellingPrice: number;
+  supplierCost: number; // Cost excl. VAT
+  sellingPrice: number; // Selling price excl. VAT
+  vatApplicable?: boolean;
+  vatMode?: ConsignmentVatModeType;
+  vatRate?: number;
+  unitCostExclVat?: number;
+  purchaseVatPerUnit?: number;
+  unitCostInclVat?: number;
+  totalPurchaseExclVat?: number;
+  totalPurchaseVat?: number;
+  totalPurchaseInclVat?: number;
+  salesVatAmount?: number;
+  salesTotalInclVat?: number;
+  batchAllocations?: StockBatchAllocation[];
   referenceNo?: string;
   date: string;
   periodMonth: string;
@@ -1448,5 +1653,164 @@ export interface OwnerHandoverRecord {
   status: 'completed' | 'cancelled';
   createdAt: string; // ISO
   updatedAt: string; // ISO
+}
+
+// --- SUBSCRIPTION PLANS & FEATURE REGISTRY (PART 2 - ADDITIVE) ---
+
+export type FeatureCategoryId =
+  | 'dashboard_pos'
+  | 'sales_invoices'
+  | 'inventory_stock'
+  | 'purchases_consignment'
+  | 'repairs_warranty'
+  | 'customers_suppliers'
+  | 'field_sales_agents'
+  | 'cash_bank'
+  | 'expenses_accounting'
+  | 'reports_vat'
+  | 'item_history_adjustments'
+  | 'backup_restore'
+  | 'whatsapp_sharing'
+  | 'advanced_tools';
+
+export interface FeatureDefinition {
+  key: string;
+  name: string;
+  description: string;
+  category: FeatureCategoryId;
+  kind: 'module' | 'tab' | 'action' | 'special';
+  moduleId?: ModuleId;
+  defaultEnabledFallback: boolean;
+  defaultPlans?: {
+    silver?: boolean;
+    gold?: boolean;
+    platinum?: boolean;
+  };
+}
+
+export type ShopFeatureOverrideMode = 'enabled' | 'disabled';
+
+export interface ShopFeatureOverrideEntry {
+  mode: ShopFeatureOverrideMode;
+  expiresAt?: string | null; // YYYY-MM-DD (Asia/Bahrain) or null/undefined for permanent
+  expiresAtMs?: number | null; // UTC epoch ms at 23:59:59.999 Asia/Bahrain on expiry date
+  updatedAt?: string;
+  updatedBy?: string;
+  notes?: string;
+}
+
+export interface SubscriptionPlan {
+  id: string;
+  name: string;
+  description: string;
+  tierType: 'system' | 'custom';
+  featureAccessPercentage: number; // 1 to 100
+  features: Record<string, boolean>;
+  autoEnableNewFeatures?: boolean;
+  sortOrder?: number;
+  createdAt?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+// --- REMINDER MESSAGE HUB (ADDITIVE MODULE) ---
+
+export type ReminderTemplateCategory =
+  | 'due_partial'
+  | 'repair_ready'
+  | 'invoice_thank_you'
+  | 'promo_stock'
+  | 'greetings'
+  | 'custom';
+
+export interface ReminderCustomTemplate {
+  id: string;
+  shopId: string;
+  name: string;
+  category: ReminderTemplateCategory;
+  body: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}
+
+// --- WARRANTY REPLACEMENT TRACKING & HISTORY SYSTEM ---
+
+export type DefectiveUnitDisposition = 'damaged_defective' | 'vendor_claim' | 'restock_sellable';
+
+export interface WarrantyReplacementRecord {
+  id: string;
+  replacementDocumentNumber: string; // e.g., WRP-2026-0001
+  shopId: string;
+  originalSaleId: string;
+  originalInvoiceNumber: string;
+  originalSaleDate: string; // Immutable YYYY-MM-DD
+  saleItemIndex: number;
+  originalProductId: string;
+  originalProductName: string;
+  originalProductModel?: string;
+  originalProductSku?: string;
+  originalQuantity: number;
+  originalUnitSellingPrice?: number; // Reference only from original invoice item
+  originalTotalSellingPrice?: number; // Reference only from original invoice item total
+  originalWarrantyDuration: string; // Immutable original duration label (e.g., "1 Year")
+  originalWarrantyStartDate: string; // Immutable YYYY-MM-DD
+  originalWarrantyExpiryDate: string; // Immutable YYYY-MM-DD
+  customerId?: string;
+  customerName: string;
+  customerPhone?: string;
+  replacementNumber: number; // Sequential 1, 2, 3...
+  replacementDate: string; // YYYY-MM-DD
+  replacementDateTime: string; // YYYY-MM-DD HH:mm:ss
+  replacedQuantity: number;
+  newProductId?: string;
+  newProductName: string;
+  newProductModel?: string;
+  newProductSku?: string;
+  oldSerialImei?: string;
+  newSerialImei?: string;
+  oldSerialImeis?: string[];
+  newSerialImeis?: string[];
+  defectiveDisposition: DefectiveUnitDisposition;
+  replacementNotes: string;
+  isAuthorizedException?: boolean;
+  exceptionReason?: string;
+  remainingDaysAtReplacement: number;
+  processedById: string;
+  processedByName: string;
+  unitCostAtReplacement?: number;
+  totalReplacementCost?: number;
+  batchAllocations?: StockBatchAllocation[];
+  clientRequestId?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+// --- POST-SALE STAFF / SALESMAN REASSIGNMENT HISTORY ---
+
+export type StaffAssignmentType = 'salesman' | 'owner_admin' | 'unassigned' | 'legacy';
+
+export interface StaffAssignmentHistoryEntry {
+  id: string;
+  shopId: string;
+  saleId: string;
+  invoiceNumber: string;
+  previousStaffId: string;
+  previousStaffName: string;
+  previousStaffType: StaffAssignmentType;
+  newStaffId: string;
+  newStaffName: string;
+  newStaffType: Exclude<StaffAssignmentType, 'legacy'>;
+  changedAt: string; // ISO string
+  changedAtDisplay: string; // e.g. 2026-11-21 10:30 AM
+  changedByUserId: string;
+  changedByUserName: string;
+  changedByUserRole: string;
+  reason?: string;
+  clientRequestId?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 

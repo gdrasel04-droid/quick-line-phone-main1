@@ -112,8 +112,20 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
     setToDate(next.toDate || getTodayStr());
   }, [activeShopId]);
 
+  const canViewProfitAndCost = storage.hasSpecialPermission('viewProfitAndCost');
+  const allowedHandoverTabs = useMemo(() => {
+    const allTabs: TabType[] = ['overview', 'purchases', 'expenses', 'history'];
+    const filtered = allTabs.filter((t) => storage.isTabAllowed('owner_handover', t));
+    return filtered.length > 0 ? filtered : (['overview'] as TabType[]);
+  }, [storage, state.users, state.custom_roles]);
+
   // UI state
-  const [activeTab, setActiveTab] = useState<TabType>('overview');
+  const [activeTab, setActiveTab] = useState<TabType>(allowedHandoverTabs[0] || 'overview');
+  useEffect(() => {
+    if (!allowedHandoverTabs.includes(activeTab)) {
+      setActiveTab(allowedHandoverTabs[0]);
+    }
+  }, [allowedHandoverTabs, activeTab]);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc');
 
@@ -861,65 +873,73 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
 
         {/* Tab Navigation */}
         <div className="flex items-center gap-2 border-b border-slate-100 pt-2 overflow-x-auto">
-          <button
-            onClick={() => setActiveTab('overview')}
-            className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              activeTab === 'overview'
-                ? 'border-indigo-600 text-indigo-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <Calculator className="w-4 h-4" />
-            <span>Calculation & Journal</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600 font-mono">
-              {combinedEntries.length}
-            </span>
-          </button>
+          {allowedHandoverTabs.includes('overview') && (
+            <button
+              onClick={() => setActiveTab('overview')}
+              className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'overview'
+                  ? 'border-indigo-600 text-indigo-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Calculator className="w-4 h-4" />
+              <span>Calculation & Journal</span>
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-100 text-slate-600 font-mono">
+                {combinedEntries.length}
+              </span>
+            </button>
+          )}
 
-          <button
-            onClick={() => setActiveTab('purchases')}
-            className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              activeTab === 'purchases'
-                ? 'border-amber-600 text-amber-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <ShoppingBag className="w-3.5 h-3.5" />
-            <span>Manual Purchase Bills</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-amber-50 text-amber-700 font-mono font-bold">
-              {filteredPurchases.length}
-            </span>
-          </button>
+          {allowedHandoverTabs.includes('purchases') && (
+            <button
+              onClick={() => setActiveTab('purchases')}
+              className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'purchases'
+                  ? 'border-amber-600 text-amber-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <ShoppingBag className="w-3.5 h-3.5" />
+              <span>Manual Purchase Bills</span>
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-amber-50 text-amber-700 font-mono font-bold">
+                {filteredPurchases.length}
+              </span>
+            </button>
+          )}
 
-          <button
-            onClick={() => setActiveTab('expenses')}
-            className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              activeTab === 'expenses'
-                ? 'border-blue-600 text-blue-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <Wallet className="w-3.5 h-3.5" />
-            <span>Other Shop Expenses</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-blue-50 text-blue-700 font-mono font-bold">
-              {filteredExpenses.length}
-            </span>
-          </button>
+          {allowedHandoverTabs.includes('expenses') && (
+            <button
+              onClick={() => setActiveTab('expenses')}
+              className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'expenses'
+                  ? 'border-blue-600 text-blue-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5" />
+              <span>Other Shop Expenses</span>
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-blue-50 text-blue-700 font-mono font-bold">
+                {filteredExpenses.length}
+              </span>
+            </button>
+          )}
 
-          <button
-            onClick={() => setActiveTab('history')}
-            className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-              activeTab === 'history'
-                ? 'border-emerald-600 text-emerald-600'
-                : 'border-transparent text-slate-500 hover:text-slate-800'
-            }`}
-          >
-            <History className="w-4 h-4" />
-            <span>Handover History</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-800 font-mono font-bold">
-              {handoverHistory.length}
-            </span>
-          </button>
+          {allowedHandoverTabs.includes('history') && (
+            <button
+              onClick={() => setActiveTab('history')}
+              className={`pb-2.5 px-3 text-xs sm:text-sm font-semibold border-b-2 transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'history'
+                  ? 'border-emerald-600 text-emerald-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <History className="w-4 h-4" />
+              <span>Handover History</span>
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-emerald-50 text-emerald-800 font-mono font-bold">
+                {handoverHistory.length}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -946,24 +966,26 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
         </div>
 
         {/* Metric 2: Actual Gross Profit (Separate Informational, NOT deducted again) */}
-        <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-200 shadow-xs flex flex-col justify-between">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-emerald-800 uppercase tracking-wider">
-              2. Total Profit
-            </span>
-            <span className="p-1.5 rounded-lg bg-emerald-100 text-emerald-700">
-              <TrendingUp className="w-4 h-4" />
-            </span>
-          </div>
-          <div className="mt-2 space-y-0.5">
-            <div className="text-xl font-black text-emerald-700 font-mono tracking-tight">
-              {formatBHD(totalGrossProfit)}
+        {canViewProfitAndCost && (
+          <div className="bg-emerald-50/50 p-4 rounded-2xl border border-emerald-200 shadow-xs flex flex-col justify-between">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-emerald-800 uppercase tracking-wider">
+                2. Total Profit
+              </span>
+              <span className="p-1.5 rounded-lg bg-emerald-100 text-emerald-700">
+                <TrendingUp className="w-4 h-4" />
+              </span>
             </div>
-            <p className="text-[11px] text-emerald-700/80 font-medium">
-              Informational margin (Not deducted)
-            </p>
+            <div className="mt-2 space-y-0.5">
+              <div className="text-xl font-black text-emerald-700 font-mono tracking-tight">
+                {formatBHD(totalGrossProfit)}
+              </div>
+              <p className="text-[11px] text-emerald-700/80 font-medium">
+                Informational margin (Not deducted)
+              </p>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Metric 3: Owner Handover Manual Purchases */}
         <div className="bg-amber-50/50 p-4 rounded-2xl border border-amber-200 shadow-xs flex flex-col justify-between">

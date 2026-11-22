@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Store,
   Printer,
@@ -33,6 +33,7 @@ import {
 import { useStorage } from '../../hooks/useStorage';
 import { setUserPasscode, setShopPasscode } from '../../services/passcodeService';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { ReadOnlyShopLicenseCard } from '../../components/common/ReadOnlyShopLicenseCard';
 import {
   getInvoiceThemePalette,
   getThermalLogoDimensions,
@@ -68,8 +69,9 @@ import {
 
 export const SettingsView: React.FC = () => {
   const { state, storage } = useStorage();
-  const isAdmin = storage.isAdmin();
   const isSuper = storage.isSuperAdmin();
+  const canModifySettings = storage.hasSpecialPermission('modifyShopSettings');
+  const isAdmin = storage.isAdmin() || canModifySettings;
   const shops = storage.getAllShopsRaw();
   const activeShopId = storage.getActiveShopId();
   const defaultShopId =
@@ -81,6 +83,12 @@ export const SettingsView: React.FC = () => {
   const currentShop = shops.find((s) => s.id === selectedShopId) || shops.find((s) => s.isMain) || shops[0];
   const isMainShop = selectedShopId === 'branch_1';
   const initialConfig = storage.getShopSettings(defaultShopId);
+
+  const canUseCtrlVPng = storage.hasFeatureAccess('whatsapp.ctrl_v_png', selectedShopId);
+  const canUseWaCustomTemplates = storage.hasFeatureAccess('whatsapp.custom_templates', selectedShopId);
+  const canUseWaCloudApi = storage.hasFeatureAccess('special.whatsapp_cloud_api', selectedShopId);
+  const canUsePasscodeLock = storage.hasFeatureAccess('special.custom_branding_passcode', selectedShopId);
+  const canUseCustomBranding = storage.hasFeatureAccess('special.premium_invoice_themes', selectedShopId);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const qrFileInputRef = useRef<HTMLInputElement>(null);
@@ -94,24 +102,53 @@ export const SettingsView: React.FC = () => {
     | 'card_fee_settings'
     | 'other_settings';
 
+  const allowedSettingsTabs = useMemo(() => {
+    const allTabs: SettingsTabId[] = [
+      'shop_details',
+      'print_settings',
+      'whatsapp_settings',
+      'vat_settings',
+      'card_fee_settings',
+      'other_settings',
+    ];
+    const filtered = allTabs.filter((t) => storage.isTabAllowed('settings', t));
+    return filtered.length > 0 ? filtered : (['shop_details'] as SettingsTabId[]);
+  }, [storage, state.users, state.custom_roles]);
+
   const [activeTab, setActiveTab] = useState<SettingsTabId>(() => {
     try {
       const hash = window.location.hash.replace('#', '').toLowerCase();
-      if (hash.includes('print')) return 'print_settings';
-      if (hash.includes('whatsapp')) return 'whatsapp_settings';
-      if (hash.includes('vat')) return 'vat_settings';
-      if (hash.includes('card')) return 'card_fee_settings';
-      if (hash.includes('passcode') || hash.includes('security') || hash.includes('other')) return 'other_settings';
+      if (hash.includes('print') && allowedSettingsTabs.includes('print_settings')) return 'print_settings';
+      if (hash.includes('whatsapp') && allowedSettingsTabs.includes('whatsapp_settings')) return 'whatsapp_settings';
+      if (hash.includes('vat') && allowedSettingsTabs.includes('vat_settings')) return 'vat_settings';
+      if (hash.includes('card') && allowedSettingsTabs.includes('card_fee_settings')) return 'card_fee_settings';
+      if ((hash.includes('passcode') || hash.includes('security') || hash.includes('other')) && allowedSettingsTabs.includes('other_settings')) return 'other_settings';
     } catch {}
-    return 'shop_details';
+    return allowedSettingsTabs[0] || 'shop_details';
   });
+
+  useEffect(() => {
+    if (!allowedSettingsTabs.includes(activeTab)) {
+      setActiveTab(allowedSettingsTabs[0]);
+    }
+  }, [allowedSettingsTabs, activeTab]);
 
   // Shop Details State
   const [shopName, setShopName] = useState(
-    initialConfig.shopName || initialConfig.storeName || currentShop?.name || ''
+    initialConfig.shopName !== undefined
+      ? initialConfig.shopName
+      : initialConfig.storeName !== undefined
+      ? initialConfig.storeName
+      : (currentShop?.name || '')
   );
   const [tagline, setTagline] = useState(initialConfig.tagline || '');
-  const [address, setAddress] = useState(initialConfig.address || initialConfig.location || currentShop?.location || '');
+  const [address, setAddress] = useState(
+    initialConfig.address !== undefined
+      ? initialConfig.address
+      : initialConfig.location !== undefined
+      ? initialConfig.location
+      : (currentShop?.location || '')
+  );
   const [phone, setPhone] = useState(initialConfig.phone !== undefined ? initialConfig.phone : (currentShop?.phone || ''));
   const [email, setEmail] = useState(initialConfig.email !== undefined ? initialConfig.email : (currentShop?.email || ''));
   const [crNumber, setCrNumber] = useState(initialConfig.crNumber !== undefined ? initialConfig.crNumber : (currentShop?.crNumber || ''));
@@ -153,7 +190,7 @@ export const SettingsView: React.FC = () => {
     initialConfig.invoiceTermsAndConditions ?? ''
   );
   const [benefitPayIban, setBenefitPayIban] = useState(
-    initialConfig.benefitPayIban || (isMainShop ? 'BH29AABB00000012345678' : '')
+    initialConfig.benefitPayIban || ''
   );
   const [thermalWidth, setThermalWidth] = useState<'80mm' | '58mm' | 'a4'>(
     initialConfig.thermalWidth || '80mm'
@@ -363,9 +400,21 @@ export const SettingsView: React.FC = () => {
   useEffect(() => {
     const config = storage.getShopSettings(selectedShopId);
     const branch = shops.find((s) => s.id === selectedShopId);
-    setShopName(config.shopName || config.storeName || branch?.name || '');
+    setShopName(
+      config.shopName !== undefined
+        ? config.shopName
+        : config.storeName !== undefined
+        ? config.storeName
+        : (branch?.name || '')
+    );
     setTagline(config.tagline || '');
-    setAddress(config.address || config.location || branch?.location || '');
+    setAddress(
+      config.address !== undefined
+        ? config.address
+        : config.location !== undefined
+        ? config.location
+        : (branch?.location || '')
+    );
     setPhone(config.phone !== undefined ? config.phone : (branch?.phone || ''));
     setEmail(config.email !== undefined ? config.email : (branch?.email || ''));
     setCrNumber(config.crNumber !== undefined ? config.crNumber : (branch?.crNumber || ''));
@@ -381,7 +430,7 @@ export const SettingsView: React.FC = () => {
     setQrCodeUrl(config.qrCodeUrl || config.qrCode || '');
     setInvoiceFooter(config.invoiceFooter ?? config.receiptFooterText ?? '');
     setInvoiceTermsAndConditions(config.invoiceTermsAndConditions ?? '');
-    setBenefitPayIban(config.benefitPayIban || (selectedShopId === 'branch_1' ? 'BH29AABB00000012345678' : ''));
+    setBenefitPayIban(config.benefitPayIban || '');
     setThermalWidth(config.thermalWidth || '80mm');
     setInvoiceTheme((config.invoiceTheme as InvoiceThemeOption) || 'green');
     setThermalLogoSize((config.thermalLogoSize as ThermalLogoSizeOption) || 'medium');
@@ -633,6 +682,10 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSavePrinterSettings = () => {
+    if (!canModifySettings) {
+      setPrinterError('Permission Denied: Your assigned role does not allow modifying shop settings.');
+      return;
+    }
     const ok = persistPrintersImmediately(
       thermalPrinterName,
       barcodePrinterName,
@@ -650,9 +703,13 @@ export const SettingsView: React.FC = () => {
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-
+    if (!canModifySettings) {
+      setPrinterError('Permission Denied: Your assigned role has read-only access to Shop Settings.');
+      return;
+    }
     const currentConfig = storage.getShopSettings(selectedShopId);
-    const cleanShopName = shopName.trim() || currentConfig.shopName || currentConfig.storeName || currentShop?.name || 'Shop';
+
+    const cleanShopName = shopName.trim();
     const cleanFooter = invoiceFooter.trim();
     const cleanThermalPrinter = thermalPrinterName.trim() || DEFAULT_THERMAL_PRINTER;
     const cleanBarcodePrinter = barcodePrinterName.trim() || DEFAULT_BARCODE_PRINTER;
@@ -757,7 +814,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSaveCustomWhatsAppMessage = () => {
-    if (!isAdmin) return;
+    if (!canModifySettings) return;
     storage.updateSettings({
       whatsappInvoiceTextMessageEnabled,
       whatsappInvoiceTextEnabled: whatsappInvoiceTextMessageEnabled,
@@ -834,6 +891,15 @@ export const SettingsView: React.FC = () => {
         </div>
       )}
 
+      {!canModifySettings && (
+        <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-center gap-2.5">
+          <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>
+            Read-Only Mode: Your assigned role allows viewing settings tabs, but <strong>Modify Shop Settings</strong> permission is disabled. Saving changes is locked.
+          </span>
+        </div>
+      )}
+
       <form onSubmit={handleSave} className="space-y-6">
         {/* Navigation Tabs Bar */}
         <div className="bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/80 shadow-2xs">
@@ -881,7 +947,7 @@ export const SettingsView: React.FC = () => {
                 badge: 'Security',
                 icon: Lock,
               },
-            ].map((tab) => {
+            ].filter((tab) => allowedSettingsTabs.includes(tab.id)).map((tab) => {
               const Icon = tab.icon;
               const isActive = activeTab === tab.id;
               return (
@@ -930,6 +996,9 @@ export const SettingsView: React.FC = () => {
         {/* TAB 1: Shop Details */}
         {activeTab === 'shop_details' && (
           <div className="space-y-6 animate-in fade-in-50 duration-150">
+            {/* Read-Only Shop License Information */}
+            <ReadOnlyShopLicenseCard shop={currentShop} compact />
+
             {/* Tab Header Banner */}
             <div className="flex items-center justify-between p-4 bg-gradient-to-r from-blue-50/80 to-slate-50 border border-blue-100 rounded-2xl">
               <div className="flex items-center gap-3">
@@ -945,7 +1014,8 @@ export const SettingsView: React.FC = () => {
               </div>
               <button
                 type="submit"
-                className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+                disabled={!canModifySettings}
+                className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>Save Changes</span>
@@ -1130,10 +1200,9 @@ export const SettingsView: React.FC = () => {
               </label>
               <input
                 type="text"
-                required
                 value={shopName}
                 onChange={(e) => setShopName(e.target.value)}
-                placeholder="e.g. Quick Line Phone"
+                placeholder="Enter registered shop / business name"
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
               />
             </div>
@@ -1146,36 +1215,34 @@ export const SettingsView: React.FC = () => {
                 type="text"
                 value={tagline}
                 onChange={(e) => setTagline(e.target.value)}
-                placeholder="e.g. Mobile Sales, Accessories & Professional Repair Center"
+                placeholder="Enter business tagline or subtitle"
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
               />
             </div>
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Shop Location &amp; Physical Address *
+                Shop Location &amp; Physical Address
               </label>
               <input
                 type="text"
-                required
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                placeholder="e.g. Shop 14, Building 820, Road 601, Sitra, Kingdom of Bahrain"
+                placeholder="Enter shop address and location"
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
               />
             </div>
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Contact Phone (+973) *
+                Contact Phone (+973)
               </label>
               <div className="relative">
                 <input
                   type="text"
-                  required
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+973 3998 7412 / +973 1773 2450"
+                  placeholder="Enter contact phone number"
                   className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
                 />
                 <PhoneIcon className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
@@ -1184,15 +1251,14 @@ export const SettingsView: React.FC = () => {
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Official Business Email *
+                Official Business Email
               </label>
               <div className="relative">
                 <input
                   type="email"
-                  required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="e.g. sitra@quicklinephone.com"
+                  placeholder="Enter business email address"
                   className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 focus:outline-hidden focus:border-blue-500"
                 />
                 <Mail className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
@@ -1201,14 +1267,13 @@ export const SettingsView: React.FC = () => {
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Bahrain Commercial Registration (CR Number) *
+                Bahrain Commercial Registration (CR Number)
               </label>
               <input
                 type="text"
-                required
                 value={crNumber}
                 onChange={(e) => setCrNumber(e.target.value)}
-                placeholder="e.g. 89421-3"
+                placeholder="Enter CR number"
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
               />
             </div>
@@ -1235,7 +1300,8 @@ export const SettingsView: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+            disabled={!canModifySettings}
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Changes</span>
@@ -1307,7 +1373,7 @@ export const SettingsView: React.FC = () => {
                 type="text"
                 value={vatNumber}
                 onChange={(e) => setVatNumber(e.target.value)}
-                placeholder="e.g. 200089421000002"
+                placeholder="Enter 15-digit VAT TRN"
                 disabled={!vatEnabled}
                 className={`w-full px-3 py-2.5 border rounded-xl font-mono font-bold ${
                   vatEnabled
@@ -1487,7 +1553,8 @@ export const SettingsView: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+            disabled={!canModifySettings}
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Changes</span>
@@ -1668,7 +1735,8 @@ export const SettingsView: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+            disabled={!canModifySettings}
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Changes</span>
@@ -1957,8 +2025,9 @@ export const SettingsView: React.FC = () => {
             <button
               type="button"
               id="btn-save-printer-settings"
+              disabled={!canModifySettings}
               onClick={handleSavePrinterSettings}
-              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               <span>Save Printer Settings</span>
@@ -2069,16 +2138,16 @@ export const SettingsView: React.FC = () => {
                     key={opt.id}
                     type="button"
                     id={`btn-invoice-theme-${opt.id}`}
-                    disabled={!isAdmin}
+                    disabled={!isAdmin || !canUseCustomBranding}
                     onClick={() => {
-                      if (!isAdmin) return;
+                      if (!isAdmin || !canUseCustomBranding) return;
                       setInvoiceTheme(opt.id);
                       storage.updateSettings({ invoiceTheme: opt.id }, selectedShopId);
                       setThemeSavedFeedback(`Invoice Theme saved: ${opt.label}`);
                       setTimeout(() => setThemeSavedFeedback(null), 3500);
                     }}
                     className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 ${
-                      !isAdmin ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                      !isAdmin || !canUseCustomBranding ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
                     } ${
                       isSelected
                         ? 'border-blue-600 bg-white ring-2 ring-blue-500/20 shadow-2xs'
@@ -2619,7 +2688,7 @@ export const SettingsView: React.FC = () => {
                   type="text"
                   value={benefitPayIban}
                   onChange={(e) => setBenefitPayIban(e.target.value)}
-                  placeholder="e.g. BH29AABB00000012345678"
+                  placeholder="Enter BenefitPay IBAN or account number"
                   className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
                 />
                 <CreditCard className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3.5" />
@@ -2701,7 +2770,8 @@ export const SettingsView: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+            disabled={!canModifySettings}
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Changes</span>
@@ -2753,14 +2823,14 @@ export const SettingsView: React.FC = () => {
                 <button
                   type="button"
                   id="btn-save-whatsapp-custom-message"
-                  disabled={!isAdmin}
+                  disabled={!canModifySettings}
                   onClick={handleSaveCustomWhatsAppMessage}
                   className={`px-3 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors ${
-                    !isAdmin
+                    !canModifySettings
                       ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
                       : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
                   }`}
-                  title={!isAdmin ? 'Authorized Admins only' : 'Save WhatsApp Message Settings for this shop'}
+                  title={!canModifySettings ? 'Modify Shop Settings permission required' : 'Save WhatsApp Message Settings for this shop'}
                 >
                   <Save className="w-3.5 h-3.5" />
                   <span>Save WhatsApp Settings</span>
@@ -3030,7 +3100,7 @@ export const SettingsView: React.FC = () => {
                         selectedShopId
                       );
                     }}
-                    placeholder="https://instagram.com/quicklinephone or @quicklinephone"
+                    placeholder="https://instagram.com/yourshop or @yourshop"
                     className={`w-full px-3 py-2.5 text-slate-800 focus:outline-hidden font-sans text-xs ${
                       !isAdmin ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white'
                     }`}
@@ -3150,7 +3220,7 @@ export const SettingsView: React.FC = () => {
                       transactionType: isSale ? 'Sale Invoice' : 'Purchase Invoice',
                       invoiceAmount: isSale ? 430.0 : 1250.0,
                       transactionBalance: isSale ? 0.0 : 250.0,
-                      firmName: shopName || 'Quick Line Phone',
+                      firmName: shopName || '',
                       customMessage1: whatsappCustomMessage1,
                       customMessage: whatsappCustomMessage,
                       instagramUrl: whatsappInstagram,
@@ -3190,10 +3260,15 @@ export const SettingsView: React.FC = () => {
               />
             </div>
 
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
+            <div className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${canUseCtrlVPng ? 'bg-slate-50 border-slate-200' : 'bg-amber-50/70 border-amber-200'}`}>
               <div>
-                <div className="font-bold text-slate-900">
-                  Auto-Copy Clear Invoice Image (PNG) to Clipboard
+                <div className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                  <span>Auto-Copy Clear Invoice Image (PNG) to Clipboard</span>
+                  {!canUseCtrlVPng && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold uppercase">
+                      Locked on Current Plan
+                    </span>
+                  )}
                 </div>
                 <p className="text-[10px] text-slate-500 mt-0.5">
                   Copies a high-resolution Invoice PNG to clipboard so pressing Ctrl+V in WhatsApp attaches the invoice image immediately.
@@ -3201,21 +3276,36 @@ export const SettingsView: React.FC = () => {
               </div>
               <input
                 type="checkbox"
-                checked={whatsappCopyImageToClipboard}
-                onChange={(e) => setWhatsappCopyImageToClipboard(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                disabled={!canUseCtrlVPng}
+                checked={canUseCtrlVPng && whatsappCopyImageToClipboard}
+                onChange={(e) => {
+                  if (!canUseCtrlVPng) return;
+                  setWhatsappCopyImageToClipboard(e.target.checked);
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-50"
               />
             </div>
           </div>
 
+          {!canUseWaCustomTemplates && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-semibold flex items-center justify-between gap-2">
+              <span>Custom WhatsApp Greeting &amp; Link Templates are currently locked on this shop&apos;s Subscription Plan / Feature Overrides. Saved template text remains preserved.</span>
+            </div>
+          )}
+
           {/* Official Meta WhatsApp Business Cloud API Authorization Block */}
-          <div className="p-4 rounded-2xl bg-emerald-50/40 border border-emerald-200/80 space-y-3 text-xs">
+          <div className={`p-4 rounded-2xl border space-y-3 text-xs ${canUseWaCloudApi ? 'bg-emerald-50/40 border-emerald-200/80' : 'bg-slate-50 border-slate-200 opacity-75'}`}>
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-emerald-700" />
                 <div>
-                  <span className="font-bold text-slate-900 block">
-                    Official Meta WhatsApp Business Cloud API (Optional Direct Background Send)
+                  <span className="font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                    <span>Official Meta WhatsApp Business Cloud API (Optional Direct Background Send)</span>
+                    {!canUseWaCloudApi && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-bold uppercase">
+                        Locked on Plan
+                      </span>
+                    )}
                   </span>
                   <span className="text-[10px] text-slate-500">
                     Connect official Meta Graph API credentials for one-click background PDF attachment sending (no unofficial automation or QR scraping).
@@ -3225,9 +3315,13 @@ export const SettingsView: React.FC = () => {
               <label className="inline-flex items-center gap-2 font-bold text-emerald-800 cursor-pointer shrink-0">
                 <input
                   type="checkbox"
+                  disabled={!canUseWaCloudApi}
                   checked={whatsappApiEnabled}
-                  onChange={(e) => setWhatsappApiEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500"
+                  onChange={(e) => {
+                    if (!canUseWaCloudApi) return;
+                    setWhatsappApiEnabled(e.target.checked);
+                  }}
+                  className="h-4 w-4 rounded border-emerald-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-50"
                 />
                 <span>Enable Cloud API</span>
               </label>
@@ -3240,10 +3334,11 @@ export const SettingsView: React.FC = () => {
                 </label>
                 <input
                   type="text"
+                  disabled={!canUseWaCloudApi}
                   value={whatsappPhoneNumberId}
                   onChange={(e) => setWhatsappPhoneNumberId(e.target.value)}
                   placeholder="e.g. 109283746512345"
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800 disabled:bg-slate-100"
                 />
               </div>
               <div>
@@ -3252,10 +3347,11 @@ export const SettingsView: React.FC = () => {
                 </label>
                 <input
                   type="password"
+                  disabled={!canUseWaCloudApi}
                   value={whatsappAccessToken}
                   onChange={(e) => setWhatsappAccessToken(e.target.value)}
                   placeholder="EAAGm0PX4ZCpsBA..."
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs text-slate-800 disabled:bg-slate-100"
                 />
               </div>
             </div>
@@ -3282,7 +3378,8 @@ export const SettingsView: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+            disabled={!canModifySettings}
+            className="hidden sm:flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Changes</span>
@@ -3448,7 +3545,13 @@ export const SettingsView: React.FC = () => {
           )}
 
           {/* Scope 2: Shop-Level Passcode (Admins) */}
-          {passcodeScope === 'shop' && isAdmin && (
+          {passcodeScope === 'shop' && isAdmin && !canUsePasscodeLock && (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 font-semibold flex items-center gap-2">
+              <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>Shop-level 4-digit Passcode Lock is not enabled on this branch&apos;s current subscription plan or overrides. Contact Super Admin to enable App Passcode &amp; Window Security Lock.</span>
+            </div>
+          )}
+          {passcodeScope === 'shop' && isAdmin && canUsePasscodeLock && (
             <div className="space-y-4">
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-50 border border-slate-200">
                 <div>
@@ -3579,7 +3682,7 @@ export const SettingsView: React.FC = () => {
         {savedSuccess ? (
           <div className="flex items-center gap-1.5 text-emerald-700 font-bold">
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>Settings saved successfully &amp; synced across Quick Line Phone!</span>
+            <span>Settings saved successfully!</span>
           </div>
         ) : (
           <div className="text-slate-500 text-[11px] sm:text-xs">
@@ -3591,10 +3694,11 @@ export const SettingsView: React.FC = () => {
       <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
         <button
           type="submit"
-          className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs shadow-md transition-all active:scale-98 cursor-pointer"
+          disabled={!canModifySettings}
+          className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-black text-xs shadow-md transition-all active:scale-98 cursor-pointer"
         >
           <Save className="w-4 h-4" />
-          <span>Save Settings Changes</span>
+          <span>{canModifySettings ? 'Save Settings Changes' : 'Save Locked (Read-Only Role)'}</span>
         </button>
       </div>
     </div>

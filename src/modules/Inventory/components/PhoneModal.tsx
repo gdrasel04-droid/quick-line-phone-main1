@@ -19,7 +19,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
   const { state, storage } = useStorage();
   const formRef = useRef<HTMLFormElement>(null);
   const standardPhoneBrands = ['Apple', 'Samsung', 'Xiaomi', 'Honor', 'Huawei', 'Google', 'OnePlus', 'Realme', 'Oppo'];
-  const [brandOption, setBrandOption] = useState<string>('Apple');
+  const [brandOption, setBrandOption] = useState<string>('');
   const [customBrand, setCustomBrand] = useState<string>('');
   const [model, setModel] = useState(phone?.model || '');
   const [productName, setProductName] = useState(phone?.productName || '');
@@ -27,9 +27,9 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
   const [imei2, setImei2] = useState(phone?.imei2 || '');
   const [serialNumber, setSerialNumber] = useState(phone?.serialNumber || '');
   const [barcode, setBarcode] = useState(phone?.barcode || '');
-  const [storageCap, setStorageCap] = useState(phone?.storage || '256GB');
-  const [ram, setRam] = useState(phone?.ram || '8GB');
-  const [color, setColor] = useState(phone?.color || 'Black');
+  const [storageCap, setStorageCap] = useState(phone?.storage || '');
+  const [ram, setRam] = useState(phone?.ram || '');
+  const [color, setColor] = useState(phone?.color || '');
   const [condition, setCondition] = useState<PhoneCondition>(phone?.condition || 'new');
   const [purchasePrice, setPurchasePrice] = useState(
     phone ? (phone.purchasePrice ?? phone.purchaseCost ?? 0).toString() : ''
@@ -38,7 +38,7 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
     phone ? (phone.sellingPrice ?? 0).toString() : ''
   );
   const [status, setStatus] = useState<PhoneStatus>(phone?.status || 'in_stock');
-  const [warranty, setWarranty] = useState(phone?.warranty || '1 Year Official Warranty');
+  const [warranty, setWarranty] = useState(phone?.warranty || '');
   const [supplier, setSupplier] = useState(phone?.supplier || phone?.supplierName || '');
   const [notes, setNotes] = useState(phone?.notes || '');
   const [formError, setFormError] = useState<string | null>(null);
@@ -71,22 +71,22 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
       setNotes(phone.notes || '');
     } else if (isOpen) {
       setModel('');
-      setBrandOption('Apple');
+      setBrandOption('');
       setCustomBrand('');
       setProductName('');
       setImei1('');
       setImei2('');
       setSerialNumber('');
       setBarcode(storage.generateUniqueBarcode());
-      setStorageCap('256GB');
-      setRam('8GB');
-      setColor('Natural Titanium');
+      setStorageCap('');
+      setRam('');
+      setColor('');
       setCondition('new');
       setPurchasePrice('');
       setSellingPrice('');
       setStatus('in_stock');
-      setWarranty('1 Year Apple Official Warranty');
-      setSupplier('Al-Ghalia Electronics W.L.L');
+      setWarranty('');
+      setSupplier('');
       setNotes('');
     }
   }, [phone, isOpen]);
@@ -212,10 +212,12 @@ export const PhoneModal: React.FC<PhoneModalProps> = ({
                 Brand *
               </label>
               <select
+                required
                 value={brandOption}
                 onChange={(e) => setBrandOption(e.target.value)}
                 className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
+                <option value="">Select Brand...</option>
                 <option value="Apple">Apple</option>
                 <option value="Samsung">Samsung</option>
                 <option value="Xiaomi">Xiaomi</option>

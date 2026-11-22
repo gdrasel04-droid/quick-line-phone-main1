@@ -28,7 +28,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     product?.category || defaultCategory || 'accessories'
   );
   const standardBrands = ['Apple', 'Samsung', 'Xiaomi', 'Huawei', 'Honor', 'Google', 'OnePlus', 'Anker', 'Belkin', 'Baseus', 'JBL'];
-  const [brandOption, setBrandOption] = useState<string>('Apple');
+  const [brandOption, setBrandOption] = useState<string>('');
   const [customBrand, setCustomBrand] = useState<string>('');
   const [model, setModel] = useState(product?.model || '');
   const [purchasePrice, setPurchasePrice] = useState(
@@ -38,16 +38,16 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     product ? (product.sellingPrice ?? 0).toString() : ''
   );
   const [quantity, setQuantity] = useState(
-    product ? ((product.quantity ?? product.stock) ?? 0).toString() : '5'
+    product ? ((product.quantity ?? product.stock) ?? 0).toString() : ''
   );
   const [minimumStock, setMinimumStock] = useState(
-    product ? ((product.minimumStock ?? product.reorderLevel) ?? 0).toString() : '2'
+    product ? ((product.minimumStock ?? product.reorderLevel) ?? 0).toString() : ''
   );
   const [supplier, setSupplier] = useState(
     product?.supplier || product?.supplierName || ''
   );
-  const [warranty, setWarranty] = useState(product?.warranty || '1 Year Warranty');
-  const [location, setLocation] = useState(product?.location || 'Showcase 1');
+  const [warranty, setWarranty] = useState(product?.warranty || '');
+  const [location, setLocation] = useState(product?.location || '');
   const [hasImei, setHasImei] = useState(product?.hasImei || false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -73,24 +73,23 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       setMinimumStock(((product.minimumStock ?? product.reorderLevel) ?? 0).toString());
       setSupplier(product.supplier || product.supplierName || '');
       setWarranty(product.warranty ?? '');
-      setLocation(product.location || 'Showcase 1');
+      setLocation(product.location || '');
       setHasImei(product.hasImei || false);
     } else if (isOpen) {
-      const generatedCode = `QLP-${Date.now().toString().slice(-6)}`;
       setName('');
-      setSku(generatedCode);
+      setSku('');
       setBarcode(storage.generateUniqueBarcode());
       setCategory(defaultCategory || 'accessories');
-      setBrandOption('Apple');
+      setBrandOption('');
       setCustomBrand('');
       setModel('');
       setPurchasePrice('');
       setSellingPrice('');
-      setQuantity('10');
-      setMinimumStock('3');
-      setSupplier('Al-Ghalia Electronics W.L.L');
-      setWarranty('1 Year Warranty');
-      setLocation(defaultCategory === 'spare_parts' ? 'Workshop Drawer' : 'Showcase 1');
+      setQuantity('');
+      setMinimumStock('');
+      setSupplier('');
+      setWarranty('');
+      setLocation('');
       setHasImei(false);
     }
   }, [product, defaultCategory, isOpen]);
@@ -129,7 +128,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     const stockNum = parseInt(quantity, 10) || 0;
     const minStockNum = parseInt(minimumStock, 10) || 0;
 
-    const finalBrand = (brandOption === 'Others' ? (customBrand.trim() || 'Others') : brandOption).trim();
+    const finalBrand = (brandOption === 'Others' ? (customBrand.trim() || 'Others') : brandOption).trim() || 'General';
 
     const resolvedProductType =
       category === 'spare_parts'
@@ -250,10 +249,9 @@ export const ProductModal: React.FC<ProductModalProps> = ({
               </label>
               <input
                 type="text"
-                required
                 value={sku}
                 onChange={(e) => setSku(e.target.value)}
-                placeholder="e.g. PH-IP15PM-256"
+                placeholder="Auto-generated if left blank"
                 className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-blue-500 focus:outline-none"
               />
             </div>
@@ -319,10 +317,12 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                 Brand *
               </label>
               <select
+                required
                 value={brandOption}
                 onChange={(e) => setBrandOption(e.target.value)}
                 className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-blue-500 focus:outline-none"
               >
+                <option value="">Select Brand...</option>
                 <option value="Apple">Apple</option>
                 <option value="Samsung">Samsung</option>
                 <option value="Xiaomi">Xiaomi</option>

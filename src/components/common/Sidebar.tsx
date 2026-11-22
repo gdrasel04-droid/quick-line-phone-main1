@@ -28,6 +28,8 @@ import {
   Calculator,
   ClipboardCheck,
   HandCoins,
+  BellRing,
+  Zap,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -85,6 +87,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         { id: 'imei', label: 'IMEI Management', icon: Smartphone },
         { id: 'accessories', label: 'Accessories', icon: Headphones },
         { id: 'purchases', label: 'Purchase & PO', icon: Truck },
+        { id: 'quick_purchase', label: 'Quick Purchase', icon: Zap },
         {
           id: 'consignment',
           label: 'Consignment Stock',
@@ -116,6 +119,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         },
         { id: 'warranty_lookup', label: 'Warranty Lookup', icon: ShieldCheck },
         { id: 'customers', label: 'Customers', icon: Users },
+        { id: 'reminder_hub', label: 'Reminder Message Hub', icon: BellRing },
         { id: 'suppliers', label: 'Suppliers', icon: Building2 },
       ],
     },
@@ -178,7 +182,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
           </h1>
           <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1 font-medium">
             <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-            POS Sitra, Bahrain
+            {state.settings.address || state.settings.location || 'Point of Sale'}
           </p>
         </div>
       </div>

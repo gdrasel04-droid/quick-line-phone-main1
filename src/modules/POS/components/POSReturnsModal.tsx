@@ -186,9 +186,11 @@ export const POSReturnsModal: React.FC<POSReturnsModalProps> = ({
                     <div className="font-mono font-black text-blue-600 text-base">
                       {formatBHD(selectedSale.grandTotal)}
                     </div>
-                    <div className="text-[10px] text-emerald-700 font-semibold font-mono">
-                      Profit: +{formatBHD(selectedSale.grossProfit || 0)}
-                    </div>
+                    {storage.hasSpecialPermission('viewProfitAndCost') && (
+                      <div className="text-[10px] text-emerald-700 font-semibold font-mono">
+                        Profit: +{formatBHD(selectedSale.grossProfit || 0)}
+                      </div>
+                    )}
                   </div>
                 </div>
 

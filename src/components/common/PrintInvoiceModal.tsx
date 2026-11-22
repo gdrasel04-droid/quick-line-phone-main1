@@ -73,7 +73,17 @@ import {
   getSaleItemDiscountDisplay,
   getInvoiceSummaryMetrics,
   recalculateSaleItemWithDiscount,
+  resolveSaleVatPresentation,
+  roundBHD,
 } from '../../utils/invoiceDiscountSummary';
+import {
+  computeConsignmentSellingVat,
+  normalizeVatRatePercent,
+} from '../../utils/consignmentVat';
+import {
+  buildOriginalInvoiceWarrantyRemarks,
+  formatOriginalInvoiceRemarkLines,
+} from '../../utils/warrantyReplacementService';
 import { publishPublicInvoiceForSale } from '../../services/publicInvoiceService';
 
 interface PrintInvoiceModalProps {
@@ -96,8 +106,32 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const { state, storage } = useStorage();
   const sale = useMemo(() => {
     if (!saleProp) return null;
-    return state.sales?.find((s) => s.id === saleProp.id) || saleProp;
-  }, [saleProp, state.sales]);
+    const fromSales = state.sales?.find((s) => s.id === saleProp.id);
+    if (fromSales) return fromSales;
+    const fromInv = state.invoices?.find(
+      (inv) => inv.id === saleProp.id || inv.invoiceNumber === saleProp.invoiceNumber
+    );
+    if (fromInv) {
+      return {
+        ...saleProp,
+        salesmanId: fromInv.salesmanId !== undefined ? fromInv.salesmanId : saleProp.salesmanId,
+        salesmanName: fromInv.salesmanName !== undefined ? fromInv.salesmanName : saleProp.salesmanName,
+        isFieldSale: fromInv.isFieldSale !== undefined ? fromInv.isFieldSale : saleProp.isFieldSale,
+        cashierName: fromInv.cashierName !== undefined ? fromInv.cashierName : saleProp.cashierName,
+      };
+    }
+    return saleProp;
+  }, [saleProp, state.sales, state.invoices]);
+
+  const warrantyReplacementsForSale = useMemo(() => {
+    if (!sale) return [];
+    return storage.getWarrantyReplacementsForSale(sale.id, sale.invoiceNumber);
+  }, [sale, state.warranty_replacements, storage]);
+
+  const warrantyRemarkGroups = useMemo(() => {
+    if (!sale) return [];
+    return buildOriginalInvoiceWarrantyRemarks(sale, warrantyReplacementsForSale, state.products);
+  }, [sale, warrantyReplacementsForSale, state.products]);
 
   const [isEditMode, setIsEditMode] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState(0);
@@ -117,6 +151,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     storage.getActiveShop();
   const invoiceSettings = storage.getShopSettings(currentBranch?.id || invoiceShopId);
   const isMainShop = currentBranch?.id === 'branch_1';
+
+  // Effective Subscription Plan + Custom Feature Overrides for this shop
+  const canSendWhatsApp = storage.hasFeatureAccess('whatsapp.send_invoice', invoiceShopId);
+  const canWhatsAppNormalText = storage.hasFeatureAccess('whatsapp.normal_text', invoiceShopId);
+  const canCtrlVPng = storage.hasFeatureAccess('whatsapp.ctrl_v_png', invoiceShopId);
+  const canPdfImageAttachment = storage.hasFeatureAccess('whatsapp.pdf_image_attachment', invoiceShopId);
+  const canCustomTemplates = storage.hasFeatureAccess('whatsapp.custom_templates', invoiceShopId);
+  const canCloudApi = storage.hasFeatureAccess('special.whatsapp_cloud_api', invoiceShopId);
+  const canPrintThermal80 = storage.hasFeatureAccess('action.invoice_print_thermal', invoiceShopId);
+  const canPrintThermal58 = storage.hasFeatureAccess('action.invoice_thermal_58mm', invoiceShopId);
+  const canPrintPdf = storage.hasFeatureAccess('action.invoice_print_pdf', invoiceShopId);
+  const canEditRefundInvoice = storage.hasFeatureAccess('action.invoice_edit_refund', invoiceShopId);
+  const canCustomBranding = storage.hasFeatureAccess('special.premium_invoice_themes', invoiceShopId);
 
   const availableProductsForEdit = useMemo(() => {
     return (state.products || []).filter((p) => p.status !== 'archived' && (p.stock || 0) > 0);
@@ -337,29 +384,27 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
   // Saved Shop Settings (Requirement 8: Shop Logo and Shop Details come from saved Settings)
   const shopName =
-    invoiceSettings.shopName || invoiceSettings.storeName || currentBranch?.name || (isMainShop ? 'Quick Line Phone' : '');
-  const shopTagline =
-    invoiceSettings.tagline || (isMainShop ? 'Mobile Phones, Accessories & Certified Repair Center' : '');
+    invoiceSettings.shopName || invoiceSettings.storeName || currentBranch?.name || '';
+  const shopTagline = invoiceSettings.tagline || '';
   const shopAddress =
-    invoiceSettings.address || invoiceSettings.location || currentBranch?.location || (isMainShop ? 'Kingdom of Bahrain' : '');
-  const shopPhone =
-    invoiceSettings.phone || currentBranch?.phone || (isMainShop ? '+973 3998 7412' : '');
+    invoiceSettings.address || invoiceSettings.location || currentBranch?.location || '';
+  const shopPhone = invoiceSettings.phone || currentBranch?.phone || '';
   const shopEmail = invoiceSettings.email || currentBranch?.email || '';
-  const shopCr =
-    invoiceSettings.crNumber || currentBranch?.crNumber || (isMainShop ? '89421-3' : '');
-  const isVatEnabled =
-    invoiceSettings.vatEnabled !== false && invoiceSettings.enableVat !== false;
+  const shopCr = invoiceSettings.crNumber || currentBranch?.crNumber || '';
+  const saleVatPresentation = resolveSaleVatPresentation(sale, invoiceSettings);
+  const isVatEnabled = isSale
+    ? saleVatPresentation.isVatApplied
+    : invoiceSettings.vatEnabled !== false && invoiceSettings.enableVat !== false;
   const shopVatNumber = isVatEnabled
     ? (invoiceSettings.vatNumber || '').trim()
     : '';
-  const rawSavedTaxRate = Number(invoiceSettings.taxRate ?? 10);
   const configuredTaxRate =
-    !isNaN(rawSavedTaxRate) && rawSavedTaxRate > 0
-      ? rawSavedTaxRate < 1
-        ? Number((rawSavedTaxRate * 100).toFixed(2))
-        : rawSavedTaxRate
-      : 10;
-  const displayTaxRate = configuredTaxRate;
+    normalizeVatRatePercent(invoiceSettings.taxRate ?? 10) || 10;
+  const displayTaxRate = isSale
+    ? saleVatPresentation.taxRatePercent
+    : isVatEnabled
+    ? configuredTaxRate
+    : 0;
   const shopFooterText = (
     invoiceSettings.invoiceFooter ??
     invoiceSettings.receiptFooterText ??
@@ -441,12 +486,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   useEffect(() => {
     let isMounted = true;
     if (isVatEnabled && isVatQrOptionEnabledForShop(invoiceSettings) && isSale && sale) {
-      const normalizedSaleTaxRate =
-        typeof sale.taxRate === 'number' && !isNaN(sale.taxRate) && sale.taxRate >= 0
-          ? sale.taxRate > 0 && sale.taxRate < 1
-            ? Number((sale.taxRate * 100).toFixed(2))
-            : sale.taxRate
-          : configuredTaxRate;
+      const normalizedSaleTaxRate = saleVatPresentation.taxRatePercent;
 
       const resolvedSaleShopId = (sale.shopId || currentBranch?.id || invoiceShopId || 'branch_1').trim();
       generateVatInvoiceQrResult({
@@ -767,26 +807,58 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         if (i !== existingIdx) return it;
         const nextQty = (it.quantity || 1) + cleanQty;
         const price = Number(it.unitPrice) || Number(product.sellingPrice) || 0;
-        const disc = Number(it.discount) || 0;
+        const recalc = recalculateSaleItemWithDiscount(it, nextQty, price);
         return {
           ...it,
           quantity: nextQty,
-          total: Number(Math.max(0, nextQty * price - disc).toFixed(3)),
+          ...recalc,
         };
       });
     } else {
-      const unitPrice = Number(product.sellingPrice) || 0;
+      const rawSellingPrice = Math.max(0, Number(product.sellingPrice) || 0);
+      const isSaleVatOn = saleVatPresentation.isVatApplied && saleVatPresentation.taxRatePercent > 0;
+      const pricing = isSaleVatOn
+        ? invoiceSettings.pricesIncludeTax === true
+          ? {
+              unitPrice: computeConsignmentSellingVat({
+                enteredSellingPrice: rawSellingPrice,
+                sellingVatApplicable: true,
+                sellingVatMode: 'inclusive',
+                vatRate: saleVatPresentation.taxRatePercent,
+                shopVatEnabled: true,
+              }).sellingPriceExclVat,
+              vatApplicable: true,
+              taxRate: saleVatPresentation.taxRatePercent,
+              sellingVatMode: 'inclusive' as const,
+            }
+          : {
+              unitPrice: roundBHD(rawSellingPrice),
+              vatApplicable: true,
+              taxRate: saleVatPresentation.taxRatePercent,
+              sellingVatMode: 'exclusive' as const,
+            }
+        : {
+            unitPrice: roundBHD(rawSellingPrice),
+            vatApplicable: false,
+            taxRate: 0,
+            sellingVatMode: 'exempt' as const,
+          };
       const unitCost = Number(product.costPrice) || 0;
+      const lineSub = roundBHD(pricing.unitPrice * cleanQty);
       const newItem: SaleItem = {
         productId: product.id,
         productName: product.name,
         sku: product.sku || product.code,
         category: product.category || 'accessories',
         unitCost,
-        unitPrice,
+        unitPrice: pricing.unitPrice,
         quantity: cleanQty,
+        subtotal: lineSub,
         discount: 0,
-        total: Number((unitPrice * cleanQty).toFixed(3)),
+        total: lineSub,
+        vatApplicable: pricing.vatApplicable,
+        taxRate: pricing.taxRate,
+        sellingVatMode: pricing.sellingVatMode,
         imeiNumbers: imeiList,
         warranty: product.warranty?.trim() || undefined,
       };
@@ -821,18 +893,27 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         return;
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P' || e.code === 'KeyP')) {
+        if (!canPrintThermal80 && !canPrintPdf) return;
         e.preventDefault();
         e.stopPropagation();
-        handlePrintThermal80mm('ctrl+p');
+        if (canPrintThermal80) {
+          handlePrintThermal80mm('ctrl+p');
+        } else {
+          handlePrintA4Invoice();
+        }
         return;
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === 'w' || e.key === 'W' || e.code === 'KeyW')) {
+        if (!canSendWhatsApp) {
+          setMissingPhoneWarning('WhatsApp Invoice Sending is not enabled on this shop\'s subscription plan.');
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         handleWhatsAppClick();
         return;
       }
-      if (isAdmin && sale && sale.status !== 'refunded' && sale.items.length > 0) {
+      if (isAdmin && canEditRefundInvoice && sale && sale.status !== 'refunded' && sale.items.length > 0) {
         if (e.key === 'F2') {
           e.preventDefault();
           e.stopPropagation();
@@ -907,11 +988,18 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   // Reusable Formatted Text for Sharing & Copying (Uses saved Settings)
   const generateShareText = (): string => {
     const shop = shopName;
-    const phoneLine = `Tel: ${shopPhone}`;
-    const emailLine = shopEmail ? `Email: ${shopEmail}` : '';
+    const contactLine = [
+      shopPhone ? `Tel: ${shopPhone}` : '',
+      shopEmail ? `Email: ${shopEmail}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
     const address = shopAddress;
-    const crVat =
-      isVatEnabled && shopVatNumber ? `CR: ${shopCr} | VAT TRN: ${shopVatNumber}` : `CR: ${shopCr}`;
+    const crVatParts = [
+      shopCr ? `CR: ${shopCr}` : '',
+      isVatEnabled && shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+    ].filter(Boolean);
+    const crVat = crVatParts.join(' | ');
     const customMsg1 = (invoiceSettings.whatsappCustomMessage1 || '').trim();
     const customMsg = formatStructuredWhatsAppCustomBlock(
       invoiceSettings.whatsappCustomMessage,
@@ -940,11 +1028,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
       return (
         (customMsg1 ? `${customMsg1}\n\n` : '') +
-        `🧾 *${shop}*\n` +
+        (shop ? `🧾 *${shop}*\n` : '') +
         `*${isVatActive ? 'Simplified Tax Invoice / فاتورة ضريبية مبسطة' : 'Sales Invoice / فاتورة مبيعات'}*\n` +
-        `${address}\n` +
-        `${phoneLine}${emailLine ? ` | ${emailLine}` : ''}\n` +
-        `${crVat}\n` +
+        (address ? `${address}\n` : '') +
+        (contactLine ? `${contactLine}\n` : '') +
+        (crVat ? `${crVat}\n` : '') +
         `----------------------------------------\n` +
         `Invoice No: ${sale.invoiceNumber}\n` +
         `Date: ${invoiceDateTime.date} | Time: ${invoiceDateTime.time}\n` +
@@ -965,6 +1053,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
           ? `*Due Balance: ${formatBHD(sale.dueAmount)}*\n`
           : `Due Balance: 0.000 BHD (Settled in Full)\n`) +
         (sanitizeCustomerNotes(sale.notes) ? `Notes: ${sanitizeCustomerNotes(sale.notes)}\n` : '') +
+        (warrantyRemarkGroups.length > 0
+          ? `----------------------------------------\n${formatOriginalInvoiceRemarkLines(warrantyRemarkGroups).join('\n')}\n`
+          : '') +
         `----------------------------------------\n` +
         `*Thank you for shopping with us! / شكراً لتسوقكم معنا*\n` +
         `${shopFooterText}` +
@@ -987,11 +1078,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
       return (
         (customMsg1 ? `${customMsg1}\n\n` : '') +
-        `🔧 *${shop}*\n` +
+        (shop ? `🔧 *${shop}*\n` : '') +
         `*Repair Job Ticket / سند استلام صيانة*\n` +
-        `${address}\n` +
-        `${phoneLine}${emailLine ? ` | ${emailLine}` : ''}\n` +
-        `${crVat}\n` +
+        (address ? `${address}\n` : '') +
+        (contactLine ? `${contactLine}\n` : '') +
+        (crVat ? `${crVat}\n` : '') +
         `----------------------------------------\n` +
         `Repair ID: ${repairTicket.ticketNumber}\n` +
         `Date/Time: ${invoiceDateTime.date} ${invoiceDateTime.time}\n` +
@@ -1024,6 +1115,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   };
 
   const handleCopyText = async () => {
+    if (!canWhatsAppNormalText) {
+      setMissingPhoneWarning('Normal WhatsApp Text Message is disabled on this shop\'s subscription plan.');
+      return;
+    }
     try {
       const text = buildWhatsAppInvoiceMessage({
         sale,
@@ -1033,6 +1128,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         salesmenList: state.salesmen,
         invoiceDateTime,
         paymentInfo,
+        shopId: invoiceShopId,
+        featureAccess: {
+          allowNormalText: canWhatsAppNormalText,
+          allowCustomTemplates: canCustomTemplates,
+        },
       });
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -1052,6 +1152,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     overridePhone?: string;
     isTestToShop?: boolean;
   }) => {
+    if (!canSendWhatsApp) {
+      setMissingPhoneWarning('WhatsApp Invoice Sending is disabled on this shop\'s current subscription plan.');
+      return;
+    }
     if (isSendingWhatsApp) return;
     setIsSendingWhatsApp(true);
     setMissingPhoneWarning(null);
@@ -1071,7 +1175,21 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         paymentInfo,
         overridePhone: options?.overridePhone,
         isTestToShop: options?.isTestToShop,
+        shopId: invoiceShopId,
+        featureAccess: {
+          allowSendInvoice: canSendWhatsApp,
+          allowNormalText: canWhatsAppNormalText,
+          allowCtrlVPng: canCtrlVPng,
+          allowPdfImageAttachment: canPdfImageAttachment,
+          allowCustomTemplates: canCustomTemplates,
+          allowCloudApi: canCloudApi,
+        },
       });
+
+      if (result.status === 'error') {
+        setMissingPhoneWarning(result.errorMessage || 'WhatsApp dispatch is restricted for this shop.');
+        return;
+      }
 
       if (result.status === 'missing_phone') {
         // Requirement 18: If a customer has no WhatsApp/phone number, show a clear message instead of failing
@@ -1336,22 +1454,25 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                 >
                   80mm
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setThermalRollWidth('58mm')}
-                  className={`px-2 py-0.5 rounded font-medium transition-all ${
-                    thermalRollWidth === '58mm'
-                      ? 'bg-slate-700 text-white font-bold shadow-xs'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Compact 58mm Mobile POS Roll"
-                >
-                  58mm
-                </button>
+                {canPrintThermal58 && (
+                  <button
+                    type="button"
+                    onClick={() => setThermalRollWidth('58mm')}
+                    className={`px-2 py-0.5 rounded font-medium transition-all ${
+                      thermalRollWidth === '58mm'
+                        ? 'bg-slate-700 text-white font-bold shadow-xs'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                    title="Compact 58mm Mobile POS Roll"
+                  >
+                    58mm
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Quick Invoice Theme Selector */}
+            {/* Quick Invoice Theme Selector (gated by custom branding when restricted) */}
+            {canCustomBranding && (
             <div className="bg-slate-800 p-0.5 rounded-lg flex items-center gap-1 border border-slate-700">
               {(
                 ['green', 'blue', 'white', 'slate', 'classic'] as InvoiceThemeOption[]
@@ -1379,7 +1500,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                 );
               })}
             </div>
-            {/* Prominent One-Click "Send Invoice on WhatsApp" Button (Requirements 1, 2, 3, 4, 5, 11, 12) */}
+            )}
+            {/* Prominent One-Click "Send Invoice on WhatsApp" Button */}
+            {canSendWhatsApp && (
             <button
               type="button"
               id="btn-send-invoice-whatsapp"
@@ -1401,8 +1524,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   : 'Send Invoice on WhatsApp'}
               </span>
             </button>
+            )}
 
-            {Boolean(invoiceSettings.whatsappConnected) && (
+            {canSendWhatsApp && Boolean(invoiceSettings.whatsappConnected) && (
               <span
                 className="hidden xl:inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-emerald-950/70 text-emerald-300 border border-emerald-700/50 text-[10.5px] font-mono font-bold"
                 title={`Shop WhatsApp is linked: ${invoiceSettings.whatsappConnectedPhone || invoiceSettings.whatsappBusinessPhone || ''}`}
@@ -1441,24 +1565,26 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   <div className="px-3 py-1.5 border-b border-slate-100 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
                     WhatsApp &amp; Share Options
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShareMenuOpen(false);
-                      handleWhatsAppClick();
-                    }}
-                    className="w-full px-3 py-2 text-left text-xs font-semibold hover:bg-emerald-50 text-emerald-700 flex items-center gap-2 transition-colors"
-                  >
-                    <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>
-                      Send to Customer (
-                      {normalizedCustomerWhatsApp.isValid
-                        ? normalizedCustomerWhatsApp.displayPhone
-                        : 'No Phone Saved'}
-                      )
-                    </span>
-                  </button>
-                  {savedShopTestPhone && (
+                  {canSendWhatsApp && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareMenuOpen(false);
+                        handleWhatsAppClick();
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-semibold hover:bg-emerald-50 text-emerald-700 flex items-center gap-2 transition-colors"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>
+                        Send to Customer (
+                        {normalizedCustomerWhatsApp.isValid
+                          ? normalizedCustomerWhatsApp.displayPhone
+                          : 'No Phone Saved'}
+                        )
+                      </span>
+                    </button>
+                  )}
+                  {canSendWhatsApp && savedShopTestPhone && (
                     <button
                       type="button"
                       onClick={handleTestWhatsAppToShop}
@@ -1468,17 +1594,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       <span>Test Send to Shop ({savedShopTestPhone})</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShareMenuOpen(false);
-                      setShowWhatsAppApiModal(true);
-                    }}
-                    className="w-full px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 text-slate-700 flex items-center gap-2 transition-colors"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 text-blue-600" />
-                    <span>Official WhatsApp Business API Login</span>
-                  </button>
+                  {canCloudApi && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareMenuOpen(false);
+                        setShowWhatsAppApiModal(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 text-slate-700 flex items-center gap-2 transition-colors"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Official WhatsApp Business API Login</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1490,58 +1618,66 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                     <Share2 className="w-3.5 h-3.5 text-indigo-600" />
                     <span>Device Share Sheet / PDF</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleCopyText}
-                    className="w-full px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 text-slate-700 flex items-center gap-2 transition-colors"
-                  >
-                    {copied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5 text-slate-500" />
-                    )}
-                    <span>{copied ? 'Copied to Clipboard!' : 'Copy Invoice Message'}</span>
-                  </button>
+                  {canWhatsAppNormalText && (
+                    <button
+                      type="button"
+                      onClick={handleCopyText}
+                      className="w-full px-3 py-2 text-left text-xs font-medium hover:bg-slate-100 text-slate-700 flex items-center gap-2 transition-colors"
+                    >
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                      <span>{copied ? 'Copied to Clipboard!' : 'Copy Invoice Message'}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
 
             {/* Save as PDF Button */}
-            <button
-              type="button"
-              onClick={handleSavePdf}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors shadow-xs"
-              title="Save or export invoice as PDF via browser print dialog"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Save as PDF</span>
-              <span className="sm:hidden">PDF</span>
-            </button>
+            {canPrintPdf && (
+              <button
+                type="button"
+                onClick={handleSavePdf}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors shadow-xs"
+                title="Save or export invoice as PDF via browser print dialog"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Save as PDF</span>
+                <span className="sm:hidden">PDF</span>
+              </button>
+            )}
 
-            {/* Separate 80mm Thermal Print vs A4 Invoice Print Buttons (Requirement 5 & 12) */}
-            <button
-              type="button"
-              id="btn-print-80mm-thermal"
-              onClick={() => handlePrintThermal80mm('button')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
-              title={`Print 80mm Thermal Receipt on ${savedThermalPrinter} (Ctrl+P)`}
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print 80mm Thermal (Ctrl+P)</span>
-            </button>
+            {/* Separate 80mm Thermal Print vs A4 Invoice Print Buttons */}
+            {canPrintThermal80 && (
+              <button
+                type="button"
+                id="btn-print-80mm-thermal"
+                onClick={() => handlePrintThermal80mm('button')}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
+                title={`Print 80mm Thermal Receipt on ${savedThermalPrinter} (Ctrl+P)`}
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print 80mm Thermal (Ctrl+P)</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              id="btn-print-a4-invoice"
-              onClick={handlePrintA4Invoice}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs transition-colors shadow-xs cursor-pointer border border-slate-600"
-              title={`Print Standard A4 Invoice on ${savedA4Printer}`}
-            >
-              <FileText className="w-3.5 h-3.5 text-blue-300" />
-              <span>Print A4</span>
-            </button>
+            {canPrintPdf && (
+              <button
+                type="button"
+                id="btn-print-a4-invoice"
+                onClick={handlePrintA4Invoice}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs transition-colors shadow-xs cursor-pointer border border-slate-600"
+                title={`Print Standard A4 Invoice on ${savedA4Printer}`}
+              >
+                <FileText className="w-3.5 h-3.5 text-blue-300" />
+                <span>Print A4</span>
+              </button>
+            )}
 
-            {isAdmin && isSale && sale && sale.status !== 'refunded' && (
+            {isAdmin && canEditRefundInvoice && isSale && sale && sale.status !== 'refunded' && (
               <button
                 type="button"
                 id="btn-toggle-invoice-edit-mode"
@@ -1908,7 +2044,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {preparedPdfBlob && (
+                {canPdfImageAttachment && preparedPdfBlob && (
                   <button
                     type="button"
                     onClick={() => downloadPdfBlob(preparedPdfBlob, lastWhatsAppDispatch.pdfFilename)}
@@ -1919,7 +2055,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                     <span>PDF Attachment</span>
                   </button>
                 )}
-                {preparedImageBlob && (
+                {canPdfImageAttachment && preparedImageBlob && (
                   <button
                     type="button"
                     onClick={handleDownloadPreparedImage}
@@ -2291,43 +2427,54 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       </div>
                     )
                   )}
-                  <h2 className="text-[13px] font-black tracking-tight break-words [overflow-wrap:anywhere] uppercase text-black leading-[1.1]">
-                    {shopName}
-                  </h2>
-                  <div className="text-[10.5px] font-arabic font-black text-black leading-[1.1]">
-                    كويك لاين فون
-                  </div>
-                  <div className="text-[9px] font-bold text-black break-words [overflow-wrap:anywhere] leading-[1.1]">
-                    {shopTagline}
-                  </div>
-                  <div className="text-[9px] font-bold text-black break-words [overflow-wrap:anywhere] leading-[1.1]">
-                    {shopAddress}
-                  </div>
-                  <div className="text-[9px] font-black text-black font-mono flex flex-wrap items-center justify-center gap-x-2 leading-[1.1]">
-                    <span className="inline-flex items-center gap-0.5">
-                      <Phone className="w-2.5 h-2.5 text-black shrink-0 fill-black stroke-[2.5]" />
-                      <span>Tel: {shopPhone}</span>
-                    </span>
-                    {shopEmail && <span>Email: {shopEmail}</span>}
-                  </div>
+                  {shopName && (
+                    <h2 className="text-[13px] font-black tracking-tight break-words [overflow-wrap:anywhere] uppercase text-black leading-[1.1]">
+                      {shopName}
+                    </h2>
+                  )}
+                  {shopTagline && (
+                    <div className="text-[9px] font-bold text-black break-words [overflow-wrap:anywhere] leading-[1.1]">
+                      {shopTagline}
+                    </div>
+                  )}
+                  {shopAddress && (
+                    <div className="text-[9px] font-bold text-black break-words [overflow-wrap:anywhere] leading-[1.1]">
+                      {shopAddress}
+                    </div>
+                  )}
+                  {(shopPhone || shopEmail) && (
+                    <div className="text-[9px] font-black text-black font-mono flex flex-wrap items-center justify-center gap-x-2 leading-[1.1]">
+                      {shopPhone && (
+                        <span className="inline-flex items-center gap-0.5">
+                          <Phone className="w-2.5 h-2.5 text-black shrink-0 fill-black stroke-[2.5]" />
+                          <span>Tel: {shopPhone}</span>
+                        </span>
+                      )}
+                      {shopEmail && <span>Email: {shopEmail}</span>}
+                    </div>
+                  )}
 
                   {/* Bahrain Commercial & Tax Registration Details */}
-                  <div
-                    className={`mt-0.5 pt-0.5 border-t border-black ${
-                      isVatEnabled && shopVatNumber
-                        ? 'grid grid-cols-2 gap-1 text-left'
-                        : 'text-center'
-                    } text-[9px] text-black font-mono font-black leading-[1.1]`}
-                  >
-                    <div className="break-all min-w-0">
-                      CR: <span className="font-black text-black">{shopCr}</span>
+                  {(shopCr || (isVatEnabled && shopVatNumber)) && (
+                    <div
+                      className={`mt-0.5 pt-0.5 border-t border-black ${
+                        shopCr && isVatEnabled && shopVatNumber
+                          ? 'grid grid-cols-2 gap-1 text-left'
+                          : 'text-center'
+                      } text-[9px] text-black font-mono font-black leading-[1.1]`}
+                    >
+                      {shopCr && (
+                        <div className="break-all min-w-0">
+                          CR: <span className="font-black text-black">{shopCr}</span>
+                        </div>
+                      )}
+                      {isVatEnabled && shopVatNumber && (
+                        <div className={`break-all min-w-0 ${shopCr ? 'text-right' : 'text-center'}`}>
+                          VAT: <span className="font-black text-black">{shopVatNumber}</span>
+                        </div>
+                      )}
                     </div>
-                    {isVatEnabled && shopVatNumber && (
-                      <div className="break-all text-right min-w-0">
-                        VAT: <span className="font-black text-black">{shopVatNumber}</span>
-                      </div>
-                    )}
-                  </div>
+                  )}
 
                   <div className="mt-0.5 inline-block px-1.5 py-0 rounded font-black text-[9px] uppercase tracking-wider break-words border border-black text-black bg-white leading-[1.15]">
                     {isSale
@@ -2414,12 +2561,18 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           </thead>
                           <tbody>
                             {sale.items.map((item, idx) => {
-                              const qty = Number(item.quantity) || 1;
                               const unitRate = Number(item.unitPrice) || 0;
-                              const taxFraction = (displayTaxRate || 0) / 100;
+                              const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+                              const itemTaxRate =
+                                item.vatApplicable === false || item.taxRate === 0
+                                  ? 0
+                                  : normalizedItemRate > 0
+                                  ? normalizedItemRate
+                                  : displayTaxRate || 0;
+                              const taxFraction = itemTaxRate / 100;
                               const unitVat = Number((unitRate * taxFraction).toFixed(3));
                               const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-                              const disp = getSaleItemDiscountDisplay(item, displayTaxRate);
+                              const disp = getSaleItemDiscountDisplay(item, itemTaxRate);
                               const isLastItem = idx === sale.items.length - 1;
                               const rowBorderCls = isLastItem ? '' : 'border-b border-black';
 
@@ -2762,6 +2915,38 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                   </div>
                 )}
 
+                {/* Warranty Replacement History Remark on Original Invoice */}
+                {isSale && sale && warrantyRemarkGroups.length > 0 && (
+                  <div className="mt-1 p-1.5 bg-white rounded border border-black text-[8.5px] text-black leading-[1.2] print-avoid-break space-y-1">
+                    {warrantyRemarkGroups.map((g) => (
+                      <div key={g.saleItemIndex} className="space-y-0.5 border-b last:border-b-0 border-black border-dashed pb-0.5 last:pb-0">
+                        <div className="font-black uppercase tracking-wide text-[8.5px]">
+                          WARRANTY REPLACEMENT HISTORY
+                        </div>
+                        <div className="font-bold">Original Sale Date: {g.originalSaleDateDisplay}</div>
+                        <div className="font-bold">Original Invoice: {g.originalInvoiceNumber}</div>
+                        <div className="font-bold break-words [overflow-wrap:anywhere]">
+                          Product: {g.productName}{g.productModel ? ` (${g.productModel})` : ''}
+                        </div>
+                        <div className="font-bold">Warranty: {g.warrantyDuration}</div>
+                        <div className="font-bold">Original Warranty Expiry: {g.originalWarrantyExpiryDateDisplay}</div>
+                        <div className="font-black">
+                          Replacement Count: {g.replacementCount} {g.replacementCount === 1 ? 'Time' : 'Times'}
+                        </div>
+                        <div className="font-black pt-0.5">Replacement History:</div>
+                        {g.entries.map((entry) => (
+                          <div key={entry.replacementDocumentNumber} className="font-bold pl-1 break-words [overflow-wrap:anywhere]">
+                            • {entry.ordinalLabel} Replacement: {entry.replacementDateDisplay} [{entry.replacementDocumentNumber}]
+                            {(entry.oldSerialImei || entry.newSerialImei) && (
+                              <span> | IMEI: {entry.oldSerialImei || '-'} → {entry.newSerialImei || '-'}</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Terms & Conditions */}
                 {shopFooterText && (
                   <div className="mt-0.5 pt-0.5 border-t border-black text-center text-[8.5px] text-black font-bold leading-[1.1] print-avoid-break">
@@ -2879,47 +3064,54 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           POS ERP
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-500 font-medium break-words [overflow-wrap:anywhere] mt-0.5">
-                        {shopTagline}
-                      </p>
-                      <p className="text-[10px] text-slate-500 font-arabic break-words mt-0.5 font-semibold">
-                        كويك لاين فون - هواتف ذكية وإكسسوارات ومركز صيانة معتمد
-                      </p>
+                      {shopTagline && (
+                        <p className="text-[11px] text-slate-500 font-medium break-words [overflow-wrap:anywhere] mt-0.5">
+                          {shopTagline}
+                        </p>
+                      )}
                     </div>
                   </div>
 
                   <div className="text-[11px] text-slate-600 space-y-0.5 mt-2">
-                    <p className="break-words [overflow-wrap:anywhere] flex items-center gap-1.5">
-                      <MapPin
-                        className="w-3.5 h-3.5 shrink-0"
-                        style={{ color: invoiceTheme.primaryHex }}
-                      />
-                      <span className="break-words [overflow-wrap:anywhere] min-w-0">{shopAddress}</span>
-                    </p>
-                    <div className="flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[10.5px] text-slate-600 pt-0.5">
-                      <span className="break-all flex items-center gap-1.5">
-                        <Phone
-                          className="w-3.5 h-3.5 shrink-0 fill-current"
+                    {shopAddress && (
+                      <p className="break-words [overflow-wrap:anywhere] flex items-center gap-1.5">
+                        <MapPin
+                          className="w-3.5 h-3.5 shrink-0"
                           style={{ color: invoiceTheme.primaryHex }}
                         />
-                        <span>Tel: {shopPhone}</span>
-                      </span>
-                      {shopEmail && (
-                        <span className="break-all flex items-center gap-1.5">
-                          <Mail
-                            className="w-3.5 h-3.5 shrink-0"
-                            style={{ color: invoiceTheme.primaryHex }}
-                          />
-                          <span>Email: {shopEmail}</span>
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[10.5px] text-slate-800 pt-0.5 font-semibold border-t border-slate-100">
-                      <span>CR No: {shopCr}</span>
-                      {isVatEnabled && shopVatNumber && (
-                        <span className="text-blue-700">VAT TRN: {shopVatNumber}</span>
-                      )}
-                    </div>
+                        <span className="break-words [overflow-wrap:anywhere] min-w-0">{shopAddress}</span>
+                      </p>
+                    )}
+                    {(shopPhone || shopEmail) && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[10.5px] text-slate-600 pt-0.5">
+                        {shopPhone && (
+                          <span className="break-all flex items-center gap-1.5">
+                            <Phone
+                              className="w-3.5 h-3.5 shrink-0 fill-current"
+                              style={{ color: invoiceTheme.primaryHex }}
+                            />
+                            <span>Tel: {shopPhone}</span>
+                          </span>
+                        )}
+                        {shopEmail && (
+                          <span className="break-all flex items-center gap-1.5">
+                            <Mail
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: invoiceTheme.primaryHex }}
+                            />
+                            <span>Email: {shopEmail}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {(shopCr || (isVatEnabled && shopVatNumber)) && (
+                      <div className="flex flex-wrap gap-x-4 gap-y-0.5 font-mono text-[10.5px] text-slate-800 pt-0.5 font-semibold border-t border-slate-100">
+                        {shopCr && <span>CR No: {shopCr}</span>}
+                        {isVatEnabled && shopVatNumber && (
+                          <span className="text-blue-700">VAT TRN: {shopVatNumber}</span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -3130,10 +3322,17 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           <tbody className="divide-y divide-slate-200 text-xs">
                             {sale.items.map((item, idx) => {
                               const unitRate = Number(item.unitPrice) || 0;
-                              const taxFraction = (displayTaxRate || 0) / 100;
+                              const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+                              const itemTaxRate =
+                                item.vatApplicable === false || item.taxRate === 0
+                                  ? 0
+                                  : normalizedItemRate > 0
+                                  ? normalizedItemRate
+                                  : displayTaxRate || 0;
+                              const taxFraction = itemTaxRate / 100;
                               const unitVat = Number((unitRate * taxFraction).toFixed(3));
                               const includeVatUnitRate = Number((unitRate + unitVat).toFixed(3));
-                              const disp = getSaleItemDiscountDisplay(item, displayTaxRate);
+                              const disp = getSaleItemDiscountDisplay(item, itemTaxRate);
 
                               return (
                                 <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
@@ -3452,6 +3651,51 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                     </div>
                   </div>
 
+                  {/* Warranty Replacement History Remark on Original Invoice */}
+                  {warrantyRemarkGroups.length > 0 && (
+                    <div className="mt-3.5 p-3.5 rounded-xl border border-violet-300 bg-violet-50/70 text-xs text-slate-800 space-y-2 print-avoid-break">
+                      {warrantyRemarkGroups.map((g) => (
+                        <div key={g.saleItemIndex} className="space-y-1 border-b last:border-b-0 border-violet-200 pb-2 last:pb-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-black text-violet-950 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 text-violet-700" />
+                              WARRANTY REPLACEMENT HISTORY
+                            </span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-violet-100 text-violet-900 border border-violet-200">
+                              Replacement Count: {g.replacementCount} {g.replacementCount === 1 ? 'Time' : 'Times'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1 text-[11px]">
+                            <div><span className="font-semibold text-slate-500">Original Sale Date:</span> <strong className="text-slate-900">{g.originalSaleDateDisplay}</strong></div>
+                            <div><span className="font-semibold text-slate-500">Original Invoice:</span> <strong className="font-mono text-slate-900">{g.originalInvoiceNumber}</strong></div>
+                            <div><span className="font-semibold text-slate-500">Warranty:</span> <strong className="text-slate-900">{g.warrantyDuration}</strong></div>
+                            <div className="col-span-2 sm:col-span-2"><span className="font-semibold text-slate-500">Product:</span> <strong className="text-slate-900">{g.productName}{g.productModel ? ` (${g.productModel})` : ''}</strong></div>
+                            <div><span className="font-semibold text-slate-500">Original Warranty Expiry:</span> <strong className="text-violet-900">{g.originalWarrantyExpiryDateDisplay}</strong></div>
+                          </div>
+                          <div className="pt-1">
+                            <div className="font-bold text-slate-700 text-[10.5px] mb-0.5">Replacement History:</div>
+                            <ul className="space-y-0.5 text-[11px] font-medium text-slate-800">
+                              {g.entries.map((entry) => (
+                                <li key={entry.replacementDocumentNumber} className="flex flex-wrap items-center gap-x-2">
+                                  <span>• <strong>{entry.ordinalLabel} Replacement:</strong> {entry.replacementDateDisplay}</span>
+                                  <span className="font-mono text-[10px] text-violet-800">({entry.replacementDocumentNumber})</span>
+                                  {(entry.oldSerialImei || entry.newSerialImei) && (
+                                    <span className="font-mono text-[10px] text-slate-600">
+                                      SN/IMEI: {entry.oldSerialImei || '-'} → {entry.newSerialImei || '-'}
+                                    </span>
+                                  )}
+                                  {entry.isAuthorizedException && (
+                                    <span className="text-[10px] font-bold text-amber-700">[Authorized Exception]</span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Terms & Conditions Block */}
                   {shopFooterText && (
                     <div className="mt-4 pt-2.5 border-t border-slate-200 text-xs text-slate-500 space-y-1 print-avoid-break">
@@ -3487,7 +3731,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       className="text-xs sm:text-sm font-bold"
                       style={{ color: invoiceTheme.thankYouTextHex }}
                     >
-                      Thank you for shopping with {shopName}!
+                      Thank you for shopping with {shopName || 'us'}!
                     </div>
                     <div className="text-[11px] text-slate-600 font-arabic font-medium mt-0.5">
                       شكراً لتسوقكم معنا ويسعدنا دائماً تقديم أفضل الخدمات لكم
@@ -3501,7 +3745,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         Authorized Signatory &amp; Stamp / ختم وتوقيع المحل
                       </div>
                       <div className="border-t border-slate-300 pt-1 text-[10.5px] text-slate-600 flex justify-between gap-2">
-                        <span className="truncate">{shopName}</span>
+                        <span className="truncate">{shopName || '\u00A0'}</span>
                         <span className="text-slate-500 font-mono shrink-0">Staff / Salesman: {invoiceStaffName}</span>
                       </div>
                     </div>
@@ -3722,7 +3966,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           Authorized Workshop Signatory
                         </div>
                         <div className="border-t border-slate-300 pt-1 text-[11px] text-slate-600">
-                          {shopName}
+                          {shopName || '\u00A0'}
                         </div>
                       </div>
                       <div>

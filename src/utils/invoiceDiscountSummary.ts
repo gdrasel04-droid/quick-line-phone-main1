@@ -1,4 +1,5 @@
-import { Customer, Sale, SaleItem } from '../types';
+import { Customer, Sale, SaleItem, StoreSettings } from '../types';
+import { computeSaleLineVat, normalizeVatRatePercent } from './consignmentVat';
 
 export function roundBHD(value: number): number {
   const num = Number(value);
@@ -109,7 +110,8 @@ export function getSaleItemDiscountDisplay(
   item: SaleItem,
   taxRatePercent: number = 0
 ): SaleItemDiscountDisplay {
-  const qty = Math.max(0, Number(item.quantity) || 1);
+  const rawQty = Number(item.quantity);
+  const qty = Number.isFinite(rawQty) ? Math.max(0, rawQty) : 1;
   const unitPrice = Math.max(0, Number(item.unitPrice) || 0);
   const grossAmount = roundBHD(qty * unitPrice);
   const rawDisc = Math.max(0, Number(item.discount) || 0);
@@ -124,7 +126,15 @@ export function getSaleItemDiscountDisplay(
     )
   );
 
-  const taxFraction = Math.max(0, Number(taxRatePercent) || 0) / 100;
+  const baseRate = normalizeVatRatePercent(taxRatePercent);
+  const normalizedItemRate = normalizeVatRatePercent(item.taxRate);
+  const effectiveTaxRate =
+    baseRate <= 0 || item.vatApplicable === false || item.taxRate === 0
+      ? 0
+      : normalizedItemRate > 0
+      ? normalizedItemRate
+      : baseRate;
+  const taxFraction = effectiveTaxRate / 100;
   const grossIncVat = roundBHD(grossAmount * (1 + taxFraction));
   const netIncVat = roundBHD(netAmount * (1 + taxFraction));
   const discountIncVat = roundBHD(Math.max(0, grossIncVat - netIncVat));
@@ -294,5 +304,238 @@ export function getInvoiceSummaryMetrics(
     previousBalance,
     currentBalance,
     youSaved,
+  };
+}
+
+export interface SaleVatPresentation {
+  isVatApplied: boolean;
+  taxRatePercent: number;
+  isRepairInvoice: boolean;
+}
+
+/**
+ * Determines VAT display/calculation state for a saved invoice without letting later
+ * shop VAT toggles alter historical invoices (neither hiding VAT on old VAT-ON invoices
+ * nor injecting phantom VAT columns onto historical VAT-OFF invoices).
+ */
+export function resolveSaleVatPresentation(
+  sale?: Sale | null,
+  settings?: Partial<StoreSettings> | null
+): SaleVatPresentation {
+  const settingsVatEnabled =
+    settings?.vatEnabled !== false && settings?.enableVat !== false;
+  const settingsRate = settingsVatEnabled
+    ? normalizeVatRatePercent(settings?.taxRate ?? 10) || 10
+    : 0;
+
+  if (!sale) {
+    return {
+      isVatApplied: settingsVatEnabled && settingsRate > 0,
+      taxRatePercent: settingsRate,
+      isRepairInvoice: false,
+    };
+  }
+
+  const isRepairInvoice = sale.invoiceType === 'repair';
+  const saleTaxAmt = roundBHD(Math.max(0, Number(sale.taxAmount) || 0));
+  const saleRate = normalizeVatRatePercent(sale.taxRate);
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  const itemWithVat = items.find(
+    (it) =>
+      it.vatApplicable === true ||
+      (Number(it.taxAmount) || 0) > 0.0001 ||
+      normalizeVatRatePercent(it.taxRate) > 0
+  );
+
+  const isVatApplied =
+    saleTaxAmt > 0.0001 || saleRate > 0 || Boolean(itemWithVat);
+
+  if (!isVatApplied) {
+    return {
+      isVatApplied: false,
+      taxRatePercent: 0,
+      isRepairInvoice,
+    };
+  }
+
+  let resolvedRate = saleRate;
+  if (resolvedRate <= 0 && itemWithVat) {
+    resolvedRate = normalizeVatRatePercent(itemWithVat.taxRate);
+  }
+  if (resolvedRate <= 0 && saleTaxAmt > 0) {
+    const netBase = roundBHD(
+      Math.max(0, (Number(sale.subtotal) || 0) - (Number(sale.discount) || 0))
+    );
+    if (netBase > 0) {
+      const implied = (saleTaxAmt / netBase) * 100;
+      const fallbackRef = settingsRate > 0 ? settingsRate : 10;
+      resolvedRate =
+        Math.abs(implied - fallbackRef) < 0.25
+          ? fallbackRef
+          : Number(implied.toFixed(2));
+    }
+  }
+  if (resolvedRate <= 0) {
+    resolvedRate = settingsRate > 0 ? settingsRate : 10;
+  }
+
+  return {
+    isVatApplied: true,
+    taxRatePercent: resolvedRate,
+    isRepairInvoice,
+  };
+}
+
+export interface ComputedSaleInvoiceTotals {
+  items: SaleItem[];
+  subtotal: number;
+  discount: number;
+  discountType: 'fixed' | 'percent';
+  taxableAmount: number;
+  taxRate: number;
+  taxAmount: number;
+  grandTotal: number;
+}
+
+/**
+ * Authoritative invoice calculation across cart lines, item discounts, header discount
+ * (with exact 3-decimal BHD reconciliation so sum of line taxable amounts == taxableAmount),
+ * and Bahrain VAT rules.
+ */
+export function computeSaleInvoiceTotals(params: {
+  items: SaleItem[];
+  discountInput?: number;
+  discountType?: 'fixed' | 'percent';
+  vatEnabled: boolean;
+  defaultTaxRatePercent: number;
+}): ComputedSaleInvoiceTotals {
+  const safeItems = Array.isArray(params.items) ? params.items : [];
+  const dType: 'fixed' | 'percent' = params.discountType === 'percent' ? 'percent' : 'fixed';
+  const shopRate = params.vatEnabled
+    ? normalizeVatRatePercent(params.defaultTaxRatePercent)
+    : 0;
+  const activeVat = params.vatEnabled && shopRate > 0;
+
+  // 1. Normalize line amounts
+  const lineBases = safeItems.map((it) => {
+    const rawQty = Number(it.quantity);
+    const qty = Number.isFinite(rawQty) ? Math.max(0, rawQty) : 0;
+    const price = roundBHD(Math.max(0, Number(it.unitPrice) || 0));
+    const mode: 'fixed' | 'percent' = it.discountType === 'percent' ? 'percent' : 'fixed';
+    const rawVal =
+      typeof it.discountValue === 'number' && !Number.isNaN(it.discountValue)
+        ? Math.max(0, it.discountValue)
+        : mode === 'percent'
+        ? Math.max(0, Number(it.discountPercent || 0))
+        : Math.max(0, Number(it.discount || 0));
+    const calc = calculateSaleItemAmounts(qty, price, rawVal, mode);
+    return {
+      original: it,
+      qty,
+      price,
+      mode,
+      rawVal,
+      calc,
+    };
+  });
+
+  const subtotal = roundBHD(
+    lineBases.reduce((sum, entry) => sum + entry.calc.total, 0)
+  );
+
+  // 2. Clamp header discount cleanly
+  const rawHeaderDisc = Math.max(0, Number(params.discountInput) || 0);
+  const discount =
+    dType === 'percent'
+      ? roundBHD((subtotal * Math.min(100, rawHeaderDisc)) / 100)
+      : roundBHD(Math.min(subtotal, rawHeaderDisc));
+
+  const taxableAmount = roundBHD(Math.max(0, subtotal - discount));
+
+  // 3. Distribute header discount proportionally with exact BHD residual reconciliation
+  const proratedDiscounts = lineBases.map((entry) =>
+    discount > 0 && subtotal > 0
+      ? roundBHD((entry.calc.total * discount) / subtotal)
+      : 0
+  );
+
+  if (lineBases.length > 0 && discount > 0 && subtotal > 0) {
+    const sumProrated = roundBHD(proratedDiscounts.reduce((s, d) => s + d, 0));
+    const discDiff = roundBHD(discount - sumProrated);
+    if (Math.abs(discDiff) >= 0.0005) {
+      let largestIdx = 0;
+      for (let i = 1; i < lineBases.length; i++) {
+        if (lineBases[i].calc.total > lineBases[largestIdx].calc.total) {
+          largestIdx = i;
+        }
+      }
+      proratedDiscounts[largestIdx] = roundBHD(
+        Math.min(
+          lineBases[largestIdx].calc.total,
+          Math.max(0, proratedDiscounts[largestIdx] + discDiff)
+        )
+      );
+    }
+  }
+
+  // 4. Compute line VAT
+  let sumTax = 0;
+  const computedItems: SaleItem[] = lineBases.map((entry, idx) => {
+    const it = entry.original;
+    const lineTaxableNet = roundBHD(
+      Math.max(0, entry.calc.total - proratedDiscounts[idx])
+    );
+    const normalizedItemRate = normalizeVatRatePercent(it.taxRate);
+    const isVatItem =
+      activeVat &&
+      it.vatApplicable !== false &&
+      (it.taxRate === undefined ? shopRate : normalizedItemRate) > 0;
+    const effectiveLineRate = isVatItem
+      ? normalizedItemRate > 0
+        ? normalizedItemRate
+        : shopRate
+      : 0;
+    const lineVat = computeSaleLineVat({
+      netLineTotal: lineTaxableNet,
+      vatApplicable: isVatItem,
+      taxRate: effectiveLineRate,
+    });
+    sumTax = roundBHD(sumTax + lineVat.taxAmount);
+
+    return {
+      ...it,
+      quantity: entry.qty,
+      unitPrice: entry.price,
+      subtotal: entry.calc.grossAmount,
+      discount: entry.calc.discount,
+      discountType: entry.mode,
+      discountValue: entry.rawVal > 0 ? entry.rawVal : 0,
+      discountPercent: entry.calc.discountPercent,
+      total: entry.calc.total,
+      vatApplicable: lineVat.vatApplicable,
+      taxRate: lineVat.taxRate,
+      taxableAmount: lineVat.taxableAmount,
+      taxAmount: lineVat.taxAmount,
+      totalInclVat: lineVat.totalInclVat,
+      sellingVatMode: !lineVat.vatApplicable
+        ? 'exempt'
+        : it.sellingVatMode === 'inclusive'
+        ? 'inclusive'
+        : 'exclusive',
+    };
+  });
+
+  const taxAmount = activeVat ? roundBHD(sumTax) : 0;
+  const grandTotal = roundBHD(taxableAmount + taxAmount);
+
+  return {
+    items: computedItems,
+    subtotal,
+    discount,
+    discountType: dType,
+    taxableAmount,
+    taxRate: activeVat ? shopRate : 0,
+    taxAmount,
+    grandTotal,
   };
 }

@@ -6,8 +6,10 @@ import {
   StoreSettings,
   VatManualAdjustment,
   PurchaseVatRecoveryOverride,
+  ConsignmentBatch,
 } from '../types';
 import { formatBHD } from '../services/storage';
+import { normalizeVatRatePercent, roundBHD } from './consignmentVat';
 
 export interface SupplierVatSummary {
   supplierId: string;
@@ -15,8 +17,12 @@ export interface SupplierVatSummary {
   trn: string;
   isRegistered: boolean;
   purchaseCount: number;
+  poPurchaseCount?: number;
+  consignmentPurchaseCount?: number;
+  sourceTypes?: Array<'po' | 'consignment'>;
   netPurchases: number; // Excl. VAT
   totalInputVat: number; // Total VAT charged on invoices
+  consignmentInputVat?: number;
   recoveryOverride: PurchaseVatRecoveryOverride;
   recoveryPercentage: number; // 0 - 100
   eligibleRecoverableVat: number; // Reclaimable amount
@@ -29,15 +35,19 @@ export interface VatReportCalculationResult {
   // Output VAT (Sales)
   taxableSalesGross: number; // Incl. VAT
   taxableSalesNet: number; // Excl. VAT
+  exemptSalesAmount: number; // Exempt / 0% VAT sales lines
   outputVatCollected: number;
   salesRefundCount: number;
   salesRefundAmount: number;
+  salesRefundNetAmount: number;
   salesRefundVatCredit: number;
   netOutputVat: number; // outputVatCollected - salesRefundVatCredit
 
-  // Input VAT (Purchases)
+  // Input VAT (Purchases + Consignment Purchases)
   totalPurchasesGross: number; // Incl. VAT
   totalPurchasesNet: number; // Excl. VAT
+  consignmentPurchasesNet: number;
+  consignmentInputVatBilled: number;
   totalInputVatBilled: number;
   eligibleRecoverableInputVat: number;
   nonRecoverableInputVat: number;
@@ -131,15 +141,25 @@ export function computeVatReport(params: {
   suppliers: Supplier[];
   settings: StoreSettings;
   periodLabel: string;
+  consignmentBatches?: ConsignmentBatch[];
   startDate?: string;
   endDate?: string;
   shopId?: string;
 }): VatReportCalculationResult {
-  const { sales, purchases, suppliers, settings, periodLabel, startDate, endDate, shopId } = params;
+  const {
+    sales,
+    purchases,
+    suppliers,
+    settings,
+    periodLabel,
+    consignmentBatches = [],
+    startDate,
+    endDate,
+    shopId,
+  } = params;
 
   const rawRate = Number(settings?.taxRate ?? 10);
   const taxRate = !isNaN(rawRate) && rawRate > 0 ? (rawRate < 1 ? Number((rawRate * 100).toFixed(2)) : rawRate) : 10;
-  const taxFraction = taxRate / 100;
 
   // Filter by date range if provided
   const filterByDate = (dateStr?: string) => {
@@ -150,14 +170,25 @@ export function computeVatReport(params: {
     return true;
   };
 
+  const belongsToShop = (itemShopId?: string) => {
+    if (!shopId || shopId === 'all') return true;
+    if (!itemShopId) return shopId === 'branch_1';
+    return itemShopId === shopId;
+  };
+
   const periodSales = sales.filter((s) => {
     const d = s.date || s.createdAt;
-    return filterByDate(d);
+    return belongsToShop(s.shopId) && filterByDate(d);
   });
 
   const periodPurchases = purchases.filter((p) => {
     const d = p.date || p.createdAt;
-    return filterByDate(d);
+    return belongsToShop(p.shopId) && filterByDate(d);
+  });
+
+  const periodConsignmentBatches = (consignmentBatches || []).filter((b) => {
+    const d = b.receivedDate || b.createdAt;
+    return belongsToShop(b.shopId) && filterByDate(d);
   });
 
   // Supplier lookup map for TRN and registration
@@ -168,32 +199,85 @@ export function computeVatReport(params: {
   });
 
   // 1. Output VAT (Sales)
+  // Box 1 accumulates ALL sales in the period (both active and refunded) while splitting taxable vs exempt items;
+  // Box 4 accumulates refunded sales so Net Output VAT = Box 1 Output VAT - Box 4 Refund VAT Credit.
   let taxableSalesGross = 0;
   let taxableSalesNet = 0;
+  let exemptSalesAmount = 0;
   let outputVatCollected = 0;
   let salesRefundCount = 0;
   let salesRefundAmount = 0;
+  let salesRefundNetAmount = 0;
   let salesRefundVatCredit = 0;
 
   periodSales.forEach((sale) => {
     const gross = Number(sale.grandTotal) || 0;
-    const vat = Number(sale.taxAmount || 0);
-    const net = Number(sale.subtotal) || Math.max(0, gross - vat);
+    const vat = roundBHD(Number(sale.taxAmount || 0));
+    const saleDisc = Math.max(0, Number(sale.discount) || 0);
+    const net =
+      typeof sale.subtotal === 'number' && !isNaN(sale.subtotal)
+        ? Math.max(0, roundBHD(Number(sale.subtotal) - saleDisc))
+        : Math.max(0, roundBHD(gross - vat));
+
+    let saleTaxableNet = 0;
+    let saleExemptNet = 0;
+
+    if (Array.isArray(sale.items) && sale.items.length > 0) {
+      const rawLineSum = sale.items.reduce((sum, it) => sum + (Number(it.total) || 0), 0);
+      const scale = rawLineSum > 0 && net > 0 ? net / rawLineSum : 1;
+
+      sale.items.forEach((it) => {
+        const lineNet =
+          typeof it.taxableAmount === 'number' && !isNaN(it.taxableAmount)
+            ? roundBHD(Math.max(0, it.taxableAmount))
+            : roundBHD((Number(it.total) || 0) * scale);
+        const normalizedLineRate = normalizeVatRatePercent(it.taxRate);
+        const itemVatRate =
+          it.vatApplicable === false || it.taxRate === 0
+            ? 0
+            : normalizedLineRate > 0
+            ? normalizedLineRate
+            : vat > 0
+            ? taxRate
+            : 0;
+        if (itemVatRate > 0 && vat > 0) {
+          saleTaxableNet = roundBHD(saleTaxableNet + lineNet);
+        } else {
+          saleExemptNet = roundBHD(saleExemptNet + lineNet);
+        }
+      });
+
+      // Keep taxable + exempt net reconciled cleanly to invoice net
+      const diff = roundBHD(net - (saleTaxableNet + saleExemptNet));
+      if (Math.abs(diff) > 0.0001) {
+        if (vat > 0) {
+          saleTaxableNet = roundBHD(saleTaxableNet + diff);
+        } else {
+          saleExemptNet = roundBHD(saleExemptNet + diff);
+        }
+      }
+    } else if (vat > 0) {
+      saleTaxableNet = net;
+    } else {
+      saleExemptNet = net;
+    }
+
+    taxableSalesGross += saleTaxableNet + vat;
+    taxableSalesNet += saleTaxableNet;
+    exemptSalesAmount += saleExemptNet;
+    outputVatCollected += vat;
 
     if (sale.status === 'refunded') {
       salesRefundCount += 1;
       salesRefundAmount += gross;
+      salesRefundNetAmount += net;
       salesRefundVatCredit += vat;
-    } else {
-      taxableSalesGross += gross;
-      taxableSalesNet += net;
-      outputVatCollected += vat;
     }
   });
 
   const netOutputVat = Number((outputVatCollected - salesRefundVatCredit).toFixed(3));
 
-  // 2. Input VAT (Purchases & Supplier Breakdown)
+  // 2. Input VAT (Purchases & Consignment Batches)
   const recoveryOverrides = getSavedVatRecoveryOverrides();
   const supplierAggregates = new Map<string, {
     supplierId: string;
@@ -201,12 +285,18 @@ export function computeVatReport(params: {
     trn: string;
     isRegistered: boolean;
     purchaseCount: number;
+    poPurchaseCount: number;
+    consignmentPurchaseCount: number;
+    sourceTypes: Set<'po' | 'consignment'>;
     netPurchases: number;
     totalInputVat: number;
+    consignmentInputVat: number;
   }>();
 
   let totalPurchasesGross = 0;
   let totalPurchasesNet = 0;
+  let consignmentPurchasesNet = 0;
+  let consignmentInputVatBilled = 0;
   let totalInputVatBilled = 0;
 
   periodPurchases.forEach((po) => {
@@ -229,13 +319,72 @@ export function computeVatReport(params: {
       trn: trn || 'Unregistered / No TRN',
       isRegistered,
       purchaseCount: 0,
+      poPurchaseCount: 0,
+      consignmentPurchaseCount: 0,
+      sourceTypes: new Set<'po' | 'consignment'>(),
       netPurchases: 0,
       totalInputVat: 0,
+      consignmentInputVat: 0,
     };
 
     existing.purchaseCount += 1;
+    existing.poPurchaseCount += 1;
+    existing.sourceTypes.add('po');
     existing.netPurchases += net;
     existing.totalInputVat += vat;
+    supplierAggregates.set(suppKey, existing);
+  });
+
+  // Add Consignment Batches (recorded in consignment_batches, never duplicated in POs)
+  periodConsignmentBatches.forEach((batch) => {
+    const qty = Number(batch.initialQuantity) || 0;
+    const net =
+      typeof batch.totalPurchaseExclVat === 'number' && !isNaN(batch.totalPurchaseExclVat)
+        ? Number(batch.totalPurchaseExclVat)
+        : Number((Number(batch.unitCostExclVat || 0) * qty).toFixed(3));
+    const vat = batch.vatApplicable
+      ? typeof batch.totalPurchaseVat === 'number' && !isNaN(batch.totalPurchaseVat)
+        ? Number(batch.totalPurchaseVat)
+        : Number((Number(batch.purchaseVatPerUnit || 0) * qty).toFixed(3))
+      : 0;
+    const gross =
+      typeof batch.totalPurchaseInclVat === 'number' && !isNaN(batch.totalPurchaseInclVat)
+        ? Number(batch.totalPurchaseInclVat)
+        : Number((net + vat).toFixed(3));
+
+    totalPurchasesGross += gross;
+    totalPurchasesNet += net;
+    consignmentPurchasesNet += net;
+    consignmentInputVatBilled += vat;
+    totalInputVatBilled += vat;
+
+    const suppKey = batch.supplierId || batch.supplierName || 'Consignment Supplier';
+    const profile = batch.supplierId
+      ? supplierMap.get(batch.supplierId)
+      : supplierMap.get((batch.supplierName || '').toLowerCase().trim());
+    const trn = (profile?.vatNumber || (batch as any).supplierVatNumber || '').trim();
+    const isRegistered = trn.length >= 8;
+
+    const existing = supplierAggregates.get(suppKey) || {
+      supplierId: batch.supplierId || suppKey,
+      supplierName: batch.supplierName || profile?.companyName || 'Consignment Supplier',
+      trn: trn || 'Unregistered / No TRN',
+      isRegistered,
+      purchaseCount: 0,
+      poPurchaseCount: 0,
+      consignmentPurchaseCount: 0,
+      sourceTypes: new Set<'po' | 'consignment'>(),
+      netPurchases: 0,
+      totalInputVat: 0,
+      consignmentInputVat: 0,
+    };
+
+    existing.purchaseCount += 1;
+    existing.consignmentPurchaseCount += 1;
+    existing.sourceTypes.add('consignment');
+    existing.netPurchases += net;
+    existing.totalInputVat += vat;
+    existing.consignmentInputVat += vat;
     supplierAggregates.set(suppKey, existing);
   });
 
@@ -270,8 +419,12 @@ export function computeVatReport(params: {
       trn: agg.trn,
       isRegistered: agg.isRegistered,
       purchaseCount: agg.purchaseCount,
+      poPurchaseCount: agg.poPurchaseCount,
+      consignmentPurchaseCount: agg.consignmentPurchaseCount,
+      sourceTypes: Array.from(agg.sourceTypes),
       netPurchases: Number(agg.netPurchases.toFixed(3)),
       totalInputVat: Number(agg.totalInputVat.toFixed(3)),
+      consignmentInputVat: Number(agg.consignmentInputVat.toFixed(3)),
       recoveryOverride: override,
       recoveryPercentage: percent,
       eligibleRecoverableVat: recoverable,
@@ -303,13 +456,17 @@ export function computeVatReport(params: {
     taxRate,
     taxableSalesGross: Number(taxableSalesGross.toFixed(3)),
     taxableSalesNet: Number(taxableSalesNet.toFixed(3)),
+    exemptSalesAmount: Number(exemptSalesAmount.toFixed(3)),
     outputVatCollected: Number(outputVatCollected.toFixed(3)),
     salesRefundCount,
     salesRefundAmount: Number(salesRefundAmount.toFixed(3)),
+    salesRefundNetAmount: Number(salesRefundNetAmount.toFixed(3)),
     salesRefundVatCredit: Number(salesRefundVatCredit.toFixed(3)),
     netOutputVat,
     totalPurchasesGross: Number(totalPurchasesGross.toFixed(3)),
     totalPurchasesNet: Number(totalPurchasesNet.toFixed(3)),
+    consignmentPurchasesNet: Number(consignmentPurchasesNet.toFixed(3)),
+    consignmentInputVatBilled: Number(consignmentInputVatBilled.toFixed(3)),
     totalInputVatBilled: Number(totalInputVatBilled.toFixed(3)),
     eligibleRecoverableInputVat,
     nonRecoverableInputVat,
@@ -336,20 +493,22 @@ export function exportVatReportToCsv(result: VatReportCalculationResult, filenam
   lines.push(`"1. OUTPUT TAX (SALES & SUPPLIES)"`);
   lines.push(`"Description","Net Sales (BHD)","VAT Rate","Output VAT (BHD)"`);
   lines.push(`"Standard Rated Sales","${result.taxableSalesNet.toFixed(3)}","${result.taxRate}%","${result.outputVatCollected.toFixed(3)}"`);
-  lines.push(`"Less: Sales Returns & Credit Notes","${result.salesRefundAmount.toFixed(3)}","${result.taxRate}%","-${result.salesRefundVatCredit.toFixed(3)}"`);
-  lines.push(`"Net Output Tax Due","${(result.taxableSalesNet - result.salesRefundAmount).toFixed(3)}","${result.taxRate}%","${result.netOutputVat.toFixed(3)}"`);
+  lines.push(`"Exempt / 0% Sales & Supplies","${result.exemptSalesAmount.toFixed(3)}","0%","0.000"`);
+  lines.push(`"Less: Sales Returns & Credit Notes","${result.salesRefundNetAmount.toFixed(3)}","${result.taxRate}%","-${result.salesRefundVatCredit.toFixed(3)}"`);
+  lines.push(`"Net Output Tax Due","${(result.taxableSalesNet - result.salesRefundNetAmount).toFixed(3)}","${result.taxRate}%","${result.netOutputVat.toFixed(3)}"`);
   lines.push('');
 
-  lines.push(`"2. INPUT TAX (PURCHASES & EXPENSES)"`);
+  lines.push(`"2. INPUT TAX (PURCHASES & CONSIGNMENT RECEIPTS)"`);
   lines.push(`"Description","Net Cost (BHD)","Total Input Tax","Recoverable Input Tax (BHD)","Non-Recoverable Input Tax (BHD)"`);
-  lines.push(`"Total Inward Supplies","${result.totalPurchasesNet.toFixed(3)}","${result.totalInputVatBilled.toFixed(3)}","${result.eligibleRecoverableInputVat.toFixed(3)}","${result.nonRecoverableInputVat.toFixed(3)}"`);
+  lines.push(`"Total Inward Supplies (incl. Consignment: ${result.consignmentPurchasesNet.toFixed(3)} BHD / VAT: ${result.consignmentInputVatBilled.toFixed(3)} BHD)","${result.totalPurchasesNet.toFixed(3)}","${result.totalInputVatBilled.toFixed(3)}","${result.eligibleRecoverableInputVat.toFixed(3)}","${result.nonRecoverableInputVat.toFixed(3)}"`);
   lines.push('');
 
   lines.push(`"3. SUPPLIER-WISE INPUT VAT AUDIT"`);
-  lines.push(`"Supplier Name","TRN Number","Registration Status","Invoices Count","Net Purchases (BHD)","Input VAT (BHD)","Recovery %","Eligible VAT (BHD)","Non-Recoverable (BHD)"`);
+  lines.push(`"Supplier Name","Source","TRN Number","Registration Status","Bills/Batches","Net Purchases (BHD)","Input VAT (BHD)","Recovery %","Eligible VAT (BHD)","Non-Recoverable (BHD)"`);
   result.supplierSummaries.forEach((s) => {
+    const srcLabel = (s.sourceTypes || []).map((t) => (t === 'consignment' ? 'Consignment' : 'PO')).join(' + ') || 'PO';
     lines.push(
-      `"${s.supplierName.replace(/"/g, '""')}","${s.trn}","${s.isRegistered ? 'Registered' : 'Unregistered'}","${s.purchaseCount}","${s.netPurchases.toFixed(3)}","${s.totalInputVat.toFixed(3)}","${s.recoveryPercentage}%","${s.eligibleRecoverableVat.toFixed(3)}","${s.nonRecoverableVat.toFixed(3)}"`
+      `"${s.supplierName.replace(/"/g, '""')}","${srcLabel}","${s.trn}","${s.isRegistered ? 'Registered' : 'Unregistered'}","${s.purchaseCount}","${s.netPurchases.toFixed(3)}","${s.totalInputVat.toFixed(3)}","${s.recoveryPercentage}%","${s.eligibleRecoverableVat.toFixed(3)}","${s.nonRecoverableVat.toFixed(3)}"`
     );
   });
   lines.push('');
@@ -385,7 +544,7 @@ export async function generateVatReturnPdfBlob(params: {
   shopCr?: string;
   shopVatNumber?: string;
 }): Promise<Blob> {
-  const { result, settings, shopName, shopCr = '89421-3', shopVatNumber = '' } = params;
+  const { result, settings, shopName, shopCr = '', shopVatNumber = '' } = params;
 
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -412,8 +571,10 @@ export async function generateVatReturnPdfBlob(params: {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Taxable Entity: ${shopName.toUpperCase()}   |   CR Number: ${shopCr}`, marginX + 5, y + 14.5);
-  doc.text(`VAT Registration No (TRN): ${shopVatNumber || '200089421000002'}   |   Tax Period: ${result.periodLabel}`, marginX + 5, y + 20);
+  const crPart = shopCr ? `   |   CR Number: ${shopCr}` : '';
+  const trnPart = shopVatNumber ? `VAT Registration No (TRN): ${shopVatNumber}   |   ` : '';
+  doc.text(`Taxable Entity: ${(shopName || '').toUpperCase()}${crPart}`, marginX + 5, y + 14.5);
+  doc.text(`${trnPart}Tax Period: ${result.periodLabel}`, marginX + 5, y + 20);
   doc.text(`Standard VAT Rate: ${result.taxRate}%   |   Executive Regulation: Decree-Law No. (48) of 2018`, marginX + 5, y + 25);
 
   y += 33;
@@ -514,12 +675,12 @@ export async function generateVatReturnPdfBlob(params: {
 
   drawReturnRow('Box 1', `Standard-rated Sales (Taxable at ${result.taxRate}%)`, formatBHD(result.taxableSalesNet), formatBHD(result.outputVatCollected));
   drawReturnRow('Box 2', 'Zero-rated Sales & Supplies (Domestic)', '0.000 BHD', '0.000 BHD');
-  drawReturnRow('Box 3', 'Exempt Supplies & Non-taxable Revenue', '0.000 BHD', '0.000 BHD');
-  drawReturnRow('Box 4', 'Sales Returns & Credit Notes Adjustments', formatBHD(result.salesRefundAmount), `-${formatBHD(result.salesRefundVatCredit)}`);
-  drawReturnRow('Total', 'TOTAL OUTPUT TAX DUE (A)', formatBHD(result.taxableSalesNet - result.salesRefundAmount), formatBHD(result.netOutputVat), true);
+  drawReturnRow('Box 3', 'Exempt / Non-VAT Supplies', formatBHD(result.exemptSalesAmount), '0.000 BHD');
+  drawReturnRow('Box 4', 'Sales Returns & Credit Notes Adjustments', formatBHD(result.salesRefundNetAmount), `-${formatBHD(result.salesRefundVatCredit)}`);
+  drawReturnRow('Total', 'TOTAL OUTPUT TAX DUE (A)', formatBHD(result.taxableSalesNet - result.salesRefundNetAmount), formatBHD(result.netOutputVat), true);
 
   y += 2;
-  drawReturnRow('Box 5', 'Total Inward Supplies / Purchases (Billed)', formatBHD(result.totalPurchasesNet), formatBHD(result.totalInputVatBilled));
+  drawReturnRow('Box 5', 'Total Inward Supplies (PO + Consignment)', formatBHD(result.totalPurchasesNet), formatBHD(result.totalInputVatBilled));
   drawReturnRow('Box 6', 'Disallowed / Non-Recoverable Input Tax (Blocked / Unregistered)', formatBHD(result.totalPurchasesNet * (result.nonRecoverableInputVat / Math.max(1, result.totalInputVatBilled))), `-${formatBHD(result.nonRecoverableInputVat)}`);
   drawReturnRow('Box 7', 'Eligible Recoverable Input Tax on Purchases', formatBHD(result.totalPurchasesNet * (result.eligibleRecoverableInputVat / Math.max(1, result.totalInputVatBilled))), formatBHD(result.eligibleRecoverableInputVat));
   drawReturnRow('Total', 'TOTAL ELIGIBLE RECOVERABLE INPUT TAX (B)', '-', formatBHD(result.eligibleRecoverableInputVat), true);

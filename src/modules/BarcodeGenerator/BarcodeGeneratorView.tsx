@@ -1222,7 +1222,7 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
   };
 
   // Store name for label header
-  const storeName = state.settings.shopName || state.settings.storeName || 'Quick Line Phone';
+  const storeName = state.settings.shopName || state.settings.storeName || '';
 
   // Preview scale factor for Single Label view so 50mm x 25mm is comfortable to inspect on screen
   // while keeping the exact millimeter layout inside BarcodeStickerLabel

@@ -14,6 +14,8 @@ import {
   sanitizePublicIdSegment,
 } from '../utils/publicInvoiceLinks';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
+import { idbStorage } from './idbStorage';
+import { resolveSaleVatPresentation } from '../utils/invoiceDiscountSummary';
 export {
   fetchPublicInvoice,
   sanitizePublicReceiptRecord,
@@ -23,9 +25,27 @@ export {
 const PENDING_PUBLIC_INVOICES_KEY = 'quickline_pending_public_invoices_v1';
 const MAX_LOGO_DATA_URL_LENGTH = 300000;
 
-// In-memory digest cache per publicInvoiceId to avoid duplicate Firestore writes
+// In-memory digest & createdAt caches per publicInvoiceId to avoid duplicate reads & writes
 const lastPublishedDigestById = new Map<string, string>();
+const publishedCreatedAtById = new Map<string, string>();
 const inFlightPublishes = new Map<string, Promise<boolean>>();
+let lastPendingPublicCount: number = 0;
+
+function readLocalPendingMap(): Record<string, PublicInvoiceReceipt> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(PENDING_PUBLIC_INVOICES_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function getPendingPublicInvoiceCountSync(): number {
+  const lsMap = readLocalPendingMap();
+  return Math.max(Object.keys(lsMap).length, lastPendingPublicCount);
+}
 
 function clipString(value: unknown, maxLen: number): string {
   const s = String(value ?? '').trim();
@@ -178,13 +198,13 @@ export async function buildPublicInvoiceReceiptPayload(params: {
     return null;
   }
 
-  const isMainShop = shopId === 'branch_1';
   const sellerName = clipString(
-    settings.shopName || settings.storeName || branch?.name || (isMainShop ? 'Quick Line Phone' : 'Shop'),
+    settings.shopName || settings.storeName || branch?.name || '',
     150
   );
   const sellerTagline = clipString(settings.tagline || '', 200);
-  const isVatEnabled = settings.vatEnabled !== false && settings.enableVat !== false;
+  const saleVatPresentation = resolveSaleVatPresentation(sale, settings);
+  const isVatEnabled = saleVatPresentation.isVatApplied;
   const vatNumber = isVatEnabled ? clipString(settings.vatNumber || branch?.vatNumber || '', 50) : '';
   const crNumber = clipString(settings.crNumber || branch?.crNumber || '', 50);
   const sellerAddress = clipString(
@@ -258,7 +278,7 @@ export async function buildPublicInvoiceReceiptPayload(params: {
     items,
     subtotal: roundBhd(sale.subtotal),
     discount: roundBhd(sale.discount),
-    vatRate: isVatEnabled ? normalizeVatRate(rawRate) : 0,
+    vatRate: isVatEnabled ? saleVatPresentation.taxRatePercent : 0,
     vatAmount: isVatEnabled ? roundBhd(sale.taxAmount) : 0,
     grandTotal: roundBhd(sale.grandTotal),
     paidAmount: roundBhd(sale.paidAmount),
@@ -288,55 +308,69 @@ function computeContentDigest(receipt: PublicInvoiceReceipt): string {
 }
 
 function enqueuePendingPublicInvoice(receipt: PublicInvoiceReceipt) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const raw = localStorage.getItem(PENDING_PUBLIC_INVOICES_KEY);
-    const map: Record<string, PublicInvoiceReceipt> = raw ? JSON.parse(raw) : {};
-    map[receipt.id] = receipt;
-    // Bound queue size safely
-    const entries = Object.entries(map).slice(-50);
-    localStorage.setItem(PENDING_PUBLIC_INVOICES_KEY, JSON.stringify(Object.fromEntries(entries)));
-  } catch {
-    // ignore storage quota issues
+  const map = readLocalPendingMap();
+  map[receipt.id] = receipt;
+  // Bound queue size safely for localStorage mirror while preserving full map in IndexedDB
+  const entries = Object.entries(map).slice(-100);
+  const nextMap = Object.fromEntries(entries);
+  lastPendingPublicCount = Object.keys(nextMap).length;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(PENDING_PUBLIC_INVOICES_KEY, JSON.stringify(nextMap));
+    } catch {
+      // ignore storage quota issues; IndexedDB stores full queue
+    }
   }
+  void idbStorage.savePendingPublicInvoices(nextMap);
 }
 
 function removePendingPublicInvoice(publicInvoiceId: string) {
-  if (typeof localStorage === 'undefined') return;
-  try {
-    const raw = localStorage.getItem(PENDING_PUBLIC_INVOICES_KEY);
-    if (!raw) return;
-    const map: Record<string, PublicInvoiceReceipt> = JSON.parse(raw);
-    if (map[publicInvoiceId]) {
-      delete map[publicInvoiceId];
-      localStorage.setItem(PENDING_PUBLIC_INVOICES_KEY, JSON.stringify(map));
+  const map = readLocalPendingMap();
+  if (map[publicInvoiceId]) {
+    delete map[publicInvoiceId];
+    lastPendingPublicCount = Object.keys(map).length;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(PENDING_PUBLIC_INVOICES_KEY, JSON.stringify(map));
+      } catch {
+        // ignore
+      }
     }
-  } catch {
-    // ignore
+    void idbStorage.savePendingPublicInvoices(map);
   }
 }
 
-async function writePublicInvoiceToFirestore(receipt: PublicInvoiceReceipt): Promise<boolean> {
+async function writePublicInvoiceToFirestore(
+  receipt: PublicInvoiceReceipt,
+  options?: { isKnownNewSale?: boolean }
+): Promise<boolean> {
   const docPath = `public_invoices/${receipt.id}`;
   const docRef = doc(db, 'public_invoices', receipt.id);
 
-  // Preserve immutable createdAt if document was previously created under an earlier timestamp
+  // Preserve immutable createdAt if known locally or cached; skip redundant getDoc for brand-new sales
   let payloadToWrite = { ...receipt };
-  try {
-    const existingSnap = await getDoc(docRef);
-    if (existingSnap.exists()) {
-      const existingData = existingSnap.data();
-      if (existingData?.createdAt && typeof existingData.createdAt === 'string') {
-        payloadToWrite.createdAt = existingData.createdAt;
+  const cachedCreatedAt = publishedCreatedAtById.get(receipt.id);
+  if (cachedCreatedAt) {
+    payloadToWrite.createdAt = cachedCreatedAt;
+  } else if (!options?.isKnownNewSale) {
+    try {
+      const existingSnap = await getDoc(docRef);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data();
+        if (existingData?.createdAt && typeof existingData.createdAt === 'string') {
+          payloadToWrite.createdAt = existingData.createdAt;
+          publishedCreatedAtById.set(receipt.id, existingData.createdAt);
+        }
       }
+    } catch {
+      // Proceed with constructed createdAt
     }
-  } catch {
-    // Proceed with constructed createdAt
   }
 
   const cleanDoc = sanitizeForFirestore(payloadToWrite);
   try {
     await setDoc(docRef, cleanDoc, { merge: false });
+    publishedCreatedAtById.set(receipt.id, payloadToWrite.createdAt);
     removePendingPublicInvoice(receipt.id);
     lastPublishedDigestById.set(receipt.id, computeContentDigest(receipt));
     return true;
@@ -384,7 +418,12 @@ export async function publishPublicInvoiceForSale(params: {
       return await existingPromise;
     }
 
-    const job = writePublicInvoiceToFirestore(receipt).finally(() => {
+    const isKnownNewSale =
+      !params.force &&
+      !params.sale.updatedAt &&
+      !lastPublishedDigestById.has(receipt.id);
+
+    const job = writePublicInvoiceToFirestore(receipt, { isKnownNewSale }).finally(() => {
       inFlightPublishes.delete(receipt.id);
     });
     inFlightPublishes.set(receipt.id, job);
@@ -395,17 +434,17 @@ export async function publishPublicInvoiceForSale(params: {
 }
 
 /**
- * Flushes any queued public invoice snapshots once online and authenticated.
+ * Flushes any queued public invoice snapshots (from localStorage + IndexedDB) once online and authenticated.
  */
 export async function flushPendingPublicInvoices(): Promise<void> {
-  if (typeof localStorage === 'undefined') return;
   if (!auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
   try {
-    const raw = localStorage.getItem(PENDING_PUBLIC_INVOICES_KEY);
-    if (!raw) return;
-    const map: Record<string, PublicInvoiceReceipt> = JSON.parse(raw);
-    const items = Object.values(map);
+    const lsMap = readLocalPendingMap();
+    const idbMap = await idbStorage.loadPendingPublicInvoices();
+    const mergedMap: Record<string, PublicInvoiceReceipt> = { ...idbMap, ...lsMap };
+    const items = Object.values(mergedMap);
+    lastPendingPublicCount = items.length;
     if (items.length === 0) return;
 
     for (const receipt of items) {

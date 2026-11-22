@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { Sale, Expense, PurchaseOrder, Customer, Supplier } from '../../../types';
 import { getSaleRevenue, getSaleCost } from '../../../services/storage';
+import { useStorage } from '../../../hooks/useStorage';
 
 interface AnalyticsChartsSectionProps {
   sales: Sale[];
@@ -89,6 +90,14 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
   periodLabel,
   formatBHD,
 }) => {
+  const { storage } = useStorage();
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
+
+  const activeSales = useMemo(
+    () => sales.filter((s) => s.status !== 'refunded'),
+    [sales]
+  );
+
   // 1. Calculations for Sales Revenue vs COGS vs Gross Profit
   const {
     totalRevenue,
@@ -99,22 +108,28 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
     netProfit,
     pnlChartData,
   } = useMemo(() => {
-    const totalRevenue = sales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
-    const totalCost = sales.reduce((acc, s) => acc + getSaleCost(s), 0);
+    const totalRevenue = activeSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+    const totalCost = activeSales.reduce((acc, s) => acc + getSaleCost(s), 0);
     const grossProfit = totalRevenue - totalCost;
     const grossMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
     const periodExpenses = expenses.reduce((acc, e) => acc + (e.amount || 0), 0);
     const netProfit = grossProfit - periodExpenses;
 
     const pnlChartData = [
-      {
-        name: 'Revenue & Profit Metrics',
-        Revenue: parseFloat(totalRevenue.toFixed(3)),
-        COGS: parseFloat(totalCost.toFixed(3)),
-        'Gross Profit': parseFloat(grossProfit.toFixed(3)),
-        Expenses: parseFloat(periodExpenses.toFixed(3)),
-        'Net Profit': parseFloat(netProfit.toFixed(3)),
-      },
+      canViewCostAndProfit
+        ? {
+            name: 'Revenue & Profit Metrics',
+            Revenue: parseFloat(totalRevenue.toFixed(3)),
+            COGS: parseFloat(totalCost.toFixed(3)),
+            'Gross Profit': parseFloat(grossProfit.toFixed(3)),
+            Expenses: parseFloat(periodExpenses.toFixed(3)),
+            'Net Profit': parseFloat(netProfit.toFixed(3)),
+          }
+        : {
+            name: 'Revenue & Expenses',
+            Revenue: parseFloat(totalRevenue.toFixed(3)),
+            Expenses: parseFloat(periodExpenses.toFixed(3)),
+          },
     ];
 
     return {
@@ -126,7 +141,7 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
       netProfit,
       pnlChartData,
     };
-  }, [sales, expenses]);
+  }, [activeSales, expenses, canViewCostAndProfit]);
 
   // 2. Calculations for Sales by Category
   const categoryChartData = useMemo(() => {
@@ -137,7 +152,7 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
       services: { count: 0, revenue: 0, label: 'Repairs & Services', color: CATEGORY_COLORS.services },
     };
 
-    sales.forEach((s) => {
+    activeSales.forEach((s) => {
       (s.items || []).forEach((item) => {
         const cat = item.category || 'accessories';
         if (!map[cat]) {
@@ -148,7 +163,7 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
             color: CATEGORY_COLORS.other,
           };
         }
-        const qty = item.quantity || 1;
+        const qty = Number(item.quantity) || 0;
         const isCons = item.stockType === 'consignment' || Boolean(item.consignmentStockId);
         const recognizedRev = isCons
           ? Math.max(0, (item.total || 0) - (item.unitCost || 0) * qty)
@@ -409,10 +424,12 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
               <div>
                 <h4 className="font-black text-sm text-slate-900 flex items-center gap-2">
                   <DollarSign className="w-4 h-4 text-blue-600" />
-                  <span>Sales Revenue vs COGS vs Gross Profit</span>
+                  <span>{canViewCostAndProfit ? 'Sales Revenue vs COGS vs Gross Profit' : 'Sales Revenue vs Expenses'}</span>
                 </h4>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Direct comparison of revenue, goods cost, gross profit &amp; bottom-line net profit
+                  {canViewCostAndProfit
+                    ? 'Direct comparison of revenue, goods cost, gross profit & bottom-line net profit'
+                    : 'Direct comparison of period sales revenue and operating expenses'}
                 </p>
               </div>
               <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 font-bold border border-blue-100 whitespace-nowrap">
@@ -421,27 +438,33 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
             </div>
 
             {/* Quick KPI stats row */}
-            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 my-3 text-center">
+            <div className={`grid ${canViewCostAndProfit ? 'grid-cols-3 sm:grid-cols-5' : 'grid-cols-2'} gap-2 my-3 text-center`}>
               <div className="p-2 bg-slate-50 rounded-xl border border-slate-200">
                 <div className="text-[10px] uppercase font-bold text-slate-400">Revenue</div>
                 <div className="text-xs font-black font-mono text-slate-900 truncate">{formatBHD(totalRevenue)}</div>
               </div>
-              <div className="p-2 bg-slate-50 rounded-xl border border-slate-200">
-                <div className="text-[10px] uppercase font-bold text-slate-400">COGS</div>
-                <div className="text-xs font-black font-mono text-slate-700 truncate">{formatBHD(totalCost)}</div>
-              </div>
-              <div className="p-2 bg-emerald-50/60 rounded-xl border border-emerald-200">
-                <div className="text-[10px] uppercase font-bold text-emerald-700">Gross Profit</div>
-                <div className="text-xs font-black font-mono text-emerald-700 truncate">{formatBHD(grossProfit)}</div>
-              </div>
+              {canViewCostAndProfit && (
+                <div className="p-2 bg-slate-50 rounded-xl border border-slate-200">
+                  <div className="text-[10px] uppercase font-bold text-slate-400">COGS</div>
+                  <div className="text-xs font-black font-mono text-slate-700 truncate">{formatBHD(totalCost)}</div>
+                </div>
+              )}
+              {canViewCostAndProfit && (
+                <div className="p-2 bg-emerald-50/60 rounded-xl border border-emerald-200">
+                  <div className="text-[10px] uppercase font-bold text-emerald-700">Gross Profit</div>
+                  <div className="text-xs font-black font-mono text-emerald-700 truncate">{formatBHD(grossProfit)}</div>
+                </div>
+              )}
               <div className="p-2 bg-rose-50/60 rounded-xl border border-rose-200">
                 <div className="text-[10px] uppercase font-bold text-rose-700">Expenses</div>
                 <div className="text-xs font-black font-mono text-rose-700 truncate">{formatBHD(periodExpenses)}</div>
               </div>
-              <div className={`p-2 rounded-xl border ${netProfit >= 0 ? 'bg-blue-50/60 border-blue-200 text-blue-700' : 'bg-rose-50/60 border-rose-200 text-rose-700'}`}>
-                <div className="text-[10px] uppercase font-bold">Net Profit</div>
-                <div className="text-xs font-black font-mono truncate">{formatBHD(netProfit)}</div>
-              </div>
+              {canViewCostAndProfit && (
+                <div className={`p-2 rounded-xl border ${netProfit >= 0 ? 'bg-blue-50/60 border-blue-200 text-blue-700' : 'bg-rose-50/60 border-rose-200 text-rose-700'}`}>
+                  <div className="text-[10px] uppercase font-bold">Net Profit</div>
+                  <div className="text-xs font-black font-mono truncate">{formatBHD(netProfit)}</div>
+                </div>
+              )}
             </div>
 
             {/* Recharts BarChart */}
@@ -460,10 +483,10 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
                   <Tooltip content={renderCurrencyTooltip} />
                   <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '10px' }} />
                   <Bar dataKey="Revenue" fill="#2563eb" radius={[4, 4, 0, 0]} name="Gross Revenue" />
-                  <Bar dataKey="COGS" fill="#64748b" radius={[4, 4, 0, 0]} name="Cost of Goods" />
-                  <Bar dataKey="Gross Profit" fill="#10b981" radius={[4, 4, 0, 0]} name="Gross Profit" />
+                  {canViewCostAndProfit && <Bar dataKey="COGS" fill="#64748b" radius={[4, 4, 0, 0]} name="Cost of Goods" />}
+                  {canViewCostAndProfit && <Bar dataKey="Gross Profit" fill="#10b981" radius={[4, 4, 0, 0]} name="Gross Profit" />}
                   <Bar dataKey="Expenses" fill="#f43f5e" radius={[4, 4, 0, 0]} name="Shop Expenses" />
-                  <Bar dataKey="Net Profit" fill="#0284c7" radius={[4, 4, 0, 0]} name="Net Profit" />
+                  {canViewCostAndProfit && <Bar dataKey="Net Profit" fill="#0284c7" radius={[4, 4, 0, 0]} name="Net Profit" />}
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -471,7 +494,9 @@ export const AnalyticsChartsSection: React.FC<AnalyticsChartsSectionProps> = ({
 
           <div className="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
             <span>Period Sales Count: <strong className="text-slate-900 font-mono">{sales.length}</strong></span>
-            <span>Margin: <strong className="text-emerald-700 font-mono font-bold">{grossMargin.toFixed(1)}%</strong></span>
+            {canViewCostAndProfit && (
+              <span>Margin: <strong className="text-emerald-700 font-mono font-bold">{grossMargin.toFixed(1)}%</strong></span>
+            )}
           </div>
         </div>
 

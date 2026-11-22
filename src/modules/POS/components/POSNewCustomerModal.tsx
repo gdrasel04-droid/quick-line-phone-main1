@@ -58,10 +58,10 @@ export const POSNewCustomerModal: React.FC<POSNewCustomerModalProps> = ({
   const { state, storage } = useStorage();
 
   const [name, setName] = useState('');
-  const [phone, setPhone] = useState('+973 ');
+  const [phone, setPhone] = useState('');
   const [cprNumber, setCprNumber] = useState('');
   const [email, setEmail] = useState('');
-  const [address, setAddress] = useState('Sitra, Bahrain');
+  const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
   const [error, setError] = useState<string | null>(null);
 
@@ -102,7 +102,7 @@ export const POSNewCustomerModal: React.FC<POSNewCustomerModalProps> = ({
       phone: cleanPhone,
       cprNumber: cprNumber.trim() || undefined,
       email: email.trim() || undefined,
-      address: address.trim() || 'Sitra, Bahrain',
+      address: address.trim() || undefined,
       notes: notes.trim() || undefined,
     });
 

@@ -131,11 +131,11 @@ export const ItemHistoryModal: React.FC<ItemHistoryModalProps> = ({
     setIsGeneratingPdf(true);
     try {
       const activeShop = storage.getActiveShop();
-      const shopName = state.settings.shopName || state.settings.storeName || activeShop.name || 'QUICK LINE PHONE';
-      const shopLocation = state.settings.location || state.settings.address || activeShop.location || 'Sitra Industrial Area, Kingdom of Bahrain';
-      const shopPhone = state.settings.phone || activeShop.phone || '+973 3458 6629';
-      const shopCr = state.settings.crNumber || activeShop.crNumber || '154823-1';
-      const shopVatNumber = state.settings.vatNumber || activeShop.vatNumber || '200014582300002';
+      const shopName = state.settings.shopName || state.settings.storeName || activeShop.name || '';
+      const shopLocation = state.settings.location || state.settings.address || activeShop.location || '';
+      const shopPhone = state.settings.phone || activeShop.phone || '';
+      const shopCr = state.settings.crNumber || activeShop.crNumber || '';
+      const shopVatNumber = state.settings.vatNumber || activeShop.vatNumber || '';
       const logoUrl = state.settings.logoUrl || activeShop.logoUrl;
 
       await downloadItemTransactionStatementPdf({

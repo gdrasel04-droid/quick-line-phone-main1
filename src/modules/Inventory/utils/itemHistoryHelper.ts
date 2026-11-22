@@ -1,4 +1,8 @@
 import {
+  ConsignmentBatch,
+  ConsignmentSaleLink,
+  ConsignmentStockItem,
+  ConsignmentStockLog,
   Product,
   PurchaseOrder,
   Sale,
@@ -7,6 +11,11 @@ import {
   StockMovement,
 } from '../../../types';
 import { formatBahrainDateTime, parseBahrainTimestampMs } from '../../../utils/dateUtils';
+import {
+  computeSaleLineVat,
+  normalizeVatRatePercent,
+  roundBHD,
+} from '../../../utils/consignmentVat';
 
 export interface ItemTransactionHistoryEntry {
   id: string;
@@ -46,7 +55,13 @@ export interface ItemTransactionHistoryEntry {
   batchAllocations?: StockBatchAllocation[];
   shopId?: string;
   sourceRecordId?: string;
-  sourceType?: 'purchase' | 'sale' | 'stock_movement' | 'repair';
+  sourceType?: 'purchase' | 'sale' | 'stock_movement' | 'repair' | 'consignment' | 'consignment_log';
+  ownershipType?: 'shop_owned' | 'consignment';
+  vatApplicable?: boolean;
+  vatRate?: number;
+  vatAmount?: number;
+  totalInclVat?: number;
+  batchId?: string;
 }
 
 export interface ItemHistorySummary {
@@ -65,6 +80,10 @@ export interface ItemHistorySummary {
   totalPurchasesQty: number;
   totalPurchasesCount: number;
   totalPurchasesAmount: number;
+  totalPurchaseExclVat: number;
+  totalPurchaseVat: number;
+  totalPurchaseInclVat: number;
+  salesVatTotal: number;
   totalAdjustmentsCount: number;
   totalAdjustmentsInQty: number;
   totalAdjustmentsOutQty: number;
@@ -72,6 +91,14 @@ export interface ItemHistorySummary {
   totalReturnsAmount: number;
   currentStock: number;
   remainingQty: number;
+  shopOwnedRemainingQty: number;
+  consignmentRemainingQty: number;
+  consignmentReceivedQty: number;
+  consignmentSoldQty: number;
+  consignmentReturnedQty: number;
+  itemOwnership: 'shop_owned' | 'consignment' | 'mixed';
+  shopOwnedStockValue: number;
+  consignmentStockValue: number;
   currentStockValue: number;
 }
 
@@ -93,6 +120,10 @@ export function buildItemTransactionHistory({
   movements = [],
   sales = [],
   purchases = [],
+  consignmentStocks = [],
+  consignmentBatches = [],
+  consignmentSales = [],
+  consignmentLogs = [],
   currentShopId,
   isSuperAdmin = false,
 }: {
@@ -101,6 +132,10 @@ export function buildItemTransactionHistory({
   movements?: StockMovement[];
   sales?: Sale[];
   purchases?: PurchaseOrder[];
+  consignmentStocks?: ConsignmentStockItem[];
+  consignmentBatches?: ConsignmentBatch[];
+  consignmentSales?: ConsignmentSaleLink[];
+  consignmentLogs?: ConsignmentStockLog[];
   currentShopId?: string;
   isSuperAdmin?: boolean;
 }): ItemTransactionHistoryEntry[] {
@@ -126,6 +161,8 @@ export function buildItemTransactionHistory({
 
   const entries: ItemTransactionHistoryEntry[] = [];
   const processedMovementKeys = new Set<string>();
+  const processedConsignmentLogIds = new Set<string>();
+  const consignmentIdsWithBatches = new Set<string>();
 
   // 1. Process PURCHASES (Supplier POs)
   for (const po of purchases) {
@@ -236,10 +273,37 @@ export function buildItemTransactionHistory({
         processedMovementKeys.add(matchingSaleMov.id);
       }
 
+      const matchingConsSale = consignmentSales.find(
+        (cs) =>
+          isAccessibleShop(cs.shopId) &&
+          (cs.saleId === sale.id || cs.invoiceNumber === invoiceNum) &&
+          matchesProduct(cs.productId, cs.sku, cs.productName)
+      );
+
+      const isConsignmentSale =
+        item.stockType === 'consignment' ||
+        Boolean(item.consignmentStockId) ||
+        Boolean(matchingConsSale);
+
+      const matchingConsSaleLog = isConsignmentSale
+        ? consignmentLogs.find(
+            (l) =>
+              isAccessibleShop(l.shopId) &&
+              l.type === 'sold' &&
+              (l.referenceNo === invoiceNum || (l.notes || '').includes(invoiceNum)) &&
+              matchesProduct(l.productId, l.sku, l.productName)
+          )
+        : undefined;
+      if (matchingConsSaleLog) {
+        processedConsignmentLogIds.add(matchingConsSaleLog.id);
+      }
+
       const qty = item.quantity || 1;
-      // Preserve historical sale cost strictly from the sale item or movement — never guess from current product cost
+      // Preserve historical sale cost strictly from the sale item, consignment link, or movement — never guess from current product cost
       const rawUnitCost = isValidNum(item.unitCost) && item.unitCost >= 0
         ? item.unitCost
+        : isValidNum(matchingConsSale?.supplierCost) && matchingConsSale!.supplierCost >= 0
+        ? matchingConsSale!.supplierCost
         : isValidNum((item as any).costPrice) && (item as any).costPrice >= 0
         ? (item as any).costPrice
         : isValidNum(item.purchasePrice) && item.purchasePrice >= 0
@@ -252,6 +316,8 @@ export function buildItemTransactionHistory({
         ? item.unitPrice
         : isValidNum(item.sellingPrice) && item.sellingPrice >= 0
         ? item.sellingPrice
+        : isValidNum(matchingConsSale?.sellingPrice) && matchingConsSale!.sellingPrice >= 0
+        ? matchingConsSale!.sellingPrice
         : isValidNum(matchingSaleMov?.unitPrice) && matchingSaleMov!.unitPrice >= 0
         ? matchingSaleMov!.unitPrice
         : undefined;
@@ -259,6 +325,8 @@ export function buildItemTransactionHistory({
       const lineTotalCost =
         isValidNum(item.totalCost) && item.totalCost >= 0
           ? Number(item.totalCost.toFixed(3))
+          : isValidNum(matchingConsSale?.soldCostTotal) && matchingConsSale!.soldCostTotal >= 0
+          ? Number(matchingConsSale!.soldCostTotal.toFixed(3))
           : rawUnitCost !== undefined
           ? Number((rawUnitCost * qty).toFixed(3))
           : isValidNum(matchingSaleMov?.totalValue) && matchingSaleMov!.totalValue >= 0
@@ -286,11 +354,45 @@ export function buildItemTransactionHistory({
         lineProfit = Number((lineTotalRevenue - lineTotalCost).toFixed(3));
       }
 
+      // Compute line VAT honoring per-item tax exemption and sale-level VAT
+      const saleTaxAmount = Number(sale.taxAmount) || 0;
+      const saleRawRate = normalizeVatRatePercent(sale.taxRate ?? (saleTaxAmount > 0 ? 10 : 0));
+      const itemNormRate = normalizeVatRatePercent(item.taxRate);
+      const itemVatApplicable =
+        item.vatApplicable === false || item.taxRate === 0
+          ? false
+          : saleTaxAmount > 0 || item.vatApplicable === true || itemNormRate > 0;
+      const itemVatRate = itemVatApplicable
+        ? itemNormRate > 0
+          ? itemNormRate
+          : saleRawRate > 0
+          ? saleRawRate
+          : 10
+        : 0;
+      const lineTaxableBase =
+        typeof (item as any).taxableAmount === 'number' && !isNaN((item as any).taxableAmount)
+          ? roundBHD((item as any).taxableAmount)
+          : (lineTotalRevenue ?? 0);
+      const lineVatAmount =
+        typeof (item as any).taxAmount === 'number'
+          ? roundBHD((item as any).taxAmount)
+          : saleTaxAmount > 0 && itemVatApplicable
+          ? computeSaleLineVat({
+              netLineTotal: lineTaxableBase,
+              vatApplicable: itemVatApplicable,
+              taxRate: itemVatRate,
+            }).taxAmount
+          : matchingConsSale && typeof matchingConsSale.salesVatAmount === 'number'
+          ? roundBHD(matchingConsSale.salesVatAmount)
+          : 0;
+
+      const resolvedBatchAllocations = item.batchAllocations || matchingConsSale?.batchAllocations || matchingSaleMov?.batchAllocations;
+
       entries.push({
-        id: `sale_item_${sale.id}_${item.productId || Math.random()}`,
+        id: `sale_item_${sale.id}_${item.productId || 'p'}_${isConsignmentSale ? 'cons' : 'shop'}_${entries.length}`,
         dateTime: formatBahrainDateTime(sale.date || sale.createdAt || matchingSaleMov?.createdAt || ''),
         transactionType: 'pos_sale',
-        transactionTypeLabel: 'Sale Out (POS)',
+        transactionTypeLabel: isConsignmentSale ? 'Consignment Sale (POS)' : 'Sale Out (POS)',
         referenceNumber: invoiceNum,
         party: sale.customerName || 'Walk-in Customer',
         partyType: 'customer',
@@ -309,12 +411,17 @@ export function buildItemTransactionHistory({
         sku: item.sku || product?.sku,
         barcode: item.barcode || product?.barcode,
         operator: sale.cashierName || sale.salesmanName || matchingSaleMov?.performedByName || 'POS Cashier',
-        notes: sale.notes || `Sold via POS (${sale.paymentMethod?.replace('_', ' ') || 'Cash'})`,
+        notes: sale.notes || `Sold via POS (${sale.paymentMethod?.replace('_', ' ') || 'Cash'})${isConsignmentSale ? ' • Consignment' : ''}`,
         imeis: item.imeiNumbers || (item.imei ? [item.imei] : undefined),
-        batchAllocations: item.batchAllocations || matchingSaleMov?.batchAllocations,
+        batchAllocations: resolvedBatchAllocations,
         shopId: sale.shopId,
         sourceRecordId: sale.id,
         sourceType: 'sale',
+        ownershipType: isConsignmentSale ? 'consignment' : 'shop_owned',
+        vatApplicable: itemVatApplicable,
+        vatRate: itemVatRate,
+        vatAmount: lineVatAmount,
+        totalInclVat: lineTotalRevenue !== undefined ? roundBHD(lineTotalRevenue + lineVatAmount) : undefined,
       });
 
       if (isRefunded) {
@@ -337,13 +444,32 @@ export function buildItemTransactionHistory({
           processedMovementKeys.add(matchingReturnMov.id);
         }
 
+        const matchingConsReturnLog = isConsignmentSale
+          ? consignmentLogs.find(
+              (l) =>
+                !processedConsignmentLogIds.has(l.id) &&
+                isAccessibleShop(l.shopId) &&
+                l.type === 'sale_reversed' &&
+                (l.referenceNo === invoiceNum || (l.notes || '').includes(invoiceNum)) &&
+                matchesProduct(l.productId, l.sku, l.productName)
+            )
+          : undefined;
+        if (matchingConsReturnLog) {
+          processedConsignmentLogIds.add(matchingConsReturnLog.id);
+        }
+
         entries.push({
-          id: `refund_item_${sale.id}_${item.productId || Math.random()}`,
+          id: `refund_item_${sale.id}_${item.productId || 'p'}_${isConsignmentSale ? 'cons' : 'shop'}_${entries.length}`,
           dateTime: formatBahrainDateTime(
-            matchingReturnMov?.createdAt || sale.updatedAt || sale.date || sale.createdAt || ''
+            matchingConsReturnLog?.createdAt ||
+              matchingReturnMov?.createdAt ||
+              sale.updatedAt ||
+              sale.date ||
+              sale.createdAt ||
+              ''
           ),
           transactionType: 'return_in',
-          transactionTypeLabel: 'Customer Return',
+          transactionTypeLabel: isConsignmentSale ? 'Consignment Return' : 'Customer Return',
           referenceNumber: `${invoiceNum}-RET`,
           party: sale.customerName || 'Customer',
           partyType: 'customer',
@@ -361,12 +487,19 @@ export function buildItemTransactionHistory({
           sku: item.sku || product?.sku,
           barcode: item.barcode || product?.barcode,
           operator: matchingReturnMov?.performedByName || 'POS Supervisor',
-          notes: `Invoice refunded / Restocked into inventory`,
+          notes: isConsignmentSale
+            ? `Invoice refunded / Restocked into consignment batch`
+            : `Invoice refunded / Restocked into inventory`,
           imeis: item.imeiNumbers || (item.imei ? [item.imei] : undefined),
-          batchAllocations: matchingReturnMov?.batchAllocations || item.batchAllocations,
+          batchAllocations: matchingReturnMov?.batchAllocations || resolvedBatchAllocations,
           shopId: sale.shopId,
           sourceRecordId: sale.id,
           sourceType: 'sale',
+          ownershipType: isConsignmentSale ? 'consignment' : 'shop_owned',
+          vatApplicable: itemVatApplicable,
+          vatRate: itemVatRate,
+          vatAmount: lineVatAmount,
+          totalInclVat: lineTotalRevenue !== undefined ? roundBHD(lineTotalRevenue + lineVatAmount) : undefined,
         });
       }
     }
@@ -428,6 +561,21 @@ export function buildItemTransactionHistory({
       case 'sale':
         txType = 'pos_sale';
         txLabel = 'Sale Out (POS)';
+        partyType = 'customer';
+        break;
+      case 'warranty_replacement_out':
+        txType = 'stock_adjustment_out';
+        txLabel = 'Warranty Replacement Out (-)';
+        partyType = 'customer';
+        break;
+      case 'warranty_return_defective':
+        txType = 'damaged_out';
+        txLabel = 'Warranty Defective Quarantine';
+        partyType = 'customer';
+        break;
+      case 'warranty_return_restock':
+        txType = 'return_in';
+        txLabel = 'Warranty Return Restock (+)';
         partyType = 'customer';
         break;
       default:
@@ -548,6 +696,233 @@ export function buildItemTransactionHistory({
     });
   }
 
+  // 4. Process CONSIGNMENT BATCHES (Consignment Receive & Replenish FIFO Batches)
+  for (const batch of consignmentBatches) {
+    if (!isAccessibleShop(batch.shopId)) continue;
+    if (!matchesProduct(batch.productId, batch.sku, batch.productName)) continue;
+
+    if (batch.consignmentStockId) {
+      consignmentIdsWithBatches.add(batch.consignmentStockId);
+    }
+
+    const matchingLog = consignmentLogs.find(
+      (l) =>
+        !processedConsignmentLogIds.has(l.id) &&
+        isAccessibleShop(l.shopId) &&
+        (l.batchId === batch.id ||
+          (l.consignmentStockId === batch.consignmentStockId &&
+            (l.type === 'received' || l.type === 'replenished') &&
+            Math.abs(l.quantity) === batch.initialQuantity))
+    );
+    if (matchingLog) {
+      processedConsignmentLogIds.add(matchingLog.id);
+    }
+
+    const qty = Number(batch.initialQuantity) || 0;
+    const costExcl = Number(batch.unitCostExclVat) || 0;
+    const sellExcl =
+      isValidNum(batch.sellingPrice) && batch.sellingPrice > 0
+        ? batch.sellingPrice
+        : undefined;
+    const vatAmt = batch.vatApplicable ? roundBHD(Number(batch.totalPurchaseVat) || 0) : 0;
+    const totalCostExcl = roundBHD(
+      isValidNum(batch.totalPurchaseExclVat) ? batch.totalPurchaseExclVat : costExcl * qty
+    );
+    const totalIncl = roundBHD(
+      isValidNum(batch.totalPurchaseInclVat) ? batch.totalPurchaseInclVat : totalCostExcl + vatAmt
+    );
+    const vatLabel = batch.vatApplicable
+      ? `Purchase VAT ${batch.vatRate}%: ${vatAmt.toFixed(3)} BHD`
+      : 'VAT Exempt (0%)';
+
+    entries.push({
+      id: `cons_batch_${batch.id}`,
+      dateTime: formatBahrainDateTime(batch.receivedDate || batch.createdAt || matchingLog?.createdAt || ''),
+      transactionType: 'purchase',
+      transactionTypeLabel:
+        matchingLog?.type === 'replenished' ? 'Consignment Replenish' : 'Consignment Received',
+      referenceNumber: batch.referenceNo || matchingLog?.referenceNo || batch.id.slice(-8).toUpperCase(),
+      party: batch.supplierName || 'Consignment Supplier',
+      partyType: 'supplier',
+      quantity: qty,
+      costPrice: costExcl,
+      salePrice: sellExcl,
+      totalCost: totalCostExcl,
+      stockChange: qty,
+      productId: batch.productId || product?.id || '',
+      productName: batch.productName || product?.name || 'Consignment Item',
+      sku: batch.sku || product?.sku,
+      barcode: batch.barcode || product?.barcode,
+      operator: 'Consignment Receiving',
+      notes: `Consignment FIFO Batch • ${vatLabel}${batch.notes ? ` • ${batch.notes}` : ''}`,
+      shopId: batch.shopId,
+      sourceRecordId: batch.consignmentStockId || batch.id,
+      sourceType: 'consignment',
+      ownershipType: 'consignment',
+      vatApplicable: batch.vatApplicable,
+      vatRate: batch.vatRate,
+      vatAmount: vatAmt,
+      totalInclVat: totalIncl,
+      batchId: batch.id,
+    });
+  }
+
+  // Fallback for legacy ConsignmentStockItem records without ConsignmentBatch docs
+  for (const cs of consignmentStocks) {
+    if (!isAccessibleShop(cs.shopId)) continue;
+    if (consignmentIdsWithBatches.has(cs.id)) continue;
+    if (!matchesProduct(cs.productId, cs.sku, cs.productName)) continue;
+
+    const matchingLog = consignmentLogs.find(
+      (l) =>
+        !processedConsignmentLogIds.has(l.id) &&
+        isAccessibleShop(l.shopId) &&
+        l.consignmentStockId === cs.id &&
+        (l.type === 'received' || l.type === 'replenished')
+    );
+    if (matchingLog) {
+      processedConsignmentLogIds.add(matchingLog.id);
+    }
+
+    const qty = Number(cs.receivedQuantity) || 0;
+    const costExcl = Number(cs.unitCostExclVat ?? cs.supplierCost) || 0;
+    const sellExcl = isValidNum(cs.sellingPrice) && cs.sellingPrice > 0 ? cs.sellingPrice : undefined;
+    const vatAmt = cs.vatApplicable ? roundBHD(Number(cs.totalPurchaseVat) || 0) : 0;
+    const totalCostExcl = roundBHD(
+      isValidNum(cs.totalPurchaseExclVat) ? cs.totalPurchaseExclVat! : costExcl * qty
+    );
+
+    entries.push({
+      id: `cons_stock_${cs.id}`,
+      dateTime: formatBahrainDateTime(cs.receivedDate || cs.createdAt || ''),
+      transactionType: 'purchase',
+      transactionTypeLabel: 'Consignment Received',
+      referenceNumber: cs.id.slice(-8).toUpperCase(),
+      party: cs.supplierName || 'Consignment Supplier',
+      partyType: 'supplier',
+      quantity: qty,
+      costPrice: costExcl,
+      salePrice: sellExcl,
+      totalCost: totalCostExcl,
+      stockChange: qty,
+      stockBefore: 0,
+      stockAfter: qty,
+      productId: cs.productId || product?.id || '',
+      productName: cs.productName || product?.name || 'Consignment Item',
+      sku: cs.sku || product?.sku,
+      barcode: cs.barcode || product?.barcode,
+      operator: 'Consignment Receiving',
+      notes: cs.vatApplicable
+        ? `Consignment Stock • Purchase VAT ${cs.vatRate || 10}%: ${vatAmt.toFixed(3)} BHD`
+        : 'Consignment Stock • VAT Exempt',
+      shopId: cs.shopId,
+      sourceRecordId: cs.id,
+      sourceType: 'consignment',
+      ownershipType: 'consignment',
+      vatApplicable: Boolean(cs.vatApplicable),
+      vatRate: cs.vatRate ?? 0,
+      vatAmount: vatAmt,
+      totalInclVat: roundBHD(totalCostExcl + vatAmt),
+    });
+  }
+
+  // 5. Process remaining CONSIGNMENT LOGS (Sale Reversals, Adjustments)
+  for (const log of consignmentLogs) {
+    if (!isAccessibleShop(log.shopId)) continue;
+    if (processedConsignmentLogIds.has(log.id)) continue;
+    if (!matchesProduct(log.productId, log.sku, log.productName)) continue;
+
+    const absQty = Math.abs(log.quantity || 0);
+    if (log.type === 'sale_reversed') {
+      const origSale = sales.find(
+        (s) =>
+          isAccessibleShop(s.shopId) &&
+          ((log.referenceNo && s.invoiceNumber === log.referenceNo) ||
+            (log.notes && s.invoiceNumber && log.notes.includes(s.invoiceNumber)))
+      );
+      const origItem = origSale?.items?.find((it) =>
+        matchesProduct(it.productId, it.sku, it.productName)
+      );
+      const unitSale =
+        isValidNum(log.sellingPrice) && log.sellingPrice > 0
+          ? log.sellingPrice
+          : origItem && isValidNum(origItem.unitPrice)
+          ? origItem.unitPrice
+          : origItem && isValidNum(origItem.sellingPrice)
+          ? origItem.sellingPrice
+          : undefined;
+      const unitCost =
+        isValidNum(log.unitCostExclVat)
+          ? log.unitCostExclVat
+          : isValidNum(log.supplierCost)
+          ? log.supplierCost
+          : origItem && isValidNum(origItem.unitCost)
+          ? origItem.unitCost
+          : undefined;
+      const refNo = origSale?.invoiceNumber ? `${origSale.invoiceNumber}-RET` : (log.referenceNo ? `${log.referenceNo}-RET` : 'CONS-RET');
+
+      entries.push({
+        id: `cons_log_${log.id}`,
+        dateTime: formatBahrainDateTime(log.createdAt),
+        transactionType: 'return_in',
+        transactionTypeLabel: 'Consignment Return',
+        referenceNumber: refNo,
+        party: origSale?.customerName || 'Customer Return',
+        partyType: 'customer',
+        quantity: absQty,
+        costPrice: unitCost,
+        salePrice: unitSale,
+        totalCost: unitCost !== undefined ? roundBHD(unitCost * absQty) : undefined,
+        totalRevenue: unitSale !== undefined ? roundBHD(unitSale * absQty) : undefined,
+        stockChange: absQty,
+        productId: log.productId || product?.id || '',
+        productName: log.productName || product?.name || 'Item',
+        sku: log.sku || product?.sku,
+        barcode: product?.barcode,
+        operator: 'POS Supervisor',
+        notes: log.notes || 'Returned to consignment FIFO batch',
+        shopId: log.shopId,
+        sourceRecordId: origSale?.id || log.consignmentStockId,
+        sourceType: 'consignment_log',
+        ownershipType: 'consignment',
+        vatApplicable: log.vatApplicable,
+        vatRate: log.vatRate,
+        vatAmount: log.salesVatAmount ?? log.totalPurchaseVat,
+        batchId: log.batchId,
+      });
+    } else if (log.type === 'adjusted') {
+      const isPositive = log.quantity >= 0;
+      const adjUnitCost = log.unitCostExclVat ?? log.supplierCost;
+      entries.push({
+        id: `cons_log_${log.id}`,
+        dateTime: formatBahrainDateTime(log.createdAt),
+        transactionType: isPositive ? 'stock_adjustment_in' : 'stock_adjustment_out',
+        transactionTypeLabel: isPositive ? 'Consignment Adjust (+)' : 'Consignment Adjust (-)',
+        referenceNumber: log.referenceNo || 'CONS-ADJ',
+        party: 'Inventory Staff',
+        partyType: 'staff',
+        quantity: absQty,
+        costPrice: adjUnitCost,
+        totalCost: adjUnitCost !== undefined ? roundBHD(adjUnitCost * absQty) : undefined,
+        stockChange: log.quantity,
+        productId: log.productId || product?.id || '',
+        productName: log.productName || product?.name || 'Item',
+        sku: log.sku || product?.sku,
+        barcode: product?.barcode,
+        operator: 'Inventory Staff',
+        notes: log.notes || 'Consignment stock adjustment',
+        shopId: log.shopId,
+        sourceRecordId: log.consignmentStockId,
+        sourceType: 'consignment_log',
+        ownershipType: 'consignment',
+        vatApplicable: log.vatApplicable,
+        vatRate: log.vatRate,
+        vatAmount: log.totalPurchaseVat ?? log.salesVatAmount,
+        batchId: log.batchId,
+      });
+    }
+  }
+
   // Sort descending by date/time (newest transactions first) using Bahrain timezone comparison
   return entries.sort((a, b) => {
     const timeA = parseBahrainTimestampMs(a.dateTime);
@@ -558,40 +933,69 @@ export function buildItemTransactionHistory({
 
 /**
  * Computes item-level ledger summary metrics including realized COGS, profit,
- * purchased/sold/adjusted totals, and exact active-batch inventory valuation.
+ * purchased/sold/adjusted totals, Purchase & Sales VAT, separated Shop-Owned vs
+ * Consignment stock counts, and exact active-batch inventory valuation.
  */
 export function computeItemHistorySummary({
   product,
   entries,
   activeBatches,
+  consignmentStocks = [],
+  consignmentBatches = [],
 }: {
   product?: Product | null;
   entries: ItemTransactionHistoryEntry[];
   activeBatches?: StockBatch[];
+  consignmentStocks?: ConsignmentStockItem[];
+  consignmentBatches?: ConsignmentBatch[];
 }): ItemHistorySummary {
   let totalSalesQty = 0;
   let totalSalesCount = 0;
   let totalSalesAmount = 0;
+  let salesVatTotal = 0;
   let totalCogs = 0;
   let totalProfit = 0;
   let totalPurchasesQty = 0;
   let totalPurchasesCount = 0;
   let totalPurchasesAmount = 0;
+  let totalPurchaseExclVat = 0;
+  let totalPurchaseVat = 0;
+  let totalPurchaseInclVat = 0;
   let totalAdjustmentsCount = 0;
   let totalAdjustmentsInQty = 0;
   let totalAdjustmentsOutQty = 0;
   let totalReturnsQty = 0;
   let totalReturnsAmount = 0;
 
+  let consignmentReceivedQty = 0;
+  let consignmentSoldQty = 0;
+  let consignmentReturnedQty = 0;
+  let hasShopEntries = false;
+  let hasConsignmentEntries = false;
+
   entries.forEach((e) => {
     const qty = Math.abs(e.quantity || 0);
+    const isCons =
+      e.ownershipType === 'consignment' ||
+      e.sourceType === 'consignment' ||
+      e.sourceType === 'consignment_log';
+    if (isCons) {
+      hasConsignmentEntries = true;
+    } else {
+      hasShopEntries = true;
+    }
 
     if (e.transactionType === 'pos_sale') {
       if (!e.isRefunded) {
         totalSalesQty += qty;
         totalSalesCount += 1;
+        if (isCons) consignmentSoldQty += qty;
+
         const rev = e.totalRevenue ?? (e.salePrice !== undefined ? qty * e.salePrice : 0);
         totalSalesAmount += rev;
+        if (isValidNum(e.vatAmount)) {
+          salesVatTotal += e.vatAmount;
+        }
         if (e.totalCost !== undefined) {
           totalCogs += e.totalCost;
         } else if (e.costPrice !== undefined) {
@@ -604,8 +1008,15 @@ export function computeItemHistorySummary({
     } else if (e.transactionType === 'purchase') {
       totalPurchasesQty += qty;
       totalPurchasesCount += 1;
+      if (isCons) consignmentReceivedQty += qty;
+
       const pAmt = e.totalCost ?? (e.costPrice !== undefined ? qty * e.costPrice : 0);
+      const pVat = isValidNum(e.vatAmount) ? e.vatAmount : 0;
+      const pIncl = isValidNum(e.totalInclVat) ? e.totalInclVat : pAmt + pVat;
       totalPurchasesAmount += pAmt;
+      totalPurchaseExclVat += pAmt;
+      totalPurchaseVat += pVat;
+      totalPurchaseInclVat += pIncl;
     } else if (
       e.transactionType === 'stock_adjustment_in' ||
       e.transactionType === 'stock_adjustment_out'
@@ -618,41 +1029,131 @@ export function computeItemHistorySummary({
       }
     } else if (e.transactionType === 'return_in') {
       totalReturnsQty += qty;
+      if (isCons) consignmentReturnedQty += qty;
       const retAmt = e.totalRevenue ?? (e.salePrice !== undefined ? qty * e.salePrice : 0);
       totalReturnsAmount += retAmt;
     }
   });
 
-  const currentStock = product?.stock ?? 0;
-  const openBatches = (activeBatches || []).filter((b) => b.remainingQuantity > 0);
-  const currentStockValue =
-    openBatches.length > 0
-      ? Number(
-          openBatches
-            .reduce((sum, b) => sum + b.remainingQuantity * b.unitCost, 0)
-            .toFixed(3)
+  // Match consignment stocks & batches for selected product (if provided)
+  const matchesSelectedProd = (pId?: string, pSku?: string, pName?: string) => {
+    if (!product) return true;
+    if (pId && pId === product.id) return true;
+    if (pSku && product.sku && pSku.toLowerCase() === product.sku.toLowerCase()) return true;
+    if (pName && product.name && pName.toLowerCase().trim() === product.name.toLowerCase().trim()) return true;
+    return false;
+  };
+
+  const matchedConsStocks = (consignmentStocks || []).filter((cs) =>
+    matchesSelectedProd(cs.productId, cs.sku, cs.productName)
+  );
+  const matchedConsBatches = (consignmentBatches || []).filter((b) =>
+    matchesSelectedProd(b.productId, b.sku, b.productName)
+  );
+
+  // Strictly separate Shop-Owned Stock vs Consignment Remaining Stock
+  const shopOwnedRemainingQty = product?.stock ?? 0;
+  const consignmentRemainingQty =
+    matchedConsBatches.length > 0
+      ? matchedConsBatches.reduce((sum, b) => sum + Math.max(0, Number(b.remainingQuantity) || 0), 0)
+      : matchedConsStocks.reduce(
+          (sum, cs) =>
+            sum +
+            Math.max(
+              0,
+              typeof cs.remainingQuantity === 'number'
+                ? cs.remainingQuantity
+                : (cs.receivedQuantity || 0) - (cs.soldQuantity || 0)
+            ),
+          0
+        );
+
+  if (consignmentReceivedQty === 0 && matchedConsStocks.length > 0) {
+    consignmentReceivedQty = matchedConsStocks.reduce((s, cs) => s + (cs.receivedQuantity || 0), 0);
+  }
+
+  const hasConsignmentPresence =
+    hasConsignmentEntries || matchedConsStocks.length > 0 || matchedConsBatches.length > 0;
+  const hasShopOwnedPresence =
+    hasShopEntries ||
+    shopOwnedRemainingQty > 0 ||
+    (activeBatches || []).length > 0 ||
+    (!hasConsignmentPresence && Boolean(product));
+
+  const itemOwnership: 'shop_owned' | 'consignment' | 'mixed' =
+    hasConsignmentPresence && hasShopOwnedPresence
+      ? 'mixed'
+      : hasConsignmentPresence
+      ? 'consignment'
+      : 'shop_owned';
+
+  // Shop-Owned vs Consignment Stock Valuation (Excl. VAT)
+  const openShopBatches = (activeBatches || []).filter((b) => b.remainingQuantity > 0);
+  const shopOwnedStockValue =
+    openShopBatches.length > 0
+      ? roundBHD(openShopBatches.reduce((sum, b) => sum + b.remainingQuantity * b.unitCost, 0))
+      : roundBHD(shopOwnedRemainingQty * (product?.purchasePrice ?? product?.costPrice ?? 0));
+
+  const openConsBatches = matchedConsBatches.filter((b) => b.remainingQuantity > 0);
+  const consignmentStockValue =
+    openConsBatches.length > 0
+      ? roundBHD(
+          openConsBatches.reduce((sum, b) => sum + b.remainingQuantity * b.unitCostExclVat, 0)
         )
-      : Number((currentStock * (product?.purchasePrice ?? product?.costPrice ?? 0)).toFixed(3));
+      : roundBHD(
+          matchedConsStocks.reduce((sum, cs) => {
+            const rem = Math.max(
+              0,
+              typeof cs.remainingQuantity === 'number'
+                ? cs.remainingQuantity
+                : (cs.receivedQuantity || 0) - (cs.soldQuantity || 0)
+            );
+            return sum + rem * (cs.unitCostExclVat ?? cs.supplierCost ?? 0);
+          }, 0)
+        );
+
+  const currentStock =
+    itemOwnership === 'consignment'
+      ? consignmentRemainingQty
+      : itemOwnership === 'mixed'
+      ? shopOwnedRemainingQty + consignmentRemainingQty
+      : shopOwnedRemainingQty;
+
+  const currentStockValue = roundBHD(shopOwnedStockValue + consignmentStockValue);
 
   const profitPerPiece =
-    totalSalesQty > 0 ? Number((totalProfit / totalSalesQty).toFixed(3)) : 0;
+    totalSalesQty > 0 ? roundBHD(totalProfit / totalSalesQty) : 0;
 
   const grossSalesQty = totalSalesQty + totalReturnsQty;
-  const grossSalesAmount = Number((totalSalesAmount + totalReturnsAmount).toFixed(3));
+  const grossSalesAmount = roundBHD(totalSalesAmount + totalReturnsAmount);
 
-  // Resolve current unit purchase cost for Expected Profit (pre-sale / pre-FIFO)
-  // Priority: product.purchasePrice (> 0) -> product.costPrice (> 0) -> latest batch cost (> 0) -> latest incoming entry cost (> 0)
+  // Resolve current unit purchase cost (Excl. VAT) for Expected Profit (pre-sale / pre-FIFO)
+  // Priority: product.purchasePrice (>0) -> product.costPrice (>0) -> active/latest shop batch -> latest consignment batch -> consignment item -> latest incoming entry
   let currentUnitCost: number | null = null;
   if (isValidNum(product?.purchasePrice) && product!.purchasePrice > 0) {
-    currentUnitCost = Number(product!.purchasePrice.toFixed(3));
+    currentUnitCost = roundBHD(product!.purchasePrice);
   } else if (isValidNum(product?.costPrice) && product!.costPrice > 0) {
-    currentUnitCost = Number(product!.costPrice.toFixed(3));
+    currentUnitCost = roundBHD(product!.costPrice);
   } else if (activeBatches && activeBatches.length > 0) {
     const sortedBatches = [...activeBatches]
       .filter((b) => isValidNum(b.unitCost) && b.unitCost > 0)
       .sort((a, b) => parseBahrainTimestampMs(b.receivedAt) - parseBahrainTimestampMs(a.receivedAt));
     if (sortedBatches.length > 0) {
-      currentUnitCost = Number(sortedBatches[0].unitCost.toFixed(3));
+      currentUnitCost = roundBHD(sortedBatches[0].unitCost);
+    }
+  }
+  if (currentUnitCost === null && matchedConsBatches.length > 0) {
+    const sortedCons = [...matchedConsBatches]
+      .filter((b) => isValidNum(b.unitCostExclVat) && b.unitCostExclVat > 0)
+      .sort((a, b) => parseBahrainTimestampMs(b.receivedDate || b.createdAt) - parseBahrainTimestampMs(a.receivedDate || a.createdAt));
+    if (sortedCons.length > 0) {
+      currentUnitCost = roundBHD(sortedCons[0].unitCostExclVat);
+    }
+  }
+  if (currentUnitCost === null && matchedConsStocks.length > 0) {
+    const csCost = matchedConsStocks[0].unitCostExclVat ?? matchedConsStocks[0].supplierCost;
+    if (isValidNum(csCost) && csCost > 0) {
+      currentUnitCost = roundBHD(csCost);
     }
   }
   if (currentUnitCost === null) {
@@ -665,18 +1166,30 @@ export function computeItemHistorySummary({
         e.costPrice > 0
     );
     if (incomingWithCost && isValidNum(incomingWithCost.costPrice)) {
-      currentUnitCost = Number(incomingWithCost.costPrice.toFixed(3));
+      currentUnitCost = roundBHD(incomingWithCost.costPrice);
     }
   }
 
-  const currentSellingPrice: number | null =
+  let currentSellingPrice: number | null =
     isValidNum(product?.sellingPrice) && product!.sellingPrice > 0
-      ? Number(product!.sellingPrice.toFixed(3))
+      ? roundBHD(product!.sellingPrice)
       : null;
+  if (currentSellingPrice === null && matchedConsStocks.length > 0) {
+    const csSell = matchedConsStocks[0].sellingPrice;
+    if (isValidNum(csSell) && csSell > 0) {
+      currentSellingPrice = roundBHD(csSell);
+    }
+  }
+  if (currentSellingPrice === null && matchedConsBatches.length > 0) {
+    const bSell = matchedConsBatches[matchedConsBatches.length - 1].sellingPrice;
+    if (isValidNum(bSell) && bSell > 0) {
+      currentSellingPrice = roundBHD(bSell);
+    }
+  }
 
   const expectedProfitPerPiece: number | null =
     currentUnitCost !== null && currentSellingPrice !== null
-      ? Number((currentSellingPrice - currentUnitCost).toFixed(3))
+      ? roundBHD(currentSellingPrice - currentUnitCost)
       : null;
 
   const expectedProfitMargin: number | null =
@@ -688,10 +1201,10 @@ export function computeItemHistorySummary({
     totalSalesQty,
     grossSalesQty,
     totalSalesCount,
-    totalSalesAmount: Number(totalSalesAmount.toFixed(3)),
+    totalSalesAmount: roundBHD(totalSalesAmount),
     grossSalesAmount,
-    totalCogs: Number(totalCogs.toFixed(3)),
-    totalProfit: Number(totalProfit.toFixed(3)),
+    totalCogs: roundBHD(totalCogs),
+    totalProfit: roundBHD(totalProfit),
     profitPerPiece,
     currentUnitCost,
     currentSellingPrice,
@@ -699,14 +1212,26 @@ export function computeItemHistorySummary({
     expectedProfitMargin,
     totalPurchasesQty,
     totalPurchasesCount,
-    totalPurchasesAmount: Number(totalPurchasesAmount.toFixed(3)),
+    totalPurchasesAmount: roundBHD(totalPurchasesAmount),
+    totalPurchaseExclVat: roundBHD(totalPurchaseExclVat),
+    totalPurchaseVat: roundBHD(totalPurchaseVat),
+    totalPurchaseInclVat: roundBHD(totalPurchaseInclVat),
+    salesVatTotal: roundBHD(salesVatTotal),
     totalAdjustmentsCount,
     totalAdjustmentsInQty,
     totalAdjustmentsOutQty,
     totalReturnsQty,
-    totalReturnsAmount: Number(totalReturnsAmount.toFixed(3)),
+    totalReturnsAmount: roundBHD(totalReturnsAmount),
     currentStock,
     remainingQty: currentStock,
+    shopOwnedRemainingQty,
+    consignmentRemainingQty,
+    consignmentReceivedQty,
+    consignmentSoldQty,
+    consignmentReturnedQty,
+    itemOwnership,
+    shopOwnedStockValue,
+    consignmentStockValue,
     currentStockValue,
   };
 }

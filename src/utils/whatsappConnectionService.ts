@@ -66,7 +66,7 @@ export const WHATSAPP_INTEGRATION_AUDIT = {
 export function getShopWhatsAppConnection(
   settings?: StoreSettings | null,
   shopId?: string,
-  defaultPhone: string = '+973 34586629'
+  defaultPhone: string = ''
 ): WhatsAppConnectionState {
   const rawPhone = settings?.whatsappConnectedPhone || settings?.whatsappBusinessPhone || defaultPhone;
   const norm = normalizeWhatsAppNumber(rawPhone);

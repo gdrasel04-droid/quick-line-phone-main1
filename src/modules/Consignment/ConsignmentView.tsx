@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Handshake,
   Plus,
@@ -39,8 +39,13 @@ import {
 import {
   ConsignmentStockItem,
   ConsignmentSettlement,
+  ConsignmentVatModeType,
   Product,
 } from '../../types';
+import {
+  computeConsignmentPurchaseVat,
+  computeConsignmentSellingVat,
+} from '../../utils/consignmentVat';
 import {
   BarcodePrintModal,
   BarcodePrintItem,
@@ -61,17 +66,40 @@ interface DeliveryRowDraft {
   warranty: string;
   quantity: string;
   supplierCost: string;
+  purchaseVatMode: ConsignmentVatModeType;
+  purchaseVatRate: string;
   sellingPrice: string;
+  sellingVatMode: ConsignmentVatModeType;
+  sellingVatRate: string;
   notes: string;
 }
 
 export const ConsignmentView: React.FC = () => {
   const { state, storage } = useStorage();
 
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
+  const allowedConsignmentTabs = useMemo(() => {
+    const allTabs: Array<'tracking' | 'receive' | 'statement' | 'settlements' | 'logs'> = [
+      'tracking',
+      'receive',
+      'statement',
+      'settlements',
+      'logs',
+    ];
+    const filtered = allTabs.filter((t) => storage.isTabAllowed('consignment', t));
+    return filtered.length > 0 ? filtered : (['tracking'] as Array<'tracking' | 'receive' | 'statement' | 'settlements' | 'logs'>);
+  }, [storage, state.users, state.custom_roles]);
+
   // Active sub-tab in Consignment Module
   const [activeTab, setActiveTab] = useState<
     'tracking' | 'receive' | 'statement' | 'settlements' | 'logs'
-  >('tracking');
+  >(allowedConsignmentTabs[0] || 'tracking');
+
+  useEffect(() => {
+    if (!allowedConsignmentTabs.includes(activeTab)) {
+      setActiveTab(allowedConsignmentTabs[0]);
+    }
+  }, [allowedConsignmentTabs, activeTab]);
 
   // Notification banner
   const [banner, setBanner] = useState<{
@@ -113,6 +141,10 @@ export const ConsignmentView: React.FC = () => {
   );
   const [formNotes, setFormNotes] = useState<string>('');
   const [globalInventorySearch, setGlobalInventorySearch] = useState<string>('');
+  const shopVatEnabled =
+    state.settings?.vatEnabled !== false && state.settings?.enableVat !== false;
+  const shopDefaultVatRate = Number(state.settings?.taxRate ?? 10) || 10;
+
   const [formRows, setFormRows] = useState<DeliveryRowDraft[]>([
     {
       rowId: `row_${Date.now()}_0`,
@@ -126,9 +158,13 @@ export const ConsignmentView: React.FC = () => {
       newItemBrand: '',
       newItemModel: '',
       warranty: '',
-      quantity: '20',
+      quantity: '',
       supplierCost: '',
+      purchaseVatMode: 'exempt',
+      purchaseVatRate: String(shopDefaultVatRate),
       sellingPrice: '',
+      sellingVatMode: shopVatEnabled ? 'exclusive' : 'exempt',
+      sellingVatRate: shopVatEnabled ? String(shopDefaultVatRate) : '0',
       notes: '',
     },
   ]);
@@ -146,8 +182,18 @@ export const ConsignmentView: React.FC = () => {
   const [modalItemUnit, setModalItemUnit] = useState('pcs');
   const [modalItemMinStock, setModalItemMinStock] = useState('0');
   const [modalItemSupplierCost, setModalItemSupplierCost] = useState('');
+  const [modalItemPurchaseVatMode, setModalItemPurchaseVatMode] =
+    useState<ConsignmentVatModeType>('exempt');
+  const [modalItemPurchaseVatRate, setModalItemPurchaseVatRate] = useState(
+    String(shopDefaultVatRate)
+  );
   const [modalItemSellingPrice, setModalItemSellingPrice] = useState('');
-  const [modalItemInitialQty, setModalItemInitialQty] = useState('20');
+  const [modalItemSellingVatMode, setModalItemSellingVatMode] =
+    useState<ConsignmentVatModeType>(shopVatEnabled ? 'exclusive' : 'exempt');
+  const [modalItemSellingVatRate, setModalItemSellingVatRate] = useState(
+    shopVatEnabled ? String(shopDefaultVatRate) : '0'
+  );
+  const [modalItemInitialQty, setModalItemInitialQty] = useState('');
   const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
 
   // Barcode Label Generator / Print Modal State (uses exact same New Purchase Barcode layout)
@@ -167,7 +213,17 @@ export const ConsignmentView: React.FC = () => {
   );
   const [editReceivedQty, setEditReceivedQty] = useState<string>('');
   const [editSupplierCost, setEditSupplierCost] = useState<string>('');
+  const [editPurchaseVatMode, setEditPurchaseVatMode] =
+    useState<ConsignmentVatModeType>('exempt');
+  const [editPurchaseVatRate, setEditPurchaseVatRate] = useState<string>(
+    String(shopDefaultVatRate)
+  );
   const [editSellingPrice, setEditSellingPrice] = useState<string>('');
+  const [editSellingVatMode, setEditSellingVatMode] =
+    useState<ConsignmentVatModeType>(shopVatEnabled ? 'exclusive' : 'exempt');
+  const [editSellingVatRate, setEditSellingVatRate] = useState<string>(
+    shopVatEnabled ? String(shopDefaultVatRate) : '0'
+  );
   const [editReceivedDate, setEditReceivedDate] = useState<string>('');
   const [editWarranty, setEditWarranty] = useState<string>('');
   const [editSku, setEditSku] = useState<string>('');
@@ -199,6 +255,7 @@ export const ConsignmentView: React.FC = () => {
   const suppliers = state.suppliers || [];
   const products = state.products || [];
   const consignmentStocks = state.consignment_stocks || [];
+  const consignmentBatches = state.consignment_batches || [];
   const consignmentSales = state.consignment_sales || [];
   const consignmentSettlements = state.consignment_settlements || [];
   const consignmentLogs = state.consignment_logs || [];
@@ -425,6 +482,29 @@ export const ConsignmentView: React.FC = () => {
         : filteredConsignmentStocks.reduce((s, c) => s + c.settledAmountTotal, 0)
       ).toFixed(3)
     );
+    const totalPurchaseVat = Number(
+      filteredConsignmentStocks
+        .reduce((s, c) => s + (Number(c.totalPurchaseVat) || 0), 0)
+        .toFixed(3)
+    );
+    const totalPurchaseExclVat = Number(
+      filteredConsignmentStocks
+        .reduce(
+          (s, c) =>
+            s +
+            (typeof c.totalPurchaseExclVat === 'number'
+              ? c.totalPurchaseExclVat
+              : (Number(c.supplierCost) || 0) * (Number(c.receivedQuantity) || 0)),
+          0
+        )
+        .toFixed(3)
+    );
+    const totalSalesVat = Number(
+      (isPeriodFiltered
+        ? filteredConsignmentSales.reduce((s, c) => s + (Number(c.salesVatTotal) || 0), 0)
+        : filteredConsignmentStocks.reduce((s, c) => s + (Number(c.salesVatTotal) || 0), 0)
+      ).toFixed(3)
+    );
     return {
       totalItemsCount,
       totalReceivedQty,
@@ -435,6 +515,9 @@ export const ConsignmentView: React.FC = () => {
       totalProfit,
       totalPayable,
       totalSettledAmount,
+      totalPurchaseVat,
+      totalPurchaseExclVat,
+      totalSalesVat,
     };
   }, [
     filteredConsignmentStocks,
@@ -555,12 +638,16 @@ export const ConsignmentView: React.FC = () => {
     setModalItemCategory('accessories');
     setModalItemBrand('');
     setModalItemModel('');
-    setModalItemWarranty('1 Year Warranty');
+    setModalItemWarranty('');
     setModalItemUnit('pcs');
-    setModalItemMinStock('0');
+    setModalItemMinStock('');
     setModalItemSupplierCost('');
+    setModalItemPurchaseVatMode('exempt');
+    setModalItemPurchaseVatRate(String(shopDefaultVatRate));
     setModalItemSellingPrice('');
-    setModalItemInitialQty('20');
+    setModalItemSellingVatMode(shopVatEnabled ? 'exclusive' : 'exempt');
+    setModalItemSellingVatRate(shopVatEnabled ? String(shopDefaultVatRate) : '0');
+    setModalItemInitialQty('');
     setShowNewConsignmentItemModal(true);
   };
 
@@ -615,10 +702,14 @@ export const ConsignmentView: React.FC = () => {
           newItemCategory: 'accessories',
           newItemBrand: '',
           newItemModel: '',
-          warranty: initialMode === 'new' ? '1 Year Warranty' : '',
-          quantity: '10',
+          warranty: '',
+          quantity: '',
           supplierCost: '',
+          purchaseVatMode: 'exempt',
+          purchaseVatRate: String(shopDefaultVatRate),
           sellingPrice: '',
+          sellingVatMode: shopVatEnabled ? 'exclusive' : 'exempt',
+          sellingVatRate: shopVatEnabled ? String(shopDefaultVatRate) : '0',
           notes: '',
         },
       ];
@@ -637,10 +728,32 @@ export const ConsignmentView: React.FC = () => {
     }
 
     const prod = products.find((p) => p.id === productId);
-    // Also check if this supplier + product already has a consignment record to prefill cost/selling price/warranty
+    // Also check if this supplier + product already has a consignment record to prefill cost/selling price/warranty/VAT
     const existingCons = consignmentStocks.find(
       (cs) => cs.supplierId === formSupplierId && cs.productId === productId
     );
+    const resolvedPurchMode: ConsignmentVatModeType = existingCons
+      ? existingCons.vatMode || (existingCons.vatApplicable ? 'exclusive' : 'exempt')
+      : 'exempt';
+    const resolvedPurchRate =
+      resolvedPurchMode === 'exempt'
+        ? '0'
+        : String(existingCons?.vatRate ?? shopDefaultVatRate);
+    const resolvedSellMode: ConsignmentVatModeType = existingCons
+      ? existingCons.sellingVatMode ||
+        (existingCons.sellingVatApplicable === false
+          ? 'exempt'
+          : shopVatEnabled
+          ? 'exclusive'
+          : 'exempt')
+      : shopVatEnabled
+      ? 'exclusive'
+      : 'exempt';
+    const resolvedSellRate =
+      resolvedSellMode === 'exempt' || !shopVatEnabled
+        ? '0'
+        : String(existingCons?.sellingVatRate ?? shopDefaultVatRate);
+
     setFormRows((prev) =>
       prev.map((r) => {
         if (r.rowId !== rowId) return r;
@@ -653,15 +766,27 @@ export const ConsignmentView: React.FC = () => {
               ? existingCons.warranty
               : prod?.warranty || r.warranty || '',
           supplierCost: existingCons
-            ? String(existingCons.supplierCost)
+            ? String(
+                resolvedPurchMode === 'inclusive'
+                  ? existingCons.unitCostInclVat ?? existingCons.supplierCost
+                  : existingCons.unitCostExclVat ?? existingCons.supplierCost
+              )
             : prod
             ? String(prod.costPrice || prod.purchasePrice || 0)
             : r.supplierCost,
+          purchaseVatMode: resolvedPurchMode,
+          purchaseVatRate: resolvedPurchRate,
           sellingPrice: existingCons
-            ? String(existingCons.sellingPrice)
+            ? String(
+                resolvedSellMode === 'inclusive'
+                  ? existingCons.sellingPriceInclVat ?? existingCons.sellingPrice
+                  : existingCons.sellingPrice
+              )
             : prod
             ? String(prod.sellingPrice || 0)
             : r.sellingPrice,
+          sellingVatMode: resolvedSellMode,
+          sellingVatRate: resolvedSellRate,
         };
       })
     );
@@ -681,6 +806,20 @@ export const ConsignmentView: React.FC = () => {
 
     const sup = suppliers.find((s) => s.id === formSupplierId);
     const cleanWarranty = modalItemWarranty.trim();
+    const modalPurchVat = computeConsignmentPurchaseVat({
+      quantity: Math.max(1, Number(modalItemInitialQty) || 1),
+      enteredUnitCost: Number(modalItemSupplierCost || 0),
+      vatApplicable: modalItemPurchaseVatMode !== 'exempt',
+      vatMode: modalItemPurchaseVatMode,
+      vatRate: Number(modalItemPurchaseVatRate || shopDefaultVatRate),
+    });
+    const modalSellVat = computeConsignmentSellingVat({
+      enteredSellingPrice: Number(modalItemSellingPrice || 0),
+      sellingVatApplicable: modalItemSellingVatMode !== 'exempt' && shopVatEnabled,
+      sellingVatMode: modalItemSellingVatMode,
+      vatRate: Number(modalItemSellingVatRate || shopDefaultVatRate),
+      shopVatEnabled,
+    });
     let result: { product: Product; isExisting: boolean };
     try {
       result = storage.createOrFindConsignmentProduct({
@@ -694,8 +833,8 @@ export const ConsignmentView: React.FC = () => {
         warranty: cleanWarranty,
         unit: modalItemUnit || 'pcs',
         minimumStock: Number(modalItemMinStock || 0),
-        supplierCost: Number(modalItemSupplierCost || 0),
-        sellingPrice: Number(modalItemSellingPrice || 0),
+        supplierCost: modalPurchVat.unitCostExclVat,
+        sellingPrice: modalSellVat.sellingPriceExclVat,
         supplierId: sup?.id,
         supplierName: sup?.companyName,
       });
@@ -719,7 +858,7 @@ export const ConsignmentView: React.FC = () => {
     const qtyStr =
       modalItemInitialQty.trim() !== '' && Number(modalItemInitialQty) > 0
         ? modalItemInitialQty.trim()
-        : '20';
+        : '';
     const resolvedRowWarranty = cleanWarranty || product.warranty || '';
 
     setFormRows((prev) => {
@@ -737,7 +876,11 @@ export const ConsignmentView: React.FC = () => {
                 warranty: resolvedRowWarranty,
                 quantity: qtyStr,
                 supplierCost: costStr,
+                purchaseVatMode: modalItemPurchaseVatMode,
+                purchaseVatRate: modalItemPurchaseVatRate,
                 sellingPrice: priceStr,
+                sellingVatMode: modalItemSellingVatMode,
+                sellingVatRate: modalItemSellingVatRate,
               }
             : r
         );
@@ -758,7 +901,11 @@ export const ConsignmentView: React.FC = () => {
           warranty: resolvedRowWarranty,
           quantity: qtyStr,
           supplierCost: costStr,
+          purchaseVatMode: modalItemPurchaseVatMode,
+          purchaseVatRate: modalItemPurchaseVatRate,
           sellingPrice: priceStr,
+          sellingVatMode: modalItemSellingVatMode,
+          sellingVatRate: modalItemSellingVatRate,
           notes: '',
         },
       ];
@@ -832,6 +979,12 @@ export const ConsignmentView: React.FC = () => {
       quantity: number;
       supplierCost: number;
       sellingPrice: number;
+      vatApplicable?: boolean;
+      vatMode?: ConsignmentVatModeType;
+      vatRate?: number;
+      sellingVatApplicable?: boolean;
+      sellingVatMode?: ConsignmentVatModeType;
+      sellingVatRate?: number;
       warranty?: string;
       sku?: string;
       barcode?: string;
@@ -843,6 +996,21 @@ export const ConsignmentView: React.FC = () => {
 
     const seenRowBarcodes = new Set<string>();
     for (const r of formRows) {
+      const rowPurchVat = computeConsignmentPurchaseVat({
+        quantity: Math.max(1, Number(r.quantity) || 1),
+        enteredUnitCost: Number(r.supplierCost || 0),
+        vatApplicable: r.purchaseVatMode !== 'exempt',
+        vatMode: r.purchaseVatMode,
+        vatRate: Number(r.purchaseVatRate || shopDefaultVatRate),
+      });
+      const rowSellVat = computeConsignmentSellingVat({
+        enteredSellingPrice: Number(r.sellingPrice || 0),
+        sellingVatApplicable: r.sellingVatMode !== 'exempt' && shopVatEnabled,
+        sellingVatMode: r.sellingVatMode,
+        vatRate: Number(r.sellingVatRate || shopDefaultVatRate),
+        shopVatEnabled,
+      });
+
       let resolvedProductId = r.productId;
       if (r.mode === 'new' && r.newItemName.trim()) {
         // Check for duplicate barcode conflict before creating
@@ -871,8 +1039,8 @@ export const ConsignmentView: React.FC = () => {
             model: r.newItemModel.trim() || undefined,
             description: r.newItemModel.trim() || undefined,
             warranty: r.warranty.trim(),
-            supplierCost: Number(r.supplierCost || 0),
-            sellingPrice: Number(r.sellingPrice || 0),
+            supplierCost: rowPurchVat.unitCostExclVat,
+            sellingPrice: rowSellVat.sellingPriceExclVat,
             supplierId: sup?.id,
             supplierName: sup?.companyName,
           });
@@ -892,6 +1060,15 @@ export const ConsignmentView: React.FC = () => {
           quantity: Number(r.quantity),
           supplierCost: Number(r.supplierCost || 0),
           sellingPrice: Number(r.sellingPrice || 0),
+          vatApplicable: r.purchaseVatMode !== 'exempt',
+          vatMode: r.purchaseVatMode,
+          vatRate: r.purchaseVatMode === 'exempt' ? 0 : Number(r.purchaseVatRate || shopDefaultVatRate),
+          sellingVatApplicable: shopVatEnabled && r.sellingVatMode !== 'exempt',
+          sellingVatMode: shopVatEnabled ? r.sellingVatMode : 'exempt',
+          sellingVatRate:
+            !shopVatEnabled || r.sellingVatMode === 'exempt'
+              ? 0
+              : Number(r.sellingVatRate || shopDefaultVatRate),
           warranty: r.warranty.trim(),
           sku: r.mode === 'new' ? r.newItemSku.trim() || undefined : undefined,
           barcode: r.mode === 'new' ? r.newItemBarcode.trim() || undefined : undefined,
@@ -938,9 +1115,13 @@ export const ConsignmentView: React.FC = () => {
           newItemBrand: '',
           newItemModel: '',
           warranty: '',
-          quantity: '20',
+          quantity: '',
           supplierCost: '',
+          purchaseVatMode: 'exempt',
+          purchaseVatRate: String(shopDefaultVatRate),
           sellingPrice: '',
+          sellingVatMode: shopVatEnabled ? 'exclusive' : 'exempt',
+          sellingVatRate: shopVatEnabled ? String(shopDefaultVatRate) : '0',
           notes: '',
         },
       ]);
@@ -993,10 +1174,41 @@ export const ConsignmentView: React.FC = () => {
   // Open Edit Modal
   const openEditModal = (item: ConsignmentStockItem) => {
     const linkedProd = products.find((p) => p.id === item.productId);
+    const pMode: ConsignmentVatModeType =
+      item.vatMode || (item.vatApplicable ? 'exclusive' : 'exempt');
+    const sMode: ConsignmentVatModeType =
+      item.sellingVatMode ||
+      (item.sellingVatApplicable === false
+        ? 'exempt'
+        : shopVatEnabled
+        ? 'exclusive'
+        : 'exempt');
     setEditingItem(item);
     setEditReceivedQty(String(item.receivedQuantity));
-    setEditSupplierCost(String(item.supplierCost));
-    setEditSellingPrice(String(item.sellingPrice));
+    setEditPurchaseVatMode(pMode);
+    setEditPurchaseVatRate(
+      pMode === 'exempt' ? '0' : String(item.vatRate ?? shopDefaultVatRate)
+    );
+    setEditSupplierCost(
+      String(
+        pMode === 'inclusive'
+          ? item.unitCostInclVat ?? item.supplierCost
+          : item.unitCostExclVat ?? item.supplierCost
+      )
+    );
+    setEditSellingVatMode(sMode);
+    setEditSellingVatRate(
+      sMode === 'exempt' || !shopVatEnabled
+        ? '0'
+        : String(item.sellingVatRate ?? shopDefaultVatRate)
+    );
+    setEditSellingPrice(
+      String(
+        sMode === 'inclusive'
+          ? item.sellingPriceInclVat ?? item.sellingPrice
+          : item.sellingPrice
+      )
+    );
     setEditReceivedDate(item.receivedDate);
     setEditWarranty(item.warranty ?? linkedProd?.warranty ?? '');
     setEditSku(item.sku || linkedProd?.sku || linkedProd?.code || '');
@@ -1026,7 +1238,19 @@ export const ConsignmentView: React.FC = () => {
     const res = storage.updateConsignmentStockItem(editingItem.id, {
       receivedQuantity: Number(editReceivedQty),
       supplierCost: Number(editSupplierCost),
+      vatApplicable: editPurchaseVatMode !== 'exempt',
+      vatMode: editPurchaseVatMode,
+      vatRate:
+        editPurchaseVatMode === 'exempt'
+          ? 0
+          : Number(editPurchaseVatRate || shopDefaultVatRate),
       sellingPrice: Number(editSellingPrice),
+      sellingVatApplicable: shopVatEnabled && editSellingVatMode !== 'exempt',
+      sellingVatMode: shopVatEnabled ? editSellingVatMode : 'exempt',
+      sellingVatRate:
+        !shopVatEnabled || editSellingVatMode === 'exempt'
+          ? 0
+          : Number(editSellingVatRate || shopDefaultVatRate),
       receivedDate: editReceivedDate,
       warranty: editWarranty,
       sku: editSku,
@@ -1166,6 +1390,10 @@ export const ConsignmentView: React.FC = () => {
           ? filteredSettlements.filter((st) => st.supplierId === targetSupId)
           : filteredSettlements;
 
+      const batchesForPdf = consignmentBatches.filter((b) =>
+        stocksForPdf.some((s) => s.id === b.consignmentStockId)
+      );
+
       const blob = await generateConsignmentPdfBlob({
         reportTitle:
           options?.reportTitle ||
@@ -1175,6 +1403,7 @@ export const ConsignmentView: React.FC = () => {
         supplierName: resolvedSupName,
         periodLabel: activePeriodLabel,
         stocks: stocksForPdf,
+        batches: batchesForPdf,
         settlements: settlementsForPdf,
         settings: state.settings,
       });
@@ -1323,45 +1552,49 @@ export const ConsignmentView: React.FC = () => {
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Sold Cost Total
+        {canViewCostAndProfit && (
+          <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
+            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Sold Cost Total (Excl VAT)
+            </div>
+            <div className="text-xl font-bold text-slate-900 dark:text-white mt-1">
+              {formatBHD(summaryTotals.totalSoldCost)}
+            </div>
+            <div className="text-[11px] text-blue-600 dark:text-blue-400 mt-1">
+              Input VAT: {formatBHD(summaryTotals.totalPurchaseVat)}
+            </div>
           </div>
-          <div className="text-xl font-bold text-slate-900 dark:text-white mt-1">
-            {formatBHD(summaryTotals.totalSoldCost)}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-1">
-            Not a normal purchase
-          </div>
-        </div>
+        )}
 
         <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Consignment Sales
+            Consignment Sales (Net)
           </div>
           <div className="text-xl font-bold text-indigo-600 dark:text-indigo-400 mt-1">
             {formatBHD(summaryTotals.totalSales)}
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">
-            Only Profit added to Shop Sales
+          <div className="text-[11px] text-indigo-600/80 dark:text-indigo-400 mt-1">
+            Output VAT: {formatBHD(summaryTotals.totalSalesVat)}
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/10">
-          <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            Consignment Profit
+        {canViewCostAndProfit && (
+          <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/10">
+            <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              Consignment Profit
+            </div>
+            <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+              {formatBHD(summaryTotals.totalProfit)}
+            </div>
+            <div className="text-[11px] text-emerald-600/80 mt-1">
+              FIFO Net Sale − Cost Excl VAT
+            </div>
           </div>
-          <div className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">
-            {formatBHD(summaryTotals.totalProfit)}
-          </div>
-          <div className="text-[11px] text-emerald-600/80 mt-1">
-            Sale Price − Supplier Cost
-          </div>
-        </div>
+        )}
 
         <div className="bg-white dark:bg-slate-900 p-4 rounded-xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/30 dark:bg-rose-950/10">
           <div className="text-xs font-medium text-rose-700 dark:text-rose-400">
-            Current Supplier Payable
+            Supplier Payable (Incl VAT)
           </div>
           <div className="text-xl font-bold text-rose-600 dark:text-rose-400 mt-1">
             {formatBHD(summaryTotals.totalPayable)}
@@ -1374,65 +1607,75 @@ export const ConsignmentView: React.FC = () => {
 
       {/* Navigation Sub-Tabs */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
-        <button
-          onClick={() => setActiveTab('tracking')}
-          className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-            activeTab === 'tracking'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-          }`}
-        >
-          <Layers className="w-4 h-4" />
-          Consignment Item Tracking ({filteredConsignmentStocks.length})
-        </button>
+        {allowedConsignmentTabs.includes('tracking') && (
+          <button
+            onClick={() => setActiveTab('tracking')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === 'tracking'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            Consignment Item Tracking ({filteredConsignmentStocks.length})
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveTab('receive')}
-          className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-            activeTab === 'receive'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-          }`}
-        >
-          <Plus className="w-4 h-4" />
-          Add / Replenish Consignment Stock
-        </button>
+        {allowedConsignmentTabs.includes('receive') && (
+          <button
+            onClick={() => setActiveTab('receive')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === 'receive'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <Plus className="w-4 h-4" />
+            Add / Replenish Consignment Stock
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveTab('statement')}
-          className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-            activeTab === 'statement'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-          }`}
-        >
-          <Building2 className="w-4 h-4" />
-          Supplier Consignment Account ({supplierStatements.length})
-        </button>
+        {allowedConsignmentTabs.includes('statement') && (
+          <button
+            onClick={() => setActiveTab('statement')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === 'statement'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <Building2 className="w-4 h-4" />
+            Supplier Consignment Account ({supplierStatements.length})
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveTab('settlements')}
-          className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-            activeTab === 'settlements'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-          }`}
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          Month-End Settlement History ({filteredSettlements.length})
-        </button>
+        {allowedConsignmentTabs.includes('settlements') && (
+          <button
+            onClick={() => setActiveTab('settlements')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === 'settlements'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            Month-End Settlement History ({filteredSettlements.length})
+          </button>
+        )}
 
-        <button
-          onClick={() => setActiveTab('logs')}
-          className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
-            activeTab === 'logs'
-              ? 'bg-amber-600 text-white shadow-sm'
-              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
-          }`}
-        >
-          <History className="w-4 h-4" />
-          Consignment Sales & Activity Log
-        </button>
+        {allowedConsignmentTabs.includes('logs') && (
+          <button
+            onClick={() => setActiveTab('logs')}
+            className={`px-4 py-2 rounded-xl text-sm font-semibold transition flex items-center gap-2 ${
+              activeTab === 'logs'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            Consignment Sales & Activity Log
+          </button>
+        )}
       </div>
 
       {/* Global Filter Bar (Supplier, Item, Date, Month, Custom Date Range) */}
@@ -1620,13 +1863,15 @@ export const ConsignmentView: React.FC = () => {
                     <th className="py-3.5 px-3 text-center">Received</th>
                     <th className="py-3.5 px-3 text-center">Sold</th>
                     <th className="py-3.5 px-3 text-center">Remaining</th>
-                    <th className="py-3.5 px-3 text-right">Supplier Cost</th>
+                    {canViewCostAndProfit && <th className="py-3.5 px-3 text-right">Supplier Cost</th>}
                     <th className="py-3.5 px-3 text-right">Selling Price</th>
-                    <th className="py-3.5 px-3 text-right">Sold Cost Total</th>
+                    {canViewCostAndProfit && <th className="py-3.5 px-3 text-right">Sold Cost Total</th>}
                     <th className="py-3.5 px-3 text-right">Sales Total</th>
-                    <th className="py-3.5 px-3 text-right">
-                      Consignment Profit
-                    </th>
+                    {canViewCostAndProfit && (
+                      <th className="py-3.5 px-3 text-right">
+                        Consignment Profit
+                      </th>
+                    )}
                     <th className="py-3.5 px-3 text-right">Supplier Payable</th>
                     <th className="py-3.5 px-3">Date / Period</th>
                     <th className="py-3.5 px-4 text-right">Actions</th>
@@ -1635,6 +1880,9 @@ export const ConsignmentView: React.FC = () => {
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
                   {filteredConsignmentStocks.map((cs) => {
                     const shopOwnedQty = shopOwnedStockMap.get(cs.productId) ?? 0;
+                    const itemBatches = consignmentBatches.filter(
+                      (b) => b.consignmentStockId === cs.id
+                    );
                     return (
                       <tr
                         key={cs.id}
@@ -1666,6 +1914,33 @@ export const ConsignmentView: React.FC = () => {
                               Shop-Owned: {shopOwnedQty} pcs
                             </span>
                           </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                            {cs.vatApplicable ? (
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-semibold">
+                                Purchase VAT {cs.vatRate || 10}%: {formatBHD(cs.totalPurchaseVat || 0)}
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-medium">
+                                Purchase Exempt (0% VAT)
+                              </span>
+                            )}
+                            {itemBatches.length > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200/60 text-[10px] font-medium">
+                                {itemBatches.length} FIFO Batch{itemBatches.length > 1 ? 'es' : ''}
+                              </span>
+                            )}
+                          </div>
+                          {itemBatches.length > 1 && (
+                            <div className="mt-1 space-y-0.5 text-[10px] text-slate-500">
+                              {itemBatches.slice(-3).map((b) => (
+                                <div key={b.id} className="font-mono">
+                                  {b.receivedDate}: {b.remainingQuantity}/{b.initialQuantity} pcs @{' '}
+                                  {formatBHD(b.unitCostExclVat)}
+                                  {b.vatApplicable ? ` (+${b.vatRate}% VAT)` : ' (Exempt)'}
+                                </div>
+                              ))}
+                            </div>
+                          )}
                           {cs.warranty && (
                             <div className="mt-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
                               Warranty: {cs.warranty}
@@ -1699,25 +1974,46 @@ export const ConsignmentView: React.FC = () => {
                           </span>
                         </td>
 
-                        <td className="py-3.5 px-3 text-right font-medium text-slate-700 dark:text-slate-300">
-                          {formatBHD(cs.supplierCost)}
-                        </td>
+                        {canViewCostAndProfit && (
+                          <td className="py-3.5 px-3 text-right font-medium text-slate-700 dark:text-slate-300">
+                            <div>{formatBHD(cs.unitCostExclVat ?? cs.supplierCost)}</div>
+                            {cs.vatApplicable && (
+                              <div className="text-[10px] text-blue-600 dark:text-blue-400">
+                                +{formatBHD(cs.purchaseVatPerUnit || 0)} VAT ({formatBHD(cs.unitCostInclVat ?? cs.supplierCost)} incl)
+                              </div>
+                            )}
+                          </td>
+                        )}
 
                         <td className="py-3.5 px-3 text-right font-medium text-slate-700 dark:text-slate-300">
-                          {formatBHD(cs.sellingPrice)}
+                          <div>{formatBHD(cs.sellingPrice)}</div>
+                          {cs.sellingVatApplicable && (cs.sellingPriceInclVat || 0) > cs.sellingPrice && (
+                            <div className="text-[10px] text-slate-500">
+                              Incl: {formatBHD(cs.sellingPriceInclVat || cs.sellingPrice)}
+                            </div>
+                          )}
                         </td>
 
-                        <td className="py-3.5 px-3 text-right font-semibold text-slate-800 dark:text-slate-200">
-                          {formatBHD(cs.soldCostTotal)}
-                        </td>
+                        {canViewCostAndProfit && (
+                          <td className="py-3.5 px-3 text-right font-semibold text-slate-800 dark:text-slate-200">
+                            {formatBHD(cs.soldCostTotal)}
+                          </td>
+                        )}
 
                         <td className="py-3.5 px-3 text-right font-semibold text-indigo-600 dark:text-indigo-400">
-                          {formatBHD(cs.salesTotal)}
+                          <div>{formatBHD(cs.salesTotal)}</div>
+                          {(cs.salesVatTotal || 0) > 0 && (
+                            <div className="text-[10px] text-blue-600 dark:text-blue-400">
+                              VAT: {formatBHD(cs.salesVatTotal || 0)}
+                            </div>
+                          )}
                         </td>
 
-                        <td className="py-3.5 px-3 text-right font-bold text-emerald-600 dark:text-emerald-400">
-                          {formatBHD(cs.consignmentProfit)}
-                        </td>
+                        {canViewCostAndProfit && (
+                          <td className="py-3.5 px-3 text-right font-bold text-emerald-600 dark:text-emerald-400">
+                            {formatBHD(cs.consignmentProfit)}
+                          </td>
+                        )}
 
                         <td className="py-3.5 px-3 text-right">
                           <span
@@ -1729,6 +2025,11 @@ export const ConsignmentView: React.FC = () => {
                           >
                             {formatBHD(cs.supplierPayable)}
                           </span>
+                          {cs.vatApplicable && (cs.soldPayableTotal || 0) > cs.soldCostTotal && (
+                            <div className="text-[10px] text-slate-400">
+                              Incl. Purch VAT
+                            </div>
+                          )}
                         </td>
 
                         <td className="py-3.5 px-3 text-slate-500">
@@ -1941,9 +2242,23 @@ export const ConsignmentView: React.FC = () => {
                           cs.supplierId === formSupplierId &&
                           cs.productId === row.productId
                       );
+                      const rowQty = Math.max(1, Number(row.quantity) || 1);
+                      const purchCalc = computeConsignmentPurchaseVat({
+                        quantity: rowQty,
+                        enteredUnitCost: Number(row.supplierCost || 0),
+                        vatApplicable: row.purchaseVatMode !== 'exempt',
+                        vatMode: row.purchaseVatMode,
+                        vatRate: Number(row.purchaseVatRate || shopDefaultVatRate),
+                      });
+                      const sellCalc = computeConsignmentSellingVat({
+                        enteredSellingPrice: Number(row.sellingPrice || 0),
+                        sellingVatApplicable: shopVatEnabled && row.sellingVatMode !== 'exempt',
+                        sellingVatMode: row.sellingVatMode,
+                        vatRate: Number(row.sellingVatRate || shopDefaultVatRate),
+                        shopVatEnabled,
+                      });
                       const unitProfit =
-                        Number(row.sellingPrice || 0) -
-                        Number(row.supplierCost || 0);
+                        sellCalc.sellingPriceExclVat - purchCalc.unitCostExclVat;
 
                       const effectiveQuery = (
                         row.itemSearch || globalInventorySearch
@@ -2361,7 +2676,7 @@ export const ConsignmentView: React.FC = () => {
                             />
                           </td>
 
-                          <td className="py-3 px-3">
+                          <td className="py-3 px-3 space-y-1.5 min-w-[205px]">
                             <input
                               type="number"
                               min="0"
@@ -2378,11 +2693,68 @@ export const ConsignmentView: React.FC = () => {
                                 )
                               }
                               placeholder="0.000"
-                              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                             />
+                            <div className="flex items-center gap-1">
+                              <select
+                                value={row.purchaseVatMode}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value as ConsignmentVatModeType;
+                                  setFormRows((prev) =>
+                                    prev.map((r) =>
+                                      r.rowId === row.rowId
+                                        ? {
+                                            ...r,
+                                            purchaseVatMode: nextMode,
+                                            purchaseVatRate:
+                                              nextMode === 'exempt'
+                                                ? '0'
+                                                : r.purchaseVatRate === '0' || !r.purchaseVatRate
+                                                ? String(shopDefaultVatRate)
+                                                : r.purchaseVatRate,
+                                          }
+                                        : r
+                                    )
+                                  );
+                                }}
+                                className="flex-1 px-1.5 py-1 text-[10px] font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200"
+                              >
+                                <option value="exempt">VAT Exempt (0%)</option>
+                                <option value="exclusive">+ Excl. VAT</option>
+                                <option value="inclusive">Incl. VAT</option>
+                              </select>
+                              {row.purchaseVatMode !== 'exempt' && (
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max="100"
+                                  step="0.5"
+                                  value={row.purchaseVatRate}
+                                  onChange={(e) =>
+                                    setFormRows((prev) =>
+                                      prev.map((r) =>
+                                        r.rowId === row.rowId
+                                          ? { ...r, purchaseVatRate: e.target.value }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  className="w-14 px-1.5 py-1 text-[10px] font-mono text-center rounded-md border border-blue-200 bg-blue-50/60 text-blue-800 font-bold"
+                                  title="Purchase VAT %"
+                                />
+                              )}
+                            </div>
+                            {Number(row.supplierCost || 0) > 0 && (
+                              <div className="text-[10px] font-mono text-slate-500 leading-tight">
+                                Excl: {formatBHD(purchCalc.unitCostExclVat)}
+                                {purchCalc.vatApplicable
+                                  ? ` | VAT: +${formatBHD(purchCalc.purchaseVatPerUnit)} | Incl: ${formatBHD(purchCalc.unitCostInclVat)}`
+                                  : ' | Exempt (0.000 VAT)'}
+                              </div>
+                            )}
                           </td>
 
-                          <td className="py-3 px-3">
+                          <td className="py-3 px-3 space-y-1.5 min-w-[200px]">
                             <input
                               type="number"
                               min="0"
@@ -2399,8 +2771,66 @@ export const ConsignmentView: React.FC = () => {
                                 )
                               }
                               placeholder="0.000"
-                              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                              className="w-full px-2.5 py-1.5 text-xs font-mono font-bold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                             />
+                            <div className="flex items-center gap-1">
+                              <select
+                                value={shopVatEnabled ? row.sellingVatMode : 'exempt'}
+                                disabled={!shopVatEnabled}
+                                onChange={(e) => {
+                                  const nextMode = e.target.value as ConsignmentVatModeType;
+                                  setFormRows((prev) =>
+                                    prev.map((r) =>
+                                      r.rowId === row.rowId
+                                        ? {
+                                            ...r,
+                                            sellingVatMode: nextMode,
+                                            sellingVatRate:
+                                              nextMode === 'exempt'
+                                                ? '0'
+                                                : r.sellingVatRate === '0' || !r.sellingVatRate
+                                                ? String(shopDefaultVatRate)
+                                                : r.sellingVatRate,
+                                          }
+                                        : r
+                                    )
+                                  );
+                                }}
+                                className="flex-1 px-1.5 py-1 text-[10px] font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                              >
+                                <option value="exclusive">Sale + VAT (Excl)</option>
+                                <option value="inclusive">Sale Incl VAT</option>
+                                <option value="exempt">Sale Exempt (0%)</option>
+                              </select>
+                              {shopVatEnabled && row.sellingVatMode !== 'exempt' && (
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max="100"
+                                  step="0.5"
+                                  value={row.sellingVatRate}
+                                  onChange={(e) =>
+                                    setFormRows((prev) =>
+                                      prev.map((r) =>
+                                        r.rowId === row.rowId
+                                          ? { ...r, sellingVatRate: e.target.value }
+                                          : r
+                                      )
+                                    )
+                                  }
+                                  className="w-14 px-1.5 py-1 text-[10px] font-mono text-center rounded-md border border-indigo-200 bg-indigo-50/60 text-indigo-800 font-bold"
+                                  title="Selling VAT %"
+                                />
+                              )}
+                            </div>
+                            {Number(row.sellingPrice || 0) > 0 && (
+                              <div className="text-[10px] font-mono text-slate-500 leading-tight">
+                                Net: {formatBHD(sellCalc.sellingPriceExclVat)}
+                                {sellCalc.vatApplicable
+                                  ? ` | Incl ${sellCalc.vatRate}%: ${formatBHD(sellCalc.sellingPriceInclVat)}`
+                                  : ' | Exempt'}
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-3 px-3 font-semibold">
@@ -2413,6 +2843,11 @@ export const ConsignmentView: React.FC = () => {
                             >
                               {formatBHD(unitProfit)} / pc
                             </span>
+                            {Number(row.quantity || 0) > 0 && (
+                              <div className="text-[10px] font-mono text-slate-500 mt-1">
+                                Total: {formatBHD(purchCalc.totalPurchaseInclVat)}
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-3 px-3 text-center">
@@ -3175,9 +3610,9 @@ export const ConsignmentView: React.FC = () => {
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold mb-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold">
                     Supplier Cost / Pc (BHD)
                   </label>
                   <input
@@ -3187,11 +3622,39 @@ export const ConsignmentView: React.FC = () => {
                     required
                     value={editSupplierCost}
                     onChange={(e) => setEditSupplierCost(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    className="w-full px-3 py-2 font-mono font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
                   />
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={editPurchaseVatMode}
+                      onChange={(e) => {
+                        const mode = e.target.value as ConsignmentVatModeType;
+                        setEditPurchaseVatMode(mode);
+                        if (mode === 'exempt') setEditPurchaseVatRate('0');
+                        else if (editPurchaseVatRate === '0' || !editPurchaseVatRate)
+                          setEditPurchaseVatRate(String(shopDefaultVatRate));
+                      }}
+                      className="flex-1 px-2 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    >
+                      <option value="exempt">Purchase Exempt (0%)</option>
+                      <option value="exclusive">Purchase + VAT (Excl)</option>
+                      <option value="inclusive">Purchase Incl VAT</option>
+                    </select>
+                    {editPurchaseVatMode !== 'exempt' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={editPurchaseVatRate}
+                        onChange={(e) => setEditPurchaseVatRate(e.target.value)}
+                        className="w-16 px-2 py-1.5 text-[11px] font-mono font-bold text-center rounded-lg border border-blue-200 bg-blue-50 text-blue-800"
+                      />
+                    )}
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-semibold mb-1">
+                <div className="space-y-1.5">
+                  <label className="block font-semibold">
                     Selling Price / Pc (BHD)
                   </label>
                   <input
@@ -3201,10 +3664,65 @@ export const ConsignmentView: React.FC = () => {
                     required
                     value={editSellingPrice}
                     onChange={(e) => setEditSellingPrice(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    className="w-full px-3 py-2 font-mono font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
                   />
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={shopVatEnabled ? editSellingVatMode : 'exempt'}
+                      disabled={!shopVatEnabled}
+                      onChange={(e) => {
+                        const mode = e.target.value as ConsignmentVatModeType;
+                        setEditSellingVatMode(mode);
+                        if (mode === 'exempt') setEditSellingVatRate('0');
+                        else if (editSellingVatRate === '0' || !editSellingVatRate)
+                          setEditSellingVatRate(String(shopDefaultVatRate));
+                      }}
+                      className="flex-1 px-2 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-60"
+                    >
+                      <option value="exclusive">Sale + VAT (Excl)</option>
+                      <option value="inclusive">Sale Incl VAT</option>
+                      <option value="exempt">Sale Exempt (0%)</option>
+                    </select>
+                    {shopVatEnabled && editSellingVatMode !== 'exempt' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={editSellingVatRate}
+                        onChange={(e) => setEditSellingVatRate(e.target.value)}
+                        className="w-16 px-2 py-1.5 text-[11px] font-mono font-bold text-center rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800"
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
+              {(() => {
+                const pCalc = computeConsignmentPurchaseVat({
+                  quantity: Math.max(1, Number(editReceivedQty) || 1),
+                  enteredUnitCost: Number(editSupplierCost || 0),
+                  vatApplicable: editPurchaseVatMode !== 'exempt',
+                  vatMode: editPurchaseVatMode,
+                  vatRate: Number(editPurchaseVatRate || shopDefaultVatRate),
+                });
+                const sCalc = computeConsignmentSellingVat({
+                  enteredSellingPrice: Number(editSellingPrice || 0),
+                  sellingVatApplicable: shopVatEnabled && editSellingVatMode !== 'exempt',
+                  sellingVatMode: editSellingVatMode,
+                  vatRate: Number(editSellingVatRate || shopDefaultVatRate),
+                  shopVatEnabled,
+                });
+                return (
+                  <div className="p-2.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] font-mono space-y-0.5 text-slate-700 dark:text-slate-200">
+                    <div>
+                      Purchase: Excl {formatBHD(pCalc.unitCostExclVat)} + VAT {formatBHD(pCalc.purchaseVatPerUnit)} = Incl {formatBHD(pCalc.unitCostInclVat)}/pc (Total VAT: {formatBHD(pCalc.totalPurchaseVat)})
+                    </div>
+                    <div>
+                      Selling: Net {formatBHD(sCalc.sellingPriceExclVat)} + VAT {formatBHD(sCalc.sellingVatPerUnit)} = Incl {formatBHD(sCalc.sellingPriceInclVat)}/pc
+                    </div>
+                  </div>
+                );
+              })()}
               <div>
                 <label className="block font-semibold mb-1">Received Date</label>
                 <input
@@ -3586,10 +4104,10 @@ export const ConsignmentView: React.FC = () => {
                 />
               </div>
 
-              {/* 5. Pricing: Supplier Cost & Selling Price */}
+              {/* 5. Pricing & VAT Configuration: Supplier Cost & Selling Price */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700">
-                <div>
-                  <label className="block font-extrabold text-slate-800 dark:text-slate-200 uppercase tracking-wider mb-1">
+                <div className="space-y-2">
+                  <label className="block font-extrabold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
                     Supplier Cost (BHD) *
                   </label>
                   <div className="relative">
@@ -3606,24 +4124,40 @@ export const ConsignmentView: React.FC = () => {
                       className="w-full pl-10 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-mono font-bold text-slate-900 dark:text-white"
                     />
                   </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={modalItemPurchaseVatMode}
+                      onChange={(e) => {
+                        const mode = e.target.value as ConsignmentVatModeType;
+                        setModalItemPurchaseVatMode(mode);
+                        if (mode === 'exempt') setModalItemPurchaseVatRate('0');
+                        else if (modalItemPurchaseVatRate === '0' || !modalItemPurchaseVatRate)
+                          setModalItemPurchaseVatRate(String(shopDefaultVatRate));
+                      }}
+                      className="flex-1 px-2 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200"
+                    >
+                      <option value="exempt">Purchase VAT Exempt (0%)</option>
+                      <option value="exclusive">Purchase + VAT (Exclusive)</option>
+                      <option value="inclusive">Purchase Incl. VAT (Inclusive)</option>
+                    </select>
+                    {modalItemPurchaseVatMode !== 'exempt' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={modalItemPurchaseVatRate}
+                        onChange={(e) => setModalItemPurchaseVatRate(e.target.value)}
+                        className="w-16 px-2 py-1.5 text-[11px] font-mono font-bold text-center rounded-lg border border-blue-200 bg-blue-50 text-blue-800"
+                        title="Purchase VAT Rate %"
+                      />
+                    )}
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block font-extrabold text-slate-800 dark:text-slate-200 uppercase tracking-wider mb-1 flex items-center justify-between">
+                <div className="space-y-2">
+                  <label className="block font-extrabold text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center justify-between">
                     <span>Selling Price (BHD) *</span>
-                    {modalItemSupplierCost &&
-                      modalItemSellingPrice &&
-                      parseFloat(modalItemSellingPrice) >=
-                        parseFloat(modalItemSupplierCost) && (
-                        <span className="text-[10px] text-emerald-700 font-mono font-bold">
-                          Profit:{' '}
-                          {formatBHD(
-                            parseFloat(modalItemSellingPrice) -
-                              parseFloat(modalItemSupplierCost)
-                          )}{' '}
-                          / pc
-                        </span>
-                      )}
                   </label>
                   <div className="relative">
                     <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono font-bold text-emerald-600">
@@ -3639,8 +4173,72 @@ export const ConsignmentView: React.FC = () => {
                       className="w-full pl-10 pr-3 py-2 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 font-mono font-bold text-emerald-700 dark:text-emerald-400"
                     />
                   </div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={shopVatEnabled ? modalItemSellingVatMode : 'exempt'}
+                      disabled={!shopVatEnabled}
+                      onChange={(e) => {
+                        const mode = e.target.value as ConsignmentVatModeType;
+                        setModalItemSellingVatMode(mode);
+                        if (mode === 'exempt') setModalItemSellingVatRate('0');
+                        else if (modalItemSellingVatRate === '0' || !modalItemSellingVatRate)
+                          setModalItemSellingVatRate(String(shopDefaultVatRate));
+                      }}
+                      className="flex-1 px-2 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 disabled:opacity-60"
+                    >
+                      <option value="exclusive">Selling + VAT (Exclusive)</option>
+                      <option value="inclusive">Selling Incl. VAT (Inclusive)</option>
+                      <option value="exempt">Selling VAT Exempt (0%)</option>
+                    </select>
+                    {shopVatEnabled && modalItemSellingVatMode !== 'exempt' && (
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={modalItemSellingVatRate}
+                        onChange={(e) => setModalItemSellingVatRate(e.target.value)}
+                        className="w-16 px-2 py-1.5 text-[11px] font-mono font-bold text-center rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800"
+                        title="Selling VAT Rate %"
+                      />
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {(() => {
+                const mQty = Math.max(1, Number(modalItemInitialQty) || 1);
+                const pCalc = computeConsignmentPurchaseVat({
+                  quantity: mQty,
+                  enteredUnitCost: Number(modalItemSupplierCost || 0),
+                  vatApplicable: modalItemPurchaseVatMode !== 'exempt',
+                  vatMode: modalItemPurchaseVatMode,
+                  vatRate: Number(modalItemPurchaseVatRate || shopDefaultVatRate),
+                });
+                const sCalc = computeConsignmentSellingVat({
+                  enteredSellingPrice: Number(modalItemSellingPrice || 0),
+                  sellingVatApplicable: shopVatEnabled && modalItemSellingVatMode !== 'exempt',
+                  sellingVatMode: modalItemSellingVatMode,
+                  vatRate: Number(modalItemSellingVatRate || shopDefaultVatRate),
+                  shopVatEnabled,
+                });
+                const estProfitPerPc = sCalc.sellingPriceExclVat - pCalc.unitCostExclVat;
+                return (
+                  <div className="p-2.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-[11px] font-mono space-y-1 text-slate-700 dark:text-slate-200">
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <span>
+                        Purchase ({mQty} pcs): Excl {formatBHD(pCalc.totalPurchaseExclVat)} + VAT {formatBHD(pCalc.totalPurchaseVat)} = Total {formatBHD(pCalc.totalPurchaseInclVat)}
+                      </span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                        Net Profit/pc: {formatBHD(estProfitPerPc)}
+                      </span>
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Customer Selling: {formatBHD(sCalc.sellingPriceExclVat)} Excl VAT + {formatBHD(sCalc.sellingVatPerUnit)} VAT = {formatBHD(sCalc.sellingPriceInclVat)} Incl VAT
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* 6. Quantity, Unit & Min Stock Alert */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

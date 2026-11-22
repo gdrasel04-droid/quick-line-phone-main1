@@ -17,6 +17,7 @@ import {
   Hash,
 } from 'lucide-react';
 import { ProductIMEI, PhoneStatus } from '../../../types';
+import { useStorage } from '../../../hooks/useStorage';
 
 interface IMEIReportSectionProps {
   imeiList: ProductIMEI[];
@@ -31,6 +32,8 @@ export const IMEIReportSection: React.FC<IMEIReportSectionProps> = ({
   isDateInPeriod,
   formatBHD,
 }) => {
+  const { storage } = useStorage();
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [periodFilterMode, setPeriodFilterMode] = useState<'all_devices' | 'period_active'>('all_devices');
@@ -165,9 +168,11 @@ export const IMEIReportSection: React.FC<IMEIReportSectionProps> = ({
           <div className="text-2xl font-black text-emerald-700 font-mono mt-1">
             {allCounts.inStock} <span className="text-xs font-sans text-emerald-800 font-semibold">Devices</span>
           </div>
-          <div className="text-[11px] text-emerald-800 font-mono mt-1">
-            Cost value: {formatBHD(allCounts.inStockCostValuation)}
-          </div>
+          {canViewCostAndProfit && (
+            <div className="text-[11px] text-emerald-800 font-mono mt-1">
+              Cost value: {formatBHD(allCounts.inStockCostValuation)}
+            </div>
+          )}
         </div>
 
         {/* Sold Devices */}
@@ -366,7 +371,7 @@ export const IMEIReportSection: React.FC<IMEIReportSectionProps> = ({
                   <th className="p-3">IMEI 1 / Serial Number</th>
                   <th className="p-3 text-center">Status</th>
                   <th className="p-3">Purchase Reference</th>
-                  <th className="p-3 text-right">Cost Price</th>
+                  {canViewCostAndProfit && <th className="p-3 text-right">Cost Price</th>}
                   <th className="p-3">Sales / Invoice Reference</th>
                   <th className="p-3 text-right">Selling / Sold Price</th>
                 </tr>
@@ -488,9 +493,11 @@ export const IMEIReportSection: React.FC<IMEIReportSectionProps> = ({
                       </td>
 
                       {/* Cost Price */}
-                      <td className="p-3 text-right font-mono text-slate-800 whitespace-nowrap">
-                        {formatBHD(cost)}
-                      </td>
+                      {canViewCostAndProfit && (
+                        <td className="p-3 text-right font-mono text-slate-800 whitespace-nowrap">
+                          {formatBHD(cost)}
+                        </td>
+                      )}
 
                       {/* Sales Reference */}
                       <td className="p-3">

@@ -50,11 +50,11 @@ export const SupplierStatementModal: React.FC<SupplierStatementModalProps> = ({
   const [isSharingImage, setIsSharingImage] = useState<boolean>(false);
   const [statusNotice, setStatusNotice] = useState<string>('');
 
-  const shopName = state.settings.storeName || state.settings.shopName || 'QUICK LINE PHONE';
-  const shopPhone = state.settings.phone || '+973 3458 6629';
-  const shopAddress = state.settings.address || 'Sitra, Kingdom of Bahrain';
-  const shopCr = state.settings.crNumber || '154823-1';
-  const shopVatNumber = state.settings.vatNumber || '200014582300002';
+  const shopName = state.settings.storeName || state.settings.shopName || '';
+  const shopPhone = state.settings.phone || '';
+  const shopAddress = state.settings.address || state.settings.location || '';
+  const shopCr = state.settings.crNumber || '';
+  const shopVatNumber = state.settings.vatNumber || '';
   const shopLogo = state.settings.logo || '';
 
   const activeUser = state.currentUser?.name || 'Authorized Staff';
@@ -518,23 +518,31 @@ export const SupplierStatementModal: React.FC<SupplierStatementModalProps> = ({
                       </div>
                     )}
                     <div>
-                      <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900 uppercase">
-                        {shopName}
-                      </h1>
-                      <div className="text-[11px] text-slate-500 font-medium">
-                        Mobile Phone Trading &bull; Wholesale Procurement &bull; Kingdom of Bahrain
-                      </div>
+                      {shopName && (
+                        <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900 uppercase">
+                          {shopName}
+                        </h1>
+                      )}
+                      {state.settings.tagline && (
+                        <div className="text-[11px] text-slate-500 font-medium">
+                          {state.settings.tagline}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  <div className="text-xs text-slate-600 pt-1">
-                    {shopAddress}
-                  </div>
-                  <div className="text-xs text-slate-600 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                    <span>Tel: {shopPhone}</span>
-                    <span>CR No: {shopCr}</span>
-                    <span>VAT TRN: {shopVatNumber}</span>
-                  </div>
+                  {shopAddress && (
+                    <div className="text-xs text-slate-600 pt-1">
+                      {shopAddress}
+                    </div>
+                  )}
+                  {(shopPhone || shopCr || shopVatNumber) && (
+                    <div className="text-xs text-slate-600 font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                      {shopPhone && <span>Tel: {shopPhone}</span>}
+                      {shopCr && <span>CR No: {shopCr}</span>}
+                      {shopVatNumber && <span>VAT TRN: {shopVatNumber}</span>}
+                    </div>
+                  )}
                 </div>
 
                 <div className="text-left sm:text-right bg-slate-50 p-3 sm:p-3.5 rounded-xl border border-slate-200 shrink-0">
@@ -595,7 +603,7 @@ export const SupplierStatementModal: React.FC<SupplierStatementModalProps> = ({
                 <div>
                   <span className="text-slate-400 block text-[11px]">Office Address</span>
                   <span className="font-medium text-slate-700">
-                    {supplier.address || 'Manama / Sitra, Bahrain'}
+                    {supplier.address || 'N/A'}
                   </span>
                 </div>
               </div>
@@ -900,7 +908,9 @@ export const SupplierStatementModal: React.FC<SupplierStatementModalProps> = ({
                     </span>
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    * Audited &amp; verified under shopId: {supplier.shopId || 'Sitra Branch'}
+                    {supplier.shopId
+                      ? `* Audited & verified under shopId: ${supplier.shopId}`
+                      : '* Audited & verified ledger statement'}
                   </div>
                 </div>
 

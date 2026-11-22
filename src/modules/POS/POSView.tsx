@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Sale, HeldCart } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getSaleRevenue } from '../../services/storage';
-import { formatDateTime12h } from '../../utils/dateUtils';
+import { formatDateTime12h, getBahrainNowDate } from '../../utils/dateUtils';
+import { normalizeVatRatePercent } from '../../utils/consignmentVat';
 import { POSHoldModal } from './components/POSHoldModal';
 import { POSReturnsModal } from './components/POSReturnsModal';
 import {
@@ -60,8 +61,12 @@ export const POSView: React.FC<POSViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [onOpenNewSale]);
 
-  // Today's Date in YYYY-MM-DD
-  const todayStr = new Date().toISOString().split('T')[0];
+  const shopSettings = storage.getShopSettings(activeUser?.shopId);
+  const vatEnabled = shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
+  const shopVatRate = vatEnabled ? normalizeVatRatePercent(shopSettings.taxRate ?? 10) || 10 : 0;
+
+  // Today's Date in Bahrain (YYYY-MM-DD)
+  const todayStr = getBahrainNowDate();
 
   // Daily POS Financial Metrics (attributing Card POS sales to their selected settlement/accounting date)
   const getSaleAttributionDate = (s: Sale): string => {
@@ -72,11 +77,15 @@ export const POSView: React.FC<POSViewProps> = ({
   };
 
   const todaySales = useMemo(() => {
-    return state.sales.filter((s) => s.date && s.date.startsWith(todayStr));
+    return state.sales.filter(
+      (s) => s.status !== 'refunded' && s.date && s.date.startsWith(todayStr)
+    );
   }, [state.sales, todayStr]);
 
   const todayFinancialSales = useMemo(() => {
-    return state.sales.filter((s) => getSaleAttributionDate(s) === todayStr);
+    return state.sales.filter(
+      (s) => s.status !== 'refunded' && getSaleAttributionDate(s) === todayStr
+    );
   }, [state.sales, todayStr]);
 
   const todayRevenue = useMemo(() => {
@@ -84,7 +93,9 @@ export const POSView: React.FC<POSViewProps> = ({
   }, [todayFinancialSales]);
 
   const todayVat = useMemo(() => {
-    return todayFinancialSales.reduce((acc, s) => acc + s.taxAmount, 0);
+    return Number(
+      todayFinancialSales.reduce((acc, s) => acc + (Number(s.taxAmount) || 0), 0).toFixed(3)
+    );
   }, [todayFinancialSales]);
 
   const heldCount = (state.heldCarts || state.held_sales || []).length;
@@ -127,7 +138,7 @@ export const POSView: React.FC<POSViewProps> = ({
               </span>
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Cashier: <strong className="text-slate-700">{activeUser.name}</strong> • Bahrain Standard Time (AST) • VAT 10%
+              Cashier: <strong className="text-slate-700">{activeUser.name}</strong> • Bahrain Standard Time (AST) • {vatEnabled ? `VAT ${shopVatRate}%` : 'VAT Off (0%)'}
             </p>
           </div>
         </div>
@@ -198,7 +209,7 @@ export const POSView: React.FC<POSViewProps> = ({
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block mb-1">
-            10% VAT Collected Today
+            {vatEnabled ? `${shopVatRate}% VAT Collected Today` : 'VAT Collected Today (0%)'}
           </span>
           <div className="flex items-baseline justify-between">
             <span className="text-2xl font-extrabold text-emerald-700 font-mono">

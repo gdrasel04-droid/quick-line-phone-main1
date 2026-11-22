@@ -11,6 +11,7 @@ import {
   Boxes,
 } from 'lucide-react';
 import { Product } from '../../../types';
+import { useStorage } from '../../../hooks/useStorage';
 
 interface InventoryReportSectionProps {
   products: Product[];
@@ -21,6 +22,8 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
   products,
   formatBHD,
 }) => {
+  const { storage } = useStorage();
+  const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
   const [alertFilter, setAlertFilter] = useState<'all' | 'low_stock' | 'out_of_stock'>('all');
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -149,20 +152,22 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
   return (
     <div className="space-y-6 animate-in fade-in duration-200">
       {/* 1. Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${canViewCostAndProfit ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-3`}>
         {/* Stock Value at Cost */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-          <div className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
-            <span>Stock Value (Cost)</span>
-            <Package className="w-4 h-4 text-blue-600" />
+        {canViewCostAndProfit && (
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
+            <div className="text-xs font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
+              <span>Stock Value (Cost)</span>
+              <Package className="w-4 h-4 text-blue-600" />
+            </div>
+            <div className="text-2xl font-black text-slate-900 font-mono mt-1">
+              {formatBHD(totalCostValue)}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1">
+              Total wholesale purchase valuation
+            </div>
           </div>
-          <div className="text-2xl font-black text-slate-900 font-mono mt-1">
-            {formatBHD(totalCostValue)}
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">
-            Total wholesale purchase valuation
-          </div>
-        </div>
+        )}
 
         {/* Stock Retail Value */}
         <div className="bg-white p-4 rounded-2xl border border-blue-200 bg-blue-50/20 shadow-xs">
@@ -173,9 +178,11 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
           <div className="text-2xl font-black text-blue-700 font-mono mt-1">
             {formatBHD(totalRetailValue)}
           </div>
-          <div className="text-[11px] text-blue-800 mt-1">
-            Potential markup: <strong className="font-mono">{formatBHD(potentialProfit)}</strong> gross profit
-          </div>
+          {canViewCostAndProfit && (
+            <div className="text-[11px] text-blue-800 mt-1">
+              Potential markup: <strong className="font-mono">{formatBHD(potentialProfit)}</strong> gross profit
+            </div>
+          )}
         </div>
 
         {/* Total Stock Quantity */}
@@ -229,11 +236,15 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
               <span>Stock Value by Category</span>
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Wholesale cost, retail valuation, unit inventory and margin by product category
+              {canViewCostAndProfit ? 'Wholesale cost, retail valuation, unit inventory and margin by product category' : 'Retail valuation and unit inventory by product category'}
             </p>
           </div>
           <div className="text-xs font-semibold text-slate-500 font-mono">
-            Total Inventory Value: <strong className="text-slate-900">{formatBHD(totalCostValue)}</strong>
+            {canViewCostAndProfit ? (
+              <>Total Inventory Value: <strong className="text-slate-900">{formatBHD(totalCostValue)}</strong></>
+            ) : (
+              <>Total Retail Value: <strong className="text-slate-900">{formatBHD(totalRetailValue)}</strong></>
+            )}
           </div>
         </div>
 
@@ -244,15 +255,17 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
                 <th className="p-3">Category</th>
                 <th className="p-3 text-center">SKUs</th>
                 <th className="p-3 text-center">In-Stock Units</th>
-                <th className="p-3 text-right">Value at Cost</th>
+                {canViewCostAndProfit && <th className="p-3 text-right">Value at Cost</th>}
                 <th className="p-3 text-right">Value at Retail</th>
-                <th className="p-3 text-right">Potential Profit</th>
+                {canViewCostAndProfit && <th className="p-3 text-right">Potential Profit</th>}
                 <th className="p-3 text-right w-44">Share of Inventory</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {categoryBreakdown.map((cat) => {
-                const pct = totalCostValue > 0 ? ((cat.costValue / totalCostValue) * 100).toFixed(1) : '0';
+                const pct = canViewCostAndProfit
+                  ? (totalCostValue > 0 ? ((cat.costValue / totalCostValue) * 100).toFixed(1) : '0')
+                  : (totalRetailValue > 0 ? ((cat.retailValue / totalRetailValue) * 100).toFixed(1) : '0');
                 const profit = cat.retailValue - cat.costValue;
 
                 return (
@@ -266,15 +279,19 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
                     <td className="p-3 text-center font-mono font-bold text-slate-800">
                       {cat.id === 'services' ? '—' : `${cat.units.toLocaleString()} pcs`}
                     </td>
-                    <td className="p-3 text-right font-mono font-bold text-slate-900">
-                      {formatBHD(cat.costValue)}
-                    </td>
+                    {canViewCostAndProfit && (
+                      <td className="p-3 text-right font-mono font-bold text-slate-900">
+                        {formatBHD(cat.costValue)}
+                      </td>
+                    )}
                     <td className="p-3 text-right font-mono text-blue-700">
                       {formatBHD(cat.retailValue)}
                     </td>
-                    <td className="p-3 text-right font-mono text-emerald-700 font-semibold">
-                      +{formatBHD(profit)}
-                    </td>
+                    {canViewCostAndProfit && (
+                      <td className="p-3 text-right font-mono text-emerald-700 font-semibold">
+                        +{formatBHD(profit)}
+                      </td>
+                    )}
                     <td className="p-3 text-right">
                       <div className="flex items-center justify-end gap-2">
                         <span className="font-mono text-[11px] font-bold text-slate-700 w-10 text-right">{pct}%</span>
@@ -375,7 +392,7 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
                   <th className="p-3">Category</th>
                   <th className="p-3 text-center">Current Stock</th>
                   <th className="p-3 text-center">Reorder Level</th>
-                  <th className="p-3 text-right">Cost Price</th>
+                  {canViewCostAndProfit && <th className="p-3 text-right">Cost Price</th>}
                   <th className="p-3 text-right">Selling Price</th>
                   <th className="p-3 text-center">Status</th>
                 </tr>
@@ -410,9 +427,11 @@ export const InventoryReportSection: React.FC<InventoryReportSectionProps> = ({
                       <td className="p-3 text-center font-mono text-slate-500 whitespace-nowrap">
                         {reorder} pcs
                       </td>
-                      <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
-                        {formatBHD(prod.costPrice ?? prod.purchasePrice ?? 0)}
-                      </td>
+                      {canViewCostAndProfit && (
+                        <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                          {formatBHD(prod.costPrice ?? prod.purchasePrice ?? 0)}
+                        </td>
+                      )}
                       <td className="p-3 text-right font-mono text-blue-700 font-semibold whitespace-nowrap">
                         {formatBHD(prod.sellingPrice ?? 0)}
                       </td>

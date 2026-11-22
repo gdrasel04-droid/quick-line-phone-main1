@@ -40,6 +40,8 @@ import {
   saveVatManualAdjustment,
   VatReportCalculationResult,
 } from '../../utils/vatReportService';
+import { normalizeVatRatePercent } from '../../utils/consignmentVat';
+import { resolveSaleVatPresentation } from '../../utils/invoiceDiscountSummary';
 import {
   getSynthesizedAuditLogs,
   recordAuditEvent,
@@ -99,10 +101,9 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
   // Active Shop Information & VAT status
   const currentShopId = state.activeShopId || 'branch_1';
   const shopSettings = storage.getShopSettings(currentShopId);
-  const isMainShop = currentShopId === 'branch_1';
-  const shopName = shopSettings.shopName || shopSettings.storeName || (isMainShop ? 'Quick Line Phone' : 'Shop Branch');
-  const shopCr = shopSettings.crNumber || (isMainShop ? '89421-3' : '');
-  const shopVatNumber = shopSettings.vatNumber || (isMainShop ? '200089421000002' : '');
+  const shopName = shopSettings.shopName || shopSettings.storeName || '';
+  const shopCr = shopSettings.crNumber || '';
+  const shopVatNumber = shopSettings.vatNumber || '';
 
   // Requirement: Show VAT Report only when VAT is enabled for that shop
   const isVatEnabled = shopSettings.vatEnabled !== false && shopSettings.enableVat !== false;
@@ -195,13 +196,14 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       sales: state.sales || [],
       purchases: state.purchases || [],
       suppliers: state.suppliers || [],
+      consignmentBatches: state.consignment_batches || [],
       settings: shopSettings,
       periodLabel,
       startDate: startDateStr,
       endDate: endDateStr,
       shopId: currentShopId,
     });
-  }, [state.sales, state.purchases, state.suppliers, shopSettings, periodLabel, startDateStr, endDateStr, currentShopId]);
+  }, [state.sales, state.purchases, state.suppliers, state.consignment_batches, shopSettings, periodLabel, startDateStr, endDateStr, currentShopId]);
 
   // Unified Audit Trail Logs
   const auditLogs: AuditLogEntry[] = useMemo(() => {
@@ -210,11 +212,12 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       purchases: state.purchases || [],
       payments: state.payments || [],
       stockMovements: state.stock_movements || [],
+      staffAssignmentLogs: state.staff_assignment_logs || [],
       shopId: currentShopId,
       branches: state.branches || [],
       users: state.users || [],
     });
-  }, [state.sales, state.purchases, state.payments, state.stock_movements, currentShopId, state.branches, state.users]);
+  }, [state.sales, state.purchases, state.payments, state.stock_movements, state.staff_assignment_logs, currentShopId, state.branches, state.users]);
 
   // Filtered Audit Logs based on category, search, and date
   const filteredAuditLogs = useMemo(() => {
@@ -432,10 +435,10 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                 )}
               </h1>
               <p className="text-xs text-slate-500">
-                {shopName} • CR: <span className="font-mono font-bold text-slate-700">{shopCr || '89421-3'}</span>
-                {isVatEnabled && (
-                  <> • TRN: <span className="font-mono font-bold text-slate-700">{shopVatNumber || '200089421000002'}</span></>
-                )}
+                {shopName || 'Store'}{shopCr ? <> • CR: <span className="font-mono font-bold text-slate-700">{shopCr}</span></> : null}
+                {isVatEnabled && shopVatNumber ? (
+                  <> • TRN: <span className="font-mono font-bold text-slate-700">{shopVatNumber}</span></>
+                ) : null}
               </p>
             </div>
           </div>
@@ -768,11 +771,17 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                   <div>
                     <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
                       <Building2 className="w-4 h-4 text-blue-600" />
-                      <span>Supplier-wise Input VAT &amp; Recoverability Audit</span>
+                      <span>Supplier-wise Input VAT &amp; Recoverability Audit (PO + Consignment)</span>
                     </h3>
                     <p className="text-xs text-slate-500">
                       Total Purchases: {formatBHD(vatCalculation.totalPurchasesGross)} • Eligible Reclaimable VAT:{' '}
                       <strong className="text-indigo-700">{formatBHD(vatCalculation.eligibleRecoverableInputVat)}</strong>
+                      {vatCalculation.consignmentPurchasesNet > 0 && (
+                        <span>
+                          {' '}• Incl. Consignment Net: <strong className="text-purple-700">{formatBHD(vatCalculation.consignmentPurchasesNet)}</strong>{' '}
+                          (Input VAT: <strong className="text-purple-700">{formatBHD(vatCalculation.consignmentInputVatBilled)}</strong>)
+                        </span>
+                      )}
                     </p>
                   </div>
                 </div>
@@ -803,7 +812,16 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                       ) : (
                         filteredSupplierSummaries.map((s) => (
                           <tr key={s.supplierId} className="hover:bg-slate-50 transition-colors">
-                            <td className="py-2.5 px-3 font-bold text-slate-900">{s.supplierName}</td>
+                            <td className="py-2.5 px-3 font-bold text-slate-900">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span>{s.supplierName}</span>
+                                {(s.sourceTypes || []).includes('consignment') && (
+                                  <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 border border-purple-200 text-[9px] font-bold uppercase">
+                                    Consignment
+                                  </span>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-2.5 px-3 font-mono text-slate-700 font-semibold">{s.trn}</td>
                             <td className="py-2.5 px-3 text-center">
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
@@ -887,7 +905,21 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                           </td>
                         </tr>
                       ) : (
-                        filteredVatSales.slice(0, 50).map((sale) => (
+                        filteredVatSales.slice(0, 50).map((sale) => {
+                          const saleNetTaxable = Math.max(
+                            0,
+                            Number(
+                              (
+                                (Number(sale.subtotal) || 0) -
+                                Math.max(0, Number(sale.discount) || 0)
+                              ).toFixed(3)
+                            )
+                          );
+                          const saleVatMeta = resolveSaleVatPresentation(sale, state.settings);
+                          const rowVatRate = saleVatMeta.isVatApplied
+                            ? saleVatMeta.taxRatePercent || normalizeVatRatePercent(sale.taxRate) || vatCalculation.taxRate
+                            : 0;
+                          return (
                           <tr key={sale.id} className="hover:bg-slate-50 transition-colors">
                             <td className="py-2.5 px-3 font-mono text-slate-600">{sale.date || sale.createdAt?.slice(0, 10)}</td>
                             <td className="py-2.5 px-3 font-mono font-bold text-blue-600">
@@ -918,8 +950,8 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                             <td className="py-2.5 px-3 text-center font-bold text-slate-600 uppercase text-[10px]">
                               {sale.paymentMethod?.replace('_', ' ') || 'cash'}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono text-slate-800">{formatBHD(sale.subtotal)}</td>
-                            <td className="py-2.5 px-3 text-center font-bold text-slate-600">{sale.taxRate || 10}%</td>
+                            <td className="py-2.5 px-3 text-right font-mono text-slate-800">{formatBHD(saleNetTaxable)}</td>
+                            <td className="py-2.5 px-3 text-center font-bold text-slate-600">{rowVatRate}%</td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-700">
                               {formatBHD(sale.taxAmount || 0)}
                             </td>
@@ -927,7 +959,8 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                               {formatBHD(sale.grandTotal)}
                             </td>
                           </tr>
-                        ))
+                          );
+                        })
                       )}
                     </tbody>
                   </table>

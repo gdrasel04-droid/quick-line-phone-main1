@@ -360,10 +360,10 @@ export async function generateStaffCommissionPdf(
 ): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     month,
     startDate,
@@ -435,17 +435,22 @@ export async function generateStaffCommissionPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text((shopName || 'QUICK LINE PHONE').toUpperCase(), shopInfoX, y + 8);
+  doc.text((shopName || '').toUpperCase(), shopInfoX, y + 8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225); // slate-300
-  doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
-  doc.text(
-    `Tel: ${shopPhone}   |   CR: ${shopCr}   |   VAT TRN: ${shopVatNumber}`,
-    shopInfoX,
-    y + 18.5
-  );
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
+  }
+  const metaParts = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), shopInfoX, y + (shopLocation ? 18.5 : 13.5));
+  }
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(7);
   doc.setTextColor(148, 163, 184); // slate-400
@@ -1331,10 +1336,10 @@ export async function generateStaffSalesHistoryPdf(
 ): Promise<jsPDF> {
   const {
     shopName,
-    shopLocation = 'Sitra Industrial Area / Commercial Avenue, Bahrain',
-    shopPhone = '+973 3458 6629',
-    shopCr = '154823-1',
-    shopVatNumber = '200014582300002',
+    shopLocation = '',
+    shopPhone = '',
+    shopCr = '',
+    shopVatNumber = '',
     logoUrl,
     salesman,
     sales,
@@ -1398,17 +1403,22 @@ export async function generateStaffSalesHistoryPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
   doc.setTextColor(255, 255, 255);
-  doc.text((shopName || 'QUICK LINE PHONE').toUpperCase(), shopInfoX, y + 8);
+  doc.text((shopName || '').toUpperCase(), shopInfoX, y + 8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(203, 213, 225);
-  doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
-  doc.text(
-    `Tel: ${shopPhone}   |   CR: ${shopCr}   |   VAT TRN: ${shopVatNumber}`,
-    shopInfoX,
-    y + 18.5
-  );
+  if (shopLocation) {
+    doc.text(`Location: ${shopLocation}`, shopInfoX, y + 13.5);
+  }
+  const metaParts = [
+    shopPhone ? `Tel: ${shopPhone}` : '',
+    shopCr ? `CR: ${shopCr}` : '',
+    shopVatNumber ? `VAT TRN: ${shopVatNumber}` : '',
+  ].filter(Boolean);
+  if (metaParts.length > 0) {
+    doc.text(metaParts.join('   |   '), shopInfoX, y + (shopLocation ? 18.5 : 13.5));
+  }
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(7);
   doc.setTextColor(148, 163, 184);

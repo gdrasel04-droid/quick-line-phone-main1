@@ -41,15 +41,15 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
   // Form
   const [barcode, setBarcode] = useState('');
   const [name, setName] = useState('');
-  const [brand, setBrand] = useState('Anker');
+  const [brand, setBrand] = useState('');
   const [subCategory, setSubCategory] = useState<AccessorySubCategory>('fast_charger');
   const [compatibleModels, setCompatibleModels] = useState('');
   const [costPrice, setCostPrice] = useState('');
   const [retailPrice, setRetailPrice] = useState('');
   const [wholesalePrice, setWholesalePrice] = useState('');
-  const [stockQty, setStockQty] = useState('15');
-  const [reorderLevel, setReorderLevel] = useState('5');
-  const [shelfLocation, setShelfLocation] = useState('Wall Hook A-01');
+  const [stockQty, setStockQty] = useState('');
+  const [reorderLevel, setReorderLevel] = useState('');
+  const [shelfLocation, setShelfLocation] = useState('');
   const [warranty, setWarranty] = useState('');
 
   const duplicateBarcodeWarning = useMemo(() => {
@@ -88,15 +88,15 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
     setFormError(null);
     setBarcode(storage.generateUniqueBarcode());
     setName('');
-    setBrand('Anker');
+    setBrand('');
     setSubCategory('fast_charger');
-    setCompatibleModels('Universal USB-C / iPhone 15');
-    setCostPrice('4.500');
-    setRetailPrice('7.500');
-    setWholesalePrice('5.500');
-    setStockQty('15');
-    setReorderLevel('5');
-    setShelfLocation('Wall Hook A-02');
+    setCompatibleModels('');
+    setCostPrice('');
+    setRetailPrice('');
+    setWholesalePrice('');
+    setStockQty('');
+    setReorderLevel('');
+    setShelfLocation('');
     setWarranty('');
     setAddModalOpen(true);
   };
@@ -106,15 +106,15 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
     setFormError(null);
     setBarcode(item.barcode || '');
     setName(item.name || '');
-    setBrand(item.brand || 'Anker');
+    setBrand(item.brand || '');
     setSubCategory(item.subCategory || 'fast_charger');
     setCompatibleModels(item.compatibleModels || '');
     setCostPrice((item.costPrice ?? 0).toString());
     setRetailPrice((item.retailPrice ?? 0).toString());
     setWholesalePrice(item.wholesalePrice !== undefined ? item.wholesalePrice.toString() : '');
     setStockQty((item.stockQty ?? 0).toString());
-    setReorderLevel((item.reorderLevel ?? 3).toString());
-    setShelfLocation(item.shelfLocation || 'Wall Hook A-01');
+    setReorderLevel(item.reorderLevel !== undefined ? item.reorderLevel.toString() : '');
+    setShelfLocation(item.shelfLocation || '');
     setWarranty(item.warranty || '');
     setAddModalOpen(true);
   };
@@ -212,7 +212,7 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
             Accessories Management
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Chargers, screen protectors, cases, cables and audio stock in Quick Line Sitra
+            Chargers, screen protectors, cases, cables and audio inventory
           </p>
         </div>
 

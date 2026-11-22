@@ -29,13 +29,67 @@ import {
   Check,
   RotateCcw,
   Download,
+  Calendar,
+  Clock,
+  PauseCircle,
+  PlayCircle,
+  PlusCircle,
+  Sliders,
+  Layers,
+  UserCog,
+  Infinity as InfinityIcon,
 } from 'lucide-react';
-import { UserStaff, UserRole, ShopBranch } from '../../types';
+import {
+  UserStaff,
+  UserRole,
+  ShopBranch,
+  StaffRolePresetId,
+} from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
 import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
+import {
+  ReadOnlyShopLicenseCard,
+  LicenseStatusBadge,
+} from '../../components/common/ReadOnlyShopLicenseCard';
+import {
+  LicenseConfigFields,
+  LicenseDraftState,
+} from './components/LicenseConfigFields';
+import {
+  ManageShopLicenseModal,
+  LicenseModalActionMode,
+} from './components/ManageShopLicenseModal';
+import { SubscriptionPlansManager } from './components/SubscriptionPlansManager';
+import { ShopCustomFeaturesModal } from './components/ShopCustomFeaturesModal';
+import {
+  StaffLimitConfigFields,
+  StaffLimitDraftState,
+} from './components/StaffLimitConfigFields';
+import { EditStaffLimitModal } from './components/EditStaffLimitModal';
+import { CustomRoleBuilderModal } from './components/CustomRoleBuilderModal';
+import {
+  calculateLicenseConfig,
+  formatLicenseDateDisplay,
+  getTrustedBahrainDate,
+  resolveShopLicenseInfo,
+} from '../../utils/shopLicense';
+import {
+  STAFF_LIMIT_EXCEEDED_MESSAGE,
+  calculateStaffLimitConfig,
+  inferStaffLimitDraft,
+  isStaffAllowanceConsumer,
+  resolveShopStaffLimitInfo,
+} from '../../utils/staffLimits';
+import {
+  STAFF_ROLE_PRESETS,
+  getDefaultPresetIdForLegacyRole,
+  getLegacyRoleForPresetId,
+  getPresetDefinition,
+  inferLegacyRoleFromCustomPermissions,
+} from '../../utils/customRoles';
 
 export const UsersView: React.FC = () => {
   const { state, storage, activeUser } = useStorage();
@@ -48,8 +102,8 @@ export const UsersView: React.FC = () => {
   } = useFirebaseAuth();
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  // Active view tab: 'users' or 'shops'
-  const [activeTab, setActiveTab] = useState<'users' | 'shops'>('users');
+  // Active view tab: 'users', 'shops', or 'plans' (Super Admin only)
+  const [activeTab, setActiveTab] = useState<'users' | 'shops' | 'plans'>('users');
 
   // Cloud connection test state
   const [testingCloud, setTestingCloud] = useState(false);
@@ -99,7 +153,7 @@ export const UsersView: React.FC = () => {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [role, setRole] = useState<UserRole>('cashier');
+  const [addRoleChoice, setAddRoleChoice] = useState<string>('preset:cashier_pos');
   const [userShopId, setUserShopId] = useState<string>('branch_1');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -112,7 +166,7 @@ export const UsersView: React.FC = () => {
   const [editingUser, setEditingUser] = useState<UserStaff | null>(null);
   const [editName, setEditName] = useState('');
   const [editEmail, setEditEmail] = useState('');
-  const [editRole, setEditRole] = useState<UserRole>('cashier');
+  const [editRoleChoice, setEditRoleChoice] = useState<string>('preset:cashier_pos');
   const [editShopId, setEditShopId] = useState<string>('branch_1');
   const [editPassword, setEditPassword] = useState('');
   const [showEditPassword, setShowEditPassword] = useState(false);
@@ -148,6 +202,30 @@ export const UsersView: React.FC = () => {
   const [provisionAdminFirebase, setProvisionAdminFirebase] = useState(true);
   const [isSubmittingShop, setIsSubmittingShop] = useState(false);
   const [shopFormError, setShopFormError] = useState('');
+  const [shopLicenseDraft, setShopLicenseDraft] = useState<LicenseDraftState>(() => {
+    const today = getTrustedBahrainDate();
+    const calc = calculateLicenseConfig({ licenseType: '1_month', startDate: today });
+    return {
+      licenseType: '1_month',
+      startDate: today,
+      expiryDate: calc.licenseExpiryDate || today,
+      customDays: '30',
+      notes: '',
+    };
+  });
+  const [shopStaffLimitDraft, setShopStaffLimitDraft] = useState<StaffLimitDraftState>({
+    limitType: 'unlimited',
+    customMax: '5',
+  });
+  const [shopSubscriptionPlanId, setShopSubscriptionPlanId] = useState<string>('silver');
+  const [licenseModalTarget, setLicenseModalTarget] = useState<{
+    shop: ShopBranch;
+    mode: LicenseModalActionMode;
+  } | null>(null);
+  const [customFeaturesModalShop, setCustomFeaturesModalShop] = useState<ShopBranch | null>(null);
+  const [staffLimitModalShop, setStaffLimitModalShop] = useState<ShopBranch | null>(null);
+  const [customRolesModalOpen, setCustomRolesModalOpen] = useState(false);
+  const [customRolesModalShopId, setCustomRolesModalShopId] = useState<string | undefined>(undefined);
   const [factoryResetModalOpen, setFactoryResetModalOpen] = useState(false);
   const [isResettingFactory, setIsResettingFactory] = useState(false);
   const [demoCleanupModalOpen, setDemoCleanupModalOpen] = useState(false);
@@ -192,8 +270,58 @@ export const UsersView: React.FC = () => {
     isSuperAdminEmail(firebaseUser?.email);
 
   const canManageUsers = isSuperAdmin || storage.canManageUsers(activeUser);
-  const canManageRoles = isSuperAdmin;
+  const canManageRoles = isSuperAdmin || canManageUsers;
   const canManageShops = isSuperAdmin;
+
+  const encodeRoleChoice = (u: Partial<UserStaff>): string => {
+    if (u.customRoleId) return `custom:${u.customRoleId}`;
+    if (u.role === 'admin') return 'admin';
+    if (u.role === 'super_admin') return 'super_admin';
+    if (u.rolePresetId && u.rolePresetId !== 'custom') return `preset:${u.rolePresetId}`;
+    return `preset:${getDefaultPresetIdForLegacyRole((u.role as UserRole) || 'cashier')}`;
+  };
+
+  const decodeRoleChoice = (
+    choice: string,
+    targetShopId: string
+  ): {
+    role: UserRole;
+    rolePresetId?: StaffRolePresetId;
+    customRoleId?: string;
+    customRoleName?: string;
+  } => {
+    if (choice === 'super_admin') {
+      return { role: 'super_admin' };
+    }
+    if (choice === 'admin') {
+      return { role: 'admin' };
+    }
+    if (choice.startsWith('custom:')) {
+      const customId = choice.slice('custom:'.length);
+      const customObj = storage.getCustomRoleByIdForShop(customId, targetShopId);
+      if (customObj) {
+        return {
+          role: inferLegacyRoleFromCustomPermissions(customObj),
+          rolePresetId: 'custom',
+          customRoleId: customObj.id,
+          customRoleName: customObj.name,
+        };
+      }
+      return { role: 'cashier', rolePresetId: 'cashier_pos' };
+    }
+    if (choice.startsWith('preset:')) {
+      const presetId = choice.slice('preset:'.length) as StaffRolePresetId;
+      return {
+        role: getLegacyRoleForPresetId(presetId, 'cashier'),
+        rolePresetId: presetId,
+      };
+    }
+    const fallbackRole = (choice as UserRole) || 'cashier';
+    return {
+      role: fallbackRole,
+      rolePresetId: getDefaultPresetIdForLegacyRole(fallbackRole),
+    };
+  };
 
   const handleConfirmFactoryReset = () => {
     const currentEmail = (activeUser?.email || firebaseUser?.email || '').trim().toLowerCase();
@@ -250,7 +378,7 @@ export const UsersView: React.FC = () => {
     setFormError('');
     setName('');
     setEmail('');
-    setRole('cashier');
+    setAddRoleChoice('preset:cashier_pos');
     setUserShopId(defaultShopId);
     setPassword('');
     setShowPassword(false);
@@ -265,7 +393,7 @@ export const UsersView: React.FC = () => {
     setEditingUser(u);
     setEditName(u.name || '');
     setEditEmail(u.email || '');
-    setEditRole(u.role || 'cashier');
+    setEditRoleChoice(encodeRoleChoice(u));
     setEditShopId(u.shopId || (u.role === 'super_admin' ? 'all' : 'branch_1'));
     setEditPassword('');
     setShowEditPassword(false);
@@ -295,8 +423,14 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    const targetShopId = isSuperAdmin
+      ? (addRoleChoice === 'super_admin' ? 'all' : userShopId)
+      : (activeUser?.shopId || storage.getActiveShopId());
+
+    const decodedRole = decodeRoleChoice(addRoleChoice, targetShopId);
+
     // Super Admin role is permanently locked to gdrasel04@gmail.com
-    if (role === 'super_admin' || cleanEmail === 'gdrasel04@gmail.com') {
+    if (decodedRole.role === 'super_admin' || cleanEmail === 'gdrasel04@gmail.com') {
       setFormError('The Super Admin role is permanently locked to gdrasel04@gmail.com. No new Super Admin can be created.');
       return;
     }
@@ -306,6 +440,17 @@ export const UsersView: React.FC = () => {
     );
     if (duplicateEmail) {
       setFormError('A user with this email already exists.');
+      return;
+    }
+
+    // Reserve a staff creation slot synchronously BEFORE async Firebase provisioning
+    const reservation = storage.reserveStaffCreationSlot(targetShopId, {
+      role: decodedRole.role,
+      email: cleanEmail,
+      active: addActiveStatus,
+    });
+    if (!reservation.allowed) {
+      setFormError(reservation.error || STAFF_LIMIT_EXCEEDED_MESSAGE);
       return;
     }
 
@@ -336,41 +481,54 @@ export const UsersView: React.FC = () => {
         cleanEmail.split('@')[0]?.replace(/[^a-z0-9_.-]/gi, '').toLowerCase() ||
         cleanName.toLowerCase().replace(/\s+/g, '');
 
-      const targetShopId = isSuperAdmin
-        ? (role === 'super_admin' ? 'all' : userShopId)
-        : (activeUser?.shopId || storage.getActiveShopId());
-
-      const added = storage.addUser({
-        id: createdUid || undefined,
-        name: cleanName,
-        username: derivedUsername,
-        email: cleanEmail,
-        role,
-        password: cleanPassword,
-        phone: '',
-        active: addActiveStatus,
-        avatarColor: avatarByRole[role] || 'bg-blue-600',
-        shopId: targetShopId,
-        createdAt: new Date().toISOString().split('T')[0],
-      });
-
-      const uidToSave = createdUid || added.id;
-      if (uidToSave) {
-        saveUserToCloud({
-          id: uidToSave,
+      const added = storage.addStaff(
+        {
+          id: createdUid || undefined,
           name: cleanName,
           username: derivedUsername,
           email: cleanEmail,
-          role,
+          role: decodedRole.role,
+          rolePresetId: decodedRole.rolePresetId,
+          customRoleId: decodedRole.customRoleId,
+          customRoleName: decodedRole.customRoleName,
+          password: cleanPassword,
           phone: '',
           active: addActiveStatus,
-          avatarColor: avatarByRole[role] || 'bg-blue-600',
+          avatarColor: avatarByRole[decodedRole.role] || 'bg-blue-600',
           shopId: targetShopId,
-        }, uidToSave).catch((err) => console.warn('saveUserToCloud staff note:', err));
+          createdAt: new Date().toISOString().split('T')[0],
+        },
+        { reservationToken: reservation.token }
+      );
+
+      const uidToSave = createdUid || added.id;
+      if (uidToSave) {
+        saveUserToCloud(
+          {
+            id: uidToSave,
+            name: cleanName,
+            username: derivedUsername,
+            email: cleanEmail,
+            role: added.role,
+            rolePresetId: added.rolePresetId,
+            customRoleId: added.customRoleId,
+            customRoleName: added.customRoleName,
+            phone: '',
+            active: addActiveStatus,
+            avatarColor: avatarByRole[added.role] || 'bg-blue-600',
+            shopId: targetShopId,
+          },
+          uidToSave
+        ).catch((err) => console.warn('saveUserToCloud staff note:', err));
       }
 
+      const roleDisplay =
+        added.customRoleName ||
+        getPresetDefinition(added.rolePresetId)?.name ||
+        (added.role === 'admin' ? 'Shop Admin' : 'Staff');
+
       setToast({
-        message: `${role === 'admin' ? 'Admin' : 'Staff'} "${cleanName}" (${cleanEmail}) created successfully${
+        message: `${roleDisplay} "${cleanName}" (${cleanEmail}) created successfully${
           provisionWithFirebase ? ' with Firebase Authentication credentials' : ''
         }.`,
         type: 'success',
@@ -379,13 +537,14 @@ export const UsersView: React.FC = () => {
       setAddModalOpen(false);
       setName('');
       setEmail('');
-      setRole('cashier');
+      setAddRoleChoice('preset:cashier_pos');
       setPassword('');
       setShowPassword(false);
       setFormError('');
     } catch (err: any) {
       setFormError(err?.message || 'Failed to create user account.');
     } finally {
+      storage.releaseStaffCreationSlot(targetShopId, reservation.token);
       setIsSubmittingAdd(false);
     }
   };
@@ -412,7 +571,12 @@ export const UsersView: React.FC = () => {
     }
 
     const isProtectedSuperAdmin = (editingUser.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com';
-    if (editRole === 'super_admin' && !isProtectedSuperAdmin) {
+    const targetShopId = isProtectedSuperAdmin
+      ? 'all'
+      : (isSuperAdmin ? (editShopId === 'all' ? 'branch_1' : editShopId) : (editingUser.shopId || storage.getActiveShopId()));
+    const decodedRole = decodeRoleChoice(editRoleChoice, targetShopId);
+
+    if (decodedRole.role === 'super_admin' && !isProtectedSuperAdmin) {
       setEditFormError('The Super Admin role is permanently locked to gdrasel04@gmail.com.');
       return;
     }
@@ -432,20 +596,46 @@ export const UsersView: React.FC = () => {
     setIsSubmittingEdit(true);
 
     try {
+      const resolvedRole: UserRole = isProtectedSuperAdmin
+        ? 'super_admin'
+        : decodedRole.role === 'super_admin'
+        ? 'admin'
+        : decodedRole.role;
+
       const updates: Partial<UserStaff> = {
         name: cleanName,
         email: isProtectedSuperAdmin ? 'gdrasel04@gmail.com' : cleanEmail,
         username: derivedUsername,
-        role: isProtectedSuperAdmin ? 'super_admin' : (editRole === 'super_admin' ? 'admin' : editRole),
+        role: resolvedRole,
+        rolePresetId: isProtectedSuperAdmin ? undefined : decodedRole.rolePresetId,
+        customRoleId: isProtectedSuperAdmin ? undefined : decodedRole.customRoleId,
+        customRoleName: isProtectedSuperAdmin ? undefined : decodedRole.customRoleName,
         active: isProtectedSuperAdmin ? true : editActiveStatus,
-        shopId: isProtectedSuperAdmin
-          ? 'all'
-          : (isSuperAdmin ? (editShopId === 'all' ? 'branch_1' : editShopId) : (editingUser.shopId || storage.getActiveShopId())),
-        avatarColor: avatarByRole[isProtectedSuperAdmin ? 'super_admin' : (editRole === 'super_admin' ? 'admin' : editRole)] || editingUser.avatarColor || 'bg-blue-600',
+        shopId: targetShopId,
+        avatarColor: avatarByRole[resolvedRole] || editingUser.avatarColor || 'bg-blue-600',
         ...(editPassword.trim() ? { password: editPassword } : {}),
       };
 
       storage.updateStaff(editingUser.id, updates);
+
+      if (editingUser.id) {
+        saveUserToCloud(
+          {
+            id: editingUser.id,
+            name: updates.name,
+            username: updates.username,
+            email: updates.email,
+            role: updates.role,
+            rolePresetId: updates.rolePresetId,
+            customRoleId: updates.customRoleId,
+            customRoleName: updates.customRoleName,
+            active: updates.active,
+            avatarColor: updates.avatarColor,
+            shopId: updates.shopId,
+          },
+          editingUser.id
+        ).catch((err) => console.warn('saveUserToCloud update note:', err));
+      }
 
       // If user was disabled and was currently active user, switch session
       if (!updates.active && activeUser.id === editingUser.id) {
@@ -487,9 +677,16 @@ export const UsersView: React.FC = () => {
       return;
     }
 
-    const nextStatus = !u.active;
-    storage.toggleUserStatus(u.id);
+    const res = storage.toggleUserStatusWithResult(u.id);
+    if (!res.success) {
+      setToast({
+        message: res.error || STAFF_LIMIT_EXCEEDED_MESSAGE,
+        type: 'error',
+      });
+      return;
+    }
 
+    const nextStatus = res.active === true;
     setToast({
       message: `User "${u.name}" has been ${nextStatus ? 'enabled (Active)' : 'disabled'}.`,
       type: nextStatus ? 'success' : 'info',
@@ -585,6 +782,17 @@ export const UsersView: React.FC = () => {
     setShopAdminPassword('');
     setShowShopAdminPassword(false);
     setProvisionAdminFirebase(true);
+    const today = getTrustedBahrainDate();
+    const initCalc = calculateLicenseConfig({ licenseType: '1_month', startDate: today });
+    setShopLicenseDraft({
+      licenseType: '1_month',
+      startDate: today,
+      expiryDate: initCalc.licenseExpiryDate || today,
+      customDays: '30',
+      notes: '',
+    });
+    setShopStaffLimitDraft({ limitType: 'unlimited', customMax: '5' });
+    setShopSubscriptionPlanId('silver');
     setIsSubmittingShop(false);
     setAddShopModalOpen(true);
   };
@@ -605,6 +813,8 @@ export const UsersView: React.FC = () => {
     setShopAdminPassword('');
     setShowShopAdminPassword(false);
     setProvisionAdminFirebase(true);
+    setShopStaffLimitDraft(inferStaffLimitDraft(shop));
+    setShopSubscriptionPlanId(shop.subscriptionPlanId || 'silver');
     setIsSubmittingShop(false);
     setShopFormError('');
   };
@@ -697,6 +907,24 @@ export const UsersView: React.FC = () => {
     const cleanAdminPassword = shopAdminPassword.trim();
     const cleanAdminName = shopAdminName.trim() || `${cleanName} Admin`;
 
+    if (shopLicenseDraft.licenseType === 'custom_days') {
+      const parsedDays = parseInt(shopLicenseDraft.customDays, 10);
+      if (!Number.isFinite(parsedDays) || parsedDays < 1) {
+        setShopFormError('Please enter a valid custom license duration (minimum 1 day).');
+        return;
+      }
+    }
+    if (shopLicenseDraft.licenseType === 'custom_dates') {
+      if (!shopLicenseDraft.expiryDate) {
+        setShopFormError('Please select a License Expiry Date.');
+        return;
+      }
+      if (shopLicenseDraft.startDate && shopLicenseDraft.expiryDate < shopLicenseDraft.startDate) {
+        setShopFormError('License Expiry Date cannot be earlier than Start Date.');
+        return;
+      }
+    }
+
     if (cleanAdminEmail) {
       if (cleanAdminEmail === 'gdrasel04@gmail.com') {
         setShopFormError('gdrasel04@gmail.com is the permanent global Super Admin and cannot be assigned as a branch admin.');
@@ -733,6 +961,28 @@ export const UsersView: React.FC = () => {
         }
       }
 
+      if (shopStaffLimitDraft.limitType === 'custom') {
+        const parsedLimit = parseInt(shopStaffLimitDraft.customMax, 10);
+        if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+          setShopFormError('Please enter a valid custom staff account limit (minimum 1).');
+          setIsSubmittingShop(false);
+          return;
+        }
+      }
+
+      const staffLimitCfg = calculateStaffLimitConfig({
+        limitType: shopStaffLimitDraft.limitType,
+        customMax: parseInt(shopStaffLimitDraft.customMax, 10) || 1,
+      });
+
+      const licCalc = calculateLicenseConfig({
+        licenseType: shopLicenseDraft.licenseType,
+        startDate: shopLicenseDraft.startDate || getTrustedBahrainDate(),
+        expiryDate: shopLicenseDraft.expiryDate,
+        customDays: parseInt(shopLicenseDraft.customDays, 10) || 30,
+        statusOverride: shopActive ? 'active' : 'suspended',
+      });
+
       const newShop = storage.addShop({
         name: cleanName,
         location: cleanLoc,
@@ -745,6 +995,23 @@ export const UsersView: React.FC = () => {
         adminEmail: cleanAdminEmail || undefined,
         adminName: cleanAdminName || undefined,
         adminPassword: cleanAdminPassword || undefined,
+        licenseType: licCalc.licenseType,
+        licenseStartDate: licCalc.licenseStartDate,
+        licenseExpiryDate: licCalc.licenseExpiryDate,
+        licenseDurationDays: licCalc.licenseDurationDays,
+        licenseExpiresAtMs: licCalc.licenseExpiresAtMs,
+        licenseStatusOverride: licCalc.licenseStatusOverride,
+        licenseUpdatedAt: new Date().toISOString(),
+        licenseUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
+        licenseNotes: shopLicenseDraft.notes.trim() || undefined,
+        subscriptionPlanId: shopSubscriptionPlanId || 'silver',
+        featureOverrides: {},
+        subscriptionUpdatedAt: new Date().toISOString(),
+        subscriptionUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
+        staffLimitType: staffLimitCfg.staffLimitType,
+        maxStaffLimit: staffLimitCfg.maxStaffLimit,
+        staffLimitUpdatedAt: new Date().toISOString(),
+        staffLimitUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
       });
 
       if (newShop && cleanAdminEmail) {
@@ -874,6 +1141,20 @@ export const UsersView: React.FC = () => {
         }
       }
 
+      if (shopStaffLimitDraft.limitType === 'custom') {
+        const parsedLimit = parseInt(shopStaffLimitDraft.customMax, 10);
+        if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+          setShopFormError('Please enter a valid custom staff account limit (minimum 1).');
+          setIsSubmittingShop(false);
+          return;
+        }
+      }
+
+      const staffLimitCfg = calculateStaffLimitConfig({
+        limitType: shopStaffLimitDraft.limitType,
+        customMax: parseInt(shopStaffLimitDraft.customMax, 10) || 1,
+      });
+
       storage.updateShop(editingShop.id, {
         name: cleanName,
         location: cleanLoc,
@@ -885,6 +1166,13 @@ export const UsersView: React.FC = () => {
         active: editingShop.isMain ? true : shopActive,
         adminEmail: cleanAdminEmail || undefined,
         adminName: cleanAdminName || undefined,
+        subscriptionPlanId: shopSubscriptionPlanId || editingShop.subscriptionPlanId || 'silver',
+        subscriptionUpdatedAt: new Date().toISOString(),
+        subscriptionUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
+        staffLimitType: staffLimitCfg.staffLimitType,
+        maxStaffLimit: staffLimitCfg.maxStaffLimit,
+        staffLimitUpdatedAt: new Date().toISOString(),
+        staffLimitUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
       });
 
       if (cleanAdminEmail) {
@@ -930,7 +1218,7 @@ export const UsersView: React.FC = () => {
 
       if (viewingShop?.id === editingShop.id) {
         setViewingShop({
-          ...editingShop,
+          ...updatedShop,
           name: cleanName,
           location: cleanLoc,
           phone: shopPhone.trim(),
@@ -953,12 +1241,109 @@ export const UsersView: React.FC = () => {
     }
   };
 
+  const handleSuspendOrReactivateLicense = async (shop: ShopBranch, suspend: boolean) => {
+    if (!canManageShops) return;
+    if (suspend && shop.isMain) {
+      setToast({
+        message: 'Primary headquarters branch cannot be suspended.',
+        type: 'info',
+      });
+      return;
+    }
+
+    const updated = suspend
+      ? storage.suspendShopLicense(shop.id)
+      : storage.reactivateShopLicense(shop.id);
+
+    if (updated) {
+      if (viewingShop?.id === shop.id) {
+        setViewingShop(updated);
+      }
+      try {
+        await syncService.pushShopToCloud(updated);
+      } catch (err) {
+        console.warn('Cloud license push note:', err);
+      }
+      setToast({
+        message: suspend
+          ? `Shop "${shop.name}" suspended. Business data remains 100% preserved.`
+          : `Shop "${shop.name}" reactivated. Admin and staff access restored.`,
+        type: suspend ? 'info' : 'success',
+      });
+    }
+  };
+
+  const handleApplyLicenseModalUpdate = async (params: {
+    mode: LicenseModalActionMode;
+    draft: LicenseDraftState;
+    extendDays?: number;
+    extendPreset?: '30d' | '90d' | '6m' | '1y' | 'custom';
+    reactivateIfSuspended?: boolean;
+  }) => {
+    if (!licenseModalTarget || !canManageShops) return;
+    const targetShop = licenseModalTarget.shop;
+    let updated: ShopBranch | null = null;
+
+    if (params.mode === 'extend') {
+      updated = storage.extendShopLicense(targetShop.id, {
+        addDays:
+          params.extendPreset === '6m' || params.extendPreset === '1y'
+            ? undefined
+            : params.extendDays || 30,
+        addMonths: params.extendPreset === '6m' ? 6 : undefined,
+        addYears: params.extendPreset === '1y' ? 1 : undefined,
+        reactivateIfSuspended: params.reactivateIfSuspended,
+      });
+    } else if (params.mode === 'renew') {
+      updated = storage.renewShopLicense(targetShop.id, {
+        licenseType: params.draft.licenseType,
+        startDate: params.draft.startDate,
+        expiryDate: params.draft.expiryDate,
+        customDays: parseInt(params.draft.customDays, 10) || 30,
+        notes: params.draft.notes.trim() || undefined,
+      });
+    } else {
+      updated = storage.updateShopLicense(targetShop.id, {
+        licenseType: params.draft.licenseType,
+        startDate: params.draft.startDate,
+        expiryDate: params.draft.expiryDate,
+        customDays: parseInt(params.draft.customDays, 10) || 30,
+        notes: params.draft.notes.trim() || undefined,
+      });
+    }
+
+    if (updated) {
+      if (viewingShop?.id === updated.id) {
+        setViewingShop(updated);
+      }
+      try {
+        await syncService.pushShopToCloud(updated);
+      } catch (err) {
+        console.warn('Cloud license push note:', err);
+      }
+      const nextInfo = resolveShopLicenseInfo(updated);
+      setToast({
+        message: `License updated for "${updated.name}": ${nextInfo.licenseTypeLabel} (${nextInfo.statusLabel}).`,
+        type: 'success',
+      });
+    }
+  };
+
   const getRoleLabel = (u: UserStaff): string => {
     const isSA =
       u.role === 'super_admin' ||
       isSuperAdminEmail(u.email) ||
       u.name.trim().toLowerCase() === 'rasel';
     if (isSA) return 'Super Admin';
+    if (u.customRoleId) {
+      const customObj = storage.getCustomRoleByIdForShop(u.customRoleId, u.shopId);
+      if (customObj?.name) return customObj.name;
+      if (u.customRoleName) return u.customRoleName;
+    }
+    if (u.rolePresetId && u.rolePresetId !== 'custom') {
+      const preset = getPresetDefinition(u.rolePresetId);
+      if (preset) return preset.name;
+    }
     switch (u.role) {
       case 'admin':
         return 'Admin';
@@ -987,6 +1372,25 @@ export const UsersView: React.FC = () => {
           <span>Super Admin</span>
         </span>
       );
+    }
+    if (u.customRoleId) {
+      const label = getRoleLabel(u);
+      return (
+        <span className="bg-violet-100 text-violet-800 border border-violet-200 px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wide inline-flex items-center gap-1">
+          <UserCog className="w-3 h-3 text-violet-600" />
+          <span>{label}</span>
+        </span>
+      );
+    }
+    if (u.rolePresetId && u.rolePresetId !== 'custom') {
+      const preset = getPresetDefinition(u.rolePresetId);
+      if (preset && (preset.presetId === 'inventory_purchase_clerk' || preset.presetId === 'accounts_audit')) {
+        return (
+          <span className="bg-teal-100 text-teal-800 px-2.5 py-0.5 rounded-full text-[10px] font-bold">
+            {preset.name}
+          </span>
+        );
+      }
     }
     switch (u.role) {
       case 'admin':
@@ -1084,7 +1488,36 @@ export const UsersView: React.FC = () => {
               <Building2 className="w-3.5 h-3.5 text-purple-600" />
               <span>{isSuperAdmin ? 'Manage Shops' : 'Shop Details'}</span>
             </button>
+            {canManageShops && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('plans')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all ${
+                  activeTab === 'plans'
+                    ? 'bg-white text-slate-900 shadow-xs font-bold'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                <span>Plans &amp; Features</span>
+              </button>
+            )}
           </div>
+
+          {activeTab === 'users' && canManageRoles && (
+            <button
+              type="button"
+              onClick={() => {
+                const sid = storage.getActiveShopId();
+                setCustomRolesModalShopId(sid === 'all' ? undefined : sid);
+                setCustomRolesModalOpen(true);
+              }}
+              className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
+            >
+              <UserCog className="w-4 h-4" />
+              <span>Custom Roles</span>
+            </button>
+          )}
 
           {activeTab === 'users' && canManageUsers && (
             <button
@@ -1362,6 +1795,79 @@ export const UsersView: React.FC = () => {
       {/* TAB 1: USERS & ROLES */}
       {activeTab === 'users' && (
         <>
+          {/* Staff Allowance Telemetry Strip for Current Shop */}
+          {(() => {
+            const activeShopId = storage.getActiveShopId();
+            if (activeShopId === 'all' && isSuperAdmin) return null;
+            const limitInfo = storage.getShopStaffLimitInfo(activeShopId);
+            return (
+              <div
+                className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                  limitInfo.status === 'over_limit' || limitInfo.status === 'full'
+                    ? 'bg-rose-50/80 border-rose-200 text-rose-900'
+                    : limitInfo.status === 'unlimited'
+                    ? 'bg-purple-50/70 border-purple-200 text-purple-950'
+                    : 'bg-sky-50/70 border-sky-200 text-sky-950'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-white/80 border border-slate-200/80 flex items-center justify-center shrink-0">
+                    <Users className="w-4 h-4 text-sky-700" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-sm">
+                        Staff Allowance — {limitInfo.shopName}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                          limitInfo.status === 'over_limit' || limitInfo.status === 'full'
+                            ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                            : limitInfo.status === 'unlimited'
+                            ? 'bg-purple-100 text-purple-800 border border-purple-200'
+                            : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                        }`}
+                      >
+                        {limitInfo.statusLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] opacity-85 mt-0.5">
+                      Active Staff Used:{' '}
+                      <strong>
+                        {limitInfo.activeStaffCount}
+                        {limitInfo.isUnlimited ? ' (Unlimited)' : ` / ${limitInfo.maxStaff}`}
+                      </strong>
+                      {limitInfo.disabledStaffCount > 0 && (
+                        <> • {limitInfo.disabledStaffCount} disabled (free slot)</>
+                      )}
+                      <> • {limitInfo.adminCount} Shop Admin (excluded from limit)</>
+                    </p>
+                    {!isSuperAdmin && limitInfo.isLimitReached && (
+                      <p className="text-[11px] font-bold text-rose-700 mt-1">
+                        {STAFF_LIMIT_EXCEEDED_MESSAGE}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {canManageShops && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = shopBranches.find((b) => b.id === limitInfo.shopId);
+                        if (target) setStaffLimitModalShop(target);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-bold text-[11px] shadow-2xs cursor-pointer"
+                    >
+                      Edit Staff Limit
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {/* Staff Table */}
           <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
             <div className="overflow-x-auto rounded-xl border border-slate-200">
@@ -1385,6 +1891,8 @@ export const UsersView: React.FC = () => {
                       u.id === 'usr_1';
                     const rolePerms = storage.getUserPermissions(u);
                     const isUserActive = u.active !== false;
+                    const userShopIdForRoles = u.shopId && u.shopId !== 'all' ? u.shopId : 'branch_1';
+                    const userShopCustomRoles = storage.getCustomRoles(userShopIdForRoles);
 
                     return (
                       <tr
@@ -1423,34 +1931,59 @@ export const UsersView: React.FC = () => {
                           {u.email || '—'}
                         </td>
                         <td className="p-3">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             {getRoleBadge(u)}
-                            {/* Super Admin can manage roles inline */}
+                            {/* Super Admin and Shop Admin can assign roles / custom roles inline */}
                             {canManageRoles && !isProtectedSuperAdmin && (
                               <select
                                 aria-label={`Change role for ${u.name}`}
-                                value={u.role}
+                                value={encodeRoleChoice(u)}
                                 onChange={(e) => {
-                                  const nextRole = e.target.value as UserRole;
-                                  storage.updateStaff(u.id, {
-                                    role: nextRole,
-                                    avatarColor: avatarByRole[nextRole] || u.avatarColor || 'bg-blue-600',
-                                  });
-                                  setToast({
-                                    message: `Role for ${u.name} updated to ${getRoleLabel({
-                                      ...u,
-                                      role: nextRole,
-                                    })}.`,
-                                    type: 'success',
-                                  });
+                                  const decoded = decodeRoleChoice(e.target.value, userShopIdForRoles);
+                                  try {
+                                    storage.updateStaff(u.id, {
+                                      role: decoded.role,
+                                      rolePresetId: decoded.rolePresetId,
+                                      customRoleId: decoded.customRoleId,
+                                      customRoleName: decoded.customRoleName,
+                                      avatarColor: avatarByRole[decoded.role] || u.avatarColor || 'bg-blue-600',
+                                    });
+                                    setToast({
+                                      message: `Role for ${u.name} updated to ${getRoleLabel({
+                                        ...u,
+                                        role: decoded.role,
+                                        rolePresetId: decoded.rolePresetId,
+                                        customRoleId: decoded.customRoleId,
+                                        customRoleName: decoded.customRoleName,
+                                      })}.`,
+                                      type: 'success',
+                                    });
+                                  } catch (err: any) {
+                                    setToast({
+                                      message: err?.message || STAFF_LIMIT_EXCEEDED_MESSAGE,
+                                      type: 'error',
+                                    });
+                                  }
                                 }}
-                                className="px-2 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700 focus:outline-hidden focus:border-blue-600 cursor-pointer"
+                                className="px-2 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700 focus:outline-hidden focus:border-blue-600 cursor-pointer max-w-[170px]"
                               >
-                                <option value="admin">Admin</option>
-                                <option value="manager">Manager</option>
-                                <option value="cashier">Cashier</option>
-                                <option value="technician">Technical</option>
-                                <option value="salesman">Salesman</option>
+                                <option value="admin">Shop Admin (Owner)</option>
+                                <optgroup label="Standard Presets">
+                                  {STAFF_ROLE_PRESETS.map((p) => (
+                                    <option key={p.presetId} value={`preset:${p.presetId}`}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                                {userShopCustomRoles.length > 0 && (
+                                  <optgroup label="Custom Roles">
+                                    {userShopCustomRoles.map((cr) => (
+                                      <option key={cr.id} value={`custom:${cr.id}`}>
+                                        ★ {cr.name}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
                               </select>
                             )}
                           </div>
@@ -1634,6 +2167,89 @@ export const UsersView: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {/* Shop-Scoped Custom Staff Roles Summary Section */}
+          {canManageRoles && (() => {
+            const scopedCustomRoles = storage.getCustomRoles();
+            return (
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
+                      <UserCog className="w-4 h-4 text-violet-600" />
+                      <span>Custom Staff Roles ({scopedCustomRoles.length})</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Shop-isolated custom roles with tailored modules, tabs, CRUD actions, and sensitive permissions
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sid = storage.getActiveShopId();
+                      setCustomRolesModalShopId(sid === 'all' ? undefined : sid);
+                      setCustomRolesModalOpen(true);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs cursor-pointer w-fit"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Manage Custom Roles</span>
+                  </button>
+                </div>
+
+                {scopedCustomRoles.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
+                    No custom roles defined yet. Click &ldquo;Manage Custom Roles&rdquo; to create custom permission templates for this shop.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                    {scopedCustomRoles.map((cr) => {
+                      const assignedCount = state.users.filter(
+                        (u) => u.customRoleId === cr.id && u.shopId === cr.shopId
+                      ).length;
+                      const shopTitle = shopBranches.find((b) => b.id === cr.shopId)?.name || cr.shopId;
+                      return (
+                        <div
+                          key={cr.id}
+                          className="p-3.5 rounded-xl border border-violet-200/80 bg-violet-50/30 space-y-1.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="font-bold text-slate-900">{cr.name}</div>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 text-violet-800 shrink-0">
+                              {assignedCount} Staff
+                            </span>
+                          </div>
+                          {cr.description && (
+                            <p className="text-[11px] text-slate-600 line-clamp-2">{cr.description}</p>
+                          )}
+                          <div className="flex flex-wrap gap-1 pt-1 text-[10px] font-semibold">
+                            {isSuperAdmin && (
+                              <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-600">
+                                {shopTitle}
+                              </span>
+                            )}
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                              {cr.allowedModules.length} Modules
+                            </span>
+                            {cr.special.viewProfitAndCost && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                                Profit &amp; Cost
+                              </span>
+                            )}
+                            {cr.special.editProductPricesAndStock && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800">
+                                Prices &amp; Stock
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </>
       )}
 
@@ -1731,9 +2347,325 @@ export const UsersView: React.FC = () => {
                 </div>
               )}
 
+              {/* Shop Admin Read-Only License Card OR Super Admin License Dashboard */}
+              {!isSuperAdmin ? (
+                <ReadOnlyShopLicenseCard shop={currentShop} />
+              ) : (
+                (() => {
+                  const licenseRows = visibleBranches.map((branch) => ({
+                    branch,
+                    info: resolveShopLicenseInfo(branch),
+                  }));
+                  const counts = {
+                    total: licenseRows.length,
+                    active: licenseRows.filter((r) => r.info.status === 'active').length,
+                    expiring: licenseRows.filter((r) => r.info.status === 'expiring_soon').length,
+                    expired: licenseRows.filter((r) => r.info.status === 'expired').length,
+                    unlimited: licenseRows.filter((r) => r.info.status === 'unlimited').length,
+                    suspended: licenseRows.filter((r) => r.info.status === 'suspended').length,
+                  };
+                  return (
+                    <div className="space-y-4">
+                      {/* License Status Summary Counters */}
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                          <div className="text-[10px] font-bold uppercase text-slate-400">Total Shops</div>
+                          <div className="text-lg font-black text-slate-900 mt-0.5">{counts.total}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                          <div className="text-[10px] font-bold uppercase text-emerald-700">Active</div>
+                          <div className="text-lg font-black text-emerald-900 mt-0.5">{counts.active}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+                          <div className="text-[10px] font-bold uppercase text-amber-700">Expiring Soon</div>
+                          <div className="text-lg font-black text-amber-900 mt-0.5">{counts.expiring}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200">
+                          <div className="text-[10px] font-bold uppercase text-rose-700">Expired</div>
+                          <div className="text-lg font-black text-rose-900 mt-0.5">{counts.expired}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-200">
+                          <div className="text-[10px] font-bold uppercase text-purple-700">Unlimited</div>
+                          <div className="text-lg font-black text-purple-900 mt-0.5">{counts.unlimited}</div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-slate-100 border border-slate-300">
+                          <div className="text-[10px] font-bold uppercase text-slate-600">Suspended</div>
+                          <div className="text-lg font-black text-slate-800 mt-0.5">{counts.suspended}</div>
+                        </div>
+                      </div>
+
+                      {/* Super Admin License Dashboard Table */}
+                      <div className="rounded-2xl border border-slate-200 overflow-hidden bg-white">
+                        <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                            <h4 className="font-bold text-xs sm:text-sm text-slate-900">
+                              Shop License &amp; Subscription Dashboard
+                            </h4>
+                          </div>
+                          <span className="text-[11px] text-slate-500">
+                            Independent per-shop duration, expiry &amp; renewal controls
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-slate-50/80 text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                              <tr>
+                                <th className="px-3.5 py-2.5 font-bold">Shop Name</th>
+                                <th className="px-3 py-2.5 font-bold">Plan &amp; Overrides</th>
+                                <th className="px-3 py-2.5 font-bold">License Type</th>
+                                <th className="px-3 py-2.5 font-bold">Start Date</th>
+                                <th className="px-3 py-2.5 font-bold">Expiry Date</th>
+                                <th className="px-3 py-2.5 font-bold">Total Duration</th>
+                                <th className="px-3 py-2.5 font-bold">Remaining Days</th>
+                                <th className="px-3 py-2.5 font-bold">Status</th>
+                                <th className="px-3.5 py-2.5 font-bold text-right">License &amp; Feature Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {licenseRows.map(({ branch, info }) => {
+                                const overrideSummary = storage.getShopOverrideSummary(branch);
+                                return (
+                                <tr key={`lic_${branch.id}`} className="hover:bg-slate-50/80 transition-colors">
+                                  <td className="px-3.5 py-3">
+                                    <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                                      <span>{branch.name}</span>
+                                      {branch.isMain && (
+                                        <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-purple-100 text-purple-800">
+                                          Main
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] font-mono text-slate-400">{branch.id}</div>
+                                  </td>
+                                  <td className="px-3 py-3">
+                                    <div className="flex flex-col gap-1">
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold text-[10px] w-fit">
+                                        {overrideSummary.planName}
+                                      </span>
+                                      {overrideSummary.activeOverridesCount > 0 && (
+                                        <span className="text-[10px] font-semibold text-amber-700">
+                                          {overrideSummary.activeOverridesCount} custom ({overrideSummary.enabledOverridesCount}+ / {overrideSummary.disabledOverridesCount}-)
+                                        </span>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-3 font-semibold text-slate-800">
+                                    {info.licenseTypeLabel}
+                                  </td>
+                                  <td className="px-3 py-3 font-mono text-[11px] text-slate-700">
+                                    {info.startDate ? formatLicenseDateDisplay(info.startDate) : 'N/A'}
+                                  </td>
+                                  <td className="px-3 py-3 font-mono text-[11px] font-semibold text-slate-800">
+                                    {info.isUnlimited ? 'Unlimited' : formatLicenseDateDisplay(info.expiryDate)}
+                                  </td>
+                                  <td className="px-3 py-3 font-semibold text-slate-700">
+                                    {info.totalDurationLabel}
+                                  </td>
+                                  <td className="px-3 py-3 font-bold">
+                                    <span
+                                      className={
+                                        info.status === 'expired'
+                                          ? 'text-rose-700'
+                                          : info.status === 'expiring_soon'
+                                          ? 'text-amber-700'
+                                          : info.status === 'unlimited'
+                                          ? 'text-purple-700'
+                                          : info.status === 'suspended'
+                                          ? 'text-slate-600'
+                                          : 'text-emerald-700'
+                                      }
+                                    >
+                                      {info.remainingDaysLabel}
+                                    </span>
+                                  </td>
+                                  <td className="px-3 py-3">
+                                    <LicenseStatusBadge status={info.status} label={info.statusLabel} />
+                                  </td>
+                                  <td className="px-3.5 py-3">
+                                    <div className="flex items-center justify-end gap-1 flex-wrap">
+                                      <button
+                                        type="button"
+                                        onClick={() => setLicenseModalTarget({ shop: branch, mode: 'edit' })}
+                                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                        title="Edit License"
+                                      >
+                                        <Edit2 className="w-3 h-3" />
+                                        <span>Edit</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setLicenseModalTarget({ shop: branch, mode: 'extend' })}
+                                        className="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                        title="Extend License"
+                                      >
+                                        <PlusCircle className="w-3 h-3" />
+                                        <span>Extend</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setLicenseModalTarget({ shop: branch, mode: 'renew' })}
+                                        className="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                        title="Renew License"
+                                      >
+                                        <RefreshCw className="w-3 h-3" />
+                                        <span>Renew</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setLicenseModalTarget({ shop: branch, mode: 'change_expiry' })}
+                                        className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                        title="Change Expiry Date"
+                                      >
+                                        <Calendar className="w-3 h-3" />
+                                        <span>Expiry</span>
+                                      </button>
+                                      {!branch.isMain && (
+                                        info.isSuspended ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSuspendOrReactivateLicense(branch, false)}
+                                            className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer flex items-center gap-1"
+                                            title="Reactivate Shop"
+                                          >
+                                            <PlayCircle className="w-3 h-3" />
+                                            <span>Reactivate</span>
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSuspendOrReactivateLicense(branch, true)}
+                                            className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                            title="Suspend Shop"
+                                          >
+                                            <PauseCircle className="w-3 h-3" />
+                                            <span>Suspend</span>
+                                          </button>
+                                        )
+                                      )}
+                                      <button
+                                          type="button"
+                                          onClick={() => setCustomFeaturesModalShop(branch)}
+                                          className="px-2 py-1 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 font-semibold text-[11px] cursor-pointer flex items-center gap-1"
+                                          title="Manage Custom Feature Overrides"
+                                        >
+                                          <Sliders className="w-3 h-3" />
+                                          <span>Features</span>
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      {/* Super Admin Staff Account Limits Dashboard Table */}
+                      <div className="rounded-2xl border border-slate-200 overflow-hidden bg-white">
+                        <div className="px-4 py-3 bg-sky-50/80 border-b border-slate-200 flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Users className="w-4 h-4 text-sky-600" />
+                            <h4 className="font-bold text-xs sm:text-sm text-slate-900">
+                              Staff Account Limits Dashboard
+                            </h4>
+                          </div>
+                          <span className="text-[11px] text-slate-500">
+                            Super Admin per-shop active staff allowance (Shop Admin excluded)
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-slate-50/80 text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                              <tr>
+                                <th className="px-3.5 py-2.5 font-bold">Shop Name</th>
+                                <th className="px-3 py-2.5 font-bold">Maximum Staff</th>
+                                <th className="px-3 py-2.5 font-bold">Active Staff</th>
+                                <th className="px-3 py-2.5 font-bold">Available Staff Slots</th>
+                                <th className="px-3 py-2.5 font-bold">Staff Limit Status</th>
+                                <th className="px-3.5 py-2.5 font-bold text-right">Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {visibleBranches.map((branch) => {
+                                const limitInfo = resolveShopStaffLimitInfo(branch, state.users || []);
+                                return (
+                                  <tr key={`slimit_${branch.id}`} className="hover:bg-slate-50/80 transition-colors">
+                                    <td className="px-3.5 py-3">
+                                      <div className="font-bold text-slate-900">{branch.name}</div>
+                                      <div className="text-[10px] text-slate-400 font-mono">
+                                        {branch.id} • {limitInfo.adminCount} Admin (Excl.)
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-3 font-bold text-slate-800">
+                                      {limitInfo.isUnlimited ? (
+                                        <span className="inline-flex items-center gap-1 text-purple-700">
+                                          <InfinityIcon className="w-3.5 h-3.5" />
+                                          <span>Unlimited</span>
+                                        </span>
+                                      ) : (
+                                        limitInfo.limitDisplayLabel
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-3 font-bold text-slate-900">
+                                      {limitInfo.activeStaffCount}
+                                      {limitInfo.disabledStaffCount > 0 && (
+                                        <span className="text-[10px] font-normal text-slate-400 ml-1">
+                                          ({limitInfo.disabledStaffCount} off)
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-3 font-bold text-sky-700">
+                                      {limitInfo.isUnlimited ? 'Unlimited' : limitInfo.availableSlots}
+                                    </td>
+                                    <td className="px-3 py-3">
+                                      <span
+                                        className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                          limitInfo.status === 'over_limit'
+                                            ? 'bg-rose-100 text-rose-800 border border-rose-200'
+                                            : limitInfo.status === 'full'
+                                            ? 'bg-amber-100 text-amber-800 border border-amber-200'
+                                            : limitInfo.status === 'unlimited'
+                                            ? 'bg-purple-100 text-purple-800 border border-purple-200'
+                                            : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                        }`}
+                                      >
+                                        {limitInfo.status === 'full'
+                                          ? 'Limit Reached'
+                                          : limitInfo.status === 'over_limit'
+                                          ? 'Over Limit'
+                                          : limitInfo.status === 'unlimited'
+                                          ? 'Unlimited'
+                                          : 'Available'}
+                                      </span>
+                                    </td>
+                                    <td className="px-3.5 py-3 text-right">
+                                      <button
+                                        type="button"
+                                        onClick={() => setStaffLimitModalShop(branch)}
+                                        className="px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 font-bold text-[11px] cursor-pointer inline-flex items-center gap-1"
+                                      >
+                                        <Edit2 className="w-3 h-3" />
+                                        <span>Edit Staff Limit</span>
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {visibleBranches.map((branch) => {
                   const stats = storage.getShopStats(branch.id);
+                  const branchLicInfo = resolveShopLicenseInfo(branch);
                   const isCurrentActive = storage.getActiveShopId() === branch.id;
                   const branchLogo = branch.logo || branch.logoUrl || branch.settings?.logoUrl || branch.settings?.logo;
                   const adminEmail =
@@ -1838,6 +2770,34 @@ export const UsersView: React.FC = () => {
                                 </span>
                               </div>
                             )}
+
+                            {/* Compact License & Subscription Plan Strip on Shop Card */}
+                            <div className="pt-1 flex items-center gap-2 flex-wrap text-[11px]">
+                              <LicenseStatusBadge status={branchLicInfo.status} label={branchLicInfo.statusLabel} />
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium">
+                                <Clock className="w-3 h-3 text-slate-500" />
+                                <span>
+                                  {branchLicInfo.licenseTypeLabel}
+                                  {branchLicInfo.isUnlimited
+                                    ? ''
+                                    : ` • Exp: ${formatLicenseDateDisplay(branchLicInfo.expiryDate)} (${branchLicInfo.remainingDaysLabel})`}
+                                </span>
+                              </span>
+                              {(() => {
+                                const subSummary = storage.getShopOverrideSummary(branch);
+                                return (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200 font-semibold">
+                                    <Layers className="w-3 h-3 text-indigo-600" />
+                                    <span>{subSummary.planName}</span>
+                                    {subSummary.activeOverridesCount > 0 && (
+                                      <span className="text-[10px] text-amber-700 font-bold">
+                                        ({subSummary.activeOverridesCount} custom)
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </div>
                         </div>
 
@@ -1852,6 +2812,22 @@ export const UsersView: React.FC = () => {
                           </button>
                           {canManageShops && (
                             <>
+                              <button
+                                type="button"
+                                onClick={() => setCustomFeaturesModalShop(branch)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-purple-700 hover:bg-purple-50 transition-colors cursor-pointer"
+                                title="Custom Features & Plan Overrides"
+                              >
+                                <Sliders className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLicenseModalTarget({ shop: branch, mode: 'edit' })}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 transition-colors cursor-pointer"
+                                title="Manage License"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleOpenEditShop(branch)}
@@ -1910,7 +2886,7 @@ export const UsersView: React.FC = () => {
                       </div>
 
                       {/* Switch Active Shop Action */}
-                      <div className="pt-3 mt-2 flex items-center justify-between gap-2">
+                      <div className="pt-3 mt-2 flex items-center justify-between gap-2 flex-wrap">
                         <button
                           type="button"
                           onClick={() => setViewingShop(branch)}
@@ -1920,7 +2896,7 @@ export const UsersView: React.FC = () => {
                           <span>View Details</span>
                         </button>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           {canManageShops && !branch.isMain && (
                             <button
                               type="button"
@@ -1942,8 +2918,7 @@ export const UsersView: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => storage.setActiveShop(branch.id)}
-                              disabled={branch.active === false}
-                              className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1"
+                              className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1"
                             >
                               <Store className="w-3 h-3" />
                               <span>Switch to Shop</span>
@@ -1988,6 +2963,14 @@ export const UsersView: React.FC = () => {
         </div>
       )}
 
+      {/* TAB 3: SUBSCRIPTION PLANS & FEATURE MANAGEMENT (Super Admin Only) */}
+      {activeTab === 'plans' && canManageShops && (
+        <SubscriptionPlansManager
+          onOpenShopOverrides={(targetShop) => setCustomFeaturesModalShop(targetShop)}
+          onNotify={(message, type) => setToast({ message, type })}
+        />
+      )}
+
       {/* Add User Modal */}
       {addModalOpen && canManageUsers && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
@@ -2004,6 +2987,47 @@ export const UsersView: React.FC = () => {
             </div>
 
             <form onSubmit={handleAddUser} className="space-y-3.5 text-xs">
+              {(() => {
+                const targetShopIdForAdd = isSuperAdmin
+                  ? userShopId
+                  : activeUser?.shopId || storage.getActiveShopId();
+                const addShopLimitInfo = storage.getShopStaffLimitInfo(targetShopIdForAdd);
+                const selectedDecoded = decodeRoleChoice(addRoleChoice, targetShopIdForAdd);
+                const consumesSlot = isStaffAllowanceConsumer({
+                  role: selectedDecoded.role,
+                  email,
+                  shopId: targetShopIdForAdd,
+                  active: addActiveStatus,
+                });
+                const blockedByLimit = consumesSlot && addShopLimitInfo.isLimitReached;
+
+                return (
+                  <div
+                    className={`p-2.5 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                      blockedByLimit
+                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                        : 'bg-sky-50/70 border-sky-200 text-sky-900'
+                    }`}
+                  >
+                    <div>
+                      <span className="font-bold">
+                        Staff Slots ({addShopLimitInfo.shopName}):{' '}
+                        {addShopLimitInfo.activeStaffCount}/
+                        {addShopLimitInfo.isUnlimited ? 'Unlimited' : addShopLimitInfo.maxStaff}
+                      </span>
+                      {blockedByLimit && (
+                        <div className="font-semibold text-rose-700 mt-0.5">
+                          {STAFF_LIMIT_EXCEEDED_MESSAGE}
+                        </div>
+                      )}
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-white/80 font-bold text-[10px] shrink-0">
+                      {addShopLimitInfo.statusLabel}
+                    </span>
+                  </div>
+                );
+              })()}
+
               {formError && (
                 <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
                   {formError}
@@ -2035,18 +3059,57 @@ export const UsersView: React.FC = () => {
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Role *</label>
-                <select
-                  value={role}
-                  onChange={(e) => setRole(e.target.value as UserRole)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
-                >
-                  <option value="admin">Admin</option>
-                  <option value="manager">Manager</option>
-                  <option value="cashier">Cashier</option>
-                  <option value="technician">Technical</option>
-                  <option value="salesman">Salesman</option>
-                </select>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block font-semibold text-slate-700">Role *</label>
+                  {canManageRoles && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetShopIdForModal = isSuperAdmin
+                          ? userShopId
+                          : activeUser?.shopId || storage.getActiveShopId();
+                        setCustomRolesModalShopId(
+                          targetShopIdForModal !== 'all' ? targetShopIdForModal : undefined
+                        );
+                        setCustomRolesModalOpen(true);
+                      }}
+                      className="text-[11px] font-bold text-purple-700 hover:underline cursor-pointer"
+                    >
+                      + Manage Custom Roles
+                    </button>
+                  )}
+                </div>
+                {(() => {
+                  const targetShopIdForRoles = isSuperAdmin
+                    ? userShopId
+                    : activeUser?.shopId || storage.getActiveShopId();
+                  const shopCustomRoles = storage.getCustomRoles(targetShopIdForRoles);
+                  return (
+                    <select
+                      value={addRoleChoice}
+                      onChange={(e) => setAddRoleChoice(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
+                    >
+                      <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      <optgroup label="Standard Role Presets">
+                        {STAFF_ROLE_PRESETS.map((p) => (
+                          <option key={p.presetId} value={`preset:${p.presetId}`}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {shopCustomRoles.length > 0 && (
+                        <optgroup label="Shop Custom Roles">
+                          {shopCustomRoles.map((cr) => (
+                            <option key={cr.id} value={`custom:${cr.id}`}>
+                              ★ {cr.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  );
+                })()}
               </div>
 
               <div>
@@ -2054,7 +3117,12 @@ export const UsersView: React.FC = () => {
                 {isSuperAdmin ? (
                   <select
                     value={userShopId}
-                    onChange={(e) => setUserShopId(e.target.value)}
+                    onChange={(e) => {
+                      setUserShopId(e.target.value);
+                      if (addRoleChoice.startsWith('custom:')) {
+                        setAddRoleChoice('preset:cashier_pos');
+                      }
+                    }}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
                   >
                     {shopBranches.map((b) => (
@@ -2228,19 +3296,37 @@ export const UsersView: React.FC = () => {
                     <span>Super Admin (Permanent System Owner)</span>
                     <span className="text-[10px] bg-purple-200 text-purple-800 px-2 py-0.5 rounded-md uppercase tracking-wider">Locked</span>
                   </div>
-                ) : (
-                  <select
-                    value={editRole}
-                    onChange={(e) => setEditRole(e.target.value as UserRole)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
-                  >
-                    <option value="admin">Admin</option>
-                    <option value="manager">Manager</option>
-                    <option value="cashier">Cashier</option>
-                    <option value="technician">Technical</option>
-                    <option value="salesman">Salesman</option>
-                  </select>
-                )}
+                ) : (() => {
+                  const editTargetShopId = isSuperAdmin
+                    ? (editShopId === 'all' ? 'branch_1' : editShopId)
+                    : (editingUser.shopId || storage.getActiveShopId());
+                  const editShopCustomRoles = storage.getCustomRoles(editTargetShopId);
+                  return (
+                    <select
+                      value={editRoleChoice}
+                      onChange={(e) => setEditRoleChoice(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
+                    >
+                      <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      <optgroup label="Standard Role Presets">
+                        {STAFF_ROLE_PRESETS.map((p) => (
+                          <option key={p.presetId} value={`preset:${p.presetId}`}>
+                            {p.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {editShopCustomRoles.length > 0 && (
+                        <optgroup label="Shop Custom Roles">
+                          {editShopCustomRoles.map((cr) => (
+                            <option key={cr.id} value={`custom:${cr.id}`}>
+                              ★ {cr.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </select>
+                  );
+                })()}
               </div>
 
               <div>
@@ -2248,7 +3334,12 @@ export const UsersView: React.FC = () => {
                 {isSuperAdmin ? (
                   <select
                     value={editShopId}
-                    onChange={(e) => setEditShopId(e.target.value)}
+                    onChange={(e) => {
+                      setEditShopId(e.target.value);
+                      if (editRoleChoice.startsWith('custom:')) {
+                        setEditRoleChoice('preset:cashier_pos');
+                      }
+                    }}
                     disabled={(editingUser.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com'}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 disabled:opacity-60 cursor-pointer"
                   >
@@ -2540,7 +3631,7 @@ export const UsersView: React.FC = () => {
       {/* Add Shop Branch Modal (Super Admin) */}
       {addShopModalOpen && canManageShops && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
                 <Store className="w-4 h-4 text-purple-600" />
@@ -2569,7 +3660,7 @@ export const UsersView: React.FC = () => {
                   required
                   value={shopName}
                   onChange={(e) => setShopName(e.target.value)}
-                  placeholder="e.g. Quick Line Phone - Riffa Branch"
+                  placeholder="Enter branch name"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold focus:outline-hidden focus:border-purple-600"
                 />
               </div>
@@ -2581,7 +3672,7 @@ export const UsersView: React.FC = () => {
                   required
                   value={shopLocation}
                   onChange={(e) => setShopLocation(e.target.value)}
-                  placeholder="e.g. Road 1201, Riffa, Kingdom of Bahrain"
+                  placeholder="Enter shop address or location"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600"
                 />
               </div>
@@ -2593,7 +3684,7 @@ export const UsersView: React.FC = () => {
                     type="text"
                     value={shopPhone}
                     onChange={(e) => setShopPhone(e.target.value)}
-                    placeholder="+973 3458 6629"
+                    placeholder="Enter phone number"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
@@ -2603,7 +3694,7 @@ export const UsersView: React.FC = () => {
                     type="email"
                     value={shopEmail}
                     onChange={(e) => setShopEmail(e.target.value)}
-                    placeholder="branch@quicklinephone.com"
+                    placeholder="Enter branch email"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
@@ -2616,7 +3707,7 @@ export const UsersView: React.FC = () => {
                     type="text"
                     value={shopCr}
                     onChange={(e) => setShopCr(e.target.value)}
-                    placeholder="154823-1"
+                    placeholder="Enter CR number"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
@@ -2626,10 +3717,48 @@ export const UsersView: React.FC = () => {
                     type="text"
                     value={shopVat}
                     onChange={(e) => setShopVat(e.target.value)}
-                    placeholder="200014582300002"
+                    placeholder="Enter 15-digit VAT TRN"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
+              </div>
+
+              {/* License Configuration Section */}
+              <LicenseConfigFields
+                title="License Configuration"
+                value={shopLicenseDraft}
+                onChange={setShopLicenseDraft}
+              />
+
+              {/* Staff Account Limit Configuration */}
+              <StaffLimitConfigFields
+                title="Maximum Allowed Staff Accounts"
+                value={shopStaffLimitDraft}
+                onChange={setShopStaffLimitDraft}
+              />
+
+              {/* Subscription Plan Selection */}
+              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-indigo-950 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Subscription Plan</span>
+                  </label>
+                  <span className="text-[10px] font-semibold text-indigo-700">
+                    Can customize per feature after creation
+                  </span>
+                </div>
+                <select
+                  value={shopSubscriptionPlanId}
+                  onChange={(e) => setShopSubscriptionPlanId(e.target.value)}
+                  className="w-full px-3 py-2 border border-indigo-200 rounded-xl font-bold bg-white text-slate-800 focus:outline-hidden focus:border-indigo-600 cursor-pointer"
+                >
+                  {storage.getSubscriptionPlans().map((plan) => (
+                    <option key={plan.id} value={plan.id}>
+                      {plan.name} ({plan.featureAccessPercentage}%) {plan.tierType === 'system' ? '— System Plan' : '— Custom Plan'}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               {/* Status Switch (Active / Disabled) */}
@@ -2683,7 +3812,7 @@ export const UsersView: React.FC = () => {
                       type="email"
                       value={shopAdminEmail}
                       onChange={(e) => setShopAdminEmail(e.target.value)}
-                      placeholder="admin@quicklinephone.com"
+                      placeholder="Enter admin email"
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600 bg-white"
                     />
                   </div>
@@ -2740,7 +3869,7 @@ export const UsersView: React.FC = () => {
       {/* Edit Shop Branch Modal (Super Admin) */}
       {editingShop && canManageShops && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
                 <Store className="w-4 h-4 text-purple-600" />
@@ -2800,7 +3929,7 @@ export const UsersView: React.FC = () => {
                     type="email"
                     value={shopEmail}
                     onChange={(e) => setShopEmail(e.target.value)}
-                    placeholder="branch@quicklinephone.com"
+                    placeholder="Enter branch email"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
@@ -2822,11 +3951,54 @@ export const UsersView: React.FC = () => {
                     type="text"
                     value={shopVat}
                     onChange={(e) => setShopVat(e.target.value)}
-                    placeholder="200014582300002"
+                    placeholder="Enter 15-digit VAT TRN"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:outline-hidden focus:border-purple-600"
                   />
                 </div>
               </div>
+
+              {/* Subscription Plan Selection (Preserves existing Custom Feature Overrides) */}
+              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-indigo-950 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Subscription Plan</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = editingShop;
+                      setEditingShop(null);
+                      setCustomFeaturesModalShop(target);
+                    }}
+                    className="text-[11px] font-bold text-purple-700 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Sliders className="w-3 h-3" />
+                    <span>Custom Features</span>
+                  </button>
+                </div>
+                <select
+                  value={shopSubscriptionPlanId}
+                  onChange={(e) => setShopSubscriptionPlanId(e.target.value)}
+                  className="w-full px-3 py-2 border border-indigo-200 rounded-xl font-bold bg-white text-slate-800 focus:outline-hidden focus:border-indigo-600 cursor-pointer"
+                >
+                  {storage.getSubscriptionPlans().map((plan) => (
+                    <option key={plan.id} value={plan.id}>
+                      {plan.name} ({plan.featureAccessPercentage}%) {plan.tierType === 'system' ? '— System Plan' : '— Custom Plan'}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-indigo-800">
+                  Changing plans preserves all individual shop custom feature overrides.
+                </p>
+              </div>
+
+              {/* Staff Account Limit Configuration */}
+              <StaffLimitConfigFields
+                title="Maximum Allowed Staff Accounts"
+                value={shopStaffLimitDraft}
+                onChange={setShopStaffLimitDraft}
+              />
 
               {/* Status Switch (Active / Disabled) */}
               <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200">
@@ -2885,7 +4057,7 @@ export const UsersView: React.FC = () => {
                       type="email"
                       value={shopAdminEmail}
                       onChange={(e) => setShopAdminEmail(e.target.value)}
-                      placeholder="admin@quicklinephone.com"
+                      placeholder="Enter admin email"
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-hidden focus:border-purple-600 bg-white"
                     />
                   </div>
@@ -3079,6 +4251,9 @@ export const UsersView: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Read-Only License Summary inside Shop Details Modal */}
+                  <ReadOnlyShopLicenseCard shop={viewingShop} compact />
+
               {/* Real-time Business Performance */}
               <div>
                 <div className="font-bold text-slate-900 mb-2 flex items-center gap-1.5 text-xs">
@@ -3193,7 +4368,31 @@ export const UsersView: React.FC = () => {
               {/* Modal Actions */}
               <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                 {canManageShops ? (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = viewingShop;
+                        setViewingShop(null);
+                        setCustomFeaturesModalShop(target);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
+                      <span>Custom Features</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = viewingShop;
+                        setViewingShop(null);
+                        setLicenseModalTarget({ shop: target, mode: 'edit' });
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Manage License</span>
+                    </button>
                     {!viewingShop.isMain && (
                       <button
                         type="button"
@@ -3245,12 +4444,11 @@ export const UsersView: React.FC = () => {
                   ) : canManageShops ? (
                     <button
                       type="button"
-                      disabled={viewingShop.active === false}
                       onClick={() => {
                         storage.setActiveShop(viewingShop.id);
                         setViewingShop(null);
                       }}
-                      className="px-4 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
+                      className="px-4 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold transition-all shadow-xs cursor-pointer flex items-center gap-1.5"
                     >
                       <Store className="w-3.5 h-3.5" />
                       <span>Switch to this Shop</span>
@@ -3271,6 +4469,59 @@ export const UsersView: React.FC = () => {
       })()}
     </div>
   )}
+
+      {/* Super Admin Independent Shop License Management Modal */}
+      {licenseModalTarget && canManageShops && (
+        <ManageShopLicenseModal
+          shop={licenseModalTarget.shop}
+          initialMode={licenseModalTarget.mode}
+          onClose={() => setLicenseModalTarget(null)}
+          onApplyUpdate={handleApplyLicenseModalUpdate}
+        />
+      )}
+
+      {/* Super Admin Individual Shop Custom Features & Override Modal */}
+      {customFeaturesModalShop && canManageShops && (
+        <ShopCustomFeaturesModal
+          shop={customFeaturesModalShop}
+          onClose={() => setCustomFeaturesModalShop(null)}
+          onNotify={(message, type) => setToast({ message, type })}
+        />
+      )}
+
+      {/* Super Admin Edit Shop Staff Limit Modal */}
+      {staffLimitModalShop && canManageShops && (
+        <EditStaffLimitModal
+          shop={staffLimitModalShop}
+          allUsers={state.users || []}
+          onClose={() => setStaffLimitModalShop(null)}
+          onSave={async (cfg) => {
+            const updated = storage.updateShopStaffLimit(staffLimitModalShop.id, cfg);
+            if (updated) {
+              try {
+                await syncService.pushShopToCloud(updated);
+              } catch (err) {
+                console.warn('Cloud staff limit push note:', err);
+              }
+              const info = resolveShopStaffLimitInfo(updated, storage.getAllUsersRaw());
+              setToast({
+                message: `Staff limit for "${updated.name}" updated to ${info.limitDisplayLabel}.`,
+                type: 'success',
+              });
+            }
+          }}
+        />
+      )}
+
+      {/* Custom Staff Role Builder Modal (Super Admin & Shop Admin) */}
+      {customRolesModalOpen && canManageRoles && (
+        <CustomRoleBuilderModal
+          isSuperAdmin={isSuperAdmin}
+          initialShopId={customRolesModalShopId}
+          onClose={() => setCustomRolesModalOpen(false)}
+          onNotify={(message, type) => setToast({ message, type })}
+        />
+      )}
 
       {/* Demo Data Audit & Cleanup Modal */}
       {demoCleanupModalOpen && (
@@ -3353,7 +4604,7 @@ export const UsersView: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-purple-100 font-medium">
                     <Building2 className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                    <span>Headquarters: Quick Line Phone - Sitra Main Branch</span>
+                    <span>Headquarters: {(state.branches || []).find((b) => b.isMain || b.id === 'branch_1')?.name || 'Primary Store Branch'}</span>
                   </div>
                   <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-purple-100 font-medium">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
