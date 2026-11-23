@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import {
   Wrench,
   Search,
@@ -42,6 +42,11 @@ import { formatDateTime12h, getCurrentTime12h } from '../../utils/dateUtils';
 import { SparePartsCatalogModal } from './components/SparePartsCatalogModal';
 import { isSparePartProduct } from '../Inventory/components/SparePartsView';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import {
+  executeThermal80mmPrint,
+  getThermalDarknessConfig,
+} from '../../utils/thermalPrintService';
+import { getThermalLogoDimensions } from '../../utils/invoicePdfGenerator';
 
 interface RepairsViewProps {
   onNavigate?: (module: string, tab?: string) => void;
@@ -89,11 +94,26 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [warranty, setWarranty] = useState('');
   const [newTicketNotes, setNewTicketNotes] = useState('');
   const [printSlipFormat, setPrintSlipFormat] = useState<'a4' | 'thermal'>('a4');
+  const [repairThermalRoll, setRepairThermalRoll] = useState<'80mm' | '58mm'>('80mm');
+  const [repairLogoError, setRepairLogoError] = useState(false);
 
   // Active fresh print ticket reference
   const activePrintTicket = printClaimModal
     ? state.repairs.find((r) => r.id === printClaimModal.id) || printClaimModal
     : null;
+
+  // Reset logo error and sync preferred thermal roll width when opening a repair print slip
+  useEffect(() => {
+    setRepairLogoError(false);
+    if (!activePrintTicket) return;
+    const ticketShopId = activePrintTicket.shopId || state.activeShopId;
+    const ticketSettings = storage.getShopSettings(ticketShopId);
+    if (ticketSettings.thermalWidth === '58mm') {
+      setRepairThermalRoll('58mm');
+    } else if (ticketSettings.thermalWidth === '80mm') {
+      setRepairThermalRoll('80mm');
+    }
+  }, [activePrintTicket?.id]);
 
   // Mark body with has-active-print-modal while Repair Ticket print modal is open so @media print isolates the portal
   useEffect(() => {
@@ -2198,153 +2218,488 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
       {/* Modal 3: Printable Repair Claim Sheet (Portal-based for reliable printing) */}
       {activePrintTicket &&
         createPortal(
-          <div className="print-portal-root">
-            <div className="print-modal-overlay fixed inset-0 z-[80] flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-xs overflow-y-auto print:static print:block print:p-0 print:m-0 print:overflow-visible print:bg-transparent print:h-auto print:max-h-none print:w-full">
-              <style
-                dangerouslySetInnerHTML={{
-                  __html:
-                    printSlipFormat === 'thermal'
-                      ? `@media print { @page { size: 80mm auto; margin: 2mm; } }`
-                      : `@media print { @page { size: A4 portrait; margin: 8mm; } }`,
-                }}
-              />
-              <div
-                className={`print-modal-container bg-white rounded-2xl shadow-2xl w-full border border-slate-200 my-4 print:static print:block print:p-0 print:m-0 print:overflow-visible print:border-none print:shadow-none print:rounded-none print:w-full print:max-w-none print:h-auto print:max-h-none ${
-                  printSlipFormat === 'a4' ? 'max-w-3xl' : 'max-w-md'
-                }`}
-              >
-                {/* Modal Controls Toolbar (Hidden when printing) */}
-                <div className="bg-slate-900 text-white p-3.5 sm:p-4 rounded-t-2xl flex flex-wrap items-center justify-between gap-3 print:hidden">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="p-1.5 rounded-lg bg-purple-500/20 text-purple-300 shrink-0">
-                      <Printer className="w-4 h-4 sm:w-5 sm:h-5" />
+          (() => {
+            const fin = getRepairFinancials(activePrintTicket);
+            const repairShopId = activePrintTicket.shopId || state.activeShopId;
+            const repairSettings = storage.getShopSettings(repairShopId);
+            const shopName = (repairSettings.shopName || repairSettings.storeName || '').trim();
+            const shopAddress = (repairSettings.address || repairSettings.location || '').trim();
+            const shopPhone = (repairSettings.phone || '').trim();
+            const shopCr = (repairSettings.crNumber || '').trim();
+            const repairShopLogo = (repairSettings.logoUrl || repairSettings.logo || '').trim();
+            const showRepairLogo = Boolean(repairShopLogo && !repairLogoError);
+            const is58mmRoll = repairThermalRoll === '58mm';
+            const rollMm = is58mmRoll ? '58mm' : '80mm';
+            const thermalLogoDims = getThermalLogoDimensions(repairSettings, is58mmRoll);
+            const thermalDarkness = getThermalDarknessConfig(repairSettings);
+            const headerMetaParts = [
+              shopAddress,
+              shopPhone ? `Tel: ${shopPhone}` : '',
+              shopCr ? `CR: ${shopCr}` : '',
+            ].filter(Boolean);
+            const repairDateTime = formatRepairDateTime(
+              activePrintTicket.receivedDate,
+              activePrintTicket.createdAt
+            );
+            const statusLabel = formatRepairStatusText(activePrintTicket.status);
+            const imeiValue =
+              activePrintTicket.deviceImei || activePrintTicket.imeiOrSerial || 'N/A';
+            const colorValue = activePrintTicket.deviceColor || 'N/A';
+            const passcodeValue =
+              activePrintTicket.devicePasscode || activePrintTicket.passcode || 'None';
+            const estimatedCostValue =
+              activePrintTicket.estimatedCost ?? fin.laborCost ?? 0;
+            const notesValue =
+              activePrintTicket.technicianNotes || activePrintTicket.notes || 'None';
+            const sparePartsList = Array.isArray(activePrintTicket.spareParts)
+              ? activePrintTicket.spareParts
+              : [];
+
+            const handlePrintRepairSlip = async (
+              targetFormat: 'a4' | 'thermal' = printSlipFormat,
+              targetRoll: '80mm' | '58mm' = repairThermalRoll
+            ) => {
+              if (printSlipFormat !== targetFormat || repairThermalRoll !== targetRoll) {
+                try {
+                  flushSync(() => {
+                    setPrintSlipFormat(targetFormat);
+                    setRepairThermalRoll(targetRoll);
+                  });
+                } catch {
+                  setPrintSlipFormat(targetFormat);
+                  setRepairThermalRoll(targetRoll);
+                }
+              }
+
+              if (targetFormat === 'thermal') {
+                await executeThermal80mmPrint({
+                  docNumber: activePrintTicket.ticketNumber,
+                  shopName: shopName || 'QUICK BILL',
+                  settings: repairSettings,
+                  paperWidth: targetRoll,
+                  trigger: 'button',
+                });
+                return;
+              }
+
+              const origTitle = document.title;
+              document.title = `Repair_Ticket_${activePrintTicket.ticketNumber}`.replace(
+                /[\s/\\:]+/g,
+                '_'
+              );
+              window.focus();
+              window.print();
+              setTimeout(() => {
+                document.title = origTitle;
+              }, 1000);
+            };
+
+            const repairPrintCss =
+              printSlipFormat === 'thermal'
+                ? `@media print {
+                    @page { size: ${rollMm} auto !important; margin: 0mm !important; }
+                    html, body {
+                      width: ${rollMm} !important;
+                      max-width: ${rollMm} !important;
+                      height: auto !important;
+                      min-height: 0 !important;
+                      max-height: none !important;
+                      margin: 0mm !important;
+                      padding: 0mm !important;
+                      overflow: visible !important;
+                      background: #ffffff !important;
+                    }
+                    #printable-receipt.thermal-format {
+                      width: ${rollMm} !important;
+                      max-width: ${rollMm} !important;
+                      min-width: ${rollMm} !important;
+                      height: auto !important;
+                      min-height: 0 !important;
+                      max-height: none !important;
+                      margin: 0mm !important;
+                    }
+                    #printable-receipt.thermal-format img.thermal-shop-logo {
+                      height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
+                      max-height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
+                      max-width: ${Math.min(thermalLogoDims.printMaxWidthMm, is58mmRoll ? 42 : 58)}mm !important;
+                      width: auto !important;
+                      object-fit: contain !important;
+                      filter: ${thermalDarkness.logoFilter} !important;
+                    }
+                  }`
+                : `@media print { @page { size: A4 portrait; margin: 8mm; } }`;
+
+            return (
+              <div className="print-portal-root">
+                <div className="print-modal-overlay fixed inset-0 z-[80] flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-xs overflow-y-auto print:static print:block print:p-0 print:m-0 print:overflow-visible print:bg-transparent print:h-auto print:max-h-none print:w-full">
+                  <style dangerouslySetInnerHTML={{ __html: repairPrintCss }} />
+                  <div
+                    className={`print-modal-container bg-white rounded-2xl shadow-2xl w-full border border-slate-200 my-4 print:static print:block print:p-0 print:m-0 print:overflow-visible print:border-none print:shadow-none print:rounded-none print:w-full print:max-w-none print:h-auto print:max-h-none ${
+                      printSlipFormat === 'a4' ? 'max-w-3xl' : 'max-w-md'
+                    }`}
+                  >
+                    {/* Modal Controls Toolbar (Hidden when printing) */}
+                    <div className="bg-slate-900 text-white p-3.5 sm:p-4 rounded-t-2xl flex flex-wrap items-center justify-between gap-3 print:hidden">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <div className="p-1.5 rounded-lg bg-purple-500/20 text-purple-300 shrink-0">
+                          <Printer className="w-4 h-4 sm:w-5 sm:h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="font-bold text-xs sm:text-sm block truncate">
+                            Repair Ticket Print Preview
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono block truncate">
+                            {activePrintTicket.ticketNumber}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center flex-wrap gap-2">
+                        <div className="bg-slate-800 p-1 rounded-lg flex items-center text-xs gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setPrintSlipFormat('a4')}
+                            className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
+                              printSlipFormat === 'a4'
+                                ? 'bg-purple-600 text-white font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            Standard (A4)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPrintSlipFormat('thermal');
+                              setRepairThermalRoll('80mm');
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
+                              printSlipFormat === 'thermal' && repairThermalRoll === '80mm'
+                                ? 'bg-purple-600 text-white font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            Thermal 80mm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPrintSlipFormat('thermal');
+                              setRepairThermalRoll('58mm');
+                            }}
+                            className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
+                              printSlipFormat === 'thermal' && repairThermalRoll === '58mm'
+                                ? 'bg-purple-600 text-white font-semibold'
+                                : 'text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            Thermal 58mm
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handlePrintRepairSlip()}
+                          className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>
+                            {printSlipFormat === 'thermal'
+                              ? `Print ${repairThermalRoll}`
+                              : 'Print Slip'}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setPrintClaimModal(null)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                          title="Close"
+                        >
+                          <X className="w-4 h-4 sm:w-5 sm:h-5" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="min-w-0">
-                      <span className="font-bold text-xs sm:text-sm block truncate">
-                        Repair Ticket Print Preview
-                      </span>
-                      <span className="text-[10px] text-slate-400 font-mono block truncate">
-                        {activePrintTicket.ticketNumber}
-                      </span>
-                    </div>
-                  </div>
 
-                  <div className="flex items-center flex-wrap gap-2">
-                    <div className="bg-slate-800 p-1 rounded-lg flex items-center text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setPrintSlipFormat('a4')}
-                        className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
-                          printSlipFormat === 'a4'
-                            ? 'bg-purple-600 text-white font-semibold'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        Standard (A4)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPrintSlipFormat('thermal')}
-                        className={`px-2.5 py-1 rounded-md font-medium transition-all cursor-pointer ${
-                          printSlipFormat === 'thermal'
-                            ? 'bg-purple-600 text-white font-semibold'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        Thermal (80mm)
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const origTitle = document.title;
-                        document.title = `Repair_Ticket_${activePrintTicket.ticketNumber}`.replace(
-                          /[\s/\\:]+/g,
-                          '_'
-                        );
-                        window.focus();
-                        window.print();
-                        setTimeout(() => {
-                          document.title = origTitle;
-                        }, 1000);
-                      }}
-                      className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Print Slip</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setPrintClaimModal(null)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-                      title="Close"
-                    >
-                      <X className="w-4 h-4 sm:w-5 sm:h-5" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Printable Scroll Viewport */}
-                <div className="print-modal-scroll p-4 sm:p-6 bg-slate-100 flex justify-center max-h-[80vh] overflow-y-auto print:static print:block print:p-0 print:m-0 print:overflow-visible print:bg-transparent print:h-auto print:max-h-none print:w-full">
-                  {(() => {
-                    const fin = getRepairFinancials(activePrintTicket);
-                    const repairShopId = activePrintTicket.shopId || state.activeShopId;
-                    const repairSettings = storage.getShopSettings(repairShopId);
-                    const shopName = repairSettings.shopName || repairSettings.storeName || '';
-                    const shopAddress = repairSettings.address || repairSettings.location || '';
-                    const shopPhone = repairSettings.phone || '';
-                    const shopCr = repairSettings.crNumber || '';
-                    const headerMetaParts = [
-                      shopAddress,
-                      shopPhone ? `Tel: ${shopPhone}` : '',
-                      shopCr ? `CR: ${shopCr}` : '',
-                    ].filter(Boolean);
-                    const repairDateTime = formatRepairDateTime(
-                      activePrintTicket.receivedDate,
-                      activePrintTicket.createdAt
-                    );
-                    const statusLabel = formatRepairStatusText(activePrintTicket.status);
-                    const imeiValue =
-                      activePrintTicket.deviceImei || activePrintTicket.imeiOrSerial || 'N/A';
-                    const colorValue = activePrintTicket.deviceColor || 'N/A';
-                    const passcodeValue =
-                      activePrintTicket.devicePasscode || activePrintTicket.passcode || 'None';
-                    const estimatedCostValue =
-                      activePrintTicket.estimatedCost ?? fin.laborCost ?? 0;
-                    const notesValue =
-                      activePrintTicket.technicianNotes || activePrintTicket.notes || 'None';
-                    const sparePartsList = Array.isArray(activePrintTicket.spareParts)
-                      ? activePrintTicket.spareParts
-                      : [];
-
-                    return (
-                      <div
-                        id="printable-receipt"
-                        className={`${
-                          printSlipFormat === 'thermal'
-                            ? 'thermal-format roll-80mm max-w-[320px] p-3.5 text-[11px]'
-                            : 'a4-format max-w-[200mm] p-5 sm:p-7 text-xs'
-                        } bg-white text-slate-900 w-full rounded-xl border border-slate-200 shadow-sm box-border print:border-none print:shadow-none print:rounded-none`}
-                      >
-                        <div className="space-y-3.5 print:p-1">
-                          {/* Store Header */}
-                          <div className="text-center pb-3 border-b-2 border-slate-800 print-avoid-break">
+                    {/* Printable Scroll Viewport */}
+                    <div className="print-modal-scroll p-4 sm:p-6 bg-slate-100 flex justify-center max-h-[80vh] overflow-y-auto print:static print:block print:p-0 print:m-0 print:overflow-visible print:bg-transparent print:h-auto print:max-h-none print:w-full">
+                      {printSlipFormat === 'thermal' ? (
+                        <div
+                          id="printable-receipt"
+                          data-paper-width={repairThermalRoll}
+                          style={
+                            {
+                              '--thermal-logo-filter': thermalDarkness.logoFilter,
+                              '--thermal-text-color': thermalDarkness.textColor,
+                              '--thermal-text-weight': String(thermalDarkness.textWeight),
+                              '--thermal-bold-weight': String(thermalDarkness.boldWeight),
+                              '--thermal-text-stroke': thermalDarkness.textStroke,
+                              '--thermal-bold-stroke': thermalDarkness.boldStroke,
+                              '--thermal-text-shadow': thermalDarkness.textShadow,
+                            } as React.CSSProperties
+                          }
+                          className={`thermal-format ${
+                            is58mmRoll
+                              ? 'roll-58mm w-[58mm] max-w-[58mm] min-w-[58mm] px-1.5 py-1 text-[9.5px]'
+                              : 'roll-80mm w-[80mm] max-w-[80mm] min-w-[80mm] px-2 py-1.5 text-[10.5px]'
+                          } mx-auto bg-white text-black font-sans h-auto min-h-0 overflow-x-hidden overflow-y-visible box-border border border-slate-300 shadow-sm leading-[1.18] print:border-none print:shadow-none print:rounded-none print:m-0`}
+                        >
+                          {/* Compact Store Logo + Essential Details Header */}
+                          <div className="text-center border-b border-dashed border-black pb-1 space-y-0.5 print-avoid-break">
+                            {showRepairLogo && (
+                              <div className="flex justify-center mb-0.5">
+                                <img
+                                  src={repairShopLogo}
+                                  alt={shopName || 'Shop Logo'}
+                                  onError={() => setRepairLogoError(true)}
+                                  className="thermal-shop-logo object-contain mx-auto"
+                                  style={{
+                                    height: `${Math.min(
+                                      thermalLogoDims.screenHeightPx,
+                                      is58mmRoll ? 36 : 44
+                                    )}px`,
+                                    maxHeight: `${Math.min(
+                                      thermalLogoDims.screenHeightPx,
+                                      is58mmRoll ? 36 : 44
+                                    )}px`,
+                                    maxWidth: `${Math.min(
+                                      thermalLogoDims.screenMaxWidthPx,
+                                      is58mmRoll ? 140 : 200
+                                    )}px`,
+                                    width: 'auto',
+                                    filter: thermalDarkness.logoFilter,
+                                  }}
+                                />
+                              </div>
+                            )}
                             {shopName && (
-                              <h2 className="font-black text-base sm:text-lg text-slate-950 uppercase tracking-tight break-words [overflow-wrap:anywhere]">
+                              <h2
+                                className={`font-black text-black uppercase tracking-tight leading-[1.1] break-words [overflow-wrap:anywhere] ${
+                                  is58mmRoll ? 'text-[11.5px]' : 'text-[13px]'
+                                }`}
+                              >
                                 {shopName}
                               </h2>
                             )}
                             {headerMetaParts.length > 0 && (
-                              <div className="text-[11px] text-slate-700 break-words [overflow-wrap:anywhere] mt-0.5">
-                                {headerMetaParts.join(' \u2022 ')}
+                              <div className="text-[8.5px] text-black leading-[1.15] break-words [overflow-wrap:anywhere]">
+                                {headerMetaParts.join(' • ')}
                               </div>
                             )}
-                            <div className="mt-1.5 inline-block px-3 py-0.5 bg-slate-100 border border-slate-300 rounded font-bold text-xs uppercase tracking-wider text-slate-900">
-                              REPAIR CLAIM SLIP / SERVICE TICKET
+                            <div className="pt-0.5">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 border border-black font-black uppercase tracking-wide text-black leading-none ${
+                                  is58mmRoll ? 'text-[8.5px]' : 'text-[9.5px]'
+                                }`}
+                              >
+                                REPAIR CLAIM SLIP
+                              </span>
                             </div>
                           </div>
+
+                          {/* Compact Ticket Metadata */}
+                          <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Repair ID:</span>
+                              <strong className="font-mono font-black text-black text-right break-all min-w-0">
+                                {activePrintTicket.ticketNumber}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Date/Time:</span>
+                              <strong className="font-mono text-black text-right break-words min-w-0">
+                                {repairDateTime}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Status:</span>
+                              <strong className="font-black uppercase text-black text-right break-words min-w-0">
+                                {statusLabel}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Technician:</span>
+                              <strong className="text-black text-right break-words [overflow-wrap:anywhere] min-w-0">
+                                {activePrintTicket.technicianName || 'Unassigned'}
+                              </strong>
+                            </div>
+                            {activePrintTicket.warranty && (
+                              <div className="flex items-start justify-between gap-1.5">
+                                <span className="text-black shrink-0">Warranty:</span>
+                                <strong className="text-black text-right break-words [overflow-wrap:anywhere] min-w-0">
+                                  {activePrintTicket.warranty}
+                                </strong>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Compact Customer & Device Info */}
+                          <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
+                            <div className="font-black uppercase text-[8.5px] tracking-wide text-black">
+                              Customer &amp; Device
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Customer:</span>
+                              <strong className="text-black text-right break-words [overflow-wrap:anywhere] min-w-0">
+                                {activePrintTicket.customerName || 'Walk-in Customer'}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Phone:</span>
+                              <strong className="font-mono text-black text-right break-all min-w-0">
+                                {activePrintTicket.customerPhone || 'N/A'}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Device:</span>
+                              <strong className="text-black text-right break-words [overflow-wrap:anywhere] min-w-0">
+                                {[activePrintTicket.deviceBrand, activePrintTicket.deviceModel]
+                                  .filter(Boolean)
+                                  .join(' ') || 'N/A'}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">IMEI/SN:</span>
+                              <strong className="font-mono text-black text-right break-all min-w-0">
+                                {imeiValue}
+                              </strong>
+                            </div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">Color/Code:</span>
+                              <strong className="font-mono text-black text-right break-words [overflow-wrap:anywhere] min-w-0">
+                                {colorValue} / {passcodeValue}
+                              </strong>
+                            </div>
+                          </div>
+
+                          {/* Compact Fault Issue & Optional Notes */}
+                          <div className="border-b border-dashed border-black py-1 space-y-0.5">
+                            <div className="leading-[1.2]">
+                              <span className="font-black text-black">Issue: </span>
+                              <span className="text-black break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
+                                {activePrintTicket.issueDescription || 'N/A'}
+                              </span>
+                            </div>
+                            {notesValue && notesValue !== 'None' && (
+                              <div className="leading-[1.2] pt-0.5">
+                                <span className="font-black text-black">Notes: </span>
+                                <span className="text-black break-words [overflow-wrap:anywhere] whitespace-pre-wrap">
+                                  {notesValue}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Compact Spare Parts List */}
+                          <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
+                            {sparePartsList.length > 0 ? (
+                              <>
+                                <div className="font-black uppercase text-[8.5px] tracking-wide text-black">
+                                  Spare Parts ({sparePartsList.length})
+                                </div>
+                                {sparePartsList.map((sp, idx) => {
+                                  const qty = Number(sp.quantity) || 1;
+                                  const unitAmount = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
+                                  return (
+                                    <div
+                                      key={sp.id || idx}
+                                      className="flex items-start justify-between gap-1.5 leading-[1.15]"
+                                    >
+                                      <span className="text-black break-words [overflow-wrap:anywhere] min-w-0">
+                                        {sp.partName} x{qty}
+                                      </span>
+                                      <strong className="font-mono text-black shrink-0 text-right">
+                                        {formatBHD(unitAmount * qty)}
+                                      </strong>
+                                    </div>
+                                  );
+                                })}
+                              </>
+                            ) : (
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-black">Spare Parts:</span>
+                                <strong className="font-mono text-black">None (0.000 BD)</strong>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Compact Cost & Payment Summary */}
+                          <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-black">Estimated Cost:</span>
+                              <span className="font-mono text-black text-right">
+                                {formatBHD(estimatedCostValue)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-black">Spare Parts:</span>
+                              <span className="font-mono text-black text-right">
+                                {formatBHD(fin.partsCost)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-black">Labor:</span>
+                              <span className="font-mono text-black text-right">
+                                {formatBHD(fin.laborCost)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5 border-t border-black pt-0.5 font-black text-[10.5px]">
+                              <strong className="font-black text-black">Final Cost:</strong>
+                              <strong className="font-mono font-black text-black text-right">
+                                {formatBHD(fin.repairTotal)}
+                              </strong>
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-black">Advance:</span>
+                              <span className="font-mono text-black text-right">
+                                {formatBHD(fin.advancePaid)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-1.5 font-black">
+                              <strong className="font-black text-black">Balance:</strong>
+                              <strong className="font-mono font-black text-black text-right">
+                                {formatBHD(fin.balanceDue)}
+                              </strong>
+                            </div>
+                          </div>
+
+                          {/* Compact Terms & Signatures (no excessive bottom gap) */}
+                          <div className="pt-1 pb-0.5 space-y-1 print-avoid-break text-[8px] leading-[1.15]">
+                            <div className="text-center text-black break-words [overflow-wrap:anywhere]">
+                              * Present this ticket on collection. Not responsible for unclaimed devices over 45 days.
+                            </div>
+                            <div className="grid grid-cols-2 gap-3 pt-3">
+                              <div className="border-t border-black pt-0.5 text-center font-bold text-black">
+                                Auth. Signature
+                              </div>
+                              <div className="border-t border-black pt-0.5 text-center font-bold text-black">
+                                Cust. Signature
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          id="printable-receipt"
+                          className="a4-format max-w-[200mm] p-5 sm:p-7 text-xs bg-white text-slate-900 w-full rounded-xl border border-slate-200 shadow-sm box-border print:border-none print:shadow-none print:rounded-none"
+                        >
+                          <div className="space-y-3.5 print:p-1">
+                            {/* Store Header */}
+                            <div className="text-center pb-3 border-b-2 border-slate-800 print-avoid-break">
+                              {shopName && (
+                                <h2 className="font-black text-base sm:text-lg text-slate-950 uppercase tracking-tight break-words [overflow-wrap:anywhere]">
+                                  {shopName}
+                                </h2>
+                              )}
+                              {headerMetaParts.length > 0 && (
+                                <div className="text-[11px] text-slate-700 break-words [overflow-wrap:anywhere] mt-0.5">
+                                  {headerMetaParts.join(' \u2022 ')}
+                                </div>
+                              )}
+                              <div className="mt-1.5 inline-block px-3 py-0.5 bg-slate-100 border border-slate-300 rounded font-bold text-xs uppercase tracking-wider text-slate-900">
+                                REPAIR CLAIM SLIP / SERVICE TICKET
+                              </div>
+                            </div>
 
                           {/* Top Metadata: Repair ID, Date/Time, Repair Status, Technician */}
                           <div className="border border-slate-300 rounded-lg p-3 bg-slate-50/60 print-avoid-break">
@@ -2590,48 +2945,42 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                             </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })()}
-                </div>
+                        </div>
+                      )}
+                    </div>
 
-                {/* Modal Footer (Hidden when printing) */}
-                <div className="p-3.5 bg-slate-50 border-t border-slate-200 rounded-b-2xl flex items-center justify-between gap-2 print:hidden">
-                  <span className="text-xs text-slate-500">
-                    Ticket <strong className="font-mono text-slate-800">{activePrintTicket.ticketNumber}</strong> ready to print
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPrintClaimModal(null)}
-                      className="px-4 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold text-xs cursor-pointer"
-                    >
-                      Close
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const origTitle = document.title;
-                        document.title = `Repair_Ticket_${activePrintTicket.ticketNumber}`.replace(
-                          /[\s/\\:]+/g,
-                          '_'
-                        );
-                        window.focus();
-                        window.print();
-                        setTimeout(() => {
-                          document.title = origTitle;
-                        }, 1000);
-                      }}
-                      className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Print Slip</span>
-                    </button>
+                    {/* Modal Footer (Hidden when printing) */}
+                    <div className="p-3.5 bg-slate-50 border-t border-slate-200 rounded-b-2xl flex items-center justify-between gap-2 print:hidden">
+                      <span className="text-xs text-slate-500">
+                        Ticket <strong className="font-mono text-slate-800">{activePrintTicket.ticketNumber}</strong> ready to print
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPrintClaimModal(null)}
+                          className="px-4 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold text-xs cursor-pointer"
+                        >
+                          Close
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handlePrintRepairSlip()}
+                          className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>
+                            {printSlipFormat === 'thermal'
+                              ? `Print ${repairThermalRoll}`
+                              : 'Print Slip'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
-          </div>,
+            );
+          })(),
           document.body
         )}
 

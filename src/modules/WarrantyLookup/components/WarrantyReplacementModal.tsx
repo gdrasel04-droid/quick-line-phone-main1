@@ -39,6 +39,7 @@ import {
 } from '../../../utils/warrantyReplacementService';
 import {
   generateWarrantyReplacementPdfBlob,
+  getThermalLogoDimensions,
   openExternalUrlSafely,
   triggerBlobDownload,
 } from '../../../utils/invoicePdfGenerator';
@@ -79,7 +80,6 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
     perms.isSuperAdmin ||
     perms.isAdmin ||
     storage.hasFeatureAccess('action.warranty_expired_override', shopId);
-  const canPrintThermal58 = storage.hasFeatureAccess('action.invoice_thermal_58mm', shopId);
 
   const existingReplacementsForItem = useMemo(() => {
     return storage.getWarrantyReplacementsForItem(sale.id, saleItemIndex);
@@ -134,6 +134,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
   // Document preview states
   const [docFormat, setDocFormat] = useState<'a4' | 'thermal'>('a4');
   const [thermalRoll, setThermalRoll] = useState<'80mm' | '58mm'>('80mm');
+  const [logoLoadFailed, setLogoLoadFailed] = useState<boolean>(false);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState<boolean>(false);
   const [copiedText, setCopiedText] = useState<boolean>(false);
   const [docNotice, setDocNotice] = useState<string | null>(null);
@@ -215,9 +216,20 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
 
   const currency = (settings.currency || 'BHD').trim() || 'BHD';
   const shopName = (settings.shopName || settings.storeName || 'QUICK BILL').trim();
+  const shopLogo = (settings.logoUrl || settings.logo || '').trim();
+  const showShopLogo = Boolean(shopLogo && !logoLoadFailed);
+  const is58mmRoll = thermalRoll === '58mm';
+  const thermalLogoDims = useMemo(
+    () => getThermalLogoDimensions(settings, is58mmRoll),
+    [settings, is58mmRoll]
+  );
   const savedThermalPrinter = useMemo(() => getSavedThermalPrinter(settings), [settings]);
   const savedA4Printer = settings.a4PrinterName || DEFAULT_A4_PRINTER;
   const thermalDarkness = useMemo(() => getThermalDarknessConfig(settings), [settings]);
+
+  useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [shopLogo, activeDocRecord?.id]);
 
   const docOriginalPrice = useMemo(() => {
     if (!activeDocRecord) return null;
@@ -247,7 +259,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
 
   const dynamicPrintStyles = useMemo(() => {
     if (docFormat === 'thermal') {
-      const rollMm = thermalRoll === '58mm' ? '58mm' : '80mm';
+      const rollMm = is58mmRoll ? '58mm' : '80mm';
       return `
         @media print {
           @page {
@@ -257,8 +269,22 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
           html, body {
             width: ${rollMm} !important;
             max-width: ${rollMm} !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
             margin: 0mm !important;
             padding: 0mm !important;
+            overflow: visible !important;
+            background: #ffffff !important;
+          }
+          #printable-receipt.thermal-format {
+            width: ${rollMm} !important;
+            max-width: ${rollMm} !important;
+            min-width: ${rollMm} !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            margin: 0mm !important;
           }
           #printable-receipt.thermal-format,
           #printable-receipt.thermal-format * {
@@ -269,6 +295,14 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
             font-weight: ${thermalDarkness.textWeight} !important;
             -webkit-text-stroke: ${thermalDarkness.textStroke} !important;
             text-shadow: ${thermalDarkness.textShadow} !important;
+          }
+          #printable-receipt.thermal-format img.thermal-shop-logo {
+            height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
+            max-height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
+            max-width: ${Math.min(thermalLogoDims.printMaxWidthMm, is58mmRoll ? 42 : 58)}mm !important;
+            width: auto !important;
+            object-fit: contain !important;
+            filter: ${thermalDarkness.logoFilter} !important;
           }
           #printable-receipt.thermal-format .thermal-banner {
             background-color: #000000 !important;
@@ -294,7 +328,13 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
         }
       }
     `;
-  }, [docFormat, thermalRoll, thermalDarkness]);
+  }, [
+    docFormat,
+    is58mmRoll,
+    thermalDarkness,
+    thermalLogoDims.printMaxHeightMm,
+    thermalLogoDims.printMaxWidthMm,
+  ]);
 
   const handleDownloadReplacementPdf = async () => {
     if (!activeDocRecord || isGeneratingPdf) return;
@@ -339,21 +379,21 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
       }
     }
 
-    if (targetFormat === 'thermal' && targetRoll === '80mm') {
+    if (targetFormat === 'thermal') {
       const res = await executeThermal80mmPrint({
         docNumber: activeDocRecord.replacementDocumentNumber,
         shopName,
         settings,
+        paperWidth: targetRoll,
         trigger: 'button',
       });
-      setDocNotice(`80mm Thermal Replacement Slip sent to "${res.printerName}"`);
+      setDocNotice(`${targetRoll} Thermal Replacement Slip sent to "${res.printerName}"`);
       setTimeout(() => setDocNotice(null), 4000);
       return;
     }
 
     const origTitle = document.title;
-    const prefix = targetFormat === 'thermal' ? `Thermal_${targetRoll}` : 'A4';
-    document.title = `${prefix}_Warranty_Replacement_${activeDocRecord.replacementDocumentNumber}`.replace(
+    document.title = `A4_Warranty_Replacement_${activeDocRecord.replacementDocumentNumber}`.replace(
       /[\s/\\:]+/g,
       '_'
     );
@@ -362,11 +402,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
     setTimeout(() => {
       document.title = origTitle;
     }, 1000);
-    setDocNotice(
-      targetFormat === 'thermal'
-        ? `${targetRoll} Thermal Replacement Slip sent to "${savedThermalPrinter}"`
-        : `A4 Warranty Replacement Document sent to "${savedA4Printer}"`
-    );
+    setDocNotice(`A4 Warranty Replacement Document sent to "${savedA4Printer}"`);
     setTimeout(() => setDocNotice(null), 4000);
   };
 
@@ -895,22 +931,20 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                   >
                     Thermal 80mm
                   </button>
-                  {canPrintThermal58 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDocFormat('thermal');
-                        setThermalRoll('58mm');
-                      }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                        docFormat === 'thermal' && thermalRoll === '58mm'
-                          ? 'bg-slate-900 text-white'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                      }`}
-                    >
-                      Thermal 58mm
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDocFormat('thermal');
+                      setThermalRoll('58mm');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                      docFormat === 'thermal' && thermalRoll === '58mm'
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    Thermal 58mm
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -974,57 +1008,113 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
               {docFormat === 'thermal' ? (
                 <div
                   id="printable-receipt"
+                  data-paper-width={thermalRoll}
+                  style={
+                    {
+                      '--thermal-logo-filter': thermalDarkness.logoFilter,
+                      '--thermal-text-color': thermalDarkness.textColor,
+                      '--thermal-text-weight': String(thermalDarkness.textWeight),
+                      '--thermal-bold-weight': String(thermalDarkness.boldWeight),
+                      '--thermal-text-stroke': thermalDarkness.textStroke,
+                      '--thermal-bold-stroke': thermalDarkness.boldStroke,
+                      '--thermal-text-shadow': thermalDarkness.textShadow,
+                    } as React.CSSProperties
+                  }
                   className={`thermal-format ${
-                    thermalRoll === '58mm'
-                      ? 'roll-58mm w-[58mm] max-w-[58mm] p-2.5 text-[10.5px]'
-                      : 'roll-80mm w-[80mm] max-w-[80mm] p-3.5 text-[11.5px]'
-                  } mx-auto bg-white border border-slate-300 rounded-lg shadow-xs text-slate-900 leading-snug space-y-2.5`}
+                    is58mmRoll
+                      ? 'roll-58mm w-[58mm] max-w-[58mm] min-w-[58mm] px-1.5 py-1 text-[9.5px]'
+                      : 'roll-80mm w-[80mm] max-w-[80mm] min-w-[80mm] px-2 py-1.5 text-[10.5px]'
+                  } mx-auto bg-white border border-slate-300 shadow-xs text-black h-auto min-h-0 overflow-x-hidden overflow-y-visible box-border leading-[1.18] space-y-1.5 print:border-none print:shadow-none print:rounded-none print:m-0`}
                 >
-                  {/* Thermal Shop Header */}
-                  <div className="text-center border-b border-dashed border-slate-400 pb-2 space-y-0.5">
-                    <div className="font-black uppercase text-sm tracking-tight text-slate-950">
-                      {shopName}
-                    </div>
-                    {(settings.address || settings.phone) && (
-                      <div className="text-[10px] text-slate-600">
-                        {[settings.address, settings.phone ? `Tel: ${settings.phone}` : '']
-                          .filter(Boolean)
-                          .join(' | ')}
+                  {/* Thermal Shop Logo & Header */}
+                  <div className="text-center border-b border-dashed border-black pb-1 space-y-0.5 print-avoid-break">
+                    {showShopLogo && (
+                      <div className="flex justify-center mb-0.5">
+                        <img
+                          src={shopLogo}
+                          alt={shopName}
+                          onError={() => setLogoLoadFailed(true)}
+                          className="thermal-shop-logo object-contain mx-auto"
+                          style={{
+                            height: `${Math.min(
+                              thermalLogoDims.screenHeightPx,
+                              is58mmRoll ? 36 : 44
+                            )}px`,
+                            maxHeight: `${Math.min(
+                              thermalLogoDims.screenHeightPx,
+                              is58mmRoll ? 36 : 44
+                            )}px`,
+                            maxWidth: `${Math.min(
+                              thermalLogoDims.screenMaxWidthPx,
+                              is58mmRoll ? 140 : 200
+                            )}px`,
+                            width: 'auto',
+                            filter: thermalDarkness.logoFilter,
+                          }}
+                        />
                       </div>
                     )}
-                    <div className="thermal-banner mt-1.5 px-2 py-1 rounded bg-slate-900 text-white font-black text-[10.5px] tracking-wide uppercase">
+                    <div
+                      className={`font-black uppercase tracking-tight text-black leading-[1.1] break-words [overflow-wrap:anywhere] ${
+                        is58mmRoll ? 'text-[11.5px]' : 'text-[13px]'
+                      }`}
+                    >
+                      {shopName}
+                    </div>
+                    {(settings.address || settings.phone || settings.crNumber) && (
+                      <div className="text-[8.5px] text-black leading-[1.15] break-words [overflow-wrap:anywhere]">
+                        {[
+                          settings.address,
+                          settings.phone ? `Tel: ${settings.phone}` : '',
+                          settings.crNumber ? `CR: ${settings.crNumber}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' • ')}
+                      </div>
+                    )}
+                    <div
+                      className={`thermal-banner mt-0.5 px-1.5 py-0.5 bg-slate-900 text-white font-black tracking-wide uppercase leading-tight ${
+                        is58mmRoll ? 'text-[8.5px]' : 'text-[9.5px]'
+                      }`}
+                    >
                       WARRANTY REPLACEMENT – NO NEW SALE
                     </div>
-                    <div className="font-mono font-bold text-[10.5px] pt-0.5">
+                    <div className="font-mono font-bold text-[9.5px] pt-0.5 leading-tight break-all">
                       Doc No: {activeDocRecord.replacementDocumentNumber}
                     </div>
                   </div>
 
                   {/* Thermal Original Invoice & Price Reference */}
-                  <div className="border-b border-dashed border-slate-400 pb-2 space-y-1">
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Customer:</span>
-                      <strong className="text-right">{activeDocRecord.customerName}</strong>
+                  <div className="border-b border-dashed border-black pb-1 space-y-0.5 print-avoid-break">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Customer:</span>
+                      <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
+                        {activeDocRecord.customerName}
+                      </strong>
                     </div>
                     {activeDocRecord.customerPhone && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-600">Phone:</span>
-                        <strong className="font-mono text-right">{activeDocRecord.customerPhone}</strong>
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-black shrink-0">Phone:</span>
+                        <strong className="font-mono text-right break-all min-w-0">
+                          {activeDocRecord.customerPhone}
+                        </strong>
                       </div>
                     )}
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Original Invoice:</span>
-                      <strong className="font-mono text-right">{activeDocRecord.originalInvoiceNumber}</strong>
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Original Invoice:</span>
+                      <strong className="font-mono text-right break-all min-w-0">
+                        {activeDocRecord.originalInvoiceNumber}
+                      </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Original Sale Date:</span>
-                      <strong className="font-mono text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Original Sale Date:</span>
+                      <strong className="font-mono text-right shrink-0">
                         {formatDisplayDateDMY(activeDocRecord.originalSaleDate)}
                       </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Original Product:</span>
-                      <strong className="text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Original Product:</span>
+                      <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
                         {activeDocRecord.originalProductName}
                         {(docOriginalPrice?.originalQuantity || activeDocRecord.originalQuantity) > 1
                           ? ` (x${docOriginalPrice?.originalQuantity || activeDocRecord.originalQuantity})`
@@ -1033,23 +1123,23 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                     </div>
                     {docOriginalPrice && docOriginalPrice.unitSellingPrice !== null && (
                       <>
-                        <div className="flex justify-between gap-2">
-                          <span className="text-slate-600">
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="text-black shrink-0">
                             {docOriginalPrice.hasMultipleQty
-                              ? 'Original Sale Price (Unit):'
+                              ? 'Orig. Sale Price (Unit):'
                               : 'Original Sale Price:'}
                           </span>
-                          <strong className="font-mono text-right">
+                          <strong className="font-mono text-right shrink-0">
                             {formatReplacementPriceBHD(docOriginalPrice.unitSellingPrice, currency)}
                           </strong>
                         </div>
                         {docOriginalPrice.hasMultipleQty &&
                           docOriginalPrice.totalSellingAmount !== null && (
-                            <div className="flex justify-between gap-2">
-                              <span className="text-slate-600">
+                            <div className="flex items-start justify-between gap-1.5">
+                              <span className="text-black shrink-0">
                                 Original Total (x{docOriginalPrice.originalQuantity}):
                               </span>
-                              <strong className="font-mono text-right">
+                              <strong className="font-mono text-right shrink-0">
                                 {formatReplacementPriceBHD(
                                   docOriginalPrice.totalSellingAmount,
                                   currency
@@ -1057,105 +1147,119 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                               </strong>
                             </div>
                           )}
-                        <div className="text-[9.5px] text-slate-600 text-right">
+                        <div className="text-[8.5px] text-black text-right leading-[1.1]">
                           (Original Sale Price: Reference Only – No New Charge)
                         </div>
                       </>
                     )}
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Warranty Duration:</span>
-                      <strong className="text-right">{activeDocRecord.originalWarrantyDuration}</strong>
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Warranty Duration:</span>
+                      <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
+                        {activeDocRecord.originalWarrantyDuration}
+                      </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Warranty Start Date:</span>
-                      <strong className="font-mono text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Warranty Start Date:</span>
+                      <strong className="font-mono text-right shrink-0">
                         {formatDisplayDateDMY(activeDocRecord.originalWarrantyStartDate)}
                       </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Original Expiry Date:</span>
-                      <strong className="font-mono text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Original Expiry Date:</span>
+                      <strong className="font-mono text-right shrink-0">
                         {formatDisplayDateDMY(activeDocRecord.originalWarrantyExpiryDate)}
                       </strong>
                     </div>
                   </div>
 
                   {/* Thermal Current Replacement Exchange */}
-                  <div className="border-b border-dashed border-slate-400 pb-2 space-y-1">
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Replacement Date:</span>
-                      <strong className="font-mono text-right">
+                  <div className="border-b border-dashed border-black pb-1 space-y-0.5 print-avoid-break">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Replacement Date:</span>
+                      <strong className="font-mono text-right shrink-0">
                         {formatDisplayDateDMY(activeDocRecord.replacementDate)}
                       </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Replacement Count:</span>
-                      <strong className="text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Replacement Count:</span>
+                      <strong className="text-right break-words min-w-0">
                         {getReplacementOrdinalLabel(activeDocRecord.replacementNumber)} ({docHistory.length}{' '}
                         {docHistory.length === 1 ? 'Time' : 'Times'})
                       </strong>
                     </div>
                     {docSchedule && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-600">Remaining Warranty:</span>
-                        <strong className="text-right">
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-black shrink-0">Remaining Warranty:</span>
+                        <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
                           {docSchedule.isExpired
                             ? 'Expired (Admin Exception)'
                             : docSchedule.remainingLabel}
                         </strong>
                       </div>
                     )}
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Replacement Item:</span>
-                      <strong className="text-right">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Replacement Item:</span>
+                      <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
                         {activeDocRecord.newProductName} (x{activeDocRecord.replacedQuantity})
                       </strong>
                     </div>
                     {activeDocRecord.oldSerialImei && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-600">Old Defective IMEI:</span>
-                        <strong className="font-mono text-right">{activeDocRecord.oldSerialImei}</strong>
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-black shrink-0">Old Defective IMEI:</span>
+                        <strong className="font-mono text-right break-all min-w-0">
+                          {activeDocRecord.oldSerialImei}
+                        </strong>
                       </div>
                     )}
                     {activeDocRecord.newSerialImei && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-slate-600">New Replacement IMEI:</span>
-                        <strong className="font-mono text-right">{activeDocRecord.newSerialImei}</strong>
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-black shrink-0">New Repl. IMEI:</span>
+                        <strong className="font-mono text-right break-all min-w-0">
+                          {activeDocRecord.newSerialImei}
+                        </strong>
                       </div>
                     )}
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Replacement Charge:</span>
-                      <strong className="font-mono text-right">0.000 {currency} (NO NEW SALE)</strong>
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Repl. Charge:</span>
+                      <strong className="font-mono text-right break-words min-w-0">
+                        0.000 {currency} (NO NEW SALE)
+                      </strong>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <span className="text-slate-600">Processed By:</span>
-                      <strong className="text-right">{activeDocRecord.processedByName}</strong>
+                    <div className="flex items-start justify-between gap-1.5">
+                      <span className="text-black shrink-0">Processed By:</span>
+                      <strong className="text-right break-words [overflow-wrap:anywhere] min-w-0">
+                        {activeDocRecord.processedByName}
+                      </strong>
                     </div>
                     {activeDocRecord.replacementNotes && (
-                      <div className="pt-0.5 text-[10px]">
-                        <span className="text-slate-600">Notes: </span>
-                        <strong>{activeDocRecord.replacementNotes}</strong>
+                      <div className="pt-0.5 text-[9px] leading-[1.15]">
+                        <span className="text-black">Notes: </span>
+                        <strong className="break-words [overflow-wrap:anywhere]">
+                          {activeDocRecord.replacementNotes}
+                        </strong>
                       </div>
                     )}
                     {activeDocRecord.isAuthorizedException && activeDocRecord.exceptionReason && (
-                      <div className="pt-0.5 text-[10px]">
-                        <span className="text-slate-600">Exception Reason: </span>
-                        <strong>{activeDocRecord.exceptionReason}</strong>
+                      <div className="pt-0.5 text-[9px] leading-[1.15]">
+                        <span className="text-black">Exception Reason: </span>
+                        <strong className="break-words [overflow-wrap:anywhere]">
+                          {activeDocRecord.exceptionReason}
+                        </strong>
                       </div>
                     )}
                   </div>
 
                   {/* Thermal Replacement History List */}
-                  <div className="border-b border-dashed border-slate-400 pb-2 space-y-1">
-                    <div className="font-black uppercase text-[10px]">
+                  <div className="border-b border-dashed border-black pb-1 space-y-0.5 print-avoid-break">
+                    <div className="font-black uppercase text-[9px]">
                       Replacement History ({docHistory.length})
                     </div>
                     {docHistory.map((h) => (
-                      <div key={h.id} className="text-[10px] leading-tight">
+                      <div key={h.id} className="text-[9px] leading-[1.15]">
                         • <strong>{getReplacementOrdinalLabel(h.replacementNumber)}:</strong>{' '}
                         <span className="font-mono">{formatDisplayDateDMY(h.replacementDate)}</span>
                         {h.oldSerialImei || h.newSerialImei ? (
-                          <div className="font-mono text-[9.5px] pl-2.5 text-slate-700">
+                          <div className="font-mono text-[8.5px] pl-2 text-black break-all">
                             {h.oldSerialImei || '-'} → {h.newSerialImei || '-'}
                           </div>
                         ) : null}
@@ -1164,7 +1268,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                   </div>
 
                   {/* Thermal Clear Notice */}
-                  <div className="text-center text-[9.5px] font-bold pt-0.5 leading-snug">
+                  <div className="text-center text-[8.5px] font-bold pb-0.5 leading-[1.18] break-words [overflow-wrap:anywhere]">
                     WARRANTY REPLACEMENT – NO NEW SALE. Original Sale Price is for reference only;
                     customer is NOT charged again. Warranty ends on{' '}
                     <span className="font-mono">

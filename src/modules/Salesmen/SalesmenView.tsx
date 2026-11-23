@@ -420,6 +420,8 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
       shopLocation:
         shopSettings?.address || shopSettings?.location || currentShop?.location || '',
       shopPhone: shopSettings?.phone || currentShop?.phone || '',
+      shopEmail: shopSettings?.email || currentShop?.email || '',
+      shopTagline: shopSettings?.tagline || '',
       shopCr: shopSettings?.crNumber || currentShop?.crNumber || '',
       shopVatNumber: shopSettings?.vatNumber || currentShop?.vatNumber || '',
       logoUrl: shopSettings?.logoUrl || shopSettings?.logo,
@@ -436,14 +438,198 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
     return { startDate, endDate };
   };
 
+  const getFieldAgentRefundedSales = (
+    sm: Salesman,
+    dateFilter?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    }
+  ): Sale[] => {
+    const smShopId = sm.shopId || 'branch_1';
+    const nameLower = sm.name.trim().toLowerCase();
+    const matchesPeriod = dateFilter
+      ? storage.getPeriodBounds(dateFilter).matchesDateFilter
+      : () => true;
+    return (state.sales || []).filter(
+      (s) =>
+        s.status === 'refunded' &&
+        s.assignmentMode !== 'staff' &&
+        matchesPeriod(s.date || s.createdAt) &&
+        (s.salesmanId === sm.id ||
+          (sm.linkedUserId &&
+            s.assignedStaffId === sm.linkedUserId &&
+            s.assignmentMode === 'field_agent') ||
+          (!s.salesmanId &&
+            !s.assignedStaffId &&
+            (s.shopId || 'branch_1') === smShopId &&
+            s.salesmanName &&
+            !['not assigned', 'owner / admin', 'owner', 'admin'].includes(
+              s.salesmanName.trim().toLowerCase()
+            ) &&
+            s.salesmanName.trim().toLowerCase() === nameLower))
+    );
+  };
+
+  const getFieldAgentPeriodLedger = (
+    sm: Salesman,
+    targetMonth?: string,
+    dateFilter?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    }
+  ) => {
+    const rawPayments = storage
+      .getStaffCommissionPayments(undefined, targetMonth)
+      .filter(
+        (p) =>
+          p.salesmanId === sm.id ||
+          p.salesmanId === `agent:${sm.id}` ||
+          (sm.linkedUserId &&
+            (p.staffUserId === sm.linkedUserId ||
+              p.salesmanId === sm.linkedUserId ||
+              p.salesmanId === `staff:${sm.linkedUserId}`))
+      );
+    const rawAdjustments = storage
+      .getStaffCommissionAdjustments(undefined, targetMonth)
+      .filter(
+        (a) =>
+          a.employeeId === sm.id ||
+          a.linkedSalesmanId === sm.id ||
+          a.employeeKey === `agent:${sm.id}` ||
+          (sm.linkedUserId &&
+            (a.linkedUserId === sm.linkedUserId ||
+              a.employeeId === sm.linkedUserId ||
+              a.employeeKey === `staff:${sm.linkedUserId}`))
+      );
+
+    const bounds =
+      dateFilter && dateFilter.preset && dateFilter.preset !== 'all'
+        ? storage.getPeriodBounds(dateFilter)
+        : null;
+
+    const payments = bounds
+      ? rawPayments.filter((p) => bounds.matchesDateFilter(p.paymentDate || p.createdAt))
+      : rawPayments;
+    const adjustments = bounds
+      ? rawAdjustments.filter((a) => bounds.matchesDateFilter(a.date || a.createdAt))
+      : rawAdjustments;
+
+    const salaryPaid = Number(
+      payments
+        .filter((p) => p.paymentCategory === 'salary')
+        .reduce((sum, p) => sum + (p.amount || 0), 0)
+        .toFixed(3)
+    );
+    const commissionPaid = Number(
+      payments
+        .filter((p) => p.paymentCategory !== 'salary')
+        .reduce((sum, p) => sum + (p.amount || 0), 0)
+        .toFixed(3)
+    );
+    const bonusTotal = Number(
+      adjustments
+        .filter((a) => a.adjustmentType === 'bonus')
+        .reduce((sum, a) => sum + (a.amount || 0), 0)
+        .toFixed(3)
+    );
+    const deductionsTotal = Number(
+      adjustments
+        .filter((a) => a.adjustmentType === 'deduction')
+        .reduce((sum, a) => sum + (a.amount || 0), 0)
+        .toFixed(3)
+    );
+    const netAdjustments = Number((bonusTotal - deductionsTotal).toFixed(3));
+    const monthlySalary =
+      typeof sm.monthlySalary === 'number' && sm.monthlySalary > 0
+        ? Number(sm.monthlySalary.toFixed(3))
+        : 0;
+    const remainingSalary = Number(Math.max(0, monthlySalary - salaryPaid).toFixed(3));
+
+    return {
+      payments,
+      adjustments,
+      salaryPaid,
+      commissionPaid,
+      bonusTotal,
+      deductionsTotal,
+      netAdjustments,
+      monthlySalary,
+      remainingSalary,
+    };
+  };
+
+  const enrichMonthlyReportRow = (row: (typeof monthlyReportData)[0]) => {
+    const { startDate, endDate } = getSelectedMonthBounds();
+    const ledger = getFieldAgentPeriodLedger(row.salesman, selectedMonth);
+    const refundedSales = getFieldAgentRefundedSales(row.salesman, {
+      preset: 'custom',
+      startDate,
+      endDate,
+    });
+    return {
+      ...row,
+      employeeId: row.salesman.nationalId || row.salesman.id,
+      roleLabel: row.salesman.linkedUserId ? 'Staff + Field Agent' : 'Field Sales Agent',
+      bonusTotal: ledger.bonusTotal,
+      deductionsTotal: ledger.deductionsTotal,
+      netAdjustments: ledger.netAdjustments,
+      salaryPaid: ledger.salaryPaid,
+      remainingSalary: ledger.remainingSalary,
+      commissionPaid: ledger.commissionPaid,
+      commissionUnpaid: Number(
+        Math.max(0, row.earnedCommission + ledger.netAdjustments - ledger.commissionPaid).toFixed(3)
+      ),
+      payments: ledger.payments,
+      adjustments: ledger.adjustments,
+      refundedSales,
+      currentHandCash: row.stats.currentHandCash,
+    };
+  };
+
   const handleDownloadReportPdf = async () => {
     try {
       setIsGeneratingPdf(true);
       const shopMeta = getResolvedShopPdfMeta();
       const { startDate, endDate } = getSelectedMonthBounds();
 
-      // Get all commission payments in this month
       const allPaymentsInMonth = storage.getStaffCommissionPayments(undefined, selectedMonth);
+      const allAdjustmentsInMonth = storage.getStaffCommissionAdjustments(undefined, selectedMonth);
+      const enrichedRows = monthlyReportData.map(enrichMonthlyReportRow);
+
+      const totals = enrichedRows.reduce(
+        (acc, r) => ({
+          totalSalary: Number((acc.totalSalary + r.monthlySalary).toFixed(3)),
+          totalSalaryPaid: Number((acc.totalSalaryPaid + (r.salaryPaid || 0)).toFixed(3)),
+          totalRemainingSalary: Number((acc.totalRemainingSalary + (r.remainingSalary || 0)).toFixed(3)),
+          totalEarnedCommission: Number((acc.totalEarnedCommission + r.earnedCommission).toFixed(3)),
+          totalBonus: Number((acc.totalBonus + (r.bonusTotal || 0)).toFixed(3)),
+          totalDeductions: Number((acc.totalDeductions + (r.deductionsTotal || 0)).toFixed(3)),
+          totalCommissionPaid: Number((acc.totalCommissionPaid + r.commissionPaid).toFixed(3)),
+          totalCommissionUnpaid: Number((acc.totalCommissionUnpaid + r.commissionUnpaid).toFixed(3)),
+          totalCombined: Number(
+            (
+              acc.totalCombined +
+              r.monthlySalary +
+              r.earnedCommission +
+              (r.bonusTotal || 0) -
+              (r.deductionsTotal || 0)
+            ).toFixed(3)
+          ),
+        }),
+        {
+          totalSalary: 0,
+          totalSalaryPaid: 0,
+          totalRemainingSalary: 0,
+          totalEarnedCommission: 0,
+          totalBonus: 0,
+          totalDeductions: 0,
+          totalCommissionPaid: 0,
+          totalCommissionUnpaid: 0,
+          totalCombined: 0,
+        }
+      );
 
       await downloadStaffCommissionPdf({
         ...shopMeta,
@@ -451,9 +637,10 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
         startDate,
         endDate,
         generatedByName: activeUser?.name || 'Shop Administrator',
-        reportRows: filteredMonthlyReportData,
+        reportRows: enrichedRows,
         allPaymentsInMonth,
-        totals: monthlyReportTotals,
+        allAdjustmentsInMonth,
+        totals,
       });
 
       showFeedback(
@@ -474,6 +661,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
       const shopMeta = getResolvedShopPdfMeta(row.salesman.shopId);
       const { startDate, endDate } = getSelectedMonthBounds();
       const safeStaff = row.salesman.name.replace(/[\s/\\:]+/g, '_');
+      const enriched = enrichMonthlyReportRow(row);
 
       await downloadStaffCommissionPdf(
         {
@@ -482,14 +670,26 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
           startDate,
           endDate,
           generatedByName: activeUser?.name || 'Shop Administrator',
-          reportRows: [row],
-          allPaymentsInMonth: row.payments,
+          reportRows: [enriched],
+          allPaymentsInMonth: enriched.payments,
+          allAdjustmentsInMonth: enriched.adjustments,
           totals: {
-            totalSalary: row.monthlySalary,
-            totalEarnedCommission: row.earnedCommission,
-            totalCommissionPaid: row.commissionPaid,
-            totalCommissionUnpaid: row.commissionUnpaid,
-            totalCombined: row.totalSalaryPlusEarnedCommission,
+            totalSalary: enriched.monthlySalary,
+            totalSalaryPaid: enriched.salaryPaid,
+            totalRemainingSalary: enriched.remainingSalary,
+            totalEarnedCommission: enriched.earnedCommission,
+            totalBonus: enriched.bonusTotal,
+            totalDeductions: enriched.deductionsTotal,
+            totalCommissionPaid: enriched.commissionPaid,
+            totalCommissionUnpaid: enriched.commissionUnpaid,
+            totalCombined: Number(
+              (
+                enriched.monthlySalary +
+                enriched.earnedCommission +
+                (enriched.bonusTotal || 0) -
+                (enriched.deductionsTotal || 0)
+              ).toFixed(3)
+            ),
           },
         },
         `Staff_Salary_Commission_${safeStaff}_${selectedMonth}.pdf`
@@ -900,21 +1100,46 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
     try {
       setIsGeneratingHistoryPdf(true);
       const shopMeta = getResolvedShopPdfMeta(selectedSalesmanForHistory.shopId);
-      const filterParts: string[] = [];
-      if (historySearchTerm.trim()) {
-        filterParts.push(`Search: "${historySearchTerm.trim()}"`);
-      }
-      if (historyPaymentFilter !== 'all') {
-        filterParts.push(`Payment: ${historyPaymentFilter.replace('_', ' ').toUpperCase()}`);
-      }
+      const dateFilter = {
+        preset: historyDatePreset,
+        startDate: historyStartDate || undefined,
+        endDate: historyEndDate || undefined,
+      };
+      const targetMonth =
+        historyDatePreset === 'this_month'
+          ? currentMonthStr
+          : historyDatePreset === 'custom' &&
+            historyStartDate &&
+            historyEndDate &&
+            historyStartDate.slice(0, 7) === historyEndDate.slice(0, 7)
+          ? historyStartDate.slice(0, 7)
+          : undefined;
+      const ledger = getFieldAgentPeriodLedger(
+        selectedSalesmanForHistory,
+        targetMonth,
+        dateFilter
+      );
+      const refundedSales = getFieldAgentRefundedSales(selectedSalesmanForHistory, dateFilter);
 
       await downloadStaffSalesHistoryPdf({
         ...shopMeta,
         salesman: selectedSalesmanForHistory,
-        sales: filteredHistorySales,
+        employeeId: selectedSalesmanForHistory.nationalId || selectedSalesmanForHistory.id,
+        roleLabel: selectedSalesmanForHistory.linkedUserId
+          ? 'Staff + Field Agent'
+          : 'Field Sales Agent',
+        sales: activeSalesmanStats.sales,
+        refundedSales,
         dateRangeLabel: getHistoryDateRangeLabel(),
-        filterSummary: filterParts.length > 0 ? filterParts.join(' | ') : undefined,
+        monthLabel: targetMonth,
         currentHandCash: activeSalesmanStats.currentHandCash,
+        handovers: activeSalesmanStats.handovers,
+        monthlySalary: ledger.monthlySalary,
+        salaryPaid: ledger.salaryPaid,
+        commissionPaid: ledger.commissionPaid,
+        netAdjustments: ledger.netAdjustments,
+        payments: ledger.payments,
+        adjustments: ledger.adjustments,
         generatedByName: activeUser?.name || 'Shop Administrator',
       });
 
@@ -925,6 +1150,45 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
     } catch (err) {
       console.error('Failed to generate staff sales history PDF', err);
       showFeedback('error', 'Failed to generate Sales History PDF. Please try again.');
+    } finally {
+      setIsGeneratingHistoryPdf(false);
+    }
+  };
+
+  const handleQuickAgentPdf = async (sm: Salesman) => {
+    try {
+      setIsGeneratingHistoryPdf(true);
+      const shopMeta = getResolvedShopPdfMeta(sm.shopId);
+      const stats = storage.getSalesmanStats(sm.id);
+      const ledger = getFieldAgentPeriodLedger(sm, undefined);
+      const refundedSales = getFieldAgentRefundedSales(sm);
+
+      await downloadStaffSalesHistoryPdf({
+        ...shopMeta,
+        salesman: sm,
+        employeeId: sm.nationalId || sm.id,
+        roleLabel: sm.linkedUserId ? 'Staff + Field Agent' : 'Field Sales Agent',
+        sales: stats.sales,
+        refundedSales,
+        dateRangeLabel: 'All Time',
+        currentHandCash: stats.currentHandCash,
+        handovers: stats.handovers,
+        monthlySalary: ledger.monthlySalary,
+        salaryPaid: ledger.salaryPaid,
+        commissionPaid: ledger.commissionPaid,
+        netAdjustments: ledger.netAdjustments,
+        payments: ledger.payments,
+        adjustments: ledger.adjustments,
+        generatedByName: activeUser?.name || 'Shop Administrator',
+      });
+
+      showFeedback(
+        'success',
+        `Complete Field Agent Statement PDF for ${sm.name} downloaded successfully.`
+      );
+    } catch (err) {
+      console.error('Failed to generate field agent statement PDF', err);
+      showFeedback('error', 'Failed to generate Field Agent PDF. Please try again.');
     } finally {
       setIsGeneratingHistoryPdf(false);
     }
@@ -1485,15 +1749,26 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
                 </div>
 
                 {/* Footer Drilldown Button */}
-                <div className="p-3 bg-white border-t border-slate-100 flex items-center justify-between">
-                  <button
-                    type="button"
-                    onClick={() => openSalesmanHistoryModal(sm, 'handovers')}
-                    className="text-xs font-semibold text-slate-600 hover:text-indigo-600 transition-colors flex items-center gap-1 cursor-pointer"
-                  >
-                    <ArrowDownLeft className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Handovers ({stats.handovers.length})</span>
-                  </button>
+                <div className="p-3 bg-white border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openSalesmanHistoryModal(sm, 'handovers')}
+                      className="text-xs font-semibold text-slate-600 hover:text-indigo-600 transition-colors flex items-center gap-1 cursor-pointer"
+                    >
+                      <ArrowDownLeft className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Handovers ({stats.handovers.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isGeneratingHistoryPdf}
+                      onClick={() => handleQuickAgentPdf(sm)}
+                      className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 cursor-pointer disabled:opacity-50"
+                      title="Quick Download Complete Field Agent PDF Statement"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
 
                   <button
                     type="button"

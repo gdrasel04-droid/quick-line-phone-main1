@@ -162,6 +162,8 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
       shopName: settings?.storeName || settings?.shopName || branch?.name || 'QUICK BILL',
       shopLocation: settings?.address || settings?.location || branch?.location || '',
       shopPhone: settings?.phone || branch?.phone || '',
+      shopEmail: settings?.email || branch?.email || '',
+      shopTagline: settings?.tagline || '',
       shopCr: settings?.crNumber || branch?.crNumber || '',
       shopVatNumber: settings?.vatNumber || branch?.vatNumber || '',
       logoUrl: settings?.logoUrl || settings?.logo,
@@ -172,43 +174,133 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
     try {
       setIsGeneratingPdf(true);
       const shopMeta = resolveShopMeta();
-      const targetAllStats =
-        reportType === 'complete_sales'
-          ? storage.getStaffSalesStats(liveStaff.id, { preset: 'all' })
-          : null;
-      const targetSales =
-        reportType === 'monthly_sales' || reportType === 'monthly_salary_commission'
-          ? monthlyPayrollRow?.sales || staffStats.sales
-          : targetAllStats
-          ? targetAllStats.sales
-          : filteredSales;
-      const targetEarnedCommission =
-        reportType === 'monthly_sales' || reportType === 'monthly_salary_commission'
-          ? monthlyPayrollRow?.earnedCommission ?? staffStats.earnedCommission
-          : targetAllStats
-          ? targetAllStats.earnedCommission
-          : staffStats.earnedCommission;
+      const isMonthly =
+        reportType === 'monthly_sales' || reportType === 'monthly_salary_commission';
+      const isComplete = reportType === 'complete_sales';
+
+      const [yearStr, monStr] = selectedMonth.split('-');
+      const year = parseInt(yearStr, 10) || new Date().getFullYear();
+      const mon = parseInt(monStr, 10) || new Date().getMonth() + 1;
+      const monthStart = `${year}-${String(mon).padStart(2, '0')}-01`;
+      const monthLastDay = new Date(year, mon, 0).getDate();
+      const monthEnd = `${year}-${String(mon).padStart(2, '0')}-${String(monthLastDay).padStart(2, '0')}`;
+
+      const targetStats = isMonthly
+        ? storage.getStaffSalesStats(liveStaff.id, {
+            preset: 'custom',
+            startDate: monthStart,
+            endDate: monthEnd,
+          })
+        : isComplete
+        ? storage.getStaffSalesStats(liveStaff.id, { preset: 'all' })
+        : staffStats;
+
+      const targetSales = isMonthly
+        ? monthlyPayrollRow?.sales || targetStats.sales
+        : targetStats.sales;
+      const targetRefundedSales = targetStats.refundedSales;
+      const targetEarnedCommission = isMonthly
+        ? monthlyPayrollRow?.earnedCommission ?? targetStats.earnedCommission
+        : targetStats.earnedCommission;
+
+      let payments = monthlyPayrollRow?.payments ?? [];
+      let adjustments = monthlyPayrollRow?.adjustments ?? [];
+      let salaryPaid = monthlyPayrollRow?.salaryPaid ?? 0;
+      let commissionPaid = monthlyPayrollRow?.commissionPaid ?? 0;
+      let netAdjustments = monthlyPayrollRow?.netAdjustments ?? 0;
+      let monthlySalary = monthlyPayrollRow?.monthlySalary ?? (liveStaff.monthlySalary || 0);
+
+      if (!isMonthly) {
+        const periodBounds = isComplete
+          ? null
+          : storage.getPeriodBounds({
+              preset: datePreset,
+              startDate: startDate || undefined,
+              endDate: endDate || undefined,
+            });
+        const allPayments = storage
+          .getStaffCommissionPayments(undefined, undefined)
+          .filter(
+            (p) =>
+              p.staffUserId === liveStaff.id ||
+              p.salesmanId === `staff:${liveStaff.id}` ||
+              p.salesmanId === liveStaff.id ||
+              (liveStaff.linkedSalesmanId && p.salesmanId === liveStaff.linkedSalesmanId)
+          );
+        const allAdjustments = storage
+          .getStaffCommissionAdjustments(undefined, undefined)
+          .filter(
+            (a) =>
+              a.employeeKey === `staff:${liveStaff.id}` ||
+              a.employeeId === liveStaff.id ||
+              a.linkedUserId === liveStaff.id ||
+              (liveStaff.linkedSalesmanId &&
+                (a.employeeId === liveStaff.linkedSalesmanId ||
+                  a.linkedSalesmanId === liveStaff.linkedSalesmanId))
+          );
+
+        payments =
+          periodBounds && datePreset !== 'all'
+            ? allPayments.filter((p) => periodBounds.matchesDateFilter(p.paymentDate || p.createdAt))
+            : allPayments;
+        adjustments =
+          periodBounds && datePreset !== 'all'
+            ? allAdjustments.filter((a) => periodBounds.matchesDateFilter(a.date || a.createdAt))
+            : allAdjustments;
+
+        salaryPaid = Number(
+          payments
+            .filter((p) => p.paymentCategory === 'salary')
+            .reduce((sum, p) => sum + (p.amount || 0), 0)
+            .toFixed(3)
+        );
+        commissionPaid = Number(
+          payments
+            .filter((p) => p.paymentCategory !== 'salary')
+            .reduce((sum, p) => sum + (p.amount || 0), 0)
+            .toFixed(3)
+        );
+        netAdjustments = Number(
+          adjustments
+            .reduce(
+              (sum, a) =>
+                sum + (a.adjustmentType === 'deduction' ? -(a.amount || 0) : (a.amount || 0)),
+              0
+            )
+            .toFixed(3)
+        );
+        monthlySalary = targetStats.monthlySalary;
+      }
+
+      const currentHandCash =
+        liveStaff.alsoEnableAsFieldAgent && liveStaff.linkedSalesmanId
+          ? storage.getSalesmanStats(liveStaff.linkedSalesmanId).currentHandCash
+          : undefined;
 
       await downloadStaffDocumentPdf({
         ...shopMeta,
         staff: liveStaff,
+        employeeId: liveStaff.id,
+        roleLabel: liveStaff.customRoleName || liveStaff.role,
         reportType,
         sales: targetSales,
-        refundedSales: targetAllStats ? targetAllStats.refundedSales : staffStats.refundedSales,
-        dateRangeLabel:
-          reportType === 'monthly_sales' || reportType === 'monthly_salary_commission'
-            ? `Month ${selectedMonth}`
-            : reportType === 'complete_sales'
-            ? 'All Time'
-            : dateRangeLabel,
-        monthLabel: selectedMonth,
+        refundedSales: targetRefundedSales,
+        dateRangeLabel: isMonthly
+          ? `Month ${selectedMonth}`
+          : isComplete
+          ? 'All Time'
+          : dateRangeLabel,
+        monthLabel: isMonthly ? selectedMonth : undefined,
         earnedCommission: targetEarnedCommission,
-        monthlySalary: monthlyPayrollRow?.monthlySalary ?? (liveStaff.monthlySalary || 0),
-        salaryPaid: monthlyPayrollRow?.salaryPaid ?? 0,
-        commissionPaid: monthlyPayrollRow?.commissionPaid ?? 0,
-        netAdjustments: monthlyPayrollRow?.netAdjustments ?? 0,
-        payments: monthlyPayrollRow?.payments ?? [],
-        adjustments: monthlyPayrollRow?.adjustments ?? [],
+        monthlySalary,
+        salaryPaid,
+        commissionPaid,
+        netAdjustments,
+        payments,
+        adjustments,
+        rule: targetStats.commissionInfo,
+        isFieldAgent: Boolean(liveStaff.alsoEnableAsFieldAgent),
+        currentHandCash,
         generatedByName: activeUser?.name || 'Shop Admin',
       });
       onNotify('success', `Generated PDF report for ${liveStaff.name}.`);

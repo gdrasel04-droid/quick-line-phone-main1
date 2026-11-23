@@ -227,6 +227,9 @@
     width: 80mm !important;
     max-width: 80mm !important;
     min-width: 80mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
     padding: 1mm 2.5mm !important;
     box-sizing: border-box !important;
   }
@@ -235,6 +238,9 @@
     width: 58mm !important;
     max-width: 58mm !important;
     min-width: 58mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
     padding: 1mm 1.5mm !important;
     box-sizing: border-box !important;
   }
@@ -316,6 +322,13 @@
   width: 80mm !important;
   max-width: 80mm !important;
   min-width: 80mm !important;
+  box-sizing: border-box !important;
+}
+
+#printable-receipt.thermal-format.roll-58mm {
+  width: 58mm !important;
+  max-width: 58mm !important;
+  min-width: 58mm !important;
   box-sizing: border-box !important;
 }
 

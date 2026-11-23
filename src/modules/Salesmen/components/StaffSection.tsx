@@ -109,14 +109,83 @@ export const StaffSection: React.FC<StaffSectionProps> = ({
       const sid = u.shopId || storage.getActiveShopId();
       const settings = storage.getShopSettings(sid);
       const branch = storage.getAllShopsRaw().find((b) => b.id === sid);
+
+      const now = new Date();
+      const currentMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const periodBounds = storage.getPeriodBounds({ preset: periodPreset });
+
+      const allEmpPayments = storage
+        .getStaffCommissionPayments(
+          undefined,
+          periodPreset === 'this_month' ? currentMonthStr : undefined
+        )
+        .filter(
+          (p) =>
+            p.staffUserId === u.id ||
+            p.salesmanId === `staff:${u.id}` ||
+            p.salesmanId === u.id ||
+            (u.linkedSalesmanId && p.salesmanId === u.linkedSalesmanId)
+        );
+      const periodPayments =
+        periodPreset === 'today'
+          ? allEmpPayments.filter((p) => periodBounds.matchesDateFilter(p.paymentDate || p.createdAt))
+          : allEmpPayments;
+
+      const allEmpAdjustments = storage
+        .getStaffCommissionAdjustments(
+          undefined,
+          periodPreset === 'this_month' ? currentMonthStr : undefined
+        )
+        .filter(
+          (a) =>
+            a.employeeKey === `staff:${u.id}` ||
+            a.employeeId === u.id ||
+            a.linkedUserId === u.id ||
+            (u.linkedSalesmanId &&
+              (a.employeeId === u.linkedSalesmanId || a.linkedSalesmanId === u.linkedSalesmanId))
+        );
+      const periodAdjustments =
+        periodPreset === 'today'
+          ? allEmpAdjustments.filter((a) => periodBounds.matchesDateFilter(a.date || a.createdAt))
+          : allEmpAdjustments;
+
+      const salaryPaid = Number(
+        periodPayments
+          .filter((p) => p.paymentCategory === 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const commissionPaid = Number(
+        periodPayments
+          .filter((p) => p.paymentCategory !== 'salary')
+          .reduce((sum, p) => sum + (p.amount || 0), 0)
+          .toFixed(3)
+      );
+      const netAdjustments = Number(
+        periodAdjustments
+          .reduce(
+            (sum, a) => sum + (a.adjustmentType === 'deduction' ? -(a.amount || 0) : (a.amount || 0)),
+            0
+          )
+          .toFixed(3)
+      );
+      const currentHandCash =
+        u.alsoEnableAsFieldAgent && u.linkedSalesmanId
+          ? storage.getSalesmanStats(u.linkedSalesmanId).currentHandCash
+          : undefined;
+
       await downloadStaffDocumentPdf({
         shopName: settings?.storeName || settings?.shopName || branch?.name || 'QUICK BILL',
-        shopLocation: settings?.address || branch?.location || '',
+        shopLocation: settings?.address || settings?.location || branch?.location || '',
         shopPhone: settings?.phone || branch?.phone || '',
+        shopEmail: settings?.email || branch?.email || '',
+        shopTagline: settings?.tagline || '',
         shopCr: settings?.crNumber || branch?.crNumber || '',
         shopVatNumber: settings?.vatNumber || branch?.vatNumber || '',
         logoUrl: settings?.logoUrl || settings?.logo,
         staff: u,
+        employeeId: u.id,
+        roleLabel: u.customRoleName || u.role,
         reportType: periodPreset === 'this_month' ? 'monthly_sales' : 'complete_sales',
         sales: stats.sales,
         refundedSales: stats.refundedSales,
@@ -126,8 +195,17 @@ export const StaffSection: React.FC<StaffSectionProps> = ({
             : periodPreset === 'this_month'
             ? 'This Month'
             : 'All Time',
+        monthLabel: periodPreset === 'this_month' ? currentMonthStr : undefined,
         monthlySalary: stats.monthlySalary,
         earnedCommission: stats.earnedCommission,
+        salaryPaid,
+        commissionPaid,
+        netAdjustments,
+        payments: periodPayments,
+        adjustments: periodAdjustments,
+        rule: stats.commissionInfo,
+        isFieldAgent: Boolean(u.alsoEnableAsFieldAgent),
+        currentHandCash,
         generatedByName: activeUser?.name || 'Shop Admin',
       });
       onNotify('success', `Downloaded Sales & Commission PDF for ${u.name}.`);

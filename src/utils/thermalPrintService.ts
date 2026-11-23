@@ -27,7 +27,7 @@ export interface ThermalPrintJobRecord {
   timestamp: string;
   docNumber: string;
   printerName: string;
-  paperWidth: '80mm';
+  paperWidth: '80mm' | '58mm';
   format: 'thermal';
   method: 'direct_desktop' | 'native_browser';
   trigger: 'button' | 'ctrl+p' | 'auto-sale-print';
@@ -545,18 +545,102 @@ export function getThermalDarknessConfig(
 }
 
 /**
- * Enforces an explicit `@page { size: 80mm auto; margin: 0mm; }` print rule
- * so 80mm thermal receipt printing (including Ctrl+P) always matches 80mm roll width
- * and never falls back to A4 paper sizing.
+ * Waits for all images inside the active printable receipt (especially the shop logo)
+ * to finish loading and decoding before calling the OS print dialog or direct print bridge.
+ * Broken or empty images are hidden cleanly so they never render a broken-image icon.
  */
-function enforce80mmThermalPageRule(settings?: Partial<StoreSettings> | null): () => void {
+export async function waitForPrintImagesReady(
+  containerId = 'printable-receipt',
+  timeoutMs = 2500
+): Promise<void> {
+  if (typeof document === 'undefined') return;
+  const container = document.getElementById(containerId);
+  if (!container) return;
+
+  const imgs = Array.from(container.querySelectorAll('img'));
+  if (imgs.length === 0) return;
+
+  const waitSingleImage = (img: HTMLImageElement) =>
+    new Promise<void>((resolve) => {
+      const src = (img.getAttribute('src') || '').trim();
+      if (!src) {
+        img.style.display = 'none';
+        resolve();
+        return;
+      }
+
+      const handleSuccess = () => {
+        if (img.naturalWidth === 0) {
+          img.style.display = 'none';
+          resolve();
+          return;
+        }
+        if (typeof img.decode === 'function') {
+          img
+            .decode()
+            .catch(() => {})
+            .finally(() => resolve());
+        } else {
+          resolve();
+        }
+      };
+
+      if (img.complete) {
+        handleSuccess();
+        return;
+      }
+
+      const onLoad = () => {
+        cleanup();
+        handleSuccess();
+      };
+      const onError = () => {
+        cleanup();
+        img.style.display = 'none';
+        resolve();
+      };
+      const cleanup = () => {
+        img.removeEventListener('load', onLoad);
+        img.removeEventListener('error', onError);
+      };
+
+      img.addEventListener('load', onLoad, { once: true });
+      img.addEventListener('error', onError, { once: true });
+    });
+
+  await Promise.race([
+    Promise.all(imgs.map(waitSingleImage)),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      });
+    });
+  }
+}
+
+/**
+ * Enforces an explicit `@page { size: 80mm auto | 58mm auto; margin: 0mm; }` print rule
+ * so thermal receipt printing (including Ctrl+P) always matches the active roll width,
+ * uses only required paper height (height: auto), and never falls back to A4 sizing.
+ */
+function enforceThermalPageRule(
+  settings?: Partial<StoreSettings> | null,
+  paperWidth: '80mm' | '58mm' = '80mm'
+): () => void {
   if (typeof document === 'undefined') return () => {};
-  const logoDims = getThermalLogoDimensions(settings as StoreSettings | undefined, false);
-  const qrDims = getQrCodeDimensions(settings as StoreSettings | undefined, false);
+  const is58mm = paperWidth === '58mm';
+  const rollMm = is58mm ? '58mm' : '80mm';
+  const printableRollMm = is58mm ? 52 : 72;
+  const logoDims = getThermalLogoDimensions(settings as StoreSettings | undefined, is58mm);
+  const qrDims = getQrCodeDimensions(settings as StoreSettings | undefined, is58mm);
   const darkness = getThermalDarknessConfig(settings);
   const hasQr = Boolean(settings?.qrCodeUrl || settings?.qrCode);
   const effectiveLogoMaxWidthMm = hasQr
-    ? Math.max(12, Math.min(logoDims.printMaxWidthMm, 72 - qrDims.printSizeMm - 3))
+    ? Math.max(12, Math.min(logoDims.printMaxWidthMm, printableRollMm - qrDims.printSizeMm - 3))
     : logoDims.printMaxWidthMm;
   const styleId = 'gainscha-ga-e200i-80mm-print-rule';
   let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
@@ -568,19 +652,29 @@ function enforce80mmThermalPageRule(settings?: Partial<StoreSettings> | null): (
   styleEl.textContent = `
     @media print {
       @page {
-        size: 80mm auto !important;
+        size: ${rollMm} auto !important;
         margin: 0mm !important;
       }
       html, body {
-        width: 80mm !important;
-        max-width: 80mm !important;
+        width: ${rollMm} !important;
+        max-width: ${rollMm} !important;
         height: auto !important;
         min-height: 0 !important;
+        max-height: none !important;
         margin: 0mm !important;
         padding: 0mm !important;
         background: #ffffff !important;
         color: #000000 !important;
         overflow: visible !important;
+      }
+      #printable-receipt.thermal-format {
+        width: ${rollMm} !important;
+        max-width: ${rollMm} !important;
+        min-width: ${rollMm} !important;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+        margin: 0mm !important;
       }
       #printable-receipt.thermal-format,
       #printable-receipt.thermal-format * {
@@ -622,10 +716,10 @@ function enforce80mmThermalPageRule(settings?: Partial<StoreSettings> | null): (
         image-rendering: pixelated !important;
       }
       #printable-receipt img.thermal-vat-qr {
-        width: 36mm !important;
-        height: 36mm !important;
-        max-width: 36mm !important;
-        max-height: 36mm !important;
+        width: ${is58mm ? 32 : 36}mm !important;
+        height: ${is58mm ? 32 : 36}mm !important;
+        max-width: ${is58mm ? 32 : 36}mm !important;
+        max-height: ${is58mm ? 32 : 36}mm !important;
         background: #ffffff !important;
         border: none !important;
         object-fit: contain !important;
@@ -699,12 +793,16 @@ export async function executeThermal80mmPrint(options: {
   docNumber: string;
   shopName: string;
   settings?: Partial<StoreSettings> | null;
+  paperWidth?: '80mm' | '58mm';
   trigger?: 'button' | 'ctrl+p' | 'auto-sale-print';
 }): Promise<{
   success: boolean;
   method: 'direct_desktop' | 'native_browser';
   printerName: string;
 }> {
+  const paperWidth = options.paperWidth === '58mm' ? '58mm' : '80mm';
+  const paperWidthMm = paperWidth === '58mm' ? 58 : 80;
+  const printableWidthMm = paperWidth === '58mm' ? 48 : GAINSCHA_GA_E200I_PROFILE.printableWidthMm;
   const barcodePrinter = getSavedBarcodePrinter(options.settings);
   let thermalPrinter = getSavedThermalPrinter(options.settings);
 
@@ -713,7 +811,8 @@ export async function executeThermal80mmPrint(options: {
     thermalPrinter = DEFAULT_THERMAL_PRINTER;
   }
 
-  const cleanupPageRule = enforce80mmThermalPageRule(options.settings);
+  const cleanupPageRule = enforceThermalPageRule(options.settings, paperWidth);
+  await waitForPrintImagesReady('printable-receipt', 2500);
   const directEnabled = options.settings?.directThermalPrint !== false;
   const w = typeof window !== 'undefined' ? (window as any) : undefined;
 
@@ -722,7 +821,7 @@ export async function executeThermal80mmPrint(options: {
       timestamp: new Date().toISOString(),
       docNumber: options.docNumber || 'Receipt',
       printerName: thermalPrinter,
-      paperWidth: '80mm',
+      paperWidth,
       format: 'thermal',
       method,
       trigger: options.trigger || 'button',
@@ -742,10 +841,10 @@ export async function executeThermal80mmPrint(options: {
       color: false,
       deviceName: thermalPrinter,
       printerName: thermalPrinter,
-      paperWidthMm: 80,
-      printableWidthMm: GAINSCHA_GA_E200I_PROFILE.printableWidthMm,
+      paperWidthMm,
+      printableWidthMm,
       dpi: { horizontal: 203, vertical: 203 }, // Gainscha GA-E200I native 203 DPI
-      pageSize: { width: 80000, height: 297000 }, // 80mm in microns for Electron webContents.print
+      pageSize: { width: paperWidthMm * 1000, height: 297000 }, // roll width in microns for Electron webContents.print
       margins: { marginType: 'none' },
       scaleFactor: 100,
       docNumber: options.docNumber,
@@ -813,7 +912,7 @@ export async function executeThermal80mmPrint(options: {
     const origTitle = document.title;
     const safeDoc = (options.docNumber || 'Receipt').replace(/[\s/\\:]+/g, '_');
     const safePrinter = thermalPrinter.replace(/[\s/\\:]+/g, '_');
-    document.title = `80mm_Thermal_${safeDoc}_${safePrinter}`;
+    document.title = `${paperWidth}_Thermal_${safeDoc}_${safePrinter}`;
     recordJob('native_browser');
     window.focus();
     window.print();

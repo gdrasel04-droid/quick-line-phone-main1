@@ -19,6 +19,7 @@ import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import {
   downloadStaffDocumentPdf,
+  downloadStaffSalesHistoryPdf,
   downloadUnifiedMonthlyPayrollPdf,
   exportUnifiedPayrollCsv,
 } from '../../../utils/staffCommissionPdfGenerator';
@@ -135,32 +136,152 @@ export const UnifiedPayrollReportTab: React.FC<UnifiedPayrollReportTabProps> = (
     setSelectedMonth(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
   };
 
-  const resolveShopMeta = () => {
-    const sid = storage.getActiveShopId();
+  const resolveShopMeta = (targetShopId?: string) => {
+    const sid = targetShopId || storage.getActiveShopId();
     const settings = storage.getShopSettings(sid);
     const branch = storage.getAllShopsRaw().find((b) => b.id === sid);
     return {
       shopName: settings?.storeName || settings?.shopName || branch?.name || 'QUICK BILL',
-      shopLocation: settings?.address || branch?.location || '',
+      shopLocation: settings?.address || settings?.location || branch?.location || '',
       shopPhone: settings?.phone || branch?.phone || '',
+      shopEmail: settings?.email || branch?.email || '',
+      shopTagline: settings?.tagline || '',
       shopCr: settings?.crNumber || branch?.crNumber || '',
       shopVatNumber: settings?.vatNumber || branch?.vatNumber || '',
       logoUrl: settings?.logoUrl || settings?.logo,
     };
   };
 
+  const getRowRefundedSales = (row: (typeof allRows)[number]) => {
+    if (row.user) {
+      return storage.getStaffSalesStats(row.user.id, {
+        preset: 'custom',
+        startDate: row.startDate,
+        endDate: row.endDate,
+      }).refundedSales;
+    }
+    if (row.salesman) {
+      const sm = row.salesman;
+      const smShopId = sm.shopId || 'branch_1';
+      const nameLower = sm.name.trim().toLowerCase();
+      const { matchesDateFilter } = storage.getPeriodBounds({
+        preset: 'custom',
+        startDate: row.startDate,
+        endDate: row.endDate,
+      });
+      return (state.sales || []).filter(
+        (s) =>
+          s.status === 'refunded' &&
+          s.assignmentMode !== 'staff' &&
+          matchesDateFilter(s.date || s.createdAt) &&
+          (s.salesmanId === sm.id ||
+            (sm.linkedUserId &&
+              s.assignedStaffId === sm.linkedUserId &&
+              s.assignmentMode === 'field_agent') ||
+            (!s.salesmanId &&
+              !s.assignedStaffId &&
+              (s.shopId || 'branch_1') === smShopId &&
+              s.salesmanName &&
+              !['not assigned', 'owner / admin', 'owner', 'admin'].includes(
+                s.salesmanName.trim().toLowerCase()
+              ) &&
+              s.salesmanName.trim().toLowerCase() === nameLower))
+      );
+    }
+    return [];
+  };
+
+  const enrichPayrollRow = (row: (typeof allRows)[number]) => {
+    const currentHandCash =
+      (row.employeeType === 'field_agent' || row.employeeType === 'linked') && row.salesman
+        ? storage.getSalesmanStats(row.salesman.id).currentHandCash
+        : undefined;
+    return {
+      ...row,
+      employeeId: row.salesman?.nationalId || row.user?.id || row.salesman?.id || row.employeeKey,
+      refundedSales: getRowRefundedSales(row),
+      currentHandCash,
+    };
+  };
+
   const handleDownloadUnifiedPdf = async () => {
     try {
       setIsGeneratingPdf(true);
+      const periodRows = allRows
+        .filter((r) => typeFilter === 'all' || r.employeeType === typeFilter)
+        .map(enrichPayrollRow);
       await downloadUnifiedMonthlyPayrollPdf({
         ...resolveShopMeta(),
         month: selectedMonth,
         generatedByName: activeUser?.name || 'Shop Admin',
-        rows: filteredRows,
+        rows: periodRows,
       });
       onNotify('success', `Monthly Salary & Commission PDF (${selectedMonth}) downloaded.`);
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to generate unified payroll PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleDownloadRowPdf = async (row: (typeof allRows)[number]) => {
+    try {
+      setIsGeneratingPdf(true);
+      const enriched = enrichPayrollRow(row);
+      const shopMeta = resolveShopMeta(row.shopId);
+
+      if (row.user) {
+        await downloadStaffDocumentPdf(
+          {
+            ...shopMeta,
+            reportType: 'monthly_salary_commission',
+            staff: row.user,
+            employeeId: enriched.employeeId,
+            roleLabel: row.roleLabel,
+            dateRangeLabel: `Month ${selectedMonth}`,
+            monthLabel: selectedMonth,
+            sales: row.sales,
+            refundedSales: enriched.refundedSales,
+            earnedCommission: row.earnedCommission,
+            monthlySalary: row.monthlySalary,
+            salaryPaid: row.salaryPaid,
+            commissionPaid: row.commissionPaid,
+            netAdjustments: row.netAdjustments,
+            payments: row.payments,
+            adjustments: row.adjustments,
+            rule: row.rule,
+            isFieldAgent: row.employeeType === 'linked',
+            currentHandCash: enriched.currentHandCash,
+            generatedByName: activeUser?.name || 'Shop Admin',
+          },
+          `Monthly_Statement_${row.name.replace(/[\s/\\:]+/g, '_')}_${selectedMonth}.pdf`
+        );
+      } else if (row.salesman) {
+        await downloadStaffSalesHistoryPdf(
+          {
+            ...shopMeta,
+            salesman: row.salesman,
+            employeeId: enriched.employeeId,
+            roleLabel: row.roleLabel,
+            sales: row.sales,
+            refundedSales: enriched.refundedSales,
+            dateRangeLabel: `${row.startDate} to ${row.endDate}`,
+            monthLabel: selectedMonth,
+            currentHandCash: enriched.currentHandCash,
+            monthlySalary: row.monthlySalary,
+            salaryPaid: row.salaryPaid,
+            commissionPaid: row.commissionPaid,
+            netAdjustments: row.netAdjustments,
+            payments: row.payments,
+            adjustments: row.adjustments,
+            generatedByName: activeUser?.name || 'Shop Admin',
+          },
+          `Monthly_Statement_${row.name.replace(/[\s/\\:]+/g, '_')}_${selectedMonth}.pdf`
+        );
+      }
+      onNotify('success', `Downloaded complete monthly statement PDF for ${row.name}.`);
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Failed to download employee PDF statement.');
     } finally {
       setIsGeneratingPdf(false);
     }
@@ -520,6 +641,16 @@ export const UnifiedPayrollReportTab: React.FC<UnifiedPayrollReportTabProps> = (
                           className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10.5px] cursor-pointer"
                         >
                           Adjust
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGeneratingPdf}
+                          onClick={() => handleDownloadRowPdf(row)}
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[10.5px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          title={`Download complete A4 statement PDF for ${row.name}`}
+                        >
+                          <Printer className="w-3 h-3" />
+                          <span>PDF</span>
                         </button>
                         {row.user && (
                           <button
