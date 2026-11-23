@@ -72,7 +72,7 @@ export const StaffCommissionConfigModal: React.FC<StaffCommissionConfigModalProp
     staff.excludedProductIds || []
   );
   const [itemRates, setItemRates] = useState<OverrideRow[]>(() => {
-    const raw = staff.itemRates || {};
+    const raw = (staff.itemRates || {}) as Record<string, StaffItemCommissionRate>;
     if (Array.isArray(raw)) return raw as any;
     return Object.entries(raw).map(([targetKey, cfg]) => {
       let targetLabel = targetKey;
@@ -84,14 +84,14 @@ export const StaffCommissionConfigModal: React.FC<StaffCommissionConfigModalProp
         targetLabel = foundProd ? foundProd.name : `Product: ${pid}`;
       }
       const cType =
-        cfg.commissionType === 'sales_percentage' || cfg.commissionType === 'fixed_per_item'
+        cfg?.commissionType === 'sales_percentage' || cfg?.commissionType === 'fixed_per_item'
           ? cfg.commissionType
           : 'percentage';
       return {
         targetKey,
         targetLabel,
         commissionType: cType,
-        rate: Number(cfg.rate || 0),
+        rate: Number(cfg?.rate || 0),
       };
     });
   });

@@ -425,7 +425,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
 
   const shopFieldAgents = useMemo(() => {
     return (state.salesmen || []).filter(
-      (sm) => currentShopId === 'all' || (sm.shopId || 'branch_1') === currentShopId
+      (sm) =>
+        (currentShopId === 'all' || (sm.shopId || 'branch_1') === currentShopId) &&
+        sm.active !== false
     );
   }, [state.salesmen, currentShopId]);
 
