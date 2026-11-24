@@ -27,6 +27,7 @@ import {
   downloadStaffDocumentPdf,
   exportStaffSalesCsv,
 } from '../../../utils/staffCommissionPdfGenerator';
+import { downloadEmployeeProfitPdf } from '../../../utils/employeeProfitPdfGenerator';
 
 interface StaffProfileModalProps {
   staff: UserStaff;
@@ -311,6 +312,46 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
     }
   };
 
+  const handleDownloadProfitPdf = async (mode: 'history' | 'monthly') => {
+    if (!canViewProfitAndCost) return;
+    try {
+      setIsGeneratingPdf(true);
+      const shopMeta = resolveShopMeta();
+      const profitRes = storage.getStaffProfitReport(
+        liveStaff.id,
+        mode === 'monthly'
+          ? { month: selectedMonth }
+          : {
+              dateFilter: {
+                preset: datePreset,
+                startDate: startDate || undefined,
+                endDate: endDate || undefined,
+              },
+            }
+      );
+      if (!profitRes.report) {
+        onNotify('error', 'No profit report data found for this staff member.');
+        return;
+      }
+      await downloadEmployeeProfitPdf({
+        ...shopMeta,
+        report: profitRes.report,
+        periodLabel: profitRes.periodLabel,
+        month: mode === 'monthly' ? selectedMonth : undefined,
+        reportMode: mode,
+        generatedByName: activeUser?.name || 'Shop Admin',
+      });
+      onNotify(
+        'success',
+        `Downloaded ${mode === 'monthly' ? 'Monthly' : 'Period'} Profit PDF for ${liveStaff.name}.`
+      );
+    } catch (err: any) {
+      onNotify('error', err?.message || 'Failed to generate Staff Profit PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
   const handleRecordPayout = (e: React.FormEvent) => {
     e.preventDefault();
     if (!payoutCategory) return;
@@ -542,7 +583,10 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
                 {formatBHD(staffStats.grossProfit)}
               </span>
               <span className="block text-[10px] font-mono text-slate-400">
-                Cost: {formatBHD(staffStats.totalCost)}
+                Cost: {formatBHD(staffStats.totalCost)} •{' '}
+                {staffStats.netSales > 0
+                  ? `${((staffStats.grossProfit / staffStats.netSales) * 100).toFixed(1)}%`
+                  : '0.0%'}
               </span>
             </div>
           )}
@@ -574,7 +618,7 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
             ['invoices', `Invoice History (${filteredSales.length})`, Receipt],
             ['items', `Item-wise Commission (${staffStats.itemBreakdown.length})`, TrendingUp],
             ['ledger', 'Salary & Commission Ledger', Wallet],
-            ['documents', '7 PDF Reports & CSV', Download],
+            ['documents', canViewProfitAndCost ? '9 PDF Reports & CSV' : '7 PDF Reports & CSV', Download],
           ].map(([id, label, Icon]: any) => (
             <button
               key={id}
@@ -1176,6 +1220,52 @@ export const StaffProfileModal: React.FC<StaffProfileModalProps> = ({
                     </span>
                   </button>
                 ))}
+
+                {canViewProfitAndCost && (
+                  <>
+                    <button
+                      type="button"
+                      id="btn-staff-profit-history-pdf"
+                      disabled={isGeneratingPdf}
+                      onClick={() => handleDownloadProfitPdf('history')}
+                      className="p-3.5 rounded-2xl border border-emerald-200 bg-emerald-50/40 hover:border-emerald-400 hover:bg-emerald-50 text-left transition-all cursor-pointer disabled:opacity-50 flex flex-col justify-between gap-2"
+                    >
+                      <div>
+                        <div className="font-bold text-xs text-emerald-950 flex items-center justify-between gap-2">
+                          <span>8. Staff Profit History Report (Period)</span>
+                          <TrendingUp className="w-4 h-4 text-emerald-700 shrink-0" />
+                        </div>
+                        <p className="text-[11px] text-emerald-800/80 mt-1">
+                          Invoice &amp; item-wise FIFO cost, net sales, and actual profit for {dateRangeLabel}
+                        </p>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-emerald-700">
+                        Download Profit A4 PDF →
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="btn-staff-monthly-profit-pdf"
+                      disabled={isGeneratingPdf}
+                      onClick={() => handleDownloadProfitPdf('monthly')}
+                      className="p-3.5 rounded-2xl border border-emerald-200 bg-emerald-50/40 hover:border-emerald-400 hover:bg-emerald-50 text-left transition-all cursor-pointer disabled:opacity-50 flex flex-col justify-between gap-2"
+                    >
+                      <div>
+                        <div className="font-bold text-xs text-emerald-950 flex items-center justify-between gap-2">
+                          <span>9. Monthly Staff Profit Statement</span>
+                          <TrendingUp className="w-4 h-4 text-emerald-700 shrink-0" />
+                        </div>
+                        <p className="text-[11px] text-emerald-800/80 mt-1">
+                          Complete monthly FIFO profit &amp; margin statement for month {selectedMonth}
+                        </p>
+                      </div>
+                      <span className="text-[10.5px] font-bold text-emerald-700">
+                        Download Profit A4 PDF →
+                      </span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )}

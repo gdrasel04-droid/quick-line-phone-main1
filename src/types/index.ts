@@ -254,6 +254,9 @@ export interface PurchaseOrder {
   dueAmount: number;
   paymentStatus: 'paid' | 'partial' | 'due';
   paymentMethod: string;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   notes?: string;
   shopId?: string;
   createdAt: string;
@@ -332,6 +335,9 @@ export interface Sale {
   settlementDate?: string; // YYYY-MM-DD Bank / Accounting Settlement Date (for Card POS sales)
   expectedSettlementAmount?: number; // Expected bank card payout deposit (BHD)
   paymentMethod: PaymentMethod;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   splitDetails?: {
     cash?: number;
     benefitPay?: number;
@@ -579,6 +585,9 @@ export interface BusinessPaymentTransaction {
   date: string; // YYYY-MM-DD
   destinationSource: BusinessPaymentDestinationSource; // Destination for Payment In, Source for Payment Out
   paymentMethod: string; // 'cash' | 'bank_transfer' | 'benefit_pay' | 'card' | 'cheque' | 'other'
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   partyType?: 'customer' | 'supplier' | 'other';
   partyId?: string;
   partyName?: string;
@@ -787,6 +796,9 @@ export interface Expense {
   amount: number;
   date: string;
   paymentMethod: 'cash' | 'benefit_pay' | 'card' | 'bank_transfer';
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   referenceNo?: string;
   receiptNumber?: string;
   recordedBy?: string;
@@ -810,6 +822,9 @@ export interface PaymentTransaction {
   partyName: string;
   amount: number;
   paymentMethod: 'cash' | 'benefit_pay' | 'card' | 'bank_transfer' | PaymentMethod;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   referenceInvoice?: string;
   invoiceAllocations?: Array<{ invoiceNumber: string; amount: number }>;
   referenceType?: 'sale' | 'purchase' | 'repair' | 'account_settlement' | 'consignment_settlement' | 'advance_deposit' | 'advance_refund';
@@ -868,6 +883,9 @@ export interface InvoiceRecord {
   expectedSettlementAmount?: number;
   paymentStatus?: 'paid' | 'partial' | 'unpaid' | 'refunded';
   paymentMethod: string;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   cashierName?: string;
   salesmanId?: string;
   salesmanName?: string;
@@ -1027,6 +1045,7 @@ export interface UserStaff {
   itemRates?: Record<string, StaffItemCommissionRate>; // key: 'product:<id>' or 'category:<name>'
   alsoEnableAsFieldAgent?: boolean;
   linkedSalesmanId?: string;
+  historicalSalesmanIds?: string[]; // Preserved historical Field Agent IDs when Dual-Role is switched OFF
   createdAt?: string;
   updatedAt?: string;
 }
@@ -1129,6 +1148,8 @@ export interface Salesman {
   excludedProductIds?: string[];
   itemRates?: Record<string, StaffItemCommissionRate>;
   linkedUserId?: string;
+  dualRoleDisabled?: boolean; // True when a staff dual-role link was switched OFF while preserving historical financials
+  isDeleted?: boolean;
   notes?: string;
   active: boolean;
   openingBalance?: number;
@@ -1137,6 +1158,85 @@ export interface Salesman {
   shopId?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface EmployeeProfitItemRow {
+  productId: string;
+  productName: string;
+  category: string;
+  quantity: number;
+  unitSellingPrice: number;
+  netRevenue: number;
+  cost: number;
+  profit: number;
+  marginPct: number;
+  isReturned?: boolean;
+}
+
+export interface EmployeeProfitInvoiceRow {
+  saleId: string;
+  invoiceNumber: string;
+  date: string;
+  customerName: string;
+  paymentMethod: string;
+  assignmentMode: string;
+  isReassigned: boolean;
+  grossSales: number;
+  discount: number;
+  netSales: number;
+  cost: number;
+  profit: number;
+  marginPct: number;
+  earnedCommission: number;
+  itemsCount: number;
+  totalQty: number;
+  items: EmployeeProfitItemRow[];
+}
+
+export interface EmployeeProfitReportEntry {
+  employeeKey: string;
+  employeeType: 'staff' | 'field_agent' | 'linked';
+  employeeId?: string;
+  user?: UserStaff;
+  salesman?: Salesman;
+  name: string;
+  roleLabel: string;
+  phone: string;
+  shopId: string;
+  active: boolean;
+  totalInvoices: number;
+  refundedInvoicesCount: number;
+  totalItemsSold: number;
+  grossSales: number;
+  totalDiscounts: number;
+  netSales: number;
+  totalCost: number;
+  totalProfit: number;
+  profitMarginPct: number;
+  earnedCommission: number;
+  monthlySalary: number;
+  invoices: EmployeeProfitInvoiceRow[];
+  refundedSales: Sale[];
+}
+
+export interface CombinedEmployeeProfitSummary {
+  month?: string;
+  startDate?: string;
+  endDate?: string;
+  periodLabel: string;
+  rows: EmployeeProfitReportEntry[];
+  totals: {
+    totalEmployees: number;
+    totalInvoices: number;
+    totalItemsSold: number;
+    grossSales: number;
+    totalDiscounts: number;
+    netSales: number;
+    totalCost: number;
+    totalProfit: number;
+    profitMarginPct: number;
+    totalEarnedCommission: number;
+  };
 }
 
 export interface StaffCommissionPayment {
@@ -1407,7 +1507,9 @@ export type CashBankTransactionType =
   | 'opening_balance'
   | 'other_payment'
   | 'business_payment_in'
-  | 'business_payment_out';
+  | 'business_payment_out'
+  | 'cheque_cleared_in'
+  | 'cheque_cleared_out';
 
 export interface CashBankTransaction {
   id: string;
@@ -1421,10 +1523,103 @@ export interface CashBankTransaction {
   amount: number;
   paymentMethod: string;
   source: CashBankSource;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  bankName?: string;
   reference: string;
-  sourceModule: 'sales' | 'purchases' | 'expenses' | 'payments' | 'repairs' | 'salesmen' | 'settings' | 'advance' | 'business_transactions';
+  sourceModule:
+    | 'sales'
+    | 'purchases'
+    | 'expenses'
+    | 'payments'
+    | 'repairs'
+    | 'salesmen'
+    | 'settings'
+    | 'advance'
+    | 'business_transactions'
+    | 'cheques';
   partyName?: string;
   notes?: string;
+}
+
+export interface BankAccount {
+  id: string;
+  shopId: string;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  iban?: string;
+  openingBalance: number;
+  active: boolean;
+  isDefault?: boolean;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+  isDeleted?: boolean;
+}
+
+export interface BankAccountBalanceSummary {
+  account: BankAccount;
+  openingBalance: number;
+  totalIn: number;
+  totalOut: number;
+  clearedChequesIn: number;
+  clearedChequesOut: number;
+  currentBalance: number;
+  transactionCount: number;
+}
+
+export type ChequeDirection = 'incoming' | 'outgoing';
+export type ChequeStatus = 'pending' | 'deposited' | 'cleared' | 'bounced' | 'cancelled';
+export type ChequePartyType = 'customer' | 'supplier' | 'other';
+
+export interface ChequeRecord {
+  id: string;
+  shopId: string;
+  chequeNumber: string;
+  direction: ChequeDirection;
+  bankName: string;
+  bankAccountId?: string;
+  bankAccountName?: string;
+  accountNumber?: string;
+  partyType: ChequePartyType;
+  partyId?: string;
+  partyName: string;
+  amount: number;
+  issueDate: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD (PDC / maturity date)
+  status: ChequeStatus;
+  depositedDate?: string;
+  clearedDate?: string;
+  bouncedDate?: string;
+  bouncedReason?: string;
+  cancelledDate?: string;
+  referenceNo?: string;
+  notes?: string;
+  createdById?: string;
+  createdByName?: string;
+  createdAt: string;
+  updatedAt: string;
+  isDeleted?: boolean;
+}
+
+export interface ChequeSummaryStats {
+  totalCount: number;
+  pendingCount: number;
+  depositedCount: number;
+  clearedCount: number;
+  bouncedCount: number;
+  cancelledCount: number;
+  upcomingCount: number;
+  upcomingAmount: number;
+  dueSoonCount: number; // Due within 7 days (including today)
+  dueSoonAmount: number;
+  overdueCount: number;
+  overdueAmount: number;
+  pendingInAmount: number;
+  pendingOutAmount: number;
+  clearedInAmount: number;
+  clearedOutAmount: number;
 }
 
 export interface CashBankSummary {
@@ -1451,6 +1646,14 @@ export interface CashBankSummary {
   bankPurchasesOut: number;
   bankExpensesOut: number;
   supplierDueBankOut: number;
+  clearedChequesIn?: number;
+  clearedChequesOut?: number;
+  accountBalances?: BankAccountBalanceSummary[];
+  unassignedBankOpeningBalance?: number;
+  unassignedBankIn?: number;
+  unassignedBankOut?: number;
+  unassignedBankBalance?: number;
+  pendingChequesSummary?: ChequeSummaryStats;
 }
 
 // ==========================================

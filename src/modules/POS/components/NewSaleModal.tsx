@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Product, ProductIMEI, Customer, Sale, SaleItem, PaymentMethod, HeldCart, ConsignmentStockItem } from '../../../types';
+import { Product, ProductIMEI, Customer, Sale, SaleItem, PaymentMethod, HeldCart, ConsignmentStockItem, BankAccount } from '../../../types';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import { formatTime12h } from '../../../utils/dateUtils';
@@ -57,6 +57,7 @@ import {
   UserCheck,
   MessageCircle,
   DollarSign,
+  Building2,
 } from 'lucide-react';
 
 interface NewSaleModalProps {
@@ -201,6 +202,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const [splitMethod2, setSplitMethod2] = useState<'benefit_pay' | 'card' | 'cash'>('benefit_pay');
   const [splitAmount1, setSplitAmount1] = useState<string>('');
 
+  // Multi-Bank Account Selection State
+  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>('');
+  const [bankPickerModalOpen, setBankPickerModalOpen] = useState<boolean>(false);
+  const [pendingCheckoutAction, setPendingCheckoutAction] = useState<{
+    andPrint: boolean;
+    andWhatsApp: boolean;
+  } | null>(null);
+
   // Item Search & Quick Add state
   const [itemSearchQuery, setItemSearchQuery] = useState('');
   const [selectedCategoryTab, setSelectedCategoryTab] = useState<string>('all');
@@ -259,6 +268,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     setAdvanceAmountToUse('');
     setAdvanceConfirmed(false);
     setAdvanceRemainderMethod('cash');
+    setSelectedBankAccountId('');
+    setBankPickerModalOpen(false);
+    setPendingCheckoutAction(null);
     setItemSearchQuery('');
     setIsSearchFocused(false);
     setShowCatalogDrawer(false);
@@ -424,12 +436,24 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   }, [state.users, currentShopId, storage]);
 
   const shopFieldAgents = useMemo(() => {
-    return (state.salesmen || []).filter(
-      (sm) =>
-        (currentShopId === 'all' || (sm.shopId || 'branch_1') === currentShopId) &&
-        sm.active !== false
-    );
-  }, [state.salesmen, currentShopId]);
+    return storage.getActiveShopFieldAgents(currentShopId);
+  }, [state.salesmen, state.users, currentShopId, storage]);
+
+  const activeShopBankAccounts = useMemo(() => {
+    return storage.getActiveShopBankAccounts(currentShopId);
+  }, [state.bank_accounts, currentShopId, storage]);
+
+  const selectedBankAccount = useMemo<BankAccount | undefined>(() => {
+    if (activeShopBankAccounts.length === 0) return undefined;
+    if (selectedBankAccountId) {
+      const found = activeShopBankAccounts.find((a) => a.id === selectedBankAccountId);
+      if (found) return found;
+    }
+    if (activeShopBankAccounts.length === 1) {
+      return activeShopBankAccounts[0];
+    }
+    return undefined;
+  }, [activeShopBankAccounts, selectedBankAccountId]);
 
   // Next Invoice sequence preview (strictly read-only, non-consuming)
   const nextInvoiceNumber = useMemo(() => {
@@ -1356,40 +1380,30 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     notify('success', `Restored held invoice (${held.items.length} items)`);
   };
 
+  const doesCheckoutUseBankChannel = () => {
+    if (useAdvance && effectiveAdvanceAmount > 0) {
+      const remainingAfterAdvance = Math.max(0, Number((grandTotal - effectiveAdvanceAmount).toFixed(3)));
+      return remainingAfterAdvance > 0 && (advanceRemainderMethod === 'card' || advanceRemainderMethod === 'benefit_pay');
+    }
+    if (!isPartialPayment && paymentMethod === 'customer_credit') return false;
+    if (isPartialPayment) {
+      return calculatedPaidAmount > 0 && (partialReceivedMethod === 'card' || partialReceivedMethod === 'benefit_pay');
+    }
+    if (paymentMethod === 'split') {
+      return (splitMethod1 !== 'cash' && splitPart1 > 0) || (splitMethod2 !== 'cash' && splitPart2 > 0);
+    }
+    return (paymentMethod === 'card' || paymentMethod === 'benefit_pay') && calculatedPaidAmount > 0;
+  };
+
   // Complete Sale transaction (Supports Save, Sale & Print, and Sale & WhatsApp)
-  const handleCompleteSale = async (andPrint: boolean = false, andWhatsApp: boolean = false) => {
+  const executeSaleCompletion = async (
+    andPrint: boolean = false,
+    andWhatsApp: boolean = false,
+    explicitBankAccount?: BankAccount
+  ) => {
     if (isProcessing) return;
-    if (cart.length === 0) {
-      notify('error', 'Invoice is empty. Please add items before checking out.');
-      return;
-    }
 
-    // STRICT CHECK: For mobile phones, exact IMEI must be selected!
-    for (let i = 0; i < cart.length; i++) {
-      const it = cart[i];
-      if (it.category === 'phones') {
-        if (!it.imeiNumbers || it.imeiNumbers.length === 0 || !it.imeiNumbers[0]) {
-          notify('error', `⚠️ IMEI is required for "${it.productName}". Click "Assign IMEI" on the item row.`);
-          return;
-        }
-      }
-    }
-
-    // Customer Credit & Partial Payment Validation
-    if (!isPartialPayment && paymentMethod === 'customer_credit') {
-      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
-        notify('error', 'Customer Credit requires selecting a registered customer account. Please select or create a customer.');
-        return;
-      }
-    }
-
-    if (isPartialPayment && calculatedDueAmount > 0) {
-      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
-        notify('error', 'Partial Payment with a remaining Due balance requires selecting a customer account. Please select or create a customer.');
-        return;
-      }
-    }
-
+    const chosenBankAcct = explicitBankAccount || selectedBankAccount;
     setIsProcessing(true);
 
     try {
@@ -1404,11 +1418,6 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       let splitDetails: { cash?: number; benefitPay?: number; card?: number } | undefined = undefined;
 
       if (useAdvance && effectiveAdvanceAmount > 0) {
-        if (!advanceConfirmed) {
-          notify('error', 'Please check the confirmation box to authorize deducting the customer advance balance.');
-          setIsProcessing(false);
-          return;
-        }
         const remainingAfterAdvance = Math.max(0, Number((grandTotal - effectiveAdvanceAmount).toFixed(3)));
         if (remainingAfterAdvance === 0) {
           paidAmount = grandTotal;
@@ -1449,6 +1458,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       } else if (effectivePaymentMethod === 'card' && cardAuthRef) {
         notes += ` [Card Auth: ${cardAuthRef}]`;
       }
+      if (chosenBankAcct && doesCheckoutUseBankChannel()) {
+        notes += ` [Bank: ${chosenBankAcct.bankName} — ${chosenBankAcct.accountName}]`;
+      }
 
       const isStaffSelected = selectedSalesmanId.startsWith('staff:');
       const selectedStaffId = isStaffSelected ? selectedSalesmanId.slice('staff:'.length) : undefined;
@@ -1457,7 +1469,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           (state.users || []).find((u) => u.id === selectedStaffId)
         : undefined;
       const selectedSalesman = !isStaffSelected
-        ? state.salesmen?.find((s) => s.id === selectedSalesmanId)
+        ? shopFieldAgents.find((s) => s.id === selectedSalesmanId) ||
+          state.salesmen?.find((s) => s.id === selectedSalesmanId)
         : undefined;
       const isOwnerAdminSelected = selectedSalesmanId === '__owner_admin__';
 
@@ -1504,6 +1517,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       const resolvedSaleShopId = currentShopId;
       const invoiceNumber = await storage.acquireNextInvoiceNumber(resolvedSaleShopId);
 
+      const useBankAcct = doesCheckoutUseBankChannel() && chosenBankAcct;
+
       const completed = storage.completeSale({
         shopId: resolvedSaleShopId,
         customerId: selectedCustomer?.id || undefined,
@@ -1527,6 +1542,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         netSalesAmount: isCardPayment && isCardFeeEnabled ? netSalesAmount : grandTotal,
         settlementDate: isCardPayment ? settlementDate : undefined,
         expectedSettlementAmount: isCardPayment ? (isCardFeeEnabled ? netSalesAmount : grandTotal) : undefined,
+        bankAccountId: useBankAcct ? useBankAcct.id : undefined,
+        bankAccountName: useBankAcct ? `${useBankAcct.bankName} — ${useBankAcct.accountName}` : undefined,
+        bankName: useBankAcct ? useBankAcct.bankName : undefined,
         cashierId: resolvedCashierId,
         cashierName: resolvedCashierName,
         salesmanId,
@@ -1561,6 +1579,56 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  const handleCompleteSale = async (andPrint: boolean = false, andWhatsApp: boolean = false) => {
+    if (isProcessing) return;
+    if (cart.length === 0) {
+      notify('error', 'Invoice is empty. Please add items before checking out.');
+      return;
+    }
+
+    // STRICT CHECK: For mobile phones, exact IMEI must be selected!
+    for (let i = 0; i < cart.length; i++) {
+      const it = cart[i];
+      if (it.category === 'phones') {
+        if (!it.imeiNumbers || it.imeiNumbers.length === 0 || !it.imeiNumbers[0]) {
+          notify('error', `⚠️ IMEI is required for "${it.productName}". Click "Assign IMEI" on the item row.`);
+          return;
+        }
+      }
+    }
+
+    // Customer Credit & Partial Payment Validation
+    if (!isPartialPayment && paymentMethod === 'customer_credit') {
+      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
+        notify('error', 'Customer Credit requires selecting a registered customer account. Please select or create a customer.');
+        return;
+      }
+    }
+
+    if (isPartialPayment && calculatedDueAmount > 0) {
+      if (!selectedCustomer || selectedCustomer.id === 'cust_walkin') {
+        notify('error', 'Partial Payment with a remaining Due balance requires selecting a customer account. Please select or create a customer.');
+        return;
+      }
+    }
+
+    if (useAdvance && effectiveAdvanceAmount > 0 && !advanceConfirmed) {
+      notify('error', 'Please check the confirmation box to authorize deducting the customer advance balance.');
+      return;
+    }
+
+    // Multiple Bank Accounts Routing Check:
+    // - 1 active bank account -> auto-selected automatically.
+    // - >1 active bank accounts & not yet chosen -> open Bank Account Selection Popup.
+    if (doesCheckoutUseBankChannel() && activeShopBankAccounts.length > 1 && !selectedBankAccount) {
+      setPendingCheckoutAction({ andPrint, andWhatsApp });
+      setBankPickerModalOpen(true);
+      return;
+    }
+
+    await executeSaleCompletion(andPrint, andWhatsApp, selectedBankAccount);
   };
 
   const totalQuantity = cart.reduce((acc, it) => acc + it.quantity, 0);
@@ -2845,7 +2913,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                         ? 'Owner / Admin'
                         : selectedSalesmanId.startsWith('staff:')
                         ? eligibleShopStaff.find((u) => `staff:${u.id}` === selectedSalesmanId)?.name || 'Staff'
-                        : state.salesmen?.find((s) => s.id === selectedSalesmanId)?.name}
+                        : (shopFieldAgents.find((s) => s.id === selectedSalesmanId) ||
+                            state.salesmen?.find((s) => s.id === selectedSalesmanId))?.name}
                     </span>
                     {selectedSalesmanId.startsWith('staff:') ? (
                       <span className="font-bold text-emerald-900 bg-emerald-100 px-2 py-0.5 rounded">
@@ -3373,6 +3442,47 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Bank Account Destination Strip (for Bank / BenefitPay / Card / Split) */}
+              {doesCheckoutUseBankChannel() && activeShopBankAccounts.length > 0 && (
+                <div className="p-2.5 bg-blue-50/80 border border-blue-200 rounded-xl space-y-1.5 animate-in fade-in">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-blue-950 flex items-center gap-1.5">
+                      <Building2 className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Destination Bank Account</span>
+                    </span>
+                    {activeShopBankAccounts.length === 1 ? (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                        Auto-Selected
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
+                        {activeShopBankAccounts.length} Accounts
+                      </span>
+                    )}
+                  </div>
+
+                  {activeShopBankAccounts.length === 1 ? (
+                    <div className="text-[11px] font-semibold text-blue-900 bg-white px-2.5 py-1.5 rounded-lg border border-blue-200 flex items-center justify-between">
+                      <span>{activeShopBankAccounts[0].bankName} — {activeShopBankAccounts[0].accountName}</span>
+                      <span className="font-mono text-[10px] text-slate-500">{activeShopBankAccounts[0].accountNumber}</span>
+                    </div>
+                  ) : (
+                    <select
+                      value={selectedBankAccountId}
+                      onChange={(e) => setSelectedBankAccountId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-blue-300 rounded-lg text-xs font-semibold text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="">Ask me on checkout (Select Bank Account popup)</option>
+                      {activeShopBankAccounts.map((acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* 3. Invoice Remarks / Notes */}
@@ -3698,6 +3808,86 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           }
         }}
       />
+
+      {/* Bank Account Selection Popup (Multiple Bank Accounts during POS Checkout) */}
+      {bankPickerModalOpen && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4 animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 relative">
+            <button
+              type="button"
+              onClick={() => {
+                setBankPickerModalOpen(false);
+                setPendingCheckoutAction(null);
+              }}
+              className="absolute right-4 top-4 text-slate-400 hover:text-slate-700 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 bg-blue-50 text-blue-700 rounded-xl border border-blue-200">
+                <Building2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">Select Bank Account</h3>
+                <p className="text-xs text-slate-500">
+                  Choose which bank account receives this {formatBHD(calculatedPaidAmount)} payment
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+              {activeShopBankAccounts.map((acc) => (
+                <button
+                  key={acc.id}
+                  type="button"
+                  onClick={async () => {
+                    const action = pendingCheckoutAction || { andPrint: false, andWhatsApp: false };
+                    setSelectedBankAccountId(acc.id);
+                    setBankPickerModalOpen(false);
+                    setPendingCheckoutAction(null);
+                    await executeSaleCompletion(action.andPrint, action.andWhatsApp, acc);
+                  }}
+                  className="w-full p-3.5 rounded-xl border border-slate-200 hover:border-blue-500 hover:bg-blue-50/70 text-left transition flex items-center justify-between gap-3 group cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-sm text-slate-900 group-hover:text-blue-900">
+                        {acc.bankName}
+                      </span>
+                      {acc.isDefault && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">
+                          Default
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-medium text-slate-600 mt-0.5">{acc.accountName}</div>
+                    <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                      A/C: {acc.accountNumber}{acc.iban ? ` • IBAN: ${acc.iban}` : ''}
+                    </div>
+                  </div>
+                  <div className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold shrink-0 group-hover:bg-blue-700">
+                    Select &rarr;
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="mt-4 pt-3 border-t border-slate-100 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  setBankPickerModalOpen(false);
+                  setPendingCheckoutAction(null);
+                }}
+                className="px-4 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

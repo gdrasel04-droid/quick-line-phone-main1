@@ -58,11 +58,13 @@ import {
   downloadStaffCommissionPdf,
   downloadStaffSalesHistoryPdf,
 } from '../../utils/staffCommissionPdfGenerator';
+import { downloadEmployeeProfitPdf } from '../../utils/employeeProfitPdfGenerator';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 import { StaffSection } from './components/StaffSection';
 import { StaffProfileModal } from './components/StaffProfileModal';
 import { StaffCommissionConfigModal } from './components/StaffCommissionConfigModal';
 import { UnifiedPayrollReportTab } from './components/UnifiedPayrollReportTab';
+import { EmployeeProfitReportsTab } from './components/EmployeeProfitReportsTab';
 
 interface SalesmenViewProps {
   onPrintSale?: (sale: Sale) => void;
@@ -134,13 +136,11 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
   const [formNotes, setFormNotes] = useState('');
   const [formActive, setFormActive] = useState(true);
 
-  // Main Top-level View Mode: Field Agents vs Staff vs Monthly Salary & Commission Report
+  // Main Top-level View Mode: Field Agents vs Staff vs Monthly Salary & Commission Report vs Profit Reports
   const canSalesmenCommissions = storage.hasFeatureAccess('special.salesmen_commissions');
-  const [activeMainTab, setActiveMainTab] = useState<'field_sales' | 'staff' | 'salary_commission'>('field_sales');
-  const effectiveMainTab =
-    activeMainTab === 'salary_commission' && !canSalesmenCommissions
-      ? 'field_sales'
-      : activeMainTab;
+  const [activeMainTab, setActiveMainTab] = useState<
+    'field_sales' | 'staff' | 'salary_commission' | 'profit_reports'
+  >('field_sales');
 
   // Staff Directory & Commission Modals
   const [selectedStaffProfile, setSelectedStaffProfile] = useState<UserStaff | null>(null);
@@ -203,8 +203,16 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
     permissions.isAdmin ||
     permissions.canDeleteRecords;
   const canViewProfitAndCost = permissions.canViewProfitAndCost;
+  const effectiveMainTab =
+    (activeMainTab === 'salary_commission' && !canSalesmenCommissions) ||
+    (activeMainTab === 'profit_reports' && !canViewProfitAndCost)
+      ? 'field_sales'
+      : activeMainTab;
 
-  const salesmenList = state.salesmen || [];
+  const salesmenList = useMemo(
+    () => storage.getActiveFieldAgentsForDirectory(),
+    [state.salesmen, state.users, state.activeShopId, storage]
+  );
 
   // Filtered salesmen
   const filteredSalesmen = useMemo(() => {
@@ -1155,6 +1163,53 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
     }
   };
 
+  const handleDownloadAgentProfitPdf = async () => {
+    if (!selectedSalesmanForHistory) return;
+    try {
+      setIsGeneratingHistoryPdf(true);
+      const shopMeta = getResolvedShopPdfMeta(selectedSalesmanForHistory.shopId);
+      const dateFilter = {
+        preset: historyDatePreset,
+        startDate: historyStartDate || undefined,
+        endDate: historyEndDate || undefined,
+      };
+      const targetMonth =
+        historyDatePreset === 'this_month'
+          ? currentMonthStr
+          : historyDatePreset === 'custom' &&
+            historyStartDate &&
+            historyEndDate &&
+            historyStartDate.slice(0, 7) === historyEndDate.slice(0, 7)
+          ? historyStartDate.slice(0, 7)
+          : undefined;
+      const profitRes = storage.getFieldAgentProfitReport(
+        selectedSalesmanForHistory.id,
+        targetMonth ? { month: targetMonth } : { dateFilter }
+      );
+      if (!profitRes.report) {
+        showFeedback('error', 'No profit report data found for this Field Agent.');
+        return;
+      }
+      await downloadEmployeeProfitPdf({
+        ...shopMeta,
+        report: profitRes.report,
+        periodLabel: profitRes.periodLabel || getHistoryDateRangeLabel(),
+        month: targetMonth,
+        reportMode: targetMonth ? 'monthly' : 'history',
+        generatedByName: activeUser?.name || 'Shop Administrator',
+      });
+      showFeedback(
+        'success',
+        `Profit Report PDF for ${selectedSalesmanForHistory.name} (${getHistoryDateRangeLabel()}) downloaded.`
+      );
+    } catch (err) {
+      console.error('Failed to generate Field Agent Profit PDF', err);
+      showFeedback('error', 'Failed to generate Field Agent Profit PDF.');
+    } finally {
+      setIsGeneratingHistoryPdf(false);
+    }
+  };
+
   const handleQuickAgentPdf = async (sm: Salesman) => {
     try {
       setIsGeneratingHistoryPdf(true);
@@ -1310,6 +1365,22 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
             >
               <Coins className="w-4 h-4" />
               <span>Monthly Salary &amp; Commission Report</span>
+            </button>
+          )}
+
+          {canViewProfitAndCost && (
+            <button
+              type="button"
+              id="tab-employee-profit-reports"
+              onClick={() => setActiveMainTab('profit_reports')}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                effectiveMainTab === 'profit_reports'
+                  ? 'bg-emerald-700 text-white shadow-xs'
+                  : 'bg-white text-slate-600 hover:text-slate-900 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <TrendingUp className="w-4 h-4" />
+              <span>Profit Reports</span>
             </button>
           )}
         </div>
@@ -1791,6 +1862,12 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
           onOpenCommissionSettings={(staff) => setEditingStaffCommission(staff)}
           onNotify={showFeedback}
         />
+      ) : effectiveMainTab === 'profit_reports' ? (
+        <EmployeeProfitReportsTab
+          onOpenStaffProfile={(staff) => setSelectedStaffProfile(staff)}
+          onOpenAgentHistory={(sm) => openSalesmanHistoryModal(sm, 'sales')}
+          onNotify={showFeedback}
+        />
       ) : (
         <UnifiedPayrollReportTab
           onOpenStaffProfile={(staff) => setSelectedStaffProfile(staff)}
@@ -1854,7 +1931,7 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                 <button
                   type="button"
                   id="btn-download-staff-sales-history-pdf"
@@ -1866,6 +1943,19 @@ export const SalesmenView: React.FC<SalesmenViewProps> = ({
                   <Printer className="w-3.5 h-3.5" />
                   <span>{isGeneratingHistoryPdf ? 'Generating...' : 'Download PDF'}</span>
                 </button>
+                {canViewProfitAndCost && (
+                  <button
+                    type="button"
+                    id="btn-download-agent-profit-pdf"
+                    onClick={handleDownloadAgentProfitPdf}
+                    disabled={isGeneratingHistoryPdf}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                    title="Download Field Agent Invoice-Wise & Item-Wise Profit PDF"
+                  >
+                    <TrendingUp className="w-3.5 h-3.5" />
+                    <span>Profit PDF</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => openHandoverModal(selectedSalesmanForHistory)}

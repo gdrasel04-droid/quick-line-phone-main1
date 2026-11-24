@@ -80,6 +80,17 @@ import {
   SaleItemCommissionSnapshot,
   SaleCommissionSnapshot,
   StaffCommissionAdjustment,
+  EmployeeProfitItemRow,
+  EmployeeProfitInvoiceRow,
+  EmployeeProfitReportEntry,
+  CombinedEmployeeProfitSummary,
+  BankAccount,
+  BankAccountBalanceSummary,
+  ChequeDirection,
+  ChequeStatus,
+  ChequePartyType,
+  ChequeRecord,
+  ChequeSummaryStats,
 } from '../types';
 import {
   calculateOriginalWarrantySchedule,
@@ -273,6 +284,10 @@ export interface DatabaseState {
 
   // Post-Sale Staff Assignment Audit History
   staff_assignment_logs?: StaffAssignmentHistoryEntry[];
+
+  // Multiple Bank Accounts & Cheque / PDC Management
+  bank_accounts?: BankAccount[];
+  cheques?: ChequeRecord[];
 
   // Permanent Deletion Tombstone Tracking
   deleted_markers?: DeletionMarker[];
@@ -3151,6 +3166,18 @@ export class StorageRepository {
           )
             .filter((bo: any) => !isDeleted(bo.id, 'business_orders', bo.docNumber, bo.shopId))
             .map((bo: any) => ({ ...bo, shopId: bo.shopId || defaultShopId })),
+          bank_accounts: (Array.isArray(parsed.bank_accounts)
+            ? parsed.bank_accounts
+            : []
+          )
+            .filter((ba: any) => ba && ba.id && !ba.isDeleted && !isDeleted(ba.id, 'bank_accounts', undefined, ba.shopId))
+            .map((ba: any) => ({ ...ba, shopId: ba.shopId || defaultShopId })),
+          cheques: (Array.isArray(parsed.cheques)
+            ? parsed.cheques
+            : []
+          )
+            .filter((ch: any) => ch && ch.id && !ch.isDeleted && !isDeleted(ch.id, 'cheques', ch.chequeNumber, ch.shopId))
+            .map((ch: any) => ({ ...ch, shopId: ch.shopId || defaultShopId })),
 
           deleted_markers: deletedMarkers,
         };
@@ -3436,6 +3463,8 @@ export class StorageRepository {
       credit_notes: [],
       business_payments: [],
       business_orders: [],
+      bank_accounts: [],
+      cheques: [],
       deleted_markers: fallbackMarkers,
       branches: [
         {
@@ -3869,6 +3898,8 @@ export class StorageRepository {
       staff_assignment_logs: isAll
         ? (raw.staff_assignment_logs || [])
         : filterByShop(raw.staff_assignment_logs || []),
+      bank_accounts: filterByShop(raw.bank_accounts || []),
+      cheques: filterByShop(raw.cheques || []),
       settings: this.sanitizeSettingsForSync(this.getShopSettings(targetShopId)),
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
@@ -4585,6 +4616,22 @@ export class StorageRepository {
         (bo) => `${shopPrefix(bo)}_${bo.docNumber || bo.id}`
       );
     }
+    if (cloudData.bank_accounts) {
+      this.state.bank_accounts = mergeRecords(
+        'bank_accounts',
+        this.state.bank_accounts || [],
+        cloudData.bank_accounts,
+        (ba) => `${shopPrefix(ba)}_${ba.id}`
+      );
+    }
+    if (cloudData.cheques) {
+      this.state.cheques = mergeRecords(
+        'cheques',
+        this.state.cheques || [],
+        cloudData.cheques,
+        (ch) => `${shopPrefix(ch)}_${ch.chequeNumber || ch.id}`
+      );
+    }
 
     if (updatedCount > 0) {
       this.persist();
@@ -4895,6 +4942,12 @@ export class StorageRepository {
       ),
       staff_assignment_logs: (this.state.staff_assignment_logs || []).filter((sal) =>
         matchesShop(sal.shopId)
+      ),
+      bank_accounts: (this.state.bank_accounts || []).filter(
+        (ba) => matchesShop(ba.shopId) && !ba.isDeleted
+      ),
+      cheques: (this.state.cheques || []).filter(
+        (ch) => matchesShop(ch.shopId) && !ch.isDeleted
       ),
       branches: isSuper ? shops : shops.filter((b) => b.id === activeShopId),
       settings: scopedSettings,
@@ -8401,6 +8454,20 @@ export class StorageRepository {
       netSalesAmount,
       settlementDate: rawSettlementDate,
       expectedSettlementAmount,
+      bankAccountId: saleData.bankAccountId || undefined,
+      bankAccountName:
+        saleData.bankAccountName ||
+        (saleData.bankAccountId
+          ? (() => {
+              const acct = (this.state.bank_accounts || []).find((a) => a.id === saleData.bankAccountId);
+              return acct ? `${acct.bankName} — ${acct.accountName}` : undefined;
+            })()
+          : undefined),
+      bankName:
+        saleData.bankName ||
+        (saleData.bankAccountId
+          ? (this.state.bank_accounts || []).find((a) => a.id === saleData.bankAccountId)?.bankName
+          : undefined),
       notes: finalNotes,
     };
 
@@ -8548,6 +8615,9 @@ export class StorageRepository {
       netSalesAmount: newSale.netSalesAmount,
       settlementDate: newSale.settlementDate,
       expectedSettlementAmount: newSale.expectedSettlementAmount,
+      bankAccountId: newSale.bankAccountId,
+      bankAccountName: newSale.bankAccountName,
+      bankName: newSale.bankName,
       paymentStatus: newSale.dueAmount > 0 ? (newSale.paidAmount > 0 ? 'partial' : 'unpaid') : 'paid',
       paymentMethod: newSale.paymentMethod as any,
       cashierName: newSale.cashierName,
@@ -8663,6 +8733,9 @@ export class StorageRepository {
             partyName: newSale.customerName,
             amount: newSale.splitDetails.benefitPay || 0,
             paymentMethod: 'benefit_pay',
+            bankAccountId: newSale.bankAccountId,
+            bankAccountName: newSale.bankAccountName,
+            bankName: newSale.bankName,
             referenceInvoice: invoiceNumber,
             date: nowStr,
             previousBalance: newSale.grandTotal,
@@ -8680,6 +8753,9 @@ export class StorageRepository {
             partyName: newSale.customerName,
             amount: newSale.splitDetails.card || 0,
             paymentMethod: 'card',
+            bankAccountId: newSale.bankAccountId,
+            bankAccountName: newSale.bankAccountName,
+            bankName: newSale.bankName,
             referenceInvoice: invoiceNumber,
             date: nowStr,
             previousBalance: newSale.grandTotal,
@@ -8689,6 +8765,7 @@ export class StorageRepository {
           });
         }
       } else {
+        const isBankPay = newSale.paymentMethod !== 'cash' && newSale.paymentMethod !== 'customer_credit' && newSale.paymentMethod !== 'customer_advance';
         this.addPaymentTransaction({
           voucherNo: `CR-${invoiceSuffix}`,
           type: 'customer_receipt',
@@ -8697,6 +8774,9 @@ export class StorageRepository {
           partyName: newSale.customerName,
           amount: directPaidAmount,
           paymentMethod: newSale.paymentMethod as any,
+          bankAccountId: isBankPay ? newSale.bankAccountId : undefined,
+          bankAccountName: isBankPay ? newSale.bankAccountName : undefined,
+          bankName: isBankPay ? newSale.bankName : undefined,
           referenceInvoice: invoiceNumber,
           date: nowStr,
           previousBalance: newSale.grandTotal,
@@ -14704,11 +14784,21 @@ export class StorageRepository {
     });
     this.state.staff = this.state.users;
 
-    // Keep linked Field Sales Agent's compensation rule synced when compensation fields change
+    // Keep linked Field Sales Agent synced or clean up when Dual-Role is disabled / promoted to Admin
     const updatedUser = this.state.users.find((u) => u.id === id);
     if (
+      updatedUser &&
+      (updates.alsoEnableAsFieldAgent === false ||
+        (updatedUser.role === 'admin' && updatedUser.alsoEnableAsFieldAgent))
+    ) {
+      this.cleanupDisabledFieldAgentLink(id);
+    } else if (
       updatedUser?.linkedSalesmanId &&
-      (ruleFieldsChanged || updates.monthlySalary !== undefined)
+      (ruleFieldsChanged ||
+        updates.monthlySalary !== undefined ||
+        updates.name !== undefined ||
+        updates.phone !== undefined ||
+        updates.email !== undefined)
     ) {
       const smIdx = (this.state.salesmen || []).findIndex(
         (m) => m.id === updatedUser.linkedSalesmanId
@@ -14717,6 +14807,9 @@ export class StorageRepository {
         const sm = this.state.salesmen[smIdx];
         this.state.salesmen[smIdx] = {
           ...sm,
+          name: updates.name !== undefined ? updatedUser.name : sm.name,
+          phone: updates.phone !== undefined ? (updatedUser.phone || sm.phone) : sm.phone,
+          email: updates.email !== undefined ? updatedUser.email : sm.email,
           monthlySalary: updatedUser.monthlySalary,
           commissionType: updatedUser.commissionType,
           commissionRate: updatedUser.commissionRate,
@@ -14750,6 +14843,9 @@ export class StorageRepository {
 
     if (isTargetSuperAdmin) return;
     if (!isSuper && target.shopId && target.shopId !== activeShopId) return;
+
+    // Cleanly remove or archive any linked Field Agent record so deleted staff never linger in Field Agent lists
+    this.cleanupDisabledFieldAgentLink(id);
 
     const staffShopId = target.shopId || 'all';
     this.recordDeletion({
@@ -15092,6 +15188,12 @@ export class StorageRepository {
     );
     this.state.staff_assignment_logs = (this.state.staff_assignment_logs || []).filter(
       (sal) => sal.shopId !== newShopId
+    );
+    this.state.bank_accounts = (this.state.bank_accounts || []).filter(
+      (ba) => ba.shopId !== newShopId
+    );
+    this.state.cheques = (this.state.cheques || []).filter(
+      (ch) => ch.shopId !== newShopId
     );
 
     this.state.branches = [...current, newShop];
@@ -15895,6 +15997,12 @@ export class StorageRepository {
     );
     this.state.staff_assignment_logs = (this.state.staff_assignment_logs || []).filter(
       (sal) => sal.shopId !== id
+    );
+    this.state.bank_accounts = (this.state.bank_accounts || []).filter(
+      (ba) => ba.shopId !== id
+    );
+    this.state.cheques = (this.state.cheques || []).filter(
+      (ch) => ch.shopId !== id
     );
 
     // 4. Reset activeShopId if the deleted shop was active
@@ -16886,6 +16994,12 @@ export class StorageRepository {
           staff_assignment_logs: Array.isArray(parsed.staff_assignment_logs)
             ? parsed.staff_assignment_logs
             : this.state.staff_assignment_logs || [],
+          bank_accounts: Array.isArray(parsed.bank_accounts)
+            ? parsed.bank_accounts
+            : this.state.bank_accounts || [],
+          cheques: Array.isArray(parsed.cheques)
+            ? parsed.cheques
+            : this.state.cheques || [],
         };
         this.persist();
         try {
@@ -16997,6 +17111,18 @@ export class StorageRepository {
           ...filterOther(this.state.staff_assignment_logs),
           ...tagShop(parsed.staff_assignment_logs),
         ] as StaffAssignmentHistoryEntry[];
+      }
+      if (Array.isArray(parsed.bank_accounts)) {
+        this.state.bank_accounts = [
+          ...filterOther(this.state.bank_accounts),
+          ...tagShop(parsed.bank_accounts),
+        ] as BankAccount[];
+      }
+      if (Array.isArray(parsed.cheques)) {
+        this.state.cheques = [
+          ...filterOther(this.state.cheques),
+          ...tagShop(parsed.cheques),
+        ] as ChequeRecord[];
       }
       if (parsed.settings && typeof parsed.settings === 'object') {
         this.updateSettings(parsed.settings, shopId);
@@ -17179,6 +17305,12 @@ export class StorageRepository {
         : [],
       staff_assignment_logs: Array.isArray(recoveryState.staff_assignment_logs)
         ? recoveryState.staff_assignment_logs
+        : [],
+      bank_accounts: Array.isArray(recoveryState.bank_accounts)
+        ? recoveryState.bank_accounts
+        : [],
+      cheques: Array.isArray(recoveryState.cheques)
+        ? recoveryState.cheques
         : [],
       activeShopId: recoveryState.activeShopId || this.state.activeShopId || 'branch_1',
     };
@@ -17615,9 +17747,9 @@ export class StorageRepository {
       .sort((a, b) => (b.dueBalance || b.balanceDue || 0) - (a.dueBalance || a.balanceDue || 0));
 
     // 10. Salesman Sales / Profit / Collection Statistics for the selected period (Requirement 12)
-    const salesmenStats = (currentData.salesmen || []).map((sm) =>
-      this.getSalesmanStats(sm.id, dateFilter)
-    );
+    const salesmenStats = (currentData.salesmen || [])
+      .filter((sm) => this.isVisibleFieldAgentDirectoryRecord(sm))
+      .map((sm) => this.getSalesmanStats(sm.id, dateFilter));
     const periodSalesmanSales = Number(
       salesmenStats.reduce((sum, st) => sum + st.totalSales, 0).toFixed(3)
     );
@@ -17745,8 +17877,55 @@ export class StorageRepository {
   // FIELD SALES / SALESMEN MANAGEMENT
   // ==========================================
 
+  public isVisibleFieldAgentDirectoryRecord(sm?: Salesman | null): boolean {
+    if (!sm || (sm as any).isDeleted) return false;
+    if (sm.dualRoleDisabled) return false;
+    if (sm.linkedUserId) {
+      const linkedUser = (this.state.users || []).find((u) => u.id === sm.linkedUserId);
+      if (linkedUser) {
+        if ((linkedUser as any).isDeleted) return false;
+        if (linkedUser.alsoEnableAsFieldAgent === false) return false;
+      }
+    }
+    return true;
+  }
+
+  public isActiveFieldAgentRecord(sm?: Salesman | null): boolean {
+    if (!this.isVisibleFieldAgentDirectoryRecord(sm)) return false;
+    if (!sm || sm.active === false) return false;
+    if (sm.linkedUserId) {
+      const linkedUser = (this.state.users || []).find((u) => u.id === sm.linkedUserId);
+      if (linkedUser && linkedUser.active === false) return false;
+    }
+    return true;
+  }
+
+  public getActiveFieldAgentsForDirectory(shopId?: string): Salesman[] {
+    const activeShop = shopId || this.getActiveShopId();
+    const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
+    const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
+    return (this.state.salesmen || []).filter((sm) => {
+      if (!this.isVisibleFieldAgentDirectoryRecord(sm)) return false;
+      if (!isSuperAll && (sm.shopId || 'branch_1') !== targetShop) return false;
+      return true;
+    });
+  }
+
+  public getActiveShopFieldAgents(shopId?: string): Salesman[] {
+    const activeShop = shopId || this.getActiveShopId();
+    const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
+    const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
+    return (this.state.salesmen || []).filter((sm) => {
+      if (!this.isActiveFieldAgentRecord(sm)) return false;
+      if (!isSuperAll && (sm.shopId || 'branch_1') !== targetShop) return false;
+      return true;
+    });
+  }
+
   public getSalesmen(): Salesman[] {
-    return this.getState().salesmen || [];
+    return (this.getState().salesmen || []).filter((sm) =>
+      this.isVisibleFieldAgentDirectoryRecord(sm)
+    );
   }
 
   public getSalesman(id: string): Salesman | undefined {
@@ -17763,6 +17942,7 @@ export class StorageRepository {
     const cleanPhone = (data.phone || '').replace(/\D/g, '');
     const cleanName = (data.name || '').toLowerCase().trim();
     const existing = (this.state.salesmen || []).find((s) => {
+      if ((s as any).isDeleted) return false;
       const sShop = s.shopId || 'branch_1';
       if (sShop !== assignedShopId) return false;
       return (
@@ -17771,6 +17951,14 @@ export class StorageRepository {
       );
     });
     if (existing) {
+      if (existing.dualRoleDisabled && !data.dualRoleDisabled) {
+        return this.updateSalesman(existing.id, {
+          ...data,
+          shopId: assignedShopId,
+          dualRoleDisabled: false,
+          active: data.active !== undefined ? data.active : true,
+        });
+      }
       return existing;
     }
     const newSalesman: Salesman = {
@@ -17778,6 +17966,7 @@ export class StorageRepository {
       id: generateStableUniqueId('sm', `${assignedShopId}_${cleanPhone || cleanName}`),
       shopId: assignedShopId,
       active: data.active !== undefined ? data.active : true,
+      dualRoleDisabled: false,
       openingBalance: typeof data.openingBalance === 'number' ? Math.max(0, Number(data.openingBalance.toFixed(3))) : 0,
       handovers: [],
       remittances: [],
@@ -18440,7 +18629,7 @@ export class StorageRepository {
     const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
     const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
     return (this.state.users || []).filter((u) => {
-      if (!u || u.active === false) return false;
+      if (!u || (u as any).isDeleted || u.active === false) return false;
       const role = normalizeUserRole(u.role);
       const email = (u.email || '').trim().toLowerCase();
       if (role === 'super_admin' || isSuperAdminIdentityEmail(email)) return false;
@@ -18455,7 +18644,7 @@ export class StorageRepository {
     const targetShop = !activeShop || activeShop === 'all' ? 'branch_1' : activeShop;
     const isSuperAll = !shopId && this.isSuperAdmin() && activeShop === 'all';
     return (this.state.users || []).filter((u) => {
-      if (!u) return false;
+      if (!u || (u as any).isDeleted) return false;
       const role = normalizeUserRole(u.role);
       const email = (u.email || '').trim().toLowerCase();
       if (role === 'super_admin' || isSuperAdminIdentityEmail(email)) return false;
@@ -18463,6 +18652,94 @@ export class StorageRepository {
       if (!isSuperAll && (u.shopId || 'branch_1') !== targetShop) return false;
       return true;
     });
+  }
+
+  private salesmanHasHistoricalRecords(smId: string, sm?: Salesman): boolean {
+    if ((this.state.sales || []).some((s) => s.salesmanId === smId)) return true;
+    const targetSm = sm || (this.state.salesmen || []).find((m) => m.id === smId);
+    if (targetSm) {
+      if ((targetSm.handovers && targetSm.handovers.length > 0) || (targetSm.remittances && targetSm.remittances.length > 0)) {
+        return true;
+      }
+      if ((targetSm.openingBalance || 0) > 0) return true;
+    }
+    if ((this.state.staff_commission_payments || []).some((p) => p.salesmanId === smId)) return true;
+    if (
+      (this.state.staff_commission_adjustments || []).some(
+        (a) => a.employeeId === smId || a.linkedSalesmanId === smId
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private cleanupDisabledFieldAgentLink(staffUserId: string): void {
+    const user = (this.state.users || []).find((u) => u.id === staffUserId);
+    if (!user) return;
+    const nowIso = new Date().toISOString();
+    const matchedSalesmen = (this.state.salesmen || []).filter(
+      (m) => m.id === user.linkedSalesmanId || m.linkedUserId === staffUserId
+    );
+    const preservedIds = new Set<string>(user.historicalSalesmanIds || []);
+    const idsToRemove = new Set<string>();
+
+    matchedSalesmen.forEach((sm) => {
+      if (this.salesmanHasHistoricalRecords(sm.id, sm)) {
+        preservedIds.add(sm.id);
+      } else {
+        idsToRemove.add(sm.id);
+      }
+    });
+
+    if (idsToRemove.size > 0) {
+      matchedSalesmen
+        .filter((sm) => idsToRemove.has(sm.id))
+        .forEach((sm) => {
+          const smShopId = sm.shopId || user.shopId || 'branch_1';
+          const cleanPhone = sm.phone ? sm.phone.replace(/\D/g, '') : undefined;
+          this.recordDeletion({
+            id: sm.id,
+            collection: 'salesmen',
+            shopId: smShopId,
+            secondaryKey: cleanPhone
+              ? `${smShopId}_${cleanPhone}`
+              : sm.name
+              ? `${smShopId}_${sm.name.trim().toLowerCase()}`
+              : undefined,
+          });
+        });
+    }
+
+    this.state.salesmen = (this.state.salesmen || [])
+      .filter((m) => !idsToRemove.has(m.id))
+      .map((m) => {
+        if (preservedIds.has(m.id) && (m.id === user.linkedSalesmanId || m.linkedUserId === staffUserId)) {
+          return {
+            ...m,
+            active: false,
+            dualRoleDisabled: true,
+            updatedAt: nowIso,
+          };
+        }
+        return m;
+      });
+
+    const historicalList = Array.from(preservedIds);
+    this.state.users = (this.state.users || []).map((u) => {
+      if (u.id !== staffUserId) return u;
+      const next: UserStaff = {
+        ...u,
+        alsoEnableAsFieldAgent: false,
+        updatedAt: nowIso,
+      };
+      delete next.linkedSalesmanId;
+      if (historicalList.length > 0) {
+        next.historicalSalesmanIds = historicalList;
+      }
+      return next;
+    });
+    this.state.staff = this.state.users;
   }
 
   public linkStaffToFieldAgent(
@@ -18480,27 +18757,47 @@ export class StorageRepository {
     const nowIso = new Date().toISOString();
 
     if (!enable) {
-      this.updateStaff(staffUserId, {
+      this.cleanupDisabledFieldAgentLink(staffUserId);
+      this.persist();
+      const updatedUser = (this.state.users || []).find((u) => u.id === staffUserId) || {
+        ...user,
         alsoEnableAsFieldAgent: false,
-      });
-      const updatedUser = (this.state.users || []).find((u) => u.id === staffUserId) || user;
-      const linkedSm = updatedUser.linkedSalesmanId
-        ? (this.state.salesmen || []).find((m) => m.id === updatedUser.linkedSalesmanId)
-        : undefined;
-      return { user: updatedUser, salesman: linkedSm };
+        linkedSalesmanId: undefined,
+      };
+      return { user: updatedUser, salesman: undefined };
     }
 
     let targetSm: Salesman | undefined;
-    const candidateId = existingSalesmanId || user.linkedSalesmanId;
-    if (candidateId) {
+    const candidateIds = [
+      existingSalesmanId,
+      user.linkedSalesmanId,
+      ...(user.historicalSalesmanIds || []),
+    ].filter(Boolean) as string[];
+
+    for (const cid of candidateIds) {
+      const found = (this.state.salesmen || []).find(
+        (m) => m.id === cid && (m.shopId || 'branch_1') === userShop && !(m as any).isDeleted
+      );
+      if (found) {
+        targetSm = found;
+        break;
+      }
+    }
+
+    if (!targetSm) {
       targetSm = (this.state.salesmen || []).find(
-        (m) => m.id === candidateId && (m.shopId || 'branch_1') === userShop
+        (m) =>
+          (m.shopId || 'branch_1') === userShop &&
+          !(m as any).isDeleted &&
+          m.linkedUserId === staffUserId
       );
     }
+
     if (!targetSm) {
       const cleanPhone = (user.phone || '').replace(/\D/g, '');
       const cleanName = (user.name || '').trim().toLowerCase();
       targetSm = (this.state.salesmen || []).find((m) => {
+        if ((m as any).isDeleted) return false;
         if ((m.shopId || 'branch_1') !== userShop) return false;
         if (m.linkedUserId && m.linkedUserId !== staffUserId) return false;
         return (
@@ -18512,10 +18809,21 @@ export class StorageRepository {
 
     if (targetSm) {
       targetSm = this.updateSalesman(targetSm.id, {
-        active: true,
+        active: user.active !== false,
+        dualRoleDisabled: false,
         linkedUserId: staffUserId,
+        name: targetSm.name || user.name,
         phone: targetSm.phone || user.phone || '',
         email: targetSm.email || user.email,
+        monthlySalary: user.monthlySalary ?? targetSm.monthlySalary ?? 0,
+        commissionType: user.commissionType ?? targetSm.commissionType ?? 'none',
+        commissionRate: user.commissionRate ?? targetSm.commissionRate ?? 0,
+        profitBlockSize: user.profitBlockSize ?? targetSm.profitBlockSize ?? 5,
+        commissionPerBlock: user.commissionPerBlock ?? targetSm.commissionPerBlock ?? 0,
+        fixedAmountPerItem: user.fixedAmountPerItem ?? targetSm.fixedAmountPerItem ?? 0,
+        eligibleCategories: user.eligibleCategories ?? targetSm.eligibleCategories,
+        excludedProductIds: user.excludedProductIds ?? targetSm.excludedProductIds,
+        itemRates: user.itemRates ?? targetSm.itemRates,
       });
     } else {
       targetSm = this.addSalesman({
@@ -18532,10 +18840,32 @@ export class StorageRepository {
         excludedProductIds: user.excludedProductIds,
         itemRates: user.itemRates,
         linkedUserId: staffUserId,
-        active: true,
+        dualRoleDisabled: false,
+        active: user.active !== false,
         openingBalance: 0,
         shopId: userShop,
       });
+    }
+
+    // Deduplicate: ensure no other active Salesman record remains linked to the same staffUserId
+    const extrasToClean = (this.state.salesmen || []).filter(
+      (m) => m.id !== targetSm!.id && m.linkedUserId === staffUserId && !m.dualRoleDisabled
+    );
+    if (extrasToClean.length > 0) {
+      const extraRemoveIds = new Set<string>();
+      const extraArchiveIds = new Set<string>();
+      extrasToClean.forEach((m) => {
+        if (this.salesmanHasHistoricalRecords(m.id, m)) {
+          extraArchiveIds.add(m.id);
+        } else {
+          extraRemoveIds.add(m.id);
+        }
+      });
+      this.state.salesmen = (this.state.salesmen || [])
+        .filter((m) => !extraRemoveIds.has(m.id))
+        .map((m) =>
+          extraArchiveIds.has(m.id) ? { ...m, active: false, dualRoleDisabled: true, updatedAt: nowIso } : m
+        );
     }
 
     this.state.users = (this.state.users || []).map((u) =>
@@ -18595,14 +18925,22 @@ export class StorageRepository {
     const userShopId = user.shopId || 'branch_1';
     const linkedSmId = user.linkedSalesmanId;
     const scopedState = this.getState();
+    const matchedSalesmanIds = new Set<string>(
+      [linkedSmId, ...(user.historicalSalesmanIds || [])].filter(Boolean) as string[]
+    );
+    (scopedState.salesmen || []).forEach((m) => {
+      if ((m.shopId || 'branch_1') === userShopId && m.linkedUserId === staffUserId) {
+        matchedSalesmanIds.add(m.id);
+      }
+    });
 
-    // Deduplicated across both Staff workflow sales and linked Field Agent sales for this employee
+    // Deduplicated across both Staff workflow sales and linked/historical Field Agent sales for this employee
     const seenIds = new Set<string>();
     const allAssignedSales: Sale[] = [];
     (scopedState.sales || []).forEach((s) => {
       if ((s.shopId || 'branch_1') !== userShopId) return;
       const matchesStaff = s.assignedStaffId === staffUserId;
-      const matchesLinkedAgent = Boolean(linkedSmId && s.salesmanId === linkedSmId);
+      const matchesLinkedAgent = Boolean(s.salesmanId && matchedSalesmanIds.has(s.salesmanId));
       if (!matchesStaff && !matchesLinkedAgent) return;
       const key = s.id || s.invoiceNumber;
       if (seenIds.has(key)) return;
@@ -18928,6 +19266,7 @@ export class StorageRepository {
 
     const salesmen = this.getSalesmen().filter((sm) => {
       if (!this.isItemAccessible(sm.shopId)) return false;
+      if (!this.isVisibleFieldAgentDirectoryRecord(sm)) return false;
       if (filterSalesmanId && filterSalesmanId !== 'all') {
         return sm.id === filterSalesmanId;
       }
@@ -18990,7 +19329,9 @@ export class StorageRepository {
     const period = { preset: 'custom' as const, startDate, endDate };
 
     const staffList = this.getAllShopStaffForManagement();
-    const salesmenList = (this.state.salesmen || []).filter((sm) => this.isItemAccessible(sm.shopId));
+    const salesmenList = (this.state.salesmen || []).filter(
+      (sm) => this.isItemAccessible(sm.shopId) && this.isVisibleFieldAgentDirectoryRecord(sm)
+    );
     const allPayments = this.getStaffCommissionPayments(undefined, month);
     const allAdjustments = this.getStaffCommissionAdjustments(undefined, month);
 
@@ -19028,11 +19369,12 @@ export class StorageRepository {
       adjustments: StaffCommissionAdjustment[];
     }> = [];
 
-    // 1. Add all Staff (merging any linked Field Sales Agent into one deduplicated row)
+    // 1. Add all Staff (merging any active linked Field Sales Agent into one deduplicated row)
     staffList.forEach((user) => {
-      const linkedSm = user.linkedSalesmanId
-        ? salesmenList.find((m) => m.id === user.linkedSalesmanId)
-        : undefined;
+      const linkedSm =
+        user.alsoEnableAsFieldAgent && user.linkedSalesmanId
+          ? salesmenList.find((m) => m.id === user.linkedSalesmanId)
+          : undefined;
       if (linkedSm) claimedSalesmanIds.add(linkedSm.id);
 
       const employeeKey = `staff:${user.id}`;
@@ -19217,6 +19559,581 @@ export class StorageRepository {
   }
 
   // ==========================================
+  // STAFF & FIELD AGENT FIFO PROFIT REPORTS ENGINE
+  // ==========================================
+
+  private resolveProfitPeriodOptions(options?: {
+    month?: string;
+    dateFilter?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    };
+  }): {
+    period?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    };
+    month?: string;
+    startDate?: string;
+    endDate?: string;
+    periodLabel: string;
+  } {
+    if (options?.month && /^\d{4}-\d{2}$/.test(options.month)) {
+      const [yearStr, monthStr] = options.month.split('-');
+      const year = parseInt(yearStr, 10) || new Date().getFullYear();
+      const mon = parseInt(monthStr, 10) || (new Date().getMonth() + 1);
+      const startDate = `${year}-${String(mon).padStart(2, '0')}-01`;
+      const lastDay = new Date(year, mon, 0).getDate();
+      const endDate = `${year}-${String(mon).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+      return {
+        period: { preset: 'custom', startDate, endDate },
+        month: options.month,
+        startDate,
+        endDate,
+        periodLabel: `${options.month} (${startDate} to ${endDate})`,
+      };
+    }
+
+    const df = options?.dateFilter;
+    if (!df || !df.preset || df.preset === 'all') {
+      return {
+        period: { preset: 'all' },
+        periodLabel: 'All Time',
+      };
+    }
+
+    const bounds = this.getPeriodBounds(df);
+    if (df.preset === 'custom') {
+      const lbl =
+        df.startDate || df.endDate
+          ? `${df.startDate || '...'} to ${df.endDate || '...'}`
+          : bounds.periodLabel;
+      return {
+        period: df,
+        startDate: df.startDate,
+        endDate: df.endDate,
+        periodLabel: lbl,
+      };
+    }
+
+    return {
+      period: df,
+      periodLabel: bounds.periodLabel,
+    };
+  }
+
+  private buildEmployeeProfitInvoiceRow(
+    sale: Sale,
+    employeeRule: StaffCommissionRule,
+    assigneeType: 'staff' | 'field_agent',
+    assigneeId: string,
+    assigneeName: string
+  ): EmployeeProfitInvoiceRow {
+    const items = Array.isArray(sale.items) ? sale.items : [];
+    const saleNetRevenue = Number(Math.max(0, getSaleRevenue(sale)).toFixed(3));
+    const saleCost = Number(Math.max(0, getSaleCost(sale)).toFixed(3));
+    const saleProfit = Number(getSaleProfit(sale).toFixed(3));
+    const saleDiscount = Number(Math.max(0, sale.discount || 0).toFixed(3));
+    const saleGross = Number((saleNetRevenue + saleDiscount).toFixed(3));
+
+    const snap =
+      sale.commissionSnapshot &&
+      sale.commissionSnapshot.status !== 'unassigned' &&
+      sale.commissionSnapshot.assigneeType !== 'owner_admin' &&
+      sale.commissionSnapshot.assigneeType !== 'none'
+        ? sale.commissionSnapshot
+        : computeSaleCommissionSnapshot(sale, {
+            type: assigneeType,
+            id: assigneeId,
+            name: assigneeName,
+            rule: employeeRule,
+          });
+    const earnedCommission = Number(Math.max(0, snap.earnedCommission || 0).toFixed(3));
+
+    const isItemReturnedFlag = (it: SaleItem) =>
+      Boolean(
+        it.isReturned ||
+          it.isRefunded ||
+          it.returnStatus === 'returned' ||
+          it.returnStatus === 'refunded'
+      );
+
+    const activeIndices: number[] = [];
+    const rawItemCosts: number[] = [];
+    const rawItemNets: number[] = [];
+
+    items.forEach((it, idx) => {
+      const returned = isItemReturnedFlag(it);
+      const qty = Math.max(0, Number(it.quantity || 0));
+      if (returned || qty <= 0) {
+        rawItemCosts.push(0);
+        rawItemNets.push(0);
+      } else {
+        activeIndices.push(idx);
+        const fifoCost =
+          typeof it.totalCost === 'number' && !isNaN(it.totalCost) && it.totalCost >= 0
+            ? it.totalCost
+            : (it.unitCost ?? it.purchasePrice ?? 0) * qty;
+        const lineNet = Math.max(
+          0,
+          it.total ?? (it.unitPrice ?? it.sellingPrice ?? 0) * qty - (it.discount || 0)
+        );
+        rawItemCosts.push(fifoCost);
+        rawItemNets.push(lineNet);
+      }
+    });
+
+    const sumRawCosts = rawItemCosts.reduce((s, c) => s + c, 0);
+    const sumRawNets = rawItemNets.reduce((s, n) => s + n, 0);
+    const activeCount = activeIndices.length;
+
+    const itemRows: EmployeeProfitItemRow[] = items.map((it, idx) => {
+      const returned = isItemReturnedFlag(it);
+      const qty = returned ? 0 : Math.max(0, Number(it.quantity || 0));
+      const unitSellingPrice = Number(
+        (it.unitPrice ?? it.sellingPrice ?? (qty > 0 ? rawItemNets[idx] / qty : 0)).toFixed(3)
+      );
+      if (returned || activeCount === 0) {
+        return {
+          productId: it.productId || '',
+          productName: it.productName || 'Item',
+          category: String(it.category || 'General'),
+          quantity: 0,
+          unitSellingPrice,
+          netRevenue: 0,
+          cost: 0,
+          profit: 0,
+          marginPct: 0,
+          isReturned: returned,
+        };
+      }
+
+      const netShare = sumRawNets > 0 ? rawItemNets[idx] / sumRawNets : 1 / activeCount;
+      const costShare =
+        sumRawCosts > 0
+          ? rawItemCosts[idx] / sumRawCosts
+          : sumRawNets > 0
+          ? rawItemNets[idx] / sumRawNets
+          : 1 / activeCount;
+
+      const netRevenue = Number((saleNetRevenue * netShare).toFixed(3));
+      const cost = Number((saleCost * costShare).toFixed(3));
+      return {
+        productId: it.productId || '',
+        productName: it.productName || 'Item',
+        category: String(it.category || 'General'),
+        quantity: qty,
+        unitSellingPrice,
+        netRevenue,
+        cost,
+        profit: Number((netRevenue - cost).toFixed(3)),
+        marginPct: 0,
+        isReturned: false,
+      };
+    });
+
+    // Reconcile 0.001 BHD rounding residue onto last active item so sum(items) === invoice exactly
+    if (activeIndices.length > 0) {
+      const lastIdx = activeIndices[activeIndices.length - 1];
+      const netDiff = Number(
+        (saleNetRevenue - itemRows.reduce((s, r) => s + r.netRevenue, 0)).toFixed(3)
+      );
+      if (Math.abs(netDiff) > 0 && Math.abs(netDiff) <= 0.05) {
+        itemRows[lastIdx].netRevenue = Number(
+          Math.max(0, itemRows[lastIdx].netRevenue + netDiff).toFixed(3)
+        );
+      }
+      const costDiff = Number((saleCost - itemRows.reduce((s, r) => s + r.cost, 0)).toFixed(3));
+      if (Math.abs(costDiff) > 0 && Math.abs(costDiff) <= 0.05) {
+        itemRows[lastIdx].cost = Number(
+          Math.max(0, itemRows[lastIdx].cost + costDiff).toFixed(3)
+        );
+      }
+
+      // Recompute per-item profits cleanly & reconcile to exact saleProfit (handles card fee/invoice discount accurately)
+      const prelimProfits = itemRows.map((r) => (r.isReturned ? 0 : r.netRevenue - r.cost));
+      const sumPrelim = prelimProfits.reduce((s, p) => s + p, 0);
+      if (Math.abs(saleProfit - sumPrelim) <= 0.02) {
+        itemRows.forEach((r, i) => {
+          r.profit = r.isReturned ? 0 : Number(prelimProfits[i].toFixed(3));
+        });
+        const profDiff = Number(
+          (saleProfit - itemRows.reduce((s, r) => s + r.profit, 0)).toFixed(3)
+        );
+        if (Math.abs(profDiff) > 0) {
+          itemRows[lastIdx].profit = Number((itemRows[lastIdx].profit + profDiff).toFixed(3));
+        }
+      } else {
+        itemRows.forEach((r, i) => {
+          if (r.isReturned) {
+            r.profit = 0;
+            return;
+          }
+          const share =
+            sumPrelim !== 0
+              ? prelimProfits[i] / sumPrelim
+              : r.netRevenue > 0 && saleNetRevenue > 0
+              ? r.netRevenue / saleNetRevenue
+              : 1 / activeIndices.length;
+          r.profit = Number((saleProfit * share).toFixed(3));
+        });
+        const profDiff = Number(
+          (saleProfit - itemRows.reduce((s, r) => s + r.profit, 0)).toFixed(3)
+        );
+        if (Math.abs(profDiff) > 0) {
+          itemRows[lastIdx].profit = Number((itemRows[lastIdx].profit + profDiff).toFixed(3));
+        }
+      }
+
+      itemRows.forEach((r) => {
+        r.marginPct =
+          r.netRevenue > 0 ? Number(((r.profit / r.netRevenue) * 100).toFixed(1)) : 0;
+      });
+    }
+
+    const totalQty = Number(itemRows.reduce((s, r) => s + r.quantity, 0).toFixed(2));
+    const marginPct =
+      saleNetRevenue > 0 ? Number(((saleProfit / saleNetRevenue) * 100).toFixed(1)) : 0;
+
+    return {
+      saleId: sale.id || sale.invoiceNumber,
+      invoiceNumber: sale.invoiceNumber || sale.id,
+      date: String(sale.date || sale.createdAt || ''),
+      customerName: sale.customerName || 'Walk-in Customer',
+      paymentMethod: String(sale.paymentMethod || 'cash'),
+      assignmentMode: String(sale.assignmentMode || (sale.salesmanId ? 'field_agent' : 'staff')),
+      isReassigned: Boolean(sale.staffAssignmentUpdatedAt),
+      grossSales: saleGross,
+      discount: saleDiscount,
+      netSales: saleNetRevenue,
+      cost: saleCost,
+      profit: saleProfit,
+      marginPct,
+      earnedCommission,
+      itemsCount: itemRows.length,
+      totalQty,
+      items: itemRows,
+    };
+  }
+
+  private buildEmployeeProfitReportEntry(params: {
+    employeeKey: string;
+    employeeType: 'staff' | 'field_agent' | 'linked';
+    employeeId?: string;
+    user?: UserStaff;
+    salesman?: Salesman;
+    name: string;
+    roleLabel: string;
+    phone: string;
+    shopId: string;
+    active: boolean;
+    sales: Sale[];
+    refundedSales: Sale[];
+    rule: StaffCommissionRule;
+    earnedCommission: number;
+    monthlySalary: number;
+  }): EmployeeProfitReportEntry {
+    const seen = new Set<string>();
+    const uniqueActiveSales: Sale[] = [];
+    params.sales.forEach((s) => {
+      if (!s || s.status === 'refunded') return;
+      const key = s.id || s.invoiceNumber;
+      if (seen.has(key)) return;
+      seen.add(key);
+      uniqueActiveSales.push(s);
+    });
+
+    uniqueActiveSales.sort((a, b) =>
+      String(a.date || a.createdAt || '').localeCompare(String(b.date || b.createdAt || ''))
+    );
+
+    const assigneeType: 'staff' | 'field_agent' =
+      params.employeeType === 'field_agent' ? 'field_agent' : 'staff';
+    const assigneeId = params.user?.id || params.salesman?.id || params.employeeKey;
+
+    const invoices = uniqueActiveSales.map((s) =>
+      this.buildEmployeeProfitInvoiceRow(s, params.rule, assigneeType, assigneeId, params.name)
+    );
+
+    const totalItemsSold = Number(invoices.reduce((sum, inv) => sum + inv.totalQty, 0).toFixed(2));
+    const grossSales = Number(invoices.reduce((sum, inv) => sum + inv.grossSales, 0).toFixed(3));
+    const totalDiscounts = Number(invoices.reduce((sum, inv) => sum + inv.discount, 0).toFixed(3));
+    const netSales = Number(invoices.reduce((sum, inv) => sum + inv.netSales, 0).toFixed(3));
+    const totalCost = Number(invoices.reduce((sum, inv) => sum + inv.cost, 0).toFixed(3));
+    const totalProfit = Number(invoices.reduce((sum, inv) => sum + inv.profit, 0).toFixed(3));
+    const profitMarginPct =
+      netSales > 0 ? Number(((totalProfit / netSales) * 100).toFixed(1)) : 0;
+
+    return {
+      employeeKey: params.employeeKey,
+      employeeType: params.employeeType,
+      employeeId: params.employeeId,
+      user: params.user,
+      salesman: params.salesman,
+      name: params.name,
+      roleLabel: params.roleLabel,
+      phone: params.phone,
+      shopId: params.shopId,
+      active: params.active,
+      totalInvoices: invoices.length,
+      refundedInvoicesCount: params.refundedSales.length,
+      totalItemsSold,
+      grossSales,
+      totalDiscounts,
+      netSales,
+      totalCost,
+      totalProfit,
+      profitMarginPct,
+      earnedCommission: Number(Math.max(0, params.earnedCommission || 0).toFixed(3)),
+      monthlySalary: Number(Math.max(0, params.monthlySalary || 0).toFixed(3)),
+      invoices,
+      refundedSales: params.refundedSales,
+    };
+  }
+
+  public getStaffProfitReport(
+    staffUserId: string,
+    options?: {
+      month?: string;
+      dateFilter?: {
+        preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+        startDate?: string;
+        endDate?: string;
+      };
+    }
+  ): {
+    report: EmployeeProfitReportEntry | null;
+    month?: string;
+    startDate?: string;
+    endDate?: string;
+    periodLabel: string;
+  } {
+    const resolved = this.resolveProfitPeriodOptions(options);
+    const stats = this.getStaffSalesStats(staffUserId, resolved.period);
+    if (!stats.user) {
+      return {
+        report: null,
+        month: resolved.month,
+        startDate: resolved.startDate,
+        endDate: resolved.endDate,
+        periodLabel: resolved.periodLabel,
+      };
+    }
+
+    const user = stats.user;
+    const linkedSm =
+      user.alsoEnableAsFieldAgent && user.linkedSalesmanId
+        ? (this.state.salesmen || []).find(
+            (m) => m.id === user.linkedSalesmanId && this.isVisibleFieldAgentDirectoryRecord(m)
+          )
+        : undefined;
+
+    const report = this.buildEmployeeProfitReportEntry({
+      employeeKey: `staff:${user.id}`,
+      employeeType: linkedSm ? 'linked' : 'staff',
+      employeeId: user.id,
+      user,
+      salesman: linkedSm,
+      name: user.name,
+      roleLabel: linkedSm
+        ? `${user.customRoleName || user.role} + Field Agent`
+        : user.customRoleName || user.role,
+      phone: user.phone || linkedSm?.phone || '-',
+      shopId: user.shopId || 'branch_1',
+      active: user.active !== false,
+      sales: stats.sales,
+      refundedSales: stats.refundedSales,
+      rule: stats.commissionInfo,
+      earnedCommission: stats.earnedCommission,
+      monthlySalary: stats.monthlySalary,
+    });
+
+    return {
+      report,
+      month: resolved.month,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
+      periodLabel: resolved.periodLabel,
+    };
+  }
+
+  public getFieldAgentProfitReport(
+    salesmanId: string,
+    options?: {
+      month?: string;
+      dateFilter?: {
+        preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+        startDate?: string;
+        endDate?: string;
+      };
+    }
+  ): {
+    report: EmployeeProfitReportEntry | null;
+    month?: string;
+    startDate?: string;
+    endDate?: string;
+    periodLabel: string;
+  } {
+    const resolved = this.resolveProfitPeriodOptions(options);
+    const salesman = this.getSalesman(salesmanId);
+    if (!salesman) {
+      return {
+        report: null,
+        month: resolved.month,
+        startDate: resolved.startDate,
+        endDate: resolved.endDate,
+        periodLabel: resolved.periodLabel,
+      };
+    }
+
+    const stats = this.getSalesmanStats(salesmanId, resolved.period);
+    const smShopId = salesman.shopId || 'branch_1';
+    const nameLower = salesman.name.trim().toLowerCase();
+    const matchesPeriod = resolved.period
+      ? this.getPeriodBounds(resolved.period).matchesDateFilter
+      : () => true;
+    const isSentinel = (val?: string) => {
+      const l = (val || '').trim().toLowerCase();
+      return l === 'not assigned' || l === 'owner / admin' || l === 'owner' || l === 'admin';
+    };
+    const refundedSales = (this.getState().sales || []).filter(
+      (s) =>
+        s.status === 'refunded' &&
+        s.assignmentMode !== 'staff' &&
+        matchesPeriod(s.date || s.createdAt) &&
+        (s.salesmanId === salesmanId ||
+          (salesman.linkedUserId &&
+            s.assignedStaffId === salesman.linkedUserId &&
+            s.assignmentMode === 'field_agent') ||
+          (!s.salesmanId &&
+            !s.assignedStaffId &&
+            (s.shopId || 'branch_1') === smShopId &&
+            s.salesmanName &&
+            !isSentinel(s.salesmanName) &&
+            s.salesmanName.trim().toLowerCase() === nameLower))
+    );
+
+    const linkedUser = salesman.linkedUserId
+      ? (this.state.users || []).find((u) => u.id === salesman.linkedUserId)
+      : undefined;
+    const isDualActive = Boolean(linkedUser && linkedUser.alsoEnableAsFieldAgent);
+
+    const report = this.buildEmployeeProfitReportEntry({
+      employeeKey: `agent:${salesman.id}`,
+      employeeType: isDualActive ? 'linked' : 'field_agent',
+      employeeId: salesman.nationalId || salesman.id,
+      user: linkedUser,
+      salesman,
+      name: salesman.name,
+      roleLabel: isDualActive ? 'Staff + Field Agent' : 'Field Sales Agent',
+      phone: salesman.phone || '-',
+      shopId: smShopId,
+      active: salesman.active !== false,
+      sales: stats.sales,
+      refundedSales,
+      rule: extractEmployeeCommissionRule(salesman),
+      earnedCommission: stats.earnedCommission,
+      monthlySalary: stats.monthlySalary,
+    });
+
+    return {
+      report,
+      month: resolved.month,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
+      periodLabel: resolved.periodLabel,
+    };
+  }
+
+  public getCombinedEmployeeProfitReport(options?: {
+    month?: string;
+    dateFilter?: {
+      preset?: 'today' | 'yesterday' | 'this_week' | 'week' | 'this_month' | 'month' | 'this_year' | 'year' | 'all' | 'custom';
+      startDate?: string;
+      endDate?: string;
+    };
+    roleFilter?: 'all' | 'staff' | 'field_agent' | 'linked';
+    employeeKey?: string;
+  }): CombinedEmployeeProfitSummary {
+    const resolved = this.resolveProfitPeriodOptions(options);
+    const staffList = this.getAllShopStaffForManagement();
+    const salesmenList = (this.state.salesmen || []).filter(
+      (sm) => this.isItemAccessible(sm.shopId) && this.isVisibleFieldAgentDirectoryRecord(sm)
+    );
+
+    const claimedSalesmanIds = new Set<string>();
+    const rows: EmployeeProfitReportEntry[] = [];
+
+    // 1. Staff members (including active dual-role and historical Field Agent sales deduplicated into one row)
+    staffList.forEach((user) => {
+      const res = this.getStaffProfitReport(user.id, options);
+      if (res.report) {
+        if (user.linkedSalesmanId) claimedSalesmanIds.add(user.linkedSalesmanId);
+        (user.historicalSalesmanIds || []).forEach((hid) => claimedSalesmanIds.add(hid));
+        rows.push(res.report);
+      }
+    });
+
+    // 2. Standalone Field Agents (not linked to any Staff record above)
+    salesmenList.forEach((sm) => {
+      if (claimedSalesmanIds.has(sm.id)) return;
+      if (sm.linkedUserId && staffList.some((u) => u.id === sm.linkedUserId)) return;
+      const res = this.getFieldAgentProfitReport(sm.id, options);
+      if (res.report) {
+        rows.push(res.report);
+      }
+    });
+
+    let filtered = rows;
+    if (options?.roleFilter && options.roleFilter !== 'all') {
+      filtered = filtered.filter((r) => r.employeeType === options.roleFilter);
+    }
+    if (options?.employeeKey && options.employeeKey !== 'all') {
+      filtered = filtered.filter(
+        (r) =>
+          r.employeeKey === options.employeeKey ||
+          r.user?.id === options.employeeKey ||
+          r.salesman?.id === options.employeeKey
+      );
+    }
+
+    const totalInvoices = filtered.reduce((s, r) => s + r.totalInvoices, 0);
+    const totalItemsSold = Number(filtered.reduce((s, r) => s + r.totalItemsSold, 0).toFixed(2));
+    const grossSales = Number(filtered.reduce((s, r) => s + r.grossSales, 0).toFixed(3));
+    const totalDiscounts = Number(filtered.reduce((s, r) => s + r.totalDiscounts, 0).toFixed(3));
+    const netSales = Number(filtered.reduce((s, r) => s + r.netSales, 0).toFixed(3));
+    const totalCost = Number(filtered.reduce((s, r) => s + r.totalCost, 0).toFixed(3));
+    const totalProfit = Number(filtered.reduce((s, r) => s + r.totalProfit, 0).toFixed(3));
+    const totalEarnedCommission = Number(
+      filtered.reduce((s, r) => s + r.earnedCommission, 0).toFixed(3)
+    );
+    const profitMarginPct =
+      netSales > 0 ? Number(((totalProfit / netSales) * 100).toFixed(1)) : 0;
+
+    return {
+      month: resolved.month,
+      startDate: resolved.startDate,
+      endDate: resolved.endDate,
+      periodLabel: resolved.periodLabel,
+      rows: filtered,
+      totals: {
+        totalEmployees: filtered.length,
+        totalInvoices,
+        totalItemsSold,
+        grossSales,
+        totalDiscounts,
+        netSales,
+        totalCost,
+        totalProfit,
+        profitMarginPct,
+        totalEarnedCommission,
+      },
+    };
+  }
+
+  // ==========================================
   // CASH & BANK MANAGEMENT ENGINE
   // ==========================================
 
@@ -19373,6 +20290,29 @@ export class StorageRepository {
       });
     }
 
+    const bankAcctMap = new Map<string, BankAccount>();
+    (scoped.bank_accounts || []).forEach((ba) => {
+      if (ba && ba.id && !ba.isDeleted) {
+        bankAcctMap.set(ba.id, ba);
+      }
+    });
+
+    const resolveTxBankMeta = (id?: string, fallbackAcctName?: string, fallbackBankName?: string) => {
+      const matched = id ? bankAcctMap.get(id) : undefined;
+      if (matched) {
+        return {
+          bankAccountId: matched.id,
+          bankAccountName: `${matched.bankName} — ${matched.accountName}`,
+          bankName: matched.bankName,
+        };
+      }
+      return {
+        bankAccountId: id || undefined,
+        bankAccountName: fallbackAcctName || undefined,
+        bankName: fallbackBankName || undefined,
+      };
+    };
+
     if (shopBankOpening > 0) {
       const dt = parseDateTime(shopBankOpeningDate);
       txs.push({
@@ -19382,7 +20322,7 @@ export class StorageRepository {
         dateTime: dt.dateTime,
         timestamp: dt.timestamp - 10000000,
         type: 'opening_balance',
-        typeLabel: 'Opening Bank Balance',
+        typeLabel: 'Opening Bank Balance (General)',
         direction: 'in',
         amount: shopBankOpening,
         paymentMethod: 'bank_transfer',
@@ -19390,9 +20330,36 @@ export class StorageRepository {
         reference: 'OPENING-BANK',
         sourceModule: 'settings',
         partyName: 'Corporate Bank Account',
-        notes: `Initial Bank Balance set by ${shopBankOpeningSetBy || 'Admin'}`,
+        notes: `Initial General Bank Balance set by ${shopBankOpeningSetBy || 'Admin'}`,
       });
     }
+
+    // Per-Account Opening Balances
+    (scoped.bank_accounts || []).forEach((acc) => {
+      if (acc && !acc.isDeleted && (acc.openingBalance || 0) > 0) {
+        const dt = parseDateTime(acc.createdAt);
+        txs.push({
+          id: `op_bal_acct_${acc.id}`,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp - 9999000,
+          type: 'opening_balance',
+          typeLabel: `Opening Balance — ${acc.bankName}`,
+          direction: 'in',
+          amount: Number((acc.openingBalance || 0).toFixed(3)),
+          paymentMethod: 'bank_transfer',
+          source: 'bank',
+          bankAccountId: acc.id,
+          bankAccountName: `${acc.bankName} — ${acc.accountName}`,
+          bankName: acc.bankName,
+          reference: acc.accountNumber || 'OPENING',
+          sourceModule: 'settings',
+          partyName: acc.accountName,
+          notes: `Opening balance for ${acc.bankName} (${acc.accountName})${acc.accountNumber ? ` • A/C ${acc.accountNumber}` : ''}`,
+        });
+      }
+    });
 
     // Map subsequent due settlements on sales to prevent counting settled dues twice
     const subsequentSettlementsByInvoice = new Map<string, number>();
@@ -19431,6 +20398,7 @@ export class StorageRepository {
           ));
       const subsequentPaid = subsequentSettlementsByInvoice.get(s.invoiceNumber) || 0;
       const checkoutPaid = Math.max(0, Number(((s.paidAmount || 0) - subsequentPaid).toFixed(3)));
+      const saleBankMeta = resolveTxBankMeta(s.bankAccountId, s.bankAccountName, s.bankName);
 
       if (s.paymentMethod === 'split' && s.splitDetails) {
         if ((s.splitDetails.cash || 0) > 0) {
@@ -19467,6 +20435,7 @@ export class StorageRepository {
             amount: s.splitDetails.benefitPay || 0,
             paymentMethod: 'benefit_pay',
             source: 'bank',
+            ...saleBankMeta,
             reference: s.invoiceNumber,
             sourceModule: 'sales',
             partyName: s.customerName,
@@ -19488,6 +20457,7 @@ export class StorageRepository {
             amount: s.splitDetails.card || 0,
             paymentMethod: 'card',
             source: 'bank',
+            ...saleBankMeta,
             reference: s.invoiceNumber,
             sourceModule: 'sales',
             partyName: s.customerName,
@@ -19537,6 +20507,7 @@ export class StorageRepository {
               amount: isCard ? (s.expectedSettlementAmount ?? directPaid) : directPaid,
               paymentMethod: s.paymentMethod,
               source: 'bank',
+              ...saleBankMeta,
               reference: s.invoiceNumber,
               sourceModule: 'sales',
               partyName: s.customerName,
@@ -19557,6 +20528,7 @@ export class StorageRepository {
         p.notes?.includes('POS checkout') ||
         p.notes?.includes('Split Payment') ||
         (p.referenceType !== 'account_settlement' && (p.referenceInvoice?.startsWith('QLP-INV-') || Boolean(p.referenceInvoice)) && !p.voucherNo?.startsWith('CR-DUE-'));
+      const pBankMeta = resolveTxBankMeta(p.bankAccountId, p.bankAccountName, p.bankName);
 
       if (isRepairPayment) {
         const isCash = p.paymentMethod === 'cash';
@@ -19572,6 +20544,7 @@ export class StorageRepository {
           amount: p.amount,
           paymentMethod: p.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
           reference: p.voucherNo + (p.referenceInvoice ? ` [${p.referenceInvoice}]` : ''),
           sourceModule: 'repairs',
           partyName: p.partyName,
@@ -19591,6 +20564,7 @@ export class StorageRepository {
           amount: p.amount,
           paymentMethod: p.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
           reference: p.voucherNo,
           sourceModule: 'advance',
           partyName: p.partyName,
@@ -19610,6 +20584,7 @@ export class StorageRepository {
           amount: p.amount,
           paymentMethod: p.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
           reference: p.voucherNo,
           sourceModule: 'advance',
           partyName: p.partyName,
@@ -19629,6 +20604,7 @@ export class StorageRepository {
           amount: p.amount,
           paymentMethod: p.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
           reference: p.voucherNo + (p.referenceInvoice ? ` [${p.referenceInvoice}]` : ''),
           sourceModule: 'payments',
           partyName: p.partyName,
@@ -19679,6 +20655,7 @@ export class StorageRepository {
           amount: po.paidAmount,
           paymentMethod: po.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : resolveTxBankMeta(po.bankAccountId, po.bankAccountName, po.bankName)),
           reference: po.purchaseNumber,
           sourceModule: 'purchases',
           partyName: po.supplierName,
@@ -19711,6 +20688,7 @@ export class StorageRepository {
           amount: p.amount,
           paymentMethod: p.paymentMethod,
           source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : resolveTxBankMeta(p.bankAccountId, p.bankAccountName, p.bankName)),
           reference: p.voucherNo + (p.referenceInvoice ? ` [${p.referenceInvoice}]` : ''),
           sourceModule: 'payments',
           partyName: p.partyName,
@@ -19735,6 +20713,7 @@ export class StorageRepository {
         amount: e.amount,
         paymentMethod: e.paymentMethod,
         source: isCash ? 'cash' : 'bank',
+        ...(isCash ? {} : resolveTxBankMeta(e.bankAccountId, e.bankAccountName, e.bankName)),
         reference: e.referenceNo || `EXP-${e.id.slice(-5)}`,
         sourceModule: 'expenses',
         partyName: e.category,
@@ -19768,10 +20747,37 @@ export class StorageRepository {
         amount: bp.amount,
         paymentMethod: bp.paymentMethod || (isCash ? 'cash' : 'bank_transfer'),
         source: isCash ? 'cash' : 'bank',
+        ...(isCash ? {} : resolveTxBankMeta(bp.bankAccountId, bp.bankAccountName, bp.bankName)),
         reference: bp.paymentNumber + (bp.reference ? ` [${bp.reference}]` : ''),
         sourceModule: 'business_transactions',
         partyName: bp.partyName || (bp.partyType ? `${bp.partyType.toUpperCase()}` : 'Business Transaction'),
         notes: bp.notes || (isPaymentIn ? 'Business Payment In' : 'Business Payment Out'),
+      });
+    });
+
+    // 9. Cleared Cheques / PDC (STRICT ACCOUNTING RULE: Only status === 'cleared' updates Bank ledger)
+    (scoped.cheques || []).forEach((ch) => {
+      if (!ch || ch.isDeleted || ch.status !== 'cleared' || (ch.amount || 0) <= 0) return;
+      const isIncoming = ch.direction === 'incoming';
+      const dt = parseDateTime(ch.clearedDate || ch.dueDate || ch.issueDate);
+      const chBankMeta = resolveTxBankMeta(ch.bankAccountId, ch.bankAccountName, ch.bankName);
+      txs.push({
+        id: `cheque_clr_${ch.id}`,
+        date: dt.date,
+        time: dt.time,
+        dateTime: dt.dateTime,
+        timestamp: dt.timestamp,
+        type: isIncoming ? 'cheque_cleared_in' : 'cheque_cleared_out',
+        typeLabel: isIncoming ? 'Cheque Cleared (Incoming)' : 'Cheque Cleared (Outgoing)',
+        direction: isIncoming ? 'in' : 'out',
+        amount: Number((ch.amount || 0).toFixed(3)),
+        paymentMethod: 'cheque',
+        source: 'bank',
+        ...chBankMeta,
+        reference: `CHQ-${ch.chequeNumber}`,
+        sourceModule: 'cheques',
+        partyName: ch.partyName,
+        notes: `${isIncoming ? 'Incoming' : 'Outgoing'} Cheque #${ch.chequeNumber} (${ch.bankName}) cleared • Due: ${ch.dueDate}${ch.notes ? ` — ${ch.notes}` : ''}`,
       });
     });
 
@@ -19781,6 +20787,8 @@ export class StorageRepository {
 
   public getCashAndBankSummary(): CashBankSummary {
     const transactions = this.getCashAndBankTransactions();
+    const scopedState = this.getState();
+    const scopedAccounts = (scopedState.bank_accounts || []).filter((ba) => !ba.isDeleted);
     const activeShopId = this.getActiveShopId();
     const isMainShop = activeShopId === 'branch_1' || activeShopId === 'all';
     const currentShop = this.getAllShopsRaw().find((b) => b.id === activeShopId);
@@ -19788,9 +20796,33 @@ export class StorageRepository {
     const cashOpeningBalance = isMainShop
       ? (this.state.cashOpeningBalance || 0)
       : (currentShop?.settings?.cashOpeningBalance || 0);
-    const bankOpeningBalance = isMainShop
+    const shopBankOpening = isMainShop
       ? (this.state.bankOpeningBalance || 0)
       : (currentShop?.settings?.bankOpeningBalance || 0);
+
+    const accountsOpeningTotal = scopedAccounts.reduce(
+      (sum, acc) => sum + Math.max(0, Number(acc.openingBalance) || 0),
+      0
+    );
+    const bankOpeningBalance = Number((shopBankOpening + accountsOpeningTotal).toFixed(3));
+
+    const accountBucketMap = new Map<string, BankAccountBalanceSummary>();
+    scopedAccounts.forEach((acc) => {
+      const op = Number(Math.max(0, Number(acc.openingBalance) || 0).toFixed(3));
+      accountBucketMap.set(acc.id, {
+        account: acc,
+        openingBalance: op,
+        totalIn: 0,
+        totalOut: 0,
+        clearedChequesIn: 0,
+        clearedChequesOut: 0,
+        currentBalance: op,
+        transactionCount: 0,
+      });
+    });
+
+    let unassignedBankIn = 0;
+    let unassignedBankOut = 0;
 
     let cashSalesIn = 0;
     let customerDueCashIn = 0;
@@ -19806,11 +20838,13 @@ export class StorageRepository {
     let bankSalesIn = 0;
     let customerDueBankIn = 0;
     let repairBankIn = 0;
+    let clearedChequesIn = 0;
     let otherBankIn = 0;
 
     let bankPurchasesOut = 0;
     let bankExpensesOut = 0;
     let supplierDueBankOut = 0;
+    let clearedChequesOut = 0;
     let otherBankOut = 0;
 
     transactions.forEach((tx) => {
@@ -19835,26 +20869,59 @@ export class StorageRepository {
           if (tx.type === 'bank_sale') bankSalesIn += tx.amount;
           else if (tx.type === 'customer_due_collection') customerDueBankIn += tx.amount;
           else if (tx.type === 'repair_payment') repairBankIn += tx.amount;
+          else if (tx.type === 'cheque_cleared_in') clearedChequesIn += tx.amount;
           else otherBankIn += tx.amount;
         } else {
           if (tx.type === 'bank_purchase') bankPurchasesOut += tx.amount;
           else if (tx.type === 'bank_expense') bankExpensesOut += tx.amount;
           else if (tx.type === 'supplier_due_payment') supplierDueBankOut += tx.amount;
+          else if (tx.type === 'cheque_cleared_out') clearedChequesOut += tx.amount;
           else otherBankOut += tx.amount;
+        }
+
+        const bucket = tx.bankAccountId ? accountBucketMap.get(tx.bankAccountId) : undefined;
+        if (bucket) {
+          bucket.transactionCount += 1;
+          if (tx.direction === 'in') {
+            bucket.totalIn = Number((bucket.totalIn + tx.amount).toFixed(3));
+            if (tx.type === 'cheque_cleared_in') {
+              bucket.clearedChequesIn = Number((bucket.clearedChequesIn + tx.amount).toFixed(3));
+            }
+          } else {
+            bucket.totalOut = Number((bucket.totalOut + tx.amount).toFixed(3));
+            if (tx.type === 'cheque_cleared_out') {
+              bucket.clearedChequesOut = Number((bucket.clearedChequesOut + tx.amount).toFixed(3));
+            }
+          }
+        } else {
+          if (tx.direction === 'in') unassignedBankIn += tx.amount;
+          else unassignedBankOut += tx.amount;
         }
       }
     });
+
+    const accountBalances: BankAccountBalanceSummary[] = Array.from(accountBucketMap.values()).map((b) => ({
+      ...b,
+      currentBalance: Number((b.openingBalance + b.totalIn - b.totalOut).toFixed(3)),
+    }));
+
+    const unassignedBankOpeningBalance = Number(shopBankOpening.toFixed(3));
+    const roundedUnassignedIn = Number(unassignedBankIn.toFixed(3));
+    const roundedUnassignedOut = Number(unassignedBankOut.toFixed(3));
+    const unassignedBankBalance = Number(
+      (unassignedBankOpeningBalance + roundedUnassignedIn - roundedUnassignedOut).toFixed(3)
+    );
 
     const totalCashIn = Number((cashSalesIn + customerDueCashIn + salesmanHandoversIn + repairCashIn + otherCashIn).toFixed(3));
     const totalCashOut = Number((cashPurchasesOut + cashExpensesOut + supplierDueCashOut + otherCashOut).toFixed(3));
     const mainShopCashBalance = Number((cashOpeningBalance + totalCashIn - totalCashOut).toFixed(3));
 
-    const totalBankIn = Number((bankSalesIn + customerDueBankIn + repairBankIn + otherBankIn).toFixed(3));
-    const totalBankOut = Number((bankPurchasesOut + bankExpensesOut + supplierDueBankOut + otherBankOut).toFixed(3));
+    const totalBankIn = Number((bankSalesIn + customerDueBankIn + repairBankIn + clearedChequesIn + otherBankIn).toFixed(3));
+    const totalBankOut = Number((bankPurchasesOut + bankExpensesOut + supplierDueBankOut + clearedChequesOut + otherBankOut).toFixed(3));
     const bankBalance = Number((bankOpeningBalance + totalBankIn - totalBankOut).toFixed(3));
 
     let salesmanHandCashTotal = 0;
-    (this.getState().salesmen || []).forEach((sm) => {
+    (scopedState.salesmen || []).forEach((sm) => {
       const stats = this.getSalesmanStats(sm.id);
       salesmanHandCashTotal += stats.currentHandCash;
     });
@@ -19886,6 +20953,14 @@ export class StorageRepository {
       bankPurchasesOut: Number(bankPurchasesOut.toFixed(3)),
       bankExpensesOut: Number(bankExpensesOut.toFixed(3)),
       supplierDueBankOut: Number(supplierDueBankOut.toFixed(3)),
+      clearedChequesIn: Number(clearedChequesIn.toFixed(3)),
+      clearedChequesOut: Number(clearedChequesOut.toFixed(3)),
+      accountBalances,
+      unassignedBankOpeningBalance,
+      unassignedBankIn: roundedUnassignedIn,
+      unassignedBankOut: roundedUnassignedOut,
+      unassignedBankBalance,
+      pendingChequesSummary: this.getChequeSummary(),
     };
   }
 
@@ -19970,6 +21045,50 @@ export class StorageRepository {
         success: true,
         message: `Bank Opening Balance of ${formatBHD(prev)} has been deleted/reset to 0.000 BHD.`,
         reversedAmount: prev,
+        affectedAccount: 'bank',
+      };
+    }
+
+    if (transactionId.startsWith('op_bal_acct_')) {
+      const acctId = transactionId.replace('op_bal_acct_', '');
+      const acct = (this.state.bank_accounts || []).find((a) => a.id === acctId && !a.isDeleted);
+      if (!acct) {
+        return { success: false, message: 'Bank account not found.', error: 'Not found' };
+      }
+      if (!this.isItemAccessible(acct.shopId)) {
+        return { success: false, message: 'Forbidden: Access denied to bank account from another shop.', error: 'Forbidden' };
+      }
+      const prev = acct.openingBalance || 0;
+      acct.openingBalance = 0;
+      acct.updatedAt = new Date().toISOString();
+      this.persist();
+      return {
+        success: true,
+        message: `Opening balance of ${formatBHD(prev)} for ${acct.bankName} (${acct.accountName}) reset to 0.000 BHD.`,
+        reversedAmount: prev,
+        affectedAccount: 'bank',
+      };
+    }
+
+    // Cleared Cheque Reversal (reverts status to Pending without deleting the cheque record)
+    if (transactionId.startsWith('cheque_clr_')) {
+      const chequeId = transactionId.replace('cheque_clr_', '');
+      const cheque = (this.state.cheques || []).find((c) => c.id === chequeId && !c.isDeleted);
+      if (!cheque) {
+        return { success: false, message: 'Cleared cheque record not found.', error: 'Not found' };
+      }
+      if (!this.isItemAccessible(cheque.shopId)) {
+        return { success: false, message: 'Forbidden: Access denied to cheque from another shop.', error: 'Forbidden' };
+      }
+      const amt = cheque.amount || 0;
+      cheque.status = 'pending';
+      cheque.clearedDate = undefined;
+      cheque.updatedAt = new Date().toISOString();
+      this.persist();
+      return {
+        success: true,
+        message: `Cheque #${cheque.chequeNumber} (${formatBHD(amt)}) clearance reversed: Status set back to Pending and Bank balance restored.`,
+        reversedAmount: amt,
         affectedAccount: 'bank',
       };
     }
@@ -20359,6 +21478,7 @@ export class StorageRepository {
       amount?: number;
       source?: 'cash' | 'bank';
       paymentMethod?: string;
+      bankAccountId?: string;
       date?: string;
       notes?: string;
       partyName?: string;
@@ -20382,6 +21502,10 @@ export class StorageRepository {
     const activeShopId = this.getActiveShopId();
     const isMainShop = activeShopId === 'branch_1' || activeShopId === 'all' || this.isSuperAdmin();
 
+    const resolvedAcct = updates.bankAccountId
+      ? (this.state.bank_accounts || []).find((a) => a.id === updates.bankAccountId && !a.isDeleted)
+      : undefined;
+
     // 1. Opening Balances
     if (transactionId === 'op_bal_cash') {
       if (!isMainShop) return { success: false, message: 'Forbidden: Access restricted.', error: 'Forbidden' };
@@ -20401,6 +21525,41 @@ export class StorageRepository {
       if (updates.date) this.state.bankOpeningBalanceDate = updates.date;
       this.persist();
       return { success: true, message: `Bank Opening Balance updated to ${formatBHD(this.state.bankOpeningBalance)}.` };
+    }
+
+    if (transactionId.startsWith('op_bal_acct_')) {
+      const acctId = transactionId.replace('op_bal_acct_', '');
+      const acct = (this.state.bank_accounts || []).find((a) => a.id === acctId && !a.isDeleted);
+      if (!acct) return { success: false, message: 'Bank account not found.', error: 'Not found' };
+      if (!this.isItemAccessible(acct.shopId)) return { success: false, message: 'Forbidden: Access restricted.', error: 'Forbidden' };
+      if (updates.amount !== undefined && !isNaN(updates.amount)) {
+        acct.openingBalance = Math.max(0, Number(updates.amount.toFixed(3)));
+      }
+      acct.updatedAt = new Date().toISOString();
+      this.persist();
+      return { success: true, message: `${acct.bankName} (${acct.accountName}) opening balance updated to ${formatBHD(acct.openingBalance)}.` };
+    }
+
+    // Cleared Cheque Transaction Edit
+    if (transactionId.startsWith('cheque_clr_')) {
+      const chequeId = transactionId.replace('cheque_clr_', '');
+      const cheque = (this.state.cheques || []).find((c) => c.id === chequeId && !c.isDeleted);
+      if (!cheque) return { success: false, message: 'Cheque not found.', error: 'Not found' };
+      if (!this.isItemAccessible(cheque.shopId)) return { success: false, message: 'Forbidden: Access restricted.', error: 'Forbidden' };
+      if (updates.amount !== undefined && !isNaN(updates.amount)) {
+        cheque.amount = Math.max(0.001, Number(updates.amount.toFixed(3)));
+      }
+      if (updates.date) cheque.clearedDate = updates.date;
+      if (updates.notes !== undefined) cheque.notes = updates.notes;
+      if (updates.partyName) cheque.partyName = updates.partyName;
+      if (updates.bankAccountId !== undefined) {
+        cheque.bankAccountId = updates.bankAccountId || undefined;
+        cheque.bankAccountName = resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined;
+        if (resolvedAcct) cheque.bankName = resolvedAcct.bankName;
+      }
+      cheque.updatedAt = new Date().toISOString();
+      this.persist();
+      return { success: true, message: `Cleared Cheque #${cheque.chequeNumber} updated. Balances refreshed.` };
     }
 
     // 2. Sales Transactions
@@ -20435,6 +21594,16 @@ export class StorageRepository {
         sale.paymentMethod = updates.source === 'cash' ? 'cash' : 'benefit_pay';
       }
 
+      if (updates.source === 'cash') {
+        sale.bankAccountId = undefined;
+        sale.bankAccountName = undefined;
+        sale.bankName = undefined;
+      } else if (updates.bankAccountId !== undefined) {
+        sale.bankAccountId = updates.bankAccountId || undefined;
+        sale.bankAccountName = resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined;
+        sale.bankName = resolvedAcct?.bankName;
+      }
+
       if (updates.date) sale.date = updates.date;
       if (updates.notes !== undefined) sale.notes = updates.notes;
 
@@ -20445,6 +21614,9 @@ export class StorageRepository {
         inv.dueAmount = newDue;
         inv.paymentStatus = newDue <= 0.0001 ? 'paid' : (newPaid > 0 ? 'partial' : 'unpaid');
         inv.status = newDue <= 0.0001 ? 'paid' : 'partial';
+        inv.bankAccountId = sale.bankAccountId;
+        inv.bankAccountName = sale.bankAccountName;
+        inv.bankName = sale.bankName;
       }
 
       this.reconcileCustomerDues();
@@ -20471,6 +21643,15 @@ export class StorageRepository {
       if (updates.date) payment.date = updates.date;
       if (updates.notes !== undefined) payment.notes = updates.notes;
       if (updates.partyName) payment.partyName = updates.partyName;
+      if (updates.source === 'cash') {
+        payment.bankAccountId = undefined;
+        payment.bankAccountName = undefined;
+        payment.bankName = undefined;
+      } else if (updates.bankAccountId !== undefined) {
+        payment.bankAccountId = updates.bankAccountId || undefined;
+        payment.bankAccountName = resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined;
+        payment.bankName = resolvedAcct?.bankName;
+      }
 
       // If customer receipt linked to invoice
       if (payment.type === 'customer_receipt' && payment.referenceInvoice) {
@@ -20547,6 +21728,9 @@ export class StorageRepository {
         paymentMethod: (updates.paymentMethod || (updates.source === 'bank' ? 'benefit_pay' : 'cash')) as any,
         date: updates.date || expense.date,
         notes: updates.notes !== undefined ? updates.notes : expense.notes,
+        bankAccountId: updates.source === 'cash' ? undefined : (updates.bankAccountId !== undefined ? updates.bankAccountId || undefined : expense.bankAccountId),
+        bankAccountName: updates.source === 'cash' ? undefined : (updates.bankAccountId !== undefined ? (resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined) : expense.bankAccountName),
+        bankName: updates.source === 'cash' ? undefined : (updates.bankAccountId !== undefined ? resolvedAcct?.bankName : expense.bankName),
       });
       this.persist();
       return { success: true, message: `Expense record updated. Net Profit and Balances refreshed.` };
@@ -20568,6 +21752,15 @@ export class StorageRepository {
         po.dueAmount = Math.max(0, Number((po.grandTotal - newPaid).toFixed(3)));
         if (updates.paymentMethod) po.paymentMethod = updates.paymentMethod as any;
         if (updates.date) po.date = updates.date;
+        if (updates.source === 'cash') {
+          po.bankAccountId = undefined;
+          po.bankAccountName = undefined;
+          po.bankName = undefined;
+        } else if (updates.bankAccountId !== undefined) {
+          po.bankAccountId = updates.bankAccountId || undefined;
+          po.bankAccountName = resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined;
+          po.bankName = resolvedAcct?.bankName;
+        }
 
         if (po.supplierId) {
           const sup = this.state.suppliers.find((s) => s.id === po.supplierId);
@@ -20579,6 +21772,37 @@ export class StorageRepository {
 
         this.persist();
         return { success: true, message: `Purchase transaction updated. Balances refreshed.` };
+      }
+    }
+
+    // 7. Business Transactions (biz_pay_*)
+    if (transactionId.startsWith('biz_pay_')) {
+      const bpId = transactionId.replace('biz_pay_', '');
+      const bp = (this.state.business_payments || []).find((b) => b.id === bpId);
+      if (bp) {
+        if (!this.isItemAccessible(bp.shopId)) {
+          return { success: false, message: 'Forbidden: Access denied to payment from another shop.', error: 'Forbidden' };
+        }
+        if (updates.amount !== undefined && !isNaN(updates.amount)) {
+          bp.amount = Math.max(0.001, Number(updates.amount.toFixed(3)));
+        }
+        if (updates.source) bp.destinationSource = updates.source;
+        if (updates.paymentMethod) bp.paymentMethod = updates.paymentMethod;
+        if (updates.date) bp.date = updates.date;
+        if (updates.notes !== undefined) bp.notes = updates.notes;
+        if (updates.partyName) bp.partyName = updates.partyName;
+        if (updates.source === 'cash') {
+          bp.bankAccountId = undefined;
+          bp.bankAccountName = undefined;
+          bp.bankName = undefined;
+        } else if (updates.bankAccountId !== undefined) {
+          bp.bankAccountId = updates.bankAccountId || undefined;
+          bp.bankAccountName = resolvedAcct ? `${resolvedAcct.bankName} — ${resolvedAcct.accountName}` : undefined;
+          bp.bankName = resolvedAcct?.bankName;
+        }
+        bp.updatedAt = new Date().toISOString();
+        this.persist();
+        return { success: true, message: `Business payment ${bp.paymentNumber} updated. Balances refreshed.` };
       }
     }
 
@@ -23344,6 +24568,476 @@ export class StorageRepository {
       updatedSale,
       historyEntry,
     };
+  }
+
+  // ==========================================
+  // MULTIPLE BANK ACCOUNTS & CHEQUE / PDC ENGINE
+  // ==========================================
+
+  public getBankAccounts(targetShopId?: string): BankAccount[] {
+    const shopId = (targetShopId || this.getActiveShopId() || 'branch_1').trim();
+    const isAll = this.isSuperAdmin() && (!targetShopId || targetShopId === 'all') && shopId === 'all';
+    const raw = (this.state.bank_accounts || []).filter((ba) => ba && !ba.isDeleted);
+    const filtered = isAll
+      ? raw
+      : raw.filter((ba) => (ba.shopId || 'branch_1') === shopId);
+    return [...filtered].sort((a, b) => {
+      if (Boolean(b.isDefault) !== Boolean(a.isDefault)) return b.isDefault ? 1 : -1;
+      return (a.bankName || '').localeCompare(b.bankName || '') || (a.accountName || '').localeCompare(b.accountName || '');
+    });
+  }
+
+  public getActiveShopBankAccounts(targetShopId?: string): BankAccount[] {
+    return this.getBankAccounts(targetShopId).filter((ba) => ba.active !== false);
+  }
+
+  public getBankAccountBalances(targetShopId?: string): BankAccountBalanceSummary[] {
+    const accounts = this.getBankAccounts(targetShopId);
+    const accountMap = new Map<string, BankAccountBalanceSummary>();
+    accounts.forEach((acc) => {
+      const opening = Number(Math.max(0, Number(acc.openingBalance) || 0).toFixed(3));
+      accountMap.set(acc.id, {
+        account: acc,
+        openingBalance: opening,
+        totalIn: 0,
+        totalOut: 0,
+        clearedChequesIn: 0,
+        clearedChequesOut: 0,
+        currentBalance: opening,
+        transactionCount: 0,
+      });
+    });
+
+    const txs = this.getCashAndBankTransactions();
+    txs.forEach((tx) => {
+      if (tx.source !== 'bank' || tx.type === 'opening_balance' || !tx.bankAccountId) return;
+      const bucket = accountMap.get(tx.bankAccountId);
+      if (!bucket) return;
+      bucket.transactionCount += 1;
+      if (tx.direction === 'in') {
+        bucket.totalIn = Number((bucket.totalIn + tx.amount).toFixed(3));
+        if (tx.type === 'cheque_cleared_in') {
+          bucket.clearedChequesIn = Number((bucket.clearedChequesIn + tx.amount).toFixed(3));
+        }
+      } else {
+        bucket.totalOut = Number((bucket.totalOut + tx.amount).toFixed(3));
+        if (tx.type === 'cheque_cleared_out') {
+          bucket.clearedChequesOut = Number((bucket.clearedChequesOut + tx.amount).toFixed(3));
+        }
+      }
+    });
+
+    return Array.from(accountMap.values()).map((b) => ({
+      ...b,
+      currentBalance: Number((b.openingBalance + b.totalIn - b.totalOut).toFixed(3)),
+    }));
+  }
+
+  public addBankAccount(params: {
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    iban?: string;
+    openingBalance?: number;
+    active?: boolean;
+    isDefault?: boolean;
+    notes?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; account?: BankAccount } {
+    const bankName = (params.bankName || '').trim();
+    const accountName = (params.accountName || '').trim();
+    const accountNumber = (params.accountNumber || '').trim();
+    if (!bankName || !accountName || !accountNumber) {
+      return { success: false, error: 'Bank Name, Account Name, and Account Number are required.' };
+    }
+    const shopId = (params.shopId || this.resolveNewItemShopId() || 'branch_1').trim();
+    const openingBalance = Math.max(0, Number((Number(params.openingBalance) || 0).toFixed(3)));
+    const nowIso = new Date().toISOString();
+
+    if (!Array.isArray(this.state.bank_accounts)) {
+      this.state.bank_accounts = [];
+    }
+    const existingForShop = this.state.bank_accounts.filter((a) => !a.isDeleted && (a.shopId || 'branch_1') === shopId);
+    const shouldBeDefault = Boolean(params.isDefault) || existingForShop.length === 0;
+
+    if (shouldBeDefault) {
+      this.state.bank_accounts = this.state.bank_accounts.map((a) =>
+        (a.shopId || 'branch_1') === shopId ? { ...a, isDefault: false } : a
+      );
+    }
+
+    const account: BankAccount = {
+      id: generateStableUniqueId('bankacct', `${shopId}_${accountNumber}`),
+      shopId,
+      bankName,
+      accountName,
+      accountNumber,
+      iban: params.iban?.trim() || undefined,
+      openingBalance,
+      active: params.active !== false,
+      isDefault: shouldBeDefault,
+      notes: params.notes?.trim() || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.bank_accounts = [...this.state.bank_accounts, account];
+    this.persist();
+    return { success: true, account };
+  }
+
+  public updateBankAccount(
+    id: string,
+    updates: Partial<Omit<BankAccount, 'id' | 'shopId' | 'createdAt'>>
+  ): { success: boolean; error?: string; account?: BankAccount } {
+    const list = this.state.bank_accounts || [];
+    const target = list.find((a) => a.id === id && !a.isDeleted);
+    if (!target) return { success: false, error: 'Bank account not found.' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Access denied to bank account from another shop.' };
+    }
+
+    const shopId = target.shopId || 'branch_1';
+    const nowIso = new Date().toISOString();
+    const nextBankName = updates.bankName !== undefined ? updates.bankName.trim() : target.bankName;
+    const nextAcctName = updates.accountName !== undefined ? updates.accountName.trim() : target.accountName;
+    const nextAcctNum = updates.accountNumber !== undefined ? updates.accountNumber.trim() : target.accountNumber;
+    if (!nextBankName || !nextAcctName || !nextAcctNum) {
+      return { success: false, error: 'Bank Name, Account Name, and Account Number cannot be empty.' };
+    }
+
+    const nextOpening =
+      updates.openingBalance !== undefined
+        ? Math.max(0, Number((Number(updates.openingBalance) || 0).toFixed(3)))
+        : target.openingBalance;
+
+    const settingDefault = updates.isDefault === true;
+    let updatedAccount: BankAccount = {
+      ...target,
+      ...updates,
+      bankName: nextBankName,
+      accountName: nextAcctName,
+      accountNumber: nextAcctNum,
+      iban: updates.iban !== undefined ? (updates.iban.trim() || undefined) : target.iban,
+      openingBalance: nextOpening,
+      notes: updates.notes !== undefined ? (updates.notes.trim() || undefined) : target.notes,
+      updatedAt: nowIso,
+    };
+
+    this.state.bank_accounts = list.map((a) => {
+      if (a.id === id) return updatedAccount;
+      if (settingDefault && (a.shopId || 'branch_1') === shopId) {
+        return { ...a, isDefault: false };
+      }
+      return a;
+    });
+
+    this.persist();
+    return { success: true, account: updatedAccount };
+  }
+
+  public deleteBankAccount(id: string): { success: boolean; error?: string } {
+    const list = this.state.bank_accounts || [];
+    const target = list.find((a) => a.id === id && !a.isDeleted);
+    if (!target) return { success: false, error: 'Bank account not found.' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Access denied to bank account from another shop.' };
+    }
+
+    const acctShopId = target.shopId || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'bank_accounts',
+      shopId: acctShopId,
+    });
+
+    this.state.bank_accounts = list.filter((a) => a.id !== id);
+    if (target.isDefault) {
+      const nextFallback = this.state.bank_accounts.find((a) => !a.isDeleted && (a.shopId || 'branch_1') === acctShopId);
+      if (nextFallback) {
+        nextFallback.isDefault = true;
+      }
+    }
+    this.persist();
+    return { success: true };
+  }
+
+  public getCheques(targetShopId?: string): ChequeRecord[] {
+    const shopId = (targetShopId || this.getActiveShopId() || 'branch_1').trim();
+    const isAll = this.isSuperAdmin() && (!targetShopId || targetShopId === 'all') && shopId === 'all';
+    const raw = (this.state.cheques || []).filter((c) => c && !c.isDeleted);
+    const filtered = isAll
+      ? raw
+      : raw.filter((c) => (c.shopId || 'branch_1') === shopId);
+    return [...filtered].sort(
+      (a, b) => (a.dueDate || '').localeCompare(b.dueDate || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+    );
+  }
+
+  public getChequeSummary(targetShopId?: string): ChequeSummaryStats {
+    const cheques = this.getCheques(targetShopId);
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const soonDate = new Date();
+    soonDate.setDate(soonDate.getDate() + 7);
+    const soonLimitStr = soonDate.toISOString().slice(0, 10);
+
+    const stats: ChequeSummaryStats = {
+      totalCount: cheques.length,
+      pendingCount: 0,
+      depositedCount: 0,
+      clearedCount: 0,
+      bouncedCount: 0,
+      cancelledCount: 0,
+      upcomingCount: 0,
+      upcomingAmount: 0,
+      dueSoonCount: 0,
+      dueSoonAmount: 0,
+      overdueCount: 0,
+      overdueAmount: 0,
+      pendingInAmount: 0,
+      pendingOutAmount: 0,
+      clearedInAmount: 0,
+      clearedOutAmount: 0,
+    };
+
+    cheques.forEach((c) => {
+      const amt = Number(c.amount) || 0;
+      if (c.status === 'pending') stats.pendingCount += 1;
+      else if (c.status === 'deposited') stats.depositedCount += 1;
+      else if (c.status === 'cleared') stats.clearedCount += 1;
+      else if (c.status === 'bounced') stats.bouncedCount += 1;
+      else if (c.status === 'cancelled') stats.cancelledCount += 1;
+
+      if (c.status === 'pending' || c.status === 'deposited') {
+        if (c.direction === 'incoming') stats.pendingInAmount = Number((stats.pendingInAmount + amt).toFixed(3));
+        else stats.pendingOutAmount = Number((stats.pendingOutAmount + amt).toFixed(3));
+
+        if (c.dueDate && c.dueDate < todayStr) {
+          stats.overdueCount += 1;
+          stats.overdueAmount = Number((stats.overdueAmount + amt).toFixed(3));
+        } else {
+          stats.upcomingCount += 1;
+          stats.upcomingAmount = Number((stats.upcomingAmount + amt).toFixed(3));
+          if (c.dueDate && c.dueDate <= soonLimitStr) {
+            stats.dueSoonCount += 1;
+            stats.dueSoonAmount = Number((stats.dueSoonAmount + amt).toFixed(3));
+          }
+        }
+      } else if (c.status === 'cleared') {
+        if (c.direction === 'incoming') stats.clearedInAmount = Number((stats.clearedInAmount + amt).toFixed(3));
+        else stats.clearedOutAmount = Number((stats.clearedOutAmount + amt).toFixed(3));
+      }
+    });
+
+    return stats;
+  }
+
+  public addCheque(params: {
+    chequeNumber: string;
+    direction: ChequeDirection;
+    bankName: string;
+    bankAccountId?: string;
+    accountNumber?: string;
+    partyType: ChequePartyType;
+    partyId?: string;
+    partyName: string;
+    amount: number;
+    issueDate: string;
+    dueDate: string;
+    status?: ChequeStatus;
+    clearedDate?: string;
+    depositedDate?: string;
+    referenceNo?: string;
+    notes?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; cheque?: ChequeRecord } {
+    const chequeNumber = (params.chequeNumber || '').trim();
+    const partyName = (params.partyName || '').trim();
+    const amount = Number((Number(params.amount) || 0).toFixed(3));
+    if (!chequeNumber) return { success: false, error: 'Cheque number is required.' };
+    if (!partyName) return { success: false, error: 'Customer / Supplier / Party name is required.' };
+    if (isNaN(amount) || amount <= 0) return { success: false, error: 'Cheque amount must be greater than 0.000 BHD.' };
+    if (!params.issueDate || !params.dueDate) return { success: false, error: 'Issue Date and PDC Due Date are required.' };
+
+    const shopId = (params.shopId || this.resolveNewItemShopId() || 'branch_1').trim();
+    const linkedAccount = params.bankAccountId
+      ? (this.state.bank_accounts || []).find((a) => a.id === params.bankAccountId && !a.isDeleted)
+      : undefined;
+    const bankName = (params.bankName || linkedAccount?.bankName || '').trim();
+    if (!bankName) return { success: false, error: 'Bank name is required.' };
+
+    const status: ChequeStatus = params.status || 'pending';
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.slice(0, 10);
+    const actor = this.getActiveUser();
+
+    if (!Array.isArray(this.state.cheques)) {
+      this.state.cheques = [];
+    }
+
+    const cheque: ChequeRecord = {
+      id: generateStableUniqueId('chq', `${shopId}_${chequeNumber}`),
+      shopId,
+      chequeNumber,
+      direction: params.direction,
+      bankName,
+      bankAccountId: linkedAccount?.id || params.bankAccountId || undefined,
+      bankAccountName: linkedAccount ? `${linkedAccount.bankName} — ${linkedAccount.accountName}` : undefined,
+      accountNumber: params.accountNumber?.trim() || linkedAccount?.accountNumber || undefined,
+      partyType: params.partyType,
+      partyId: params.partyId || undefined,
+      partyName,
+      amount,
+      issueDate: params.issueDate,
+      dueDate: params.dueDate,
+      status,
+      depositedDate: status === 'deposited' ? (params.depositedDate || todayStr) : params.depositedDate,
+      clearedDate: status === 'cleared' ? (params.clearedDate || params.dueDate || todayStr) : undefined,
+      bouncedDate: status === 'bounced' ? todayStr : undefined,
+      cancelledDate: status === 'cancelled' ? todayStr : undefined,
+      referenceNo: params.referenceNo?.trim() || undefined,
+      notes: params.notes?.trim() || undefined,
+      createdById: actor?.id,
+      createdByName: actor?.name || 'Staff',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.cheques = [cheque, ...this.state.cheques];
+    this.persist();
+    return { success: true, cheque };
+  }
+
+  public updateCheque(
+    id: string,
+    updates: Partial<Omit<ChequeRecord, 'id' | 'shopId' | 'createdAt'>>
+  ): { success: boolean; error?: string; cheque?: ChequeRecord } {
+    const list = this.state.cheques || [];
+    const target = list.find((c) => c.id === id && !c.isDeleted);
+    if (!target) return { success: false, error: 'Cheque record not found.' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Access denied to cheque from another shop.' };
+    }
+
+    const nextChequeNo = updates.chequeNumber !== undefined ? updates.chequeNumber.trim() : target.chequeNumber;
+    const nextPartyName = updates.partyName !== undefined ? updates.partyName.trim() : target.partyName;
+    const nextAmount = updates.amount !== undefined ? Number((Number(updates.amount) || 0).toFixed(3)) : target.amount;
+    if (!nextChequeNo || !nextPartyName || isNaN(nextAmount) || nextAmount <= 0) {
+      return { success: false, error: 'Cheque number, party name, and valid amount (> 0) are required.' };
+    }
+
+    const acctId = updates.bankAccountId !== undefined ? updates.bankAccountId : target.bankAccountId;
+    const linkedAcct = acctId ? (this.state.bank_accounts || []).find((a) => a.id === acctId && !a.isDeleted) : undefined;
+    const nextBankName = (updates.bankName !== undefined ? updates.bankName.trim() : target.bankName) || linkedAcct?.bankName || '';
+    if (!nextBankName) return { success: false, error: 'Bank name is required.' };
+
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.slice(0, 10);
+    const nextStatus = updates.status || target.status;
+
+    const updated: ChequeRecord = {
+      ...target,
+      ...updates,
+      chequeNumber: nextChequeNo,
+      partyName: nextPartyName,
+      amount: nextAmount,
+      bankName: nextBankName,
+      bankAccountId: acctId || undefined,
+      bankAccountName: linkedAcct ? `${linkedAcct.bankName} — ${linkedAcct.accountName}` : (acctId ? target.bankAccountName : undefined),
+      status: nextStatus,
+      clearedDate: nextStatus === 'cleared' ? (updates.clearedDate || target.clearedDate || todayStr) : undefined,
+      depositedDate: nextStatus === 'deposited' ? (updates.depositedDate || target.depositedDate || todayStr) : (updates.depositedDate ?? target.depositedDate),
+      bouncedDate: nextStatus === 'bounced' ? (updates.bouncedDate || target.bouncedDate || todayStr) : undefined,
+      cancelledDate: nextStatus === 'cancelled' ? (updates.cancelledDate || target.cancelledDate || todayStr) : undefined,
+      updatedAt: nowIso,
+    };
+
+    this.state.cheques = list.map((c) => (c.id === id ? updated : c));
+    this.persist();
+    return { success: true, cheque: updated };
+  }
+
+  public updateChequeStatus(
+    id: string,
+    nextStatus: ChequeStatus,
+    opts?: {
+      clearedDate?: string;
+      depositedDate?: string;
+      bouncedDate?: string;
+      bouncedReason?: string;
+      cancelledDate?: string;
+      bankAccountId?: string;
+      notes?: string;
+    }
+  ): { success: boolean; error?: string; cheque?: ChequeRecord } {
+    const list = this.state.cheques || [];
+    const target = list.find((c) => c.id === id && !c.isDeleted);
+    if (!target) return { success: false, error: 'Cheque record not found.' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Access denied to cheque from another shop.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const todayStr = nowIso.slice(0, 10);
+    const resolvedAcctId = opts?.bankAccountId !== undefined ? opts.bankAccountId : target.bankAccountId;
+    const linkedAcct = resolvedAcctId
+      ? (this.state.bank_accounts || []).find((a) => a.id === resolvedAcctId && !a.isDeleted)
+      : undefined;
+
+    const updated: ChequeRecord = {
+      ...target,
+      status: nextStatus,
+      bankAccountId: resolvedAcctId || undefined,
+      bankAccountName: linkedAcct ? `${linkedAcct.bankName} — ${linkedAcct.accountName}` : target.bankAccountName,
+      bankName: linkedAcct?.bankName || target.bankName,
+      depositedDate:
+        nextStatus === 'deposited'
+          ? (opts?.depositedDate || todayStr)
+          : target.depositedDate,
+      clearedDate:
+        nextStatus === 'cleared'
+          ? (opts?.clearedDate || todayStr)
+          : undefined,
+      bouncedDate:
+        nextStatus === 'bounced'
+          ? (opts?.bouncedDate || todayStr)
+          : undefined,
+      bouncedReason:
+        nextStatus === 'bounced'
+          ? (opts?.bouncedReason?.trim() || target.bouncedReason)
+          : undefined,
+      cancelledDate:
+        nextStatus === 'cancelled'
+          ? (opts?.cancelledDate || todayStr)
+          : undefined,
+      notes: opts?.notes !== undefined ? (opts.notes.trim() || target.notes) : target.notes,
+      updatedAt: nowIso,
+    };
+
+    this.state.cheques = list.map((c) => (c.id === id ? updated : c));
+    this.persist();
+    return { success: true, cheque: updated };
+  }
+
+  public deleteCheque(id: string): { success: boolean; error?: string } {
+    const list = this.state.cheques || [];
+    const target = list.find((c) => c.id === id && !c.isDeleted);
+    if (!target) return { success: false, error: 'Cheque record not found.' };
+    if (!this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Access denied to cheque from another shop.' };
+    }
+
+    const chqShopId = target.shopId || 'branch_1';
+    this.recordDeletion({
+      id: target.id,
+      collection: 'cheques',
+      shopId: chqShopId,
+      secondaryKey: target.chequeNumber ? `${chqShopId}_${target.chequeNumber}` : undefined,
+    });
+
+    this.state.cheques = list.filter((c) => c.id !== id);
+    this.persist();
+    return { success: true };
   }
 }
 

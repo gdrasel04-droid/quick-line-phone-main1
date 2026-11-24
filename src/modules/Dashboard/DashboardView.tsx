@@ -271,7 +271,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
 
     // 8. Salesmen
-    const salesmenSource = state.salesmen || [];
+    const salesmenSource = (state.salesmen || []).filter((sm) =>
+      storage.isVisibleFieldAgentDirectoryRecord(sm)
+    );
     const matchedSalesmen = salesmenSource.filter((sm) => {
       const name = (sm.name || '').toLowerCase();
       const phone = (sm.phone || '').toLowerCase();

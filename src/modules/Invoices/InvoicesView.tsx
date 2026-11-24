@@ -176,18 +176,55 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
 
   const invoiceStaffOptions = useMemo(() => {
     if (!liveSelectedInvoice) return [];
-    const invShopId = liveSelectedInvoice.shopId || state.activeShopId || 'branch_1';
-    return (state.salesmen || []).filter(
-      (sm) =>
-        (sm.shopId || 'branch_1') === invShopId &&
-        (sm.active !== false || sm.id === liveSelectedInvoice.salesmanId)
-    );
-  }, [liveSelectedInvoice, state.salesmen, state.activeShopId]);
+    const rawActiveShop =
+      state.activeShopId && state.activeShopId !== 'all' ? state.activeShopId : 'branch_1';
+    const invShopId =
+      liveSelectedInvoice.shopId && liveSelectedInvoice.shopId !== 'all'
+        ? liveSelectedInvoice.shopId
+        : rawActiveShop;
+    const activeAgents = storage.getActiveShopFieldAgents(invShopId);
+    if (
+      liveSelectedInvoice.salesmanId &&
+      !activeAgents.some((sm) => sm.id === liveSelectedInvoice.salesmanId)
+    ) {
+      const currentAssigned = (state.salesmen || []).find(
+        (sm) =>
+          sm.id === liveSelectedInvoice.salesmanId &&
+          (sm.shopId || 'branch_1') === invShopId &&
+          !(sm as any).isDeleted
+      );
+      if (currentAssigned) {
+        return [...activeAgents, currentAssigned];
+      }
+    }
+    return activeAgents;
+  }, [liveSelectedInvoice, state.salesmen, state.users, state.activeShopId, storage]);
 
   const invoiceShopStaffOptions = useMemo(() => {
     if (!liveSelectedInvoice) return [];
-    const invShopId = liveSelectedInvoice.shopId || state.activeShopId || 'branch_1';
-    return storage.getEligibleShopStaff(invShopId);
+    const rawActiveShop =
+      state.activeShopId && state.activeShopId !== 'all' ? state.activeShopId : 'branch_1';
+    const invShopId =
+      liveSelectedInvoice.shopId && liveSelectedInvoice.shopId !== 'all'
+        ? liveSelectedInvoice.shopId
+        : rawActiveShop;
+    const activeStaff = storage.getEligibleShopStaff(invShopId);
+    if (
+      liveSelectedInvoice.assignedStaffId &&
+      liveSelectedInvoice.assignmentMode !== 'field_agent' &&
+      !activeStaff.some((u) => u.id === liveSelectedInvoice.assignedStaffId)
+    ) {
+      const currentStaff = (state.users || []).find(
+        (u) =>
+          u.id === liveSelectedInvoice.assignedStaffId &&
+          u.role !== 'admin' &&
+          !(u as any).isDeleted
+      );
+      if (currentStaff) {
+        return [...activeStaff, currentStaff];
+      }
+    }
+    return activeStaff;
   }, [liveSelectedInvoice, state.users, state.activeShopId, storage]);
 
   useEffect(() => {
@@ -1800,6 +1837,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           {invoiceShopStaffOptions.map((u) => (
                             <option key={`staff:${u.id}`} value={`staff:${u.id}`}>
                               {u.name} • {u.customRoleName || u.role}
+                              {u.active === false ? ' [Inactive]' : ''}
                             </option>
                           ))}
                         </optgroup>
@@ -1809,6 +1847,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           {invoiceStaffOptions.map((sm) => (
                             <option key={sm.id} value={sm.id}>
                               {sm.name}
+                              {sm.dualRoleDisabled || sm.active === false ? ' [Inactive / Historical]' : ''}
                               {sm.commissionType === 'percentage' && sm.commissionRate
                                 ? ` (${sm.commissionRate}% profit comm.)`
                                 : sm.commissionType === 'fixed_block' && sm.profitBlockSize

@@ -262,7 +262,7 @@ const REPORT_TYPE_TITLES: Record<
   },
 };
 
-function formatMonthDisplay(monthStr: string): string {
+export function formatMonthDisplay(monthStr: string): string {
   const parts = (monthStr || '').split('-');
   if (parts.length !== 2) return monthStr;
   const year = parseInt(parts[0], 10);
@@ -285,14 +285,14 @@ function formatMonthDisplay(monthStr: string): string {
   return `${monthNames[mon - 1]} ${year} (${monthStr})`;
 }
 
-function formatShortSaleDate(dateStr?: string): string {
+export function formatShortSaleDate(dateStr?: string): string {
   if (!dateStr) return '-';
   const clean = String(dateStr).trim();
   const datePart = clean.split('T')[0].split(' ')[0];
   return datePart || clean.slice(0, 10);
 }
 
-function formatGeneratedDateDisplay(): string {
+export function formatGeneratedDateDisplay(): string {
   const now = new Date();
   const yyyy = now.getFullYear();
   const mm = String(now.getMonth() + 1).padStart(2, '0');
@@ -446,7 +446,7 @@ function resolveCompensationTotals(input: {
  * Safely converts a shop logo Data URL or HTTP URL to PNG data URL + dimensions
  * for jsPDF embedding. Returns null cleanly on SSR/Node or broken image without throwing.
  */
-async function loadLogoAsPng(
+export async function loadLogoAsPng(
   logoUrl?: string
 ): Promise<{ dataUrl: string; width: number; height: number } | null> {
   if (!logoUrl || typeof window === 'undefined' || typeof document === 'undefined') {
@@ -766,7 +766,7 @@ export function buildStaffItemWiseSalesRows(
 // SHARED A4 STATEMENT LAYOUT PRIMITIVES
 // ============================================================================
 
-interface PdfLayoutContext {
+export interface PdfLayoutContext {
   doc: jsPDF;
   pageW: number;
   pageH: number;
@@ -780,7 +780,7 @@ interface PdfLayoutContext {
   continuationSubtitle?: string;
 }
 
-function createPortraitPdfContext(
+export function createPortraitPdfContext(
   shopName: string,
   reportTitle: string,
   periodLabel: string
@@ -822,7 +822,7 @@ function renderContinuationBanner(ctx: PdfLayoutContext): void {
   ctx.y += 10.5;
 }
 
-function ensureSpace(ctx: PdfLayoutContext, neededHeight: number, onNewPage?: () => void): void {
+export function ensureSpace(ctx: PdfLayoutContext, neededHeight: number, onNewPage?: () => void): void {
   if (ctx.y + neededHeight > ctx.pageH - ctx.bottomMargin) {
     ctx.doc.addPage();
     ctx.y = 12;
@@ -834,7 +834,7 @@ function ensureSpace(ctx: PdfLayoutContext, neededHeight: number, onNewPage?: ()
 /**
  * Section 1: Centered Professional Shop Header using ONLY the target shop's saved info & logo.
  */
-function renderShopStatementHeader(
+export function renderShopStatementHeader(
   ctx: PdfLayoutContext,
   shop: ShopPdfMetadata,
   logoData: { dataUrl: string; width: number; height: number } | null,
@@ -977,6 +977,7 @@ function renderEmployeeInfoSection(
     refundedCount: number;
     totalItemsSold: number;
     totalEligibleSales: number;
+    monthlySalary?: number;
     totalCommissionEarned: number;
     isFieldAgent?: boolean;
     currentHandCash?: number;
@@ -1047,10 +1048,12 @@ function renderEmployeeInfoSection(
 
   ctx.y += metaBoxH + 2.5;
 
-  // 4 Performance KPI Cards: Total Invoices | Total Items Sold | Eligible Sales Amount | Total Commission Earned
+  // 5 Performance & Compensation KPI Cards:
+  // Total Invoices | Total Items Sold | Eligible Sales Amount | Main / Basic Salary | Total Commission Earned
   const kpiGap = 2.5;
-  const kpiW = (contentW - kpiGap * 3) / 4;
-  const kpiH = 15.5;
+  const kpiW = (contentW - kpiGap * 4) / 5;
+  const kpiH = 16;
+  const salaryValue = typeof info.monthlySalary === 'number' ? info.monthlySalary : 0;
 
   const cards: Array<{
     label: string;
@@ -1065,22 +1068,22 @@ function renderEmployeeInfoSection(
       value: String(info.totalInvoices),
       sub:
         info.refundedCount > 0
-          ? `+${info.refundedCount} refunded excluded`
-          : 'Eligible attributed invoices',
+          ? `+${info.refundedCount} refunded excl.`
+          : 'Eligible invoices',
       bg: [248, 250, 252],
       border: [203, 213, 225],
       fg: [15, 23, 42],
     },
     {
-      label: 'TOTAL ITEMS SOLD',
+      label: 'ITEMS SOLD',
       value: String(info.totalItemsSold),
-      sub: 'Total unit quantity sold',
+      sub: 'Total unit quantity',
       bg: [238, 242, 255],
       border: [199, 210, 254],
       fg: [55, 48, 163],
     },
     {
-      label: 'ELIGIBLE SALES AMOUNT',
+      label: 'ELIGIBLE SALES',
       value: formatBHD(info.totalEligibleSales),
       sub: 'Net sales revenue',
       bg: [236, 253, 245],
@@ -1088,9 +1091,17 @@ function renderEmployeeInfoSection(
       fg: [6, 95, 70],
     },
     {
-      label: 'TOTAL COMMISSION EARNED',
+      label: 'MAIN / BASIC SALARY',
+      value: formatBHD(salaryValue),
+      sub: 'Monthly base salary',
+      bg: [239, 246, 255],
+      border: [147, 197, 253],
+      fg: [30, 64, 175],
+    },
+    {
+      label: 'TOTAL COMMISSION',
       value: formatBHD(info.totalCommissionEarned),
-      sub: info.commissionRuleDescription || 'Item-wise commission',
+      sub: info.commissionRuleDescription || 'Item-wise rate',
       bg: [254, 243, 199],
       border: [252, 211, 77],
       fg: [146, 64, 14],
@@ -1105,17 +1116,17 @@ function renderEmployeeInfoSection(
     doc.roundedRect(x, ctx.y, kpiW, kpiH, 1.5, 1.5, 'FD');
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.9);
+    doc.setFontSize(5.3);
     doc.setTextColor(c.fg[0], c.fg[1], c.fg[2]);
-    doc.text(c.label, x + 2.4, ctx.y + 4.4);
+    doc.text(c.label, x + 2, ctx.y + 4.3);
 
-    doc.setFontSize(9.2);
-    doc.text(c.value, x + 2.4, ctx.y + 10);
+    doc.setFontSize(8.1);
+    doc.text(c.value, x + 2, ctx.y + 10);
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(5.7);
+    doc.setFontSize(5.2);
     doc.setTextColor(71, 85, 105);
-    doc.text(c.sub.slice(0, 28), x + 2.4, ctx.y + 13.8);
+    doc.text(c.sub.slice(0, 22), x + 2, ctx.y + 14);
   });
 
   ctx.y += kpiH + 2.5;
@@ -1807,7 +1818,7 @@ function renderPaymentHistorySection(
   ctx.y += 11;
 }
 
-function renderSignatureBlock(ctx: PdfLayoutContext, generatedByName: string): void {
+export function renderSignatureBlock(ctx: PdfLayoutContext, generatedByName: string): void {
   const { doc, marginX, contentW } = ctx;
   ensureSpace(ctx, 20);
 
@@ -1836,7 +1847,7 @@ function renderSignatureBlock(ctx: PdfLayoutContext, generatedByName: string): v
   ctx.y += 18;
 }
 
-function applyPageFooters(
+export function applyPageFooters(
   doc: jsPDF,
   shopName: string,
   reportTitle: string,
@@ -1963,6 +1974,7 @@ function renderFullEmployeeStatementBody(
     refundedCount: breakdown.refundedSales.length,
     totalItemsSold: breakdown.totalQty,
     totalEligibleSales: breakdown.totalSales,
+    monthlySalary: compTotals.monthlySalary,
     totalCommissionEarned: compTotals.earnedCommission,
     isFieldAgent: opts.isFieldAgent,
     currentHandCash: opts.currentHandCash,
@@ -2119,6 +2131,34 @@ export async function generateStaffCommissionPdf(
           );
 
     const { doc, marginX, contentW } = ctx;
+    const combinedInvoicesCount = reportRows.reduce((s, r) => s + (r.stats?.totalInvoices || 0), 0);
+    const combinedItemsCount = reportRows.reduce(
+      (s, r) =>
+        s +
+        (r.stats?.sales || []).reduce(
+          (iSum, sale) =>
+            iSum + (sale.items || []).reduce((q, it) => q + (Number(it.quantity) || 0), 0),
+          0
+        ),
+      0
+    );
+    const combinedSalesTotal = Number(
+      reportRows.reduce((s, r) => s + (r.stats?.totalSales || 0), 0).toFixed(3)
+    );
+    renderEmployeeInfoSection(ctx, {
+      name: `All Employees Combined (${reportRows.length})`,
+      employeeId: `${reportRows.length} Active Profiles`,
+      roleLabel: 'Combined Staff & Field Agents',
+      periodLabel: monthLabel,
+      commissionRuleDescription: 'Aggregated monthly commission',
+      totalInvoices: combinedInvoicesCount,
+      refundedCount: reportRows.reduce((s, r) => s + (r.refundedSales?.length || r.stats?.refundedSales?.length || 0), 0),
+      totalItemsSold: combinedItemsCount,
+      totalEligibleSales: combinedSalesTotal,
+      monthlySalary: totals.totalSalary,
+      totalCommissionEarned: totals.totalEarnedCommission,
+    });
+
     renderFinancialSummarySection(
       ctx,
       resolveCompensationTotals({
@@ -2716,6 +2756,34 @@ export async function generateUnifiedMonthlyPayrollPdf(
       commissionPaid: 0,
     }
   );
+
+  const combinedUnifiedInvoices = rows.reduce((s, r) => s + (r.totalInvoices || 0), 0);
+  const combinedUnifiedItems = rows.reduce(
+    (s, r) =>
+      s +
+      (r.sales || []).reduce(
+        (iSum, sale) =>
+          iSum + (sale.items || []).reduce((q, it) => q + (Number(it.quantity) || 0), 0),
+        0
+      ),
+    0
+  );
+  const combinedUnifiedSales = Number(
+    rows.reduce((s, r) => s + (r.totalSales || 0), 0).toFixed(3)
+  );
+  renderEmployeeInfoSection(ctx, {
+    name: `All Employees Payroll Combined (${rows.length})`,
+    employeeId: `${rows.length} Staff & Agents`,
+    roleLabel: 'Unified Monthly Payroll Overview',
+    periodLabel: monthLabel,
+    commissionRuleDescription: 'Aggregated monthly commission',
+    totalInvoices: combinedUnifiedInvoices,
+    refundedCount: rows.reduce((s, r) => s + (r.refundedSales?.length || 0), 0),
+    totalItemsSold: combinedUnifiedItems,
+    totalEligibleSales: combinedUnifiedSales,
+    monthlySalary: agg.monthlySalary,
+    totalCommissionEarned: agg.earnedCommission,
+  });
 
   renderFinancialSummarySection(
     ctx,

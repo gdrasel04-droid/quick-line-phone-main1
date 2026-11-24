@@ -30,10 +30,25 @@ import {
   Trash2,
   AlertTriangle,
   Check,
+  Plus,
+  Star,
+  AlertCircle,
+  Ban,
+  Power,
+  FileCheck,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
-import { CashBankTransaction, CashBankSource, CashBankDirection } from '../../types';
+import {
+  CashBankTransaction,
+  CashBankSource,
+  CashBankDirection,
+  BankAccount,
+  ChequeRecord,
+  ChequeDirection,
+  ChequeStatus,
+  ChequePartyType,
+} from '../../types';
 
 interface CashBankViewProps {
   onNavigateModule?: (moduleId: string) => void;
@@ -44,17 +59,33 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
 
   const summary = useMemo(() => storage.getCashAndBankSummary(), [storage, state]);
   const allTransactions = useMemo(() => storage.getCashAndBankTransactions(), [storage, state]);
+  const bankAccounts = useMemo(() => storage.getBankAccounts(), [storage, state]);
+  const activeBankAccounts = useMemo(() => bankAccounts.filter((b) => b.active !== false), [bankAccounts]);
+  const cheques = useMemo(() => storage.getCheques(), [storage, state]);
+  const chequeSummary = useMemo(
+    () => summary.pendingChequesSummary || storage.getChequeSummary(),
+    [summary, storage]
+  );
   const salesmen = storage.getSalesmen();
 
-  // Filters
+  // Top Sub-Tab
+  const [activeTab, setActiveTab] = useState<'ledger' | 'bank_accounts' | 'cheques'>('ledger');
+
+  // Filters (Ledger)
   const [sourceFilter, setSourceFilter] = useState<CashBankSource | 'all'>('all');
+  const [bankAccountFilter, setBankAccountFilter] = useState<string>('all');
   const [directionFilter, setDirectionFilter] = useState<CashBankDirection | 'all'>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [dateRange, setDateRange] = useState<'all' | 'today' | 'this_week' | 'this_month' | 'custom'>('all');
   const [customDate, setCustomDate] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
-  // Modals
+  // Filters (Cheques & PDC)
+  const [chequeDirectionFilter, setChequeDirectionFilter] = useState<ChequeDirection | 'all'>('all');
+  const [chequeStatusFilter, setChequeStatusFilter] = useState<ChequeStatus | 'all'>('all');
+  const [chequeSearch, setChequeSearch] = useState<string>('');
+
+  // Opening Balance Modal
   const [openingBalanceModalOpen, setOpeningBalanceModalOpen] = useState<boolean>(false);
   const [inputCashOpening, setInputCashOpening] = useState<string>(String(summary.cashOpeningBalance || '0'));
   const [inputBankOpening, setInputBankOpening] = useState<string>(String(summary.bankOpeningBalance || '0'));
@@ -70,6 +101,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const [editAmount, setEditAmount] = useState<string>('');
   const [editSource, setEditSource] = useState<CashBankSource>('cash');
   const [editMethod, setEditMethod] = useState<string>('cash');
+  const [editBankAccountId, setEditBankAccountId] = useState<string>('');
   const [editDate, setEditDate] = useState<string>('');
   const [editNotes, setEditNotes] = useState<string>('');
   const [editParty, setEditParty] = useState<string>('');
@@ -81,9 +113,66 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const [deleteError, setDeleteError] = useState<string>('');
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
+  // Bank Account CRUD Modal State
+  const [bankAcctModalOpen, setBankAcctModalOpen] = useState<boolean>(false);
+  const [editingBankAcct, setEditingBankAcct] = useState<BankAccount | null>(null);
+  const [acctBankName, setAcctBankName] = useState<string>('');
+  const [acctName, setAcctName] = useState<string>('');
+  const [acctNumber, setAcctNumber] = useState<string>('');
+  const [acctIban, setAcctIban] = useState<string>('');
+  const [acctOpening, setAcctOpening] = useState<string>('0');
+  const [acctActive, setAcctActive] = useState<boolean>(true);
+  const [acctDefault, setAcctDefault] = useState<boolean>(false);
+  const [acctNotes, setAcctNotes] = useState<string>('');
+  const [acctError, setAcctError] = useState<string>('');
+  const [bankAcctToDelete, setBankAcctToDelete] = useState<BankAccount | null>(null);
+
+  // Cheque / PDC CRUD & Action Modals
+  const [chequeModalOpen, setChequeModalOpen] = useState<boolean>(false);
+  const [editingCheque, setEditingCheque] = useState<ChequeRecord | null>(null);
+  const [chqDirection, setChqDirection] = useState<ChequeDirection>('incoming');
+  const [chqPartyType, setChqPartyType] = useState<ChequePartyType>('customer');
+  const [chqPartyId, setChqPartyId] = useState<string>('');
+  const [chqPartyName, setChqPartyName] = useState<string>('');
+  const [chqNumber, setChqNumber] = useState<string>('');
+  const [chqBankName, setChqBankName] = useState<string>('');
+  const [chqBankAccountId, setChqBankAccountId] = useState<string>('');
+  const [chqAccountNumber, setChqAccountNumber] = useState<string>('');
+  const [chqAmount, setChqAmount] = useState<string>('');
+  const [chqIssueDate, setChqIssueDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [chqDueDate, setChqDueDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [chqStatus, setChqStatus] = useState<ChequeStatus>('pending');
+  const [chqClearedDate, setChqClearedDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [chqReferenceNo, setChqReferenceNo] = useState<string>('');
+  const [chqNotes, setChqNotes] = useState<string>('');
+  const [chqError, setChqError] = useState<string>('');
+
+  // Clear Cheque Confirmation Modal
+  const [clearChequeTarget, setClearChequeTarget] = useState<ChequeRecord | null>(null);
+  const [clearDateInput, setClearDateInput] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [clearBankAcctId, setClearBankAcctId] = useState<string>('');
+  const [clearError, setClearError] = useState<string>('');
+
+  // Bounce Cheque Modal
+  const [bounceChequeTarget, setBounceChequeTarget] = useState<ChequeRecord | null>(null);
+  const [bounceReasonInput, setBounceReasonInput] = useState<string>('');
+
+  // Delete Cheque Modal
+  const [deleteChequeTarget, setDeleteChequeTarget] = useState<ChequeRecord | null>(null);
+
   // User Notifications
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
+
+  const showSuccess = (msg: string) => {
+    setActionSuccessNotice(msg);
+    setTimeout(() => setActionSuccessNotice(''), 4500);
+  };
+
+  const showPermError = (msg: string) => {
+    setPermissionNotice(msg);
+    setTimeout(() => setPermissionNotice(''), 4000);
+  };
 
   const permissions = storage.getUserPermissions(activeUser);
   const canEditCashBank = permissions.isSuperAdmin || permissions.isAdmin || permissions.actions.edit;
@@ -98,14 +187,14 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const handleOpenEdit = (tx: CashBankTransaction, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!canEditCashBank) {
-      setPermissionNotice('Access Denied: Your assigned role does not have permission to edit Cash & Bank transactions.');
-      setTimeout(() => setPermissionNotice(''), 4000);
+      showPermError('Access Denied: Your assigned role does not have permission to edit Cash & Bank transactions.');
       return;
     }
     setTxToEdit(tx);
     setEditAmount(String(tx.amount));
     setEditSource(tx.source);
     setEditMethod(tx.paymentMethod);
+    setEditBankAccountId(tx.bankAccountId || '');
     setEditDate(tx.date);
     setEditNotes(tx.notes || '');
     setEditParty(tx.partyName || '');
@@ -132,19 +221,19 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
       amount: val,
       source: editSource,
       paymentMethod: editMethod,
+      bankAccountId: editSource === 'bank' ? editBankAccountId : undefined,
       date: editDate,
       notes: editNotes,
       partyName: editParty,
     });
 
     if (res.success) {
-      setActionSuccessNotice(res.message);
+      showSuccess(res.message);
       setEditModalOpen(false);
       setTxToEdit(null);
       if (selectedTx?.id === txToEdit.id) {
         setSelectedTx(null);
       }
-      setTimeout(() => setActionSuccessNotice(''), 4500);
     } else {
       setEditError(res.message || 'Failed to update transaction.');
     }
@@ -154,8 +243,7 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const handleOpenDelete = (tx: CashBankTransaction, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!canDeleteCashBank) {
-      setPermissionNotice('Access Denied: Your assigned role does not have permission to delete Cash & Bank transactions.');
-      setTimeout(() => setPermissionNotice(''), 4000);
+      showPermError('Access Denied: Your assigned role does not have permission to delete Cash & Bank transactions.');
       return;
     }
     setTxToDelete(tx);
@@ -176,16 +264,244 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
     setIsDeleting(false);
 
     if (res.success) {
-      setActionSuccessNotice(res.message);
+      showSuccess(res.message);
       setDeleteModalOpen(false);
       if (selectedTx?.id === txToDelete.id) {
         setSelectedTx(null);
       }
       setTxToDelete(null);
-      setTimeout(() => setActionSuccessNotice(''), 5000);
     } else {
       setDeleteError(res.message || 'Failed to delete and reverse transaction.');
     }
+  };
+
+  // Bank Account Modal Helpers
+  const handleOpenAddBankAccount = () => {
+    if (!canEditCashBank && !canEditOpeningBalances) {
+      showPermError('Access Denied: Permission required to manage Bank Accounts.');
+      return;
+    }
+    setEditingBankAcct(null);
+    setAcctBankName('');
+    setAcctName('');
+    setAcctNumber('');
+    setAcctIban('');
+    setAcctOpening('0');
+    setAcctActive(true);
+    setAcctDefault(bankAccounts.length === 0);
+    setAcctNotes('');
+    setAcctError('');
+    setBankAcctModalOpen(true);
+  };
+
+  const handleOpenEditBankAccount = (acct: BankAccount) => {
+    if (!canEditCashBank && !canEditOpeningBalances) {
+      showPermError('Access Denied: Permission required to edit Bank Accounts.');
+      return;
+    }
+    setEditingBankAcct(acct);
+    setAcctBankName(acct.bankName);
+    setAcctName(acct.accountName);
+    setAcctNumber(acct.accountNumber);
+    setAcctIban(acct.iban || '');
+    setAcctOpening(String(acct.openingBalance || 0));
+    setAcctActive(acct.active !== false);
+    setAcctDefault(Boolean(acct.isDefault));
+    setAcctNotes(acct.notes || '');
+    setAcctError('');
+    setBankAcctModalOpen(true);
+  };
+
+  const handleSaveBankAccount = (e: React.FormEvent) => {
+    e.preventDefault();
+    const openVal = parseFloat(acctOpening || '0');
+    if (isNaN(openVal) || openVal < 0) {
+      setAcctError('Opening balance must be 0.000 or greater.');
+      return;
+    }
+    if (editingBankAcct) {
+      const res = storage.updateBankAccount(editingBankAcct.id, {
+        bankName: acctBankName,
+        accountName: acctName,
+        accountNumber: acctNumber,
+        iban: acctIban,
+        openingBalance: openVal,
+        active: acctActive,
+        isDefault: acctDefault,
+        notes: acctNotes,
+      });
+      if (!res.success) {
+        setAcctError(res.error || 'Failed to update bank account.');
+        return;
+      }
+      showSuccess(`Bank Account "${res.account?.bankName} — ${res.account?.accountName}" updated.`);
+    } else {
+      const res = storage.addBankAccount({
+        bankName: acctBankName,
+        accountName: acctName,
+        accountNumber: acctNumber,
+        iban: acctIban,
+        openingBalance: openVal,
+        active: acctActive,
+        isDefault: acctDefault,
+        notes: acctNotes,
+      });
+      if (!res.success) {
+        setAcctError(res.error || 'Failed to create bank account.');
+        return;
+      }
+      showSuccess(`Bank Account "${res.account?.bankName} — ${res.account?.accountName}" added.`);
+    }
+    setBankAcctModalOpen(false);
+    setEditingBankAcct(null);
+  };
+
+  // Cheque / PDC Modal Helpers
+  const handleOpenAddCheque = () => {
+    if (!canEditCashBank) {
+      showPermError('Access Denied: Permission required to add cheques / PDCs.');
+      return;
+    }
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const defaultAcct = activeBankAccounts.find((a) => a.isDefault) || (activeBankAccounts.length === 1 ? activeBankAccounts[0] : undefined);
+    setEditingCheque(null);
+    setChqDirection('incoming');
+    setChqPartyType('customer');
+    setChqPartyId('');
+    setChqPartyName('');
+    setChqNumber('');
+    setChqBankAccountId(defaultAcct?.id || '');
+    setChqBankName(defaultAcct?.bankName || '');
+    setChqAccountNumber(defaultAcct?.accountNumber || '');
+    setChqAmount('');
+    setChqIssueDate(todayStr);
+    setChqDueDate(todayStr);
+    setChqStatus('pending');
+    setChqClearedDate(todayStr);
+    setChqReferenceNo('');
+    setChqNotes('');
+    setChqError('');
+    setChequeModalOpen(true);
+  };
+
+  const handleOpenEditCheque = (ch: ChequeRecord) => {
+    if (!canEditCashBank) {
+      showPermError('Access Denied: Permission required to edit cheques.');
+      return;
+    }
+    setEditingCheque(ch);
+    setChqDirection(ch.direction);
+    setChqPartyType(ch.partyType);
+    setChqPartyId(ch.partyId || '');
+    setChqPartyName(ch.partyName);
+    setChqNumber(ch.chequeNumber);
+    setChqBankAccountId(ch.bankAccountId || '');
+    setChqBankName(ch.bankName);
+    setChqAccountNumber(ch.accountNumber || '');
+    setChqAmount(String(ch.amount));
+    setChqIssueDate(ch.issueDate);
+    setChqDueDate(ch.dueDate);
+    setChqStatus(ch.status);
+    setChqClearedDate(ch.clearedDate || new Date().toISOString().slice(0, 10));
+    setChqReferenceNo(ch.referenceNo || '');
+    setChqNotes(ch.notes || '');
+    setChqError('');
+    setChequeModalOpen(true);
+  };
+
+  const handleSaveCheque = (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = parseFloat(chqAmount);
+    if (isNaN(amt) || amt <= 0) {
+      setChqError('Please enter a valid positive cheque amount in BHD.');
+      return;
+    }
+    if (editingCheque) {
+      const res = storage.updateCheque(editingCheque.id, {
+        chequeNumber: chqNumber,
+        direction: chqDirection,
+        bankName: chqBankName,
+        bankAccountId: chqBankAccountId || undefined,
+        accountNumber: chqAccountNumber || undefined,
+        partyType: chqPartyType,
+        partyId: chqPartyId || undefined,
+        partyName: chqPartyName,
+        amount: amt,
+        issueDate: chqIssueDate,
+        dueDate: chqDueDate,
+        status: chqStatus,
+        clearedDate: chqStatus === 'cleared' ? chqClearedDate : undefined,
+        referenceNo: chqReferenceNo || undefined,
+        notes: chqNotes || undefined,
+      });
+      if (!res.success) {
+        setChqError(res.error || 'Failed to update cheque.');
+        return;
+      }
+      showSuccess(`Cheque #${res.cheque?.chequeNumber} updated (${res.cheque?.status.toUpperCase()}).`);
+    } else {
+      const res = storage.addCheque({
+        chequeNumber: chqNumber,
+        direction: chqDirection,
+        bankName: chqBankName,
+        bankAccountId: chqBankAccountId || undefined,
+        accountNumber: chqAccountNumber || undefined,
+        partyType: chqPartyType,
+        partyId: chqPartyId || undefined,
+        partyName: chqPartyName,
+        amount: amt,
+        issueDate: chqIssueDate,
+        dueDate: chqDueDate,
+        status: chqStatus,
+        clearedDate: chqStatus === 'cleared' ? chqClearedDate : undefined,
+        referenceNo: chqReferenceNo || undefined,
+        notes: chqNotes || undefined,
+      });
+      if (!res.success) {
+        setChqError(res.error || 'Failed to add cheque.');
+        return;
+      }
+      showSuccess(
+        res.cheque?.status === 'cleared'
+          ? `Cheque #${res.cheque.chequeNumber} added as CLEARED — Bank balance updated.`
+          : `Cheque / PDC #${res.cheque?.chequeNumber} added as ${res.cheque?.status.toUpperCase()} (Bank balance untouched until cleared).`
+      );
+    }
+    setChequeModalOpen(false);
+    setEditingCheque(null);
+  };
+
+  const handleOpenClearCheque = (ch: ChequeRecord) => {
+    if (!canEditCashBank) {
+      showPermError('Access Denied: Permission required to clear cheques.');
+      return;
+    }
+    const defaultAcct = ch.bankAccountId || (activeBankAccounts.length === 1 ? activeBankAccounts[0].id : activeBankAccounts.find((a) => a.isDefault)?.id || '');
+    setClearChequeTarget(ch);
+    setClearDateInput(new Date().toISOString().slice(0, 10));
+    setClearBankAcctId(defaultAcct);
+    setClearError('');
+  };
+
+  const handleConfirmClearCheque = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clearChequeTarget) return;
+    if (activeBankAccounts.length > 1 && !clearBankAcctId) {
+      setClearError('Please select the Bank Account where this cheque settled.');
+      return;
+    }
+    const res = storage.updateChequeStatus(clearChequeTarget.id, 'cleared', {
+      clearedDate: clearDateInput || new Date().toISOString().slice(0, 10),
+      bankAccountId: clearBankAcctId || undefined,
+    });
+    if (!res.success) {
+      setClearError(res.error || 'Failed to mark cheque as cleared.');
+      return;
+    }
+    showSuccess(
+      `Cheque #${clearChequeTarget.chequeNumber} (${formatBHD(clearChequeTarget.amount)}) marked CLEARED! Bank balance updated automatically.`
+    );
+    setClearChequeTarget(null);
   };
 
   // Open opening balance modal
@@ -229,10 +545,21 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
   const filteredTransactions = useMemo(() => {
     const todayStr = new Date().toISOString().slice(0, 10);
     const now = new Date();
+    const acctIdSet = new Set(bankAccounts.map((a) => a.id));
 
     return allTransactions.filter((tx) => {
       // Source filter
       if (sourceFilter !== 'all' && tx.source !== sourceFilter) return false;
+
+      // Bank account filter
+      if (bankAccountFilter !== 'all') {
+        if (tx.source !== 'bank') return false;
+        if (bankAccountFilter === '__unassigned__') {
+          if (tx.bankAccountId && acctIdSet.has(tx.bankAccountId)) return false;
+        } else if (tx.bankAccountId !== bankAccountFilter) {
+          return false;
+        }
+      }
 
       // Direction filter
       if (directionFilter !== 'all' && tx.direction !== directionFilter) return false;
@@ -262,15 +589,48 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
         const matchesNotes = tx.notes?.toLowerCase().includes(q);
         const matchesType = tx.typeLabel?.toLowerCase().includes(q);
         const matchesMethod = tx.paymentMethod?.toLowerCase().includes(q);
+        const matchesAcct = tx.bankAccountName?.toLowerCase().includes(q) || tx.bankName?.toLowerCase().includes(q);
         const matchesAmount = tx.amount.toFixed(3).includes(q);
-        if (!matchesRef && !matchesParty && !matchesNotes && !matchesType && !matchesMethod && !matchesAmount) {
+        if (!matchesRef && !matchesParty && !matchesNotes && !matchesType && !matchesMethod && !matchesAcct && !matchesAmount) {
           return false;
         }
       }
 
       return true;
     });
-  }, [allTransactions, sourceFilter, directionFilter, typeFilter, dateRange, customDate, searchTerm]);
+  }, [allTransactions, bankAccounts, sourceFilter, bankAccountFilter, directionFilter, typeFilter, dateRange, customDate, searchTerm]);
+
+  const filteredCheques = useMemo(() => {
+    return cheques.filter((ch) => {
+      if (chequeDirectionFilter !== 'all' && ch.direction !== chequeDirectionFilter) return false;
+      if (chequeStatusFilter !== 'all' && ch.status !== chequeStatusFilter) return false;
+      if (chequeSearch.trim()) {
+        const q = chequeSearch.toLowerCase();
+        const hit =
+          ch.chequeNumber?.toLowerCase().includes(q) ||
+          ch.partyName?.toLowerCase().includes(q) ||
+          ch.bankName?.toLowerCase().includes(q) ||
+          ch.bankAccountName?.toLowerCase().includes(q) ||
+          ch.referenceNo?.toLowerCase().includes(q) ||
+          ch.notes?.toLowerCase().includes(q) ||
+          ch.amount.toFixed(3).includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [cheques, chequeDirectionFilter, chequeStatusFilter, chequeSearch]);
+
+  const { overdueCheques, dueSoonCheques } = useMemo(() => {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const soon = new Date();
+    soon.setDate(soon.getDate() + 7);
+    const soonStr = soon.toISOString().slice(0, 10);
+    const activePdc = cheques.filter((c) => c.status === 'pending' || c.status === 'deposited');
+    return {
+      overdueCheques: activePdc.filter((c) => c.dueDate && c.dueDate < todayStr),
+      dueSoonCheques: activePdc.filter((c) => c.dueDate && c.dueDate >= todayStr && c.dueDate <= soonStr),
+    };
+  }, [cheques]);
 
   // Printable Report Trigger
   const handlePrintLedger = () => {
@@ -333,6 +693,22 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
+            onClick={handleOpenAddBankAccount}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Bank Account</span>
+          </button>
+
+          <button
+            onClick={handleOpenAddCheque}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition shadow-xs"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Cheque / PDC</span>
+          </button>
+
+          <button
             onClick={handleOpenOpeningModal}
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs"
             title={canEditOpeningBalances ? 'Configure Cash & Bank Opening Balances' : 'Edit permission required'}
@@ -350,6 +726,92 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
           </button>
         </div>
       </div>
+
+      {/* Sub-Navigation Tabs */}
+      <div className="bg-white rounded-xl border border-gray-200 p-1.5 shadow-xs flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveTab('ledger')}
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              activeTab === 'ledger'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-gray-600 hover:bg-gray-100'
+            }`}
+          >
+            <Wallet className="w-4 h-4" />
+            <span>Overview &amp; Ledger</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('bank_accounts')}
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              activeTab === 'bank_accounts'
+                ? 'bg-blue-600 text-white shadow-xs'
+                : 'text-gray-600 hover:bg-gray-100'
+            }`}
+          >
+            <Building2 className="w-4 h-4" />
+            <span>Bank Accounts</span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                activeTab === 'bank_accounts' ? 'bg-blue-500 text-white' : 'bg-gray-200 text-gray-700'
+              }`}
+            >
+              {bankAccounts.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('cheques')}
+            className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+              activeTab === 'cheques'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-gray-600 hover:bg-gray-100'
+            }`}
+          >
+            <FileCheck className="w-4 h-4" />
+            <span>Cheques &amp; PDC</span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                activeTab === 'cheques' ? 'bg-indigo-500 text-white' : 'bg-gray-200 text-gray-700'
+              }`}
+            >
+              {chequeSummary.pendingCount + chequeSummary.depositedCount}
+            </span>
+            {(chequeSummary.overdueCount > 0 || chequeSummary.dueSoonCount > 0) && (
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-500 text-white">
+                {chequeSummary.overdueCount + chequeSummary.dueSoonCount} Due
+              </span>
+            )}
+          </button>
+        </div>
+
+        {(chequeSummary.overdueCount > 0 || chequeSummary.dueSoonCount > 0) && activeTab !== 'cheques' && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('cheques')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+              chequeSummary.overdueCount > 0
+                ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
+            }`}
+          >
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {chequeSummary.overdueCount > 0
+                ? `${chequeSummary.overdueCount} Overdue Cheque(s) (${formatBHD(chequeSummary.overdueAmount)})`
+                : `${chequeSummary.dueSoonCount} Upcoming PDC(s) due within 7 days (${formatBHD(chequeSummary.dueSoonAmount)})`}
+            </span>
+            <span>&rarr;</span>
+          </button>
+        )}
+      </div>
+
+      {activeTab === 'ledger' && (
+      <>
 
       {/* Primary Liquidity KPI Cards (Requirement 2) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -601,6 +1063,115 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
         </div>
       </div>
 
+      {/* Multi-Bank Accounts Live Breakdown */}
+      {((summary.accountBalances && summary.accountBalances.length > 0) || (summary.unassignedBankBalance || 0) !== 0) && (
+        <div className="bg-white rounded-xl p-4 border border-blue-200/80 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-blue-600" />
+              <h3 className="text-xs font-bold text-gray-800 uppercase tracking-wider">
+                Bank Accounts Live Balances
+              </h3>
+              <span className="text-[11px] font-mono font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
+                Total: {formatBHD(summary.bankBalance)}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('bank_accounts')}
+              className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+            >
+              Manage Bank Accounts &rarr;
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {(summary.accountBalances || []).map((ab) => {
+              const isSelected = bankAccountFilter === ab.account.id && sourceFilter === 'bank';
+              return (
+                <div
+                  key={ab.account.id}
+                  onClick={() => {
+                    setSourceFilter('bank');
+                    setBankAccountFilter(isSelected ? 'all' : ab.account.id);
+                  }}
+                  className={`p-3.5 rounded-xl border transition cursor-pointer ${
+                    isSelected
+                      ? 'border-blue-600 bg-blue-50/70 ring-2 ring-blue-200'
+                      : 'border-gray-200 bg-slate-50/60 hover:border-blue-300 hover:bg-blue-50/30'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-extrabold text-gray-900 truncate">
+                          {ab.account.bankName}
+                        </span>
+                        {ab.account.isDefault && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-blue-100 text-blue-700">
+                            Default
+                          </span>
+                        )}
+                        {ab.account.active === false && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-gray-200 text-gray-600">
+                            Inactive
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-medium text-gray-600 truncate">
+                        {ab.account.accountName} • <span className="font-mono">{ab.account.accountNumber}</span>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="text-sm font-black font-mono text-blue-700">
+                        {formatBHD(ab.currentBalance)}
+                      </div>
+                      <div className="text-[10px] text-gray-400">{ab.transactionCount} txs</div>
+                    </div>
+                  </div>
+                  <div className="mt-2 pt-2 border-t border-gray-200/70 flex items-center justify-between text-[10.5px] text-gray-500">
+                    <span>Open: <strong className="font-mono text-gray-700">{formatBHD(ab.openingBalance)}</strong></span>
+                    <span className="text-emerald-600 font-semibold font-mono">+{formatBHD(ab.totalIn)}</span>
+                    <span className="text-rose-600 font-semibold font-mono">-{formatBHD(ab.totalOut)}</span>
+                  </div>
+                </div>
+              );
+            })}
+
+            {((summary.unassignedBankBalance || 0) !== 0 ||
+              (summary.unassignedBankIn || 0) > 0 ||
+              (summary.unassignedBankOut || 0) > 0) && (
+              <div
+                onClick={() => {
+                  setSourceFilter('bank');
+                  setBankAccountFilter(bankAccountFilter === '__unassigned__' ? 'all' : '__unassigned__');
+                }}
+                className={`p-3.5 rounded-xl border transition cursor-pointer ${
+                  bankAccountFilter === '__unassigned__' && sourceFilter === 'bank'
+                    ? 'border-slate-700 bg-slate-100 ring-2 ring-slate-300'
+                    : 'border-dashed border-gray-300 bg-gray-50/70 hover:bg-gray-100/80'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-extrabold text-gray-800">General / Unassigned Bank</div>
+                    <div className="text-[11px] text-gray-500">General Bank opening &amp; unlinked transactions</div>
+                  </div>
+                  <div className="text-sm font-black font-mono text-gray-800 shrink-0">
+                    {formatBHD(summary.unassignedBankBalance || 0)}
+                  </div>
+                </div>
+                <div className="mt-2 pt-2 border-t border-gray-200/70 flex items-center justify-between text-[10.5px] text-gray-500">
+                  <span>Open: <strong className="font-mono text-gray-700">{formatBHD(summary.unassignedBankOpeningBalance || 0)}</strong></span>
+                  <span className="text-emerald-600 font-semibold font-mono">+{formatBHD(summary.unassignedBankIn || 0)}</span>
+                  <span className="text-rose-600 font-semibold font-mono">-{formatBHD(summary.unassignedBankOut || 0)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Filters & Search Toolbar */}
       <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -687,6 +1258,28 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
             )}
           </div>
 
+          {/* Bank Account Filter (visible unless Cash Only) */}
+          {sourceFilter !== 'cash' && (bankAccounts.length > 0 || (summary.unassignedBankBalance || 0) !== 0) && (
+            <select
+              value={bankAccountFilter}
+              onChange={(e) => {
+                setBankAccountFilter(e.target.value);
+                if (e.target.value !== 'all' && sourceFilter !== 'bank') {
+                  setSourceFilter('bank');
+                }
+              }}
+              className="text-xs rounded-lg border border-blue-200 py-1.5 px-3 bg-blue-50/40 text-blue-900 font-semibold focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="all">All Bank Accounts</option>
+              {bankAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                </option>
+              ))}
+              <option value="__unassigned__">General / Unassigned Bank</option>
+            </select>
+          )}
+
           {/* Type Filter */}
           <select
             value={typeFilter}
@@ -704,6 +1297,8 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
             <option value="bank_expense">Bank Expenses</option>
             <option value="supplier_due_payment">Supplier Due Payments</option>
             <option value="repair_payment">Repair Payments</option>
+            <option value="cheque_cleared_in">Cheque Cleared (Incoming)</option>
+            <option value="cheque_cleared_out">Cheque Cleared (Outgoing)</option>
             <option value="opening_balance">Opening Balances</option>
           </select>
 
@@ -729,11 +1324,12 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
             />
           )}
 
-          {(searchTerm || sourceFilter !== 'all' || directionFilter !== 'all' || typeFilter !== 'all' || dateRange !== 'all') && (
+          {(searchTerm || sourceFilter !== 'all' || bankAccountFilter !== 'all' || directionFilter !== 'all' || typeFilter !== 'all' || dateRange !== 'all') && (
             <button
               onClick={() => {
                 setSearchTerm('');
                 setSourceFilter('all');
+                setBankAccountFilter('all');
                 setDirectionFilter('all');
                 setTypeFilter('all');
                 setDateRange('all');
@@ -830,9 +1426,9 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                             Main Shop Cash
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-blue-800 bg-blue-50/70 border border-blue-200/60 px-2 py-0.5 rounded text-[11px] font-medium">
-                            <Building2 className="w-3 h-3" />
-                            Bank Account
+                          <span className="inline-flex items-center gap-1 text-blue-800 bg-blue-50/70 border border-blue-200/60 px-2 py-0.5 rounded text-[11px] font-medium max-w-[190px] truncate" title={tx.bankAccountName || tx.bankName || 'Bank Account'}>
+                            <Building2 className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{tx.bankAccountName || tx.bankName || 'Bank Account'}</span>
                           </span>
                         )}
                       </td>
@@ -916,6 +1512,580 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
           </div>
         )}
       </div>
+      </>
+      )}
+
+      {/* ========================================================= */}
+      {/* TAB 2: MULTIPLE BANK ACCOUNTS MANAGEMENT                   */}
+      {/* ========================================================= */}
+      {activeTab === 'bank_accounts' && (
+        <div className="space-y-4">
+          <div className="bg-white rounded-xl border border-gray-200 p-5 shadow-xs flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
+                <Building2 className="w-5 h-5 text-blue-600" />
+                <span>Shop Bank Accounts</span>
+              </h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Configure multiple bank accounts. Single active account auto-selects at POS; multiple accounts prompt selection during Bank / BenefitPay / Card checkout.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenAddBankAccount}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add New Bank Account</span>
+            </button>
+          </div>
+
+          {bankAccounts.length === 0 ? (
+            <div className="bg-white rounded-xl border border-dashed border-gray-300 p-12 text-center">
+              <div className="w-12 h-12 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mx-auto mb-3">
+                <Building2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-sm font-bold text-gray-900">No Bank Accounts Added Yet</h3>
+              <p className="text-xs text-gray-500 max-w-md mx-auto mt-1 mb-4">
+                Add one or more corporate bank accounts with opening balances to track inflows, outflows, POS Card &amp; BenefitPay settlements, and cheque clearings per account.
+              </p>
+              <button
+                type="button"
+                onClick={handleOpenAddBankAccount}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add First Bank Account</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {(summary.accountBalances || []).map((ab) => {
+                const acct = ab.account;
+                return (
+                  <div
+                    key={acct.id}
+                    className={`bg-white rounded-xl border p-5 shadow-xs flex flex-col justify-between ${
+                      acct.active === false ? 'border-gray-200 opacity-75' : 'border-blue-200/80'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <h3 className="text-sm font-extrabold text-gray-900">{acct.bankName}</h3>
+                            {acct.isDefault && (
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">
+                                <Star className="w-3 h-3 fill-current" />
+                                Default
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                acct.active !== false
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-gray-100 text-gray-600'
+                              }`}
+                            >
+                              {acct.active !== false ? 'Active' : 'Inactive'}
+                            </span>
+                          </div>
+                          <div className="text-xs font-semibold text-gray-700 mt-1">{acct.accountName}</div>
+                          <div className="text-[11px] font-mono text-gray-500 mt-0.5">
+                            A/C: {acct.accountNumber}
+                          </div>
+                          {acct.iban && (
+                            <div className="text-[10.5px] font-mono text-gray-400">IBAN: {acct.iban}</div>
+                          )}
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[10px] font-semibold text-gray-400 uppercase block">Live Balance</span>
+                          <span className="text-lg font-black font-mono text-blue-700">
+                            {formatBHD(ab.currentBalance)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-4 pt-3 border-t border-gray-100 grid grid-cols-3 gap-2 text-xs">
+                        <div className="bg-gray-50 rounded-lg p-2">
+                          <span className="text-[10px] text-gray-500 block">Opening</span>
+                          <span className="font-mono font-bold text-gray-800">{formatBHD(ab.openingBalance)}</span>
+                        </div>
+                        <div className="bg-emerald-50/70 rounded-lg p-2">
+                          <span className="text-[10px] text-emerald-700 block">Inflows</span>
+                          <span className="font-mono font-bold text-emerald-700">+{formatBHD(ab.totalIn)}</span>
+                        </div>
+                        <div className="bg-rose-50/70 rounded-lg p-2">
+                          <span className="text-[10px] text-rose-700 block">Outflows</span>
+                          <span className="font-mono font-bold text-rose-700">-{formatBHD(ab.totalOut)}</span>
+                        </div>
+                      </div>
+
+                      {acct.notes && (
+                        <p className="text-[11px] text-gray-500 mt-2.5 line-clamp-2">{acct.notes}</p>
+                      )}
+                    </div>
+
+                    <div className="mt-4 pt-3 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSourceFilter('bank');
+                          setBankAccountFilter(acct.id);
+                          setActiveTab('ledger');
+                        }}
+                        className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                      >
+                        Ledger ({ab.transactionCount}) &rarr;
+                      </button>
+
+                      <div className="flex items-center gap-1.5">
+                        {!acct.isDefault && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const res = storage.updateBankAccount(acct.id, { isDefault: true });
+                              if (res.success) showSuccess(`${acct.bankName} set as default bank account.`);
+                            }}
+                            title="Set as Default Bank Account"
+                            className="px-2 py-1 text-[11px] font-semibold bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-md border border-blue-200 cursor-pointer"
+                          >
+                            Set Default
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditBankAccount(acct)}
+                          className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-700 hover:text-blue-700 rounded-md transition cursor-pointer"
+                          title="Edit Bank Account"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!canDeleteCashBank) {
+                              showPermError('Access Denied: Delete permission required to remove bank accounts.');
+                              return;
+                            }
+                            setBankAcctToDelete(acct);
+                          }}
+                          className="p-1.5 bg-gray-100 hover:bg-rose-100 text-gray-700 hover:text-rose-700 rounded-md transition cursor-pointer"
+                          title="Delete Bank Account"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* TAB 3: CHEQUES & PDC MANAGEMENT                           */}
+      {/* ========================================================= */}
+      {activeTab === 'cheques' && (
+        <div className="space-y-4">
+          {/* Accounting Safety Banner */}
+          <div className="p-3.5 bg-indigo-50 border border-indigo-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 text-indigo-950">
+              <Info className="w-5 h-5 text-indigo-600 shrink-0" />
+              <span>
+                <strong>PDC Accounting Rule:</strong> Pending, Deposited, Bounced, and Cancelled cheques do{' '}
+                <strong>NOT</strong> affect Cash or Bank balances. Funds enter or leave your Bank Ledger{' '}
+                <strong>ONLY when marked Cleared</strong>.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenAddCheque}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold shadow-xs cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Record New Cheque / PDC</span>
+            </button>
+          </div>
+
+          {/* Cheque KPI Strip */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white rounded-xl p-4 border border-amber-200 shadow-xs">
+              <span className="text-[11px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded">
+                Pending Incoming PDC
+              </span>
+              <div className="text-xl font-black font-mono text-gray-900 mt-2">
+                {formatBHD(chequeSummary.pendingInAmount)}
+              </div>
+              <div className="text-[11px] text-gray-500 mt-0.5">From Customers (Not in Bank yet)</div>
+            </div>
+
+            <div className="bg-white rounded-xl p-4 border border-orange-200 shadow-xs">
+              <span className="text-[11px] font-bold text-orange-800 bg-orange-50 px-2 py-0.5 rounded">
+                Pending Outgoing PDC
+              </span>
+              <div className="text-xl font-black font-mono text-gray-900 mt-2">
+                {formatBHD(chequeSummary.pendingOutAmount)}
+              </div>
+              <div className="text-[11px] text-gray-500 mt-0.5">Issued to Suppliers (Not deducted yet)</div>
+            </div>
+
+            <div className={`bg-white rounded-xl p-4 border shadow-xs ${chequeSummary.overdueCount > 0 ? 'border-rose-300 bg-rose-50/30' : 'border-blue-200'}`}>
+              <span className={`text-[11px] font-bold px-2 py-0.5 rounded ${chequeSummary.overdueCount > 0 ? 'bg-rose-100 text-rose-800' : 'bg-blue-50 text-blue-800'}`}>
+                Overdue &amp; Due Soon Alerts
+              </span>
+              <div className="text-xl font-black font-mono text-gray-900 mt-2">
+                {chequeSummary.overdueCount} Overdue • {chequeSummary.dueSoonCount} Soon
+              </div>
+              <div className="text-[11px] text-gray-500 mt-0.5">
+                Overdue: {formatBHD(chequeSummary.overdueAmount)} | 7d: {formatBHD(chequeSummary.dueSoonAmount)}
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl p-4 border border-emerald-200 shadow-xs">
+              <span className="text-[11px] font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded">
+                Cleared in Bank Ledger
+              </span>
+              <div className="text-sm font-black font-mono text-emerald-700 mt-2">
+                +{formatBHD(chequeSummary.clearedInAmount)} In
+              </div>
+              <div className="text-sm font-black font-mono text-rose-600">
+                -{formatBHD(chequeSummary.clearedOutAmount)} Out
+              </div>
+            </div>
+          </div>
+
+          {/* Overdue & Upcoming PDC Alerts Panel */}
+          {(overdueCheques.length > 0 || dueSoonCheques.length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {overdueCheques.length > 0 && (
+                <div className="bg-rose-50/80 border border-rose-200 rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-rose-900 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-rose-600" />
+                      Overdue Cheques ({overdueCheques.length})
+                    </span>
+                    <span className="text-xs font-mono font-bold text-rose-700">
+                      {formatBHD(chequeSummary.overdueAmount)}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {overdueCheques.map((c) => (
+                      <div key={c.id} className="bg-white p-2.5 rounded-lg border border-rose-200 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-bold text-gray-900 truncate">
+                            #{c.chequeNumber} • {c.partyName}
+                          </div>
+                          <div className="text-[11px] text-rose-700">
+                            Due: {c.dueDate} • {c.direction === 'incoming' ? 'Incoming' : 'Outgoing'} • {c.status.toUpperCase()}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-bold text-gray-900">{formatBHD(c.amount)}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenClearCheque(c)}
+                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-bold cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {dueSoonCheques.length > 0 && (
+                <div className="bg-amber-50/80 border border-amber-200 rounded-xl p-4 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-amber-900 flex items-center gap-1.5">
+                      <Calendar className="w-4 h-4 text-amber-600" />
+                      Upcoming PDCs (Next 7 Days — {dueSoonCheques.length})
+                    </span>
+                    <span className="text-xs font-mono font-bold text-amber-800">
+                      {formatBHD(chequeSummary.dueSoonAmount)}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {dueSoonCheques.map((c) => (
+                      <div key={c.id} className="bg-white p-2.5 rounded-lg border border-amber-200 flex items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-bold text-gray-900 truncate">
+                            #{c.chequeNumber} • {c.partyName}
+                          </div>
+                          <div className="text-[11px] text-amber-800">
+                            Maturity: {c.dueDate} • {c.direction === 'incoming' ? 'Incoming' : 'Outgoing'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono font-bold text-gray-900">{formatBHD(c.amount)}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenClearCheque(c)}
+                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-bold cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Cheques Filters */}
+          <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-xs flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={chequeSearch}
+                onChange={(e) => setChequeSearch(e.target.value)}
+                placeholder="Search cheque #, party, bank, or notes..."
+                className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-gray-200 bg-gray-50 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <select
+              value={chequeDirectionFilter}
+              onChange={(e) => setChequeDirectionFilter(e.target.value as any)}
+              className="text-xs rounded-lg border border-gray-200 py-1.5 px-3 bg-white text-gray-700"
+            >
+              <option value="all">All Directions</option>
+              <option value="incoming">Incoming (Received)</option>
+              <option value="outgoing">Outgoing (Issued)</option>
+            </select>
+
+            <select
+              value={chequeStatusFilter}
+              onChange={(e) => setChequeStatusFilter(e.target.value as any)}
+              className="text-xs rounded-lg border border-gray-200 py-1.5 px-3 bg-white text-gray-700"
+            >
+              <option value="all">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="deposited">Deposited</option>
+              <option value="cleared">Cleared</option>
+              <option value="bounced">Bounced</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+
+            {(chequeSearch || chequeDirectionFilter !== 'all' || chequeStatusFilter !== 'all') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setChequeSearch('');
+                  setChequeDirectionFilter('all');
+                  setChequeStatusFilter('all');
+                }}
+                className="text-xs text-gray-500 hover:text-gray-800 underline px-2"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+
+          {/* Cheques Table */}
+          <div className="bg-white rounded-xl border border-gray-200 shadow-xs overflow-hidden">
+            {filteredCheques.length === 0 ? (
+              <div className="p-12 text-center">
+                <FileCheck className="w-10 h-10 text-gray-300 mx-auto mb-2" />
+                <h3 className="text-sm font-bold text-gray-800">No Cheques / PDCs Found</h3>
+                <p className="text-xs text-gray-500 mt-1">
+                  Record customer post-dated cheques or supplier outgoing cheques to track maturity &amp; bank clearing.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-gray-50 border-b border-gray-200 text-gray-600 font-semibold uppercase tracking-wider text-[11px]">
+                    <tr>
+                      <th className="py-3 px-4">Cheque #</th>
+                      <th className="py-3 px-3">Direction</th>
+                      <th className="py-3 px-3">Party</th>
+                      <th className="py-3 px-3">Bank / Linked Account</th>
+                      <th className="py-3 px-3">Issue &amp; Due Date</th>
+                      <th className="py-3 px-3 text-right">Amount (BHD)</th>
+                      <th className="py-3 px-3">Status</th>
+                      <th className="py-3 px-4 text-center">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {filteredCheques.map((ch) => {
+                      const todayStr = new Date().toISOString().slice(0, 10);
+                      const isOverdue = (ch.status === 'pending' || ch.status === 'deposited') && ch.dueDate < todayStr;
+                      const isIncoming = ch.direction === 'incoming';
+                      return (
+                        <tr key={ch.id} className="hover:bg-gray-50/70 transition">
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <span className="font-mono font-bold text-gray-900">#{ch.chequeNumber}</span>
+                            {ch.referenceNo && (
+                              <div className="text-[10.5px] text-gray-400">Ref: {ch.referenceNo}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold ${
+                                isIncoming
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              }`}
+                            >
+                              {isIncoming ? <ArrowDownLeft className="w-3 h-3" /> : <ArrowUpRight className="w-3 h-3" />}
+                              {isIncoming ? 'Incoming' : 'Outgoing'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-gray-900">{ch.partyName}</div>
+                            <div className="text-[10.5px] text-gray-400 capitalize">{ch.partyType}</div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-medium text-gray-800">{ch.bankName}</div>
+                            {ch.bankAccountName && (
+                              <div className="text-[10.5px] text-blue-700 font-semibold">{ch.bankAccountName}</div>
+                            )}
+                            {ch.accountNumber && !ch.bankAccountName && (
+                              <div className="text-[10.5px] font-mono text-gray-400">A/C: {ch.accountNumber}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <div className={`font-semibold ${isOverdue ? 'text-rose-600' : 'text-gray-900'}`}>
+                              Due: {ch.dueDate}
+                              {isOverdue && (
+                                <span className="ml-1.5 text-[10px] font-bold bg-rose-100 text-rose-700 px-1.5 py-0.2 rounded">
+                                  OVERDUE
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10.5px] text-gray-400">
+                              Issued: {ch.issueDate}
+                              {ch.clearedDate && ` • Cleared: ${ch.clearedDate}`}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap text-right font-mono font-bold text-gray-900">
+                            {formatBHD(ch.amount)}
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold capitalize ${
+                                ch.status === 'cleared'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : ch.status === 'deposited'
+                                  ? 'bg-blue-100 text-blue-800'
+                                  : ch.status === 'bounced'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : ch.status === 'cancelled'
+                                  ? 'bg-gray-200 text-gray-600'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {ch.status}
+                            </span>
+                            {ch.bouncedReason && ch.status === 'bounced' && (
+                              <div className="text-[10px] text-rose-600 mt-0.5 max-w-[140px] truncate" title={ch.bouncedReason}>
+                                {ch.bouncedReason}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap text-center">
+                            <div className="flex items-center justify-center gap-1">
+                              {ch.status === 'pending' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!canEditCashBank) {
+                                      showPermError('Access Denied: Edit permission required.');
+                                      return;
+                                    }
+                                    const res = storage.updateChequeStatus(ch.id, 'deposited');
+                                    if (res.success) showSuccess(`Cheque #${ch.chequeNumber} marked as Deposited (awaiting clearing).`);
+                                  }}
+                                  className="px-2 py-1 bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 rounded text-[11px] font-semibold cursor-pointer"
+                                  title="Mark as Deposited"
+                                >
+                                  Deposit
+                                </button>
+                              )}
+                              {(ch.status === 'pending' || ch.status === 'deposited') && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenClearCheque(ch)}
+                                    className="px-2 py-1 bg-emerald-600 text-white hover:bg-emerald-700 rounded text-[11px] font-bold cursor-pointer"
+                                    title="Mark as Cleared (updates Bank balance)"
+                                  >
+                                    Clear
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (!canEditCashBank) {
+                                        showPermError('Access Denied: Edit permission required.');
+                                        return;
+                                      }
+                                      setBounceChequeTarget(ch);
+                                      setBounceReasonInput('');
+                                    }}
+                                    className="px-2 py-1 bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 rounded text-[11px] font-semibold cursor-pointer"
+                                    title="Mark as Bounced"
+                                  >
+                                    Bounce
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (!canEditCashBank) {
+                                        showPermError('Access Denied: Edit permission required.');
+                                        return;
+                                      }
+                                      const res = storage.updateChequeStatus(ch.id, 'cancelled');
+                                      if (res.success) showSuccess(`Cheque #${ch.chequeNumber} cancelled.`);
+                                    }}
+                                    className="px-2 py-1 bg-gray-100 text-gray-600 hover:bg-gray-200 rounded text-[11px] font-semibold cursor-pointer"
+                                    title="Cancel Cheque"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditCheque(ch)}
+                                className="p-1.5 bg-gray-100 hover:bg-blue-100 text-gray-700 hover:text-blue-700 rounded cursor-pointer"
+                                title="Edit Cheque"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (!canDeleteCashBank) {
+                                    showPermError('Access Denied: Delete permission required.');
+                                    return;
+                                  }
+                                  setDeleteChequeTarget(ch);
+                                }}
+                                className="p-1.5 bg-gray-100 hover:bg-rose-100 text-gray-700 hover:text-rose-700 rounded cursor-pointer"
+                                title="Delete Cheque"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Admin Opening Balance Modal (Requirement 10) */}
       {openingBalanceModalOpen && (
@@ -1062,7 +2232,9 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
               <div>
                 <h3 className="text-base font-bold text-gray-900">{selectedTx.typeLabel}</h3>
                 <p className="text-xs text-gray-500">
-                  {selectedTx.source === 'cash' ? 'Main Shop Cash Drawer' : 'Corporate Bank Account'}
+                  {selectedTx.source === 'cash'
+                    ? 'Main Shop Cash Drawer'
+                    : (selectedTx.bankAccountName || selectedTx.bankName || 'Corporate Bank Account')}
                 </p>
               </div>
             </div>
@@ -1430,8 +2602,30 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                   <option value="benefit_pay">BenefitPay (Bank Account)</option>
                   <option value="card">Card POS (Bank Settlement)</option>
                   <option value="bank_transfer">Bank Wire / Transfer</option>
+                  <option value="cheque">Cheque Clearing</option>
                 </select>
               </div>
+
+              {/* Linked Bank Account selector when Bank source is active */}
+              {editSource === 'bank' && bankAccounts.length > 0 && (
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">
+                    Bank Account
+                  </label>
+                  <select
+                    value={editBankAccountId}
+                    onChange={(e) => setEditBankAccountId(e.target.value)}
+                    className="w-full py-2 px-3 rounded-lg border border-blue-200 bg-blue-50/40 text-gray-900 focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">General / Unassigned Bank</option>
+                    {bankAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Date */}
               <div>
@@ -1485,6 +2679,666 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bank Account Add/Edit Modal */}
+      {bankAcctModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <button
+              type="button"
+              onClick={() => setBankAcctModalOpen(false)}
+              className="absolute right-4 top-4 text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 bg-blue-50 text-blue-700 rounded-xl border border-blue-100">
+                <Building2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-gray-900">
+                  {editingBankAcct ? 'Edit Bank Account' : 'Add Bank Account'}
+                </h3>
+                <p className="text-xs text-gray-500">Tracked separately per bank account</p>
+              </div>
+            </div>
+
+            {acctError && (
+              <div className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                {acctError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveBankAccount} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Bank Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={acctBankName}
+                  onChange={(e) => setAcctBankName(e.target.value)}
+                  placeholder="e.g. NBB, BBK, AUB, BisB, Ithmaar"
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Account Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={acctName}
+                  onChange={(e) => setAcctName(e.target.value)}
+                  placeholder="e.g. Main Business Current Account"
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Account Number *</label>
+                  <input
+                    type="text"
+                    required
+                    value={acctNumber}
+                    onChange={(e) => setAcctNumber(e.target.value)}
+                    placeholder="e.g. 0012345678"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Opening Balance (BHD)</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0"
+                    value={acctOpening}
+                    onChange={(e) => setAcctOpening(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono font-bold text-gray-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">IBAN (Optional)</label>
+                <input
+                  type="text"
+                  value={acctIban}
+                  onChange={(e) => setAcctIban(e.target.value)}
+                  placeholder="BH67 NBOB ..."
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono text-gray-900"
+                />
+              </div>
+
+              <div className="flex items-center gap-4 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acctActive}
+                    onChange={(e) => setAcctActive(e.target.checked)}
+                    className="rounded text-blue-600"
+                  />
+                  <span className="font-semibold text-gray-700">Active (Show in POS)</span>
+                </label>
+
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acctDefault}
+                    onChange={(e) => setAcctDefault(e.target.checked)}
+                    className="rounded text-blue-600"
+                  />
+                  <span className="font-semibold text-gray-700">Default Account</span>
+                </label>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={acctNotes}
+                  onChange={(e) => setAcctNotes(e.target.value)}
+                  placeholder="Optional branch or POS terminal note"
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => setBankAcctModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs"
+                >
+                  {editingBankAcct ? 'Save Account' : 'Add Account'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Bank Account Confirmation Modal */}
+      {bankAcctToDelete && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <h3 className="text-base font-bold text-gray-900 mb-2">Delete Bank Account?</h3>
+            <p className="text-xs text-gray-600 mb-4">
+              Delete <strong>{bankAcctToDelete.bankName} — {bankAcctToDelete.accountName}</strong> (A/C {bankAcctToDelete.accountNumber})?
+              Any historical transactions linked to this account will remain preserved under General Bank without affecting historical sales or totals.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBankAcctToDelete(null)}
+                className="px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = storage.deleteBankAccount(bankAcctToDelete.id);
+                  if (res.success) {
+                    showSuccess(`Bank Account "${bankAcctToDelete.bankName} — ${bankAcctToDelete.accountName}" removed.`);
+                    if (bankAccountFilter === bankAcctToDelete.id) setBankAccountFilter('all');
+                  } else {
+                    showPermError(res.error || 'Failed to delete bank account.');
+                  }
+                  setBankAcctToDelete(null);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+              >
+                Confirm Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Add / Edit Cheque / PDC Modal */}
+      {chequeModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-gray-200 relative max-h-[92vh] overflow-y-auto">
+            <button
+              type="button"
+              onClick={() => setChequeModalOpen(false)}
+              className="absolute right-4 top-4 text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 bg-indigo-50 text-indigo-700 rounded-xl border border-indigo-100">
+                <FileCheck className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-gray-900">
+                  {editingCheque ? `Edit Cheque #${editingCheque.chequeNumber}` : 'Record New Cheque / PDC'}
+                </h3>
+                <p className="text-xs text-gray-500">Balances update ONLY when status is Cleared</p>
+              </div>
+            </div>
+
+            {chqError && (
+              <div className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                {chqError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveCheque} className="space-y-3 text-xs">
+              {/* Direction */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChqDirection('incoming');
+                    setChqPartyType('customer');
+                  }}
+                  className={`py-2 px-3 rounded-lg border font-bold text-left flex items-center gap-2 cursor-pointer ${
+                    chqDirection === 'incoming'
+                      ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                      : 'border-gray-200 text-gray-600'
+                  }`}
+                >
+                  <ArrowDownLeft className="w-4 h-4 text-emerald-600" />
+                  <span>Incoming (Customer PDC)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChqDirection('outgoing');
+                    setChqPartyType('supplier');
+                  }}
+                  className={`py-2 px-3 rounded-lg border font-bold text-left flex items-center gap-2 cursor-pointer ${
+                    chqDirection === 'outgoing'
+                      ? 'border-amber-500 bg-amber-50 text-amber-900'
+                      : 'border-gray-200 text-gray-600'
+                  }`}
+                >
+                  <ArrowUpRight className="w-4 h-4 text-amber-600" />
+                  <span>Outgoing (Supplier PDC)</span>
+                </button>
+              </div>
+
+              {/* Cheque Number & Amount */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Cheque Number *</label>
+                  <input
+                    type="text"
+                    required
+                    value={chqNumber}
+                    onChange={(e) => setChqNumber(e.target.value)}
+                    placeholder="e.g. 004521"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono font-bold text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Amount (BHD) *</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0.001"
+                    required
+                    value={chqAmount}
+                    onChange={(e) => setChqAmount(e.target.value)}
+                    placeholder="0.000"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono font-bold text-gray-900"
+                  />
+                </div>
+              </div>
+
+              {/* Party Type + Picker */}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Party Type</label>
+                  <select
+                    value={chqPartyType}
+                    onChange={(e) => {
+                      setChqPartyType(e.target.value as ChequePartyType);
+                      setChqPartyId('');
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-gray-300 bg-white text-gray-900"
+                  >
+                    <option value="customer">Customer</option>
+                    <option value="supplier">Supplier</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div className="col-span-2">
+                  <label className="block font-semibold text-gray-700 mb-1">Party Name *</label>
+                  {chqPartyType === 'customer' && (state.customers || []).length > 0 && (
+                    <select
+                      value={chqPartyId}
+                      onChange={(e) => {
+                        const cid = e.target.value;
+                        setChqPartyId(cid);
+                        const c = (state.customers || []).find((x) => x.id === cid);
+                        if (c) setChqPartyName(c.name);
+                      }}
+                      className="w-full px-2.5 py-1.5 mb-1.5 rounded-lg border border-gray-200 bg-gray-50 text-gray-800"
+                    >
+                      <option value="">-- Pick saved Customer or type below --</option>
+                      {(state.customers || []).map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} {c.phone ? `(${c.phone})` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {chqPartyType === 'supplier' && (state.suppliers || []).length > 0 && (
+                    <select
+                      value={chqPartyId}
+                      onChange={(e) => {
+                        const sid = e.target.value;
+                        setChqPartyId(sid);
+                        const s = (state.suppliers || []).find((x) => x.id === sid);
+                        if (s) setChqPartyName(s.companyName);
+                      }}
+                      className="w-full px-2.5 py-1.5 mb-1.5 rounded-lg border border-gray-200 bg-gray-50 text-gray-800"
+                    >
+                      <option value="">-- Pick saved Supplier or type below --</option>
+                      {(state.suppliers || []).map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.companyName}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    type="text"
+                    required
+                    value={chqPartyName}
+                    onChange={(e) => setChqPartyName(e.target.value)}
+                    placeholder="Enter Customer / Supplier / Party Name"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+              </div>
+
+              {/* Shop Bank Account + Bank Name / A/C */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Shop Bank Account</label>
+                  <select
+                    value={chqBankAccountId}
+                    onChange={(e) => {
+                      const bid = e.target.value;
+                      setChqBankAccountId(bid);
+                      const found = bankAccounts.find((b) => b.id === bid);
+                      if (found) {
+                        setChqBankName(found.bankName);
+                        setChqAccountNumber(found.accountNumber);
+                      }
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg border border-blue-200 bg-blue-50/40 text-gray-900"
+                  >
+                    <option value="">Not Linked / General</option>
+                    {bankAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.bankName} — {acc.accountName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Cheque Bank Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={chqBankName}
+                    onChange={(e) => setChqBankName(e.target.value)}
+                    placeholder="e.g. NBB / BBK"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+              </div>
+
+              {/* Dates & Status */}
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Issue Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={chqIssueDate}
+                    onChange={(e) => setChqIssueDate(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Due / PDC Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={chqDueDate}
+                    onChange={(e) => setChqDueDate(e.target.value)}
+                    className="w-full px-2.5 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Status</label>
+                  <select
+                    value={chqStatus}
+                    onChange={(e) => setChqStatus(e.target.value as ChequeStatus)}
+                    className="w-full px-2.5 py-2 rounded-lg border border-gray-300 bg-white text-gray-900"
+                  >
+                    <option value="pending">Pending</option>
+                    <option value="deposited">Deposited</option>
+                    <option value="cleared">Cleared</option>
+                    <option value="bounced">Bounced</option>
+                    <option value="cancelled">Cancelled</option>
+                  </select>
+                </div>
+              </div>
+
+              {chqStatus === 'cleared' && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg">
+                  <label className="block font-semibold text-emerald-900 mb-1">Cleared Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={chqClearedDate}
+                    onChange={(e) => setChqClearedDate(e.target.value)}
+                    className="w-full px-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-gray-900"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Cheque A/C # (Optional)</label>
+                  <input
+                    type="text"
+                    value={chqAccountNumber}
+                    onChange={(e) => setChqAccountNumber(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Invoice / Ref # (Optional)</label>
+                  <input
+                    type="text"
+                    value={chqReferenceNo}
+                    onChange={(e) => setChqReferenceNo(e.target.value)}
+                    placeholder="e.g. INV-1024"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Notes (Optional)</label>
+                <textarea
+                  rows={2}
+                  value={chqNotes}
+                  onChange={(e) => setChqNotes(e.target.value)}
+                  placeholder="PDC remarks or settlement context..."
+                  className="w-full p-2.5 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => setChequeModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg shadow-xs"
+                >
+                  {editingCheque ? 'Update Cheque' : 'Save Cheque'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Clear Cheque Confirmation Modal */}
+      {clearChequeTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <button
+              type="button"
+              onClick={() => setClearChequeTarget(null)}
+              className="absolute right-4 top-4 text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 bg-emerald-50 text-emerald-700 rounded-xl border border-emerald-200">
+                <CheckCircle2 className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-gray-900">Clear Cheque #{clearChequeTarget.chequeNumber}</h3>
+                <p className="text-xs text-gray-500">
+                  {clearChequeTarget.direction === 'incoming' ? 'Incoming Deposit (+)' : 'Outgoing Payment (-)'} • {formatBHD(clearChequeTarget.amount)}
+                </p>
+              </div>
+            </div>
+
+            {clearError && (
+              <div className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                {clearError}
+              </div>
+            )}
+
+            <form onSubmit={handleConfirmClearCheque} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Bank Clearance Date *</label>
+                <input
+                  type="date"
+                  required
+                  value={clearDateInput}
+                  onChange={(e) => setClearDateInput(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              {bankAccounts.length > 0 && (
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">
+                    {clearChequeTarget.direction === 'incoming' ? 'Deposit To Bank Account' : 'Withdraw From Bank Account'}
+                  </label>
+                  <select
+                    value={clearBankAcctId}
+                    onChange={(e) => setClearBankAcctId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-blue-200 bg-blue-50/40 text-gray-900"
+                  >
+                    {activeBankAccounts.length > 1 && <option value="">-- Select Bank Account --</option>}
+                    {bankAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-[11px] text-emerald-900">
+                Confirming clearance will update your Bank Balance by{' '}
+                <strong className="font-mono">
+                  {clearChequeTarget.direction === 'incoming' ? '+' : '-'}{formatBHD(clearChequeTarget.amount)}
+                </strong>{' '}
+                and add a cleared cheque entry to the Cash &amp; Bank Ledger.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setClearChequeTarget(null)}
+                  className="px-4 py-2 font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                >
+                  Confirm &amp; Clear Cheque
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bounce Cheque Modal */}
+      {bounceChequeTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <h3 className="text-base font-bold text-gray-900 mb-1">Mark Cheque #{bounceChequeTarget.chequeNumber} as Bounced</h3>
+            <p className="text-xs text-gray-500 mb-4">
+              Bounced cheques do NOT modify Cash or Bank balances.
+            </p>
+            <div className="mb-4 text-xs">
+              <label className="block font-semibold text-gray-700 mb-1">Bounce Reason (Optional)</label>
+              <input
+                type="text"
+                value={bounceReasonInput}
+                onChange={(e) => setBounceReasonInput(e.target.value)}
+                placeholder="e.g. Insufficient funds / Signature mismatch"
+                className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBounceChequeTarget(null)}
+                className="px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = storage.updateChequeStatus(bounceChequeTarget.id, 'bounced', {
+                    bouncedReason: bounceReasonInput,
+                  });
+                  if (res.success) {
+                    showSuccess(`Cheque #${bounceChequeTarget.chequeNumber} marked Bounced (Bank balance unchanged).`);
+                  }
+                  setBounceChequeTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+              >
+                Mark Bounced
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Cheque Modal */}
+      {deleteChequeTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <h3 className="text-base font-bold text-gray-900 mb-2">Delete Cheque #{deleteChequeTarget.chequeNumber}?</h3>
+            <p className="text-xs text-gray-600 mb-4">
+              {deleteChequeTarget.status === 'cleared'
+                ? `This cheque (${formatBHD(deleteChequeTarget.amount)}) is currently Cleared. Deleting it will remove its entry from Cash & Bank and restore the Bank balance.`
+                : `Delete this ${deleteChequeTarget.status} cheque record for ${deleteChequeTarget.partyName} (${formatBHD(deleteChequeTarget.amount)})?`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteChequeTarget(null)}
+                className="px-4 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = storage.deleteCheque(deleteChequeTarget.id);
+                  if (res.success) {
+                    showSuccess(`Cheque #${deleteChequeTarget.chequeNumber} deleted.`);
+                  } else {
+                    showPermError(res.error || 'Failed to delete cheque.');
+                  }
+                  setDeleteChequeTarget(null);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+              >
+                Confirm Delete
+              </button>
+            </div>
           </div>
         </div>
       )}

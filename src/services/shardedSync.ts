@@ -239,6 +239,8 @@ const LOGICAL_SHARD_GROUPS: Array<{ group: string; keys: string[] }> = [
       'credit_notes',
       'business_payments',
       'business_orders',
+      'bank_accounts',
+      'cheques',
     ],
   },
 ];
