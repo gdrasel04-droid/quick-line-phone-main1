@@ -43,7 +43,7 @@ export interface ExtractedBillItemPayload {
   lineDiscount: number | null;
   lineVatRate: number | null;
   lineTotal: number | null;
-  warranty: string | null;
+  pageNumber: number | null;
   confidence: 'high' | 'medium' | 'low';
   uncertaintyReason: string | null;
 }
@@ -57,8 +57,12 @@ export interface ExtractedBillResponse {
   currency: string | null;
   vatRateDetected: number | null;
   isVatInclusive: boolean | null;
+  subtotalDetected: number | null;
+  vatAmountDetected: number | null;
+  grandTotalDetected: number | null;
   overallDiscount: number | null;
   shippingFreight: number | null;
+  pageCount: number;
   notes: string | null;
   items: ExtractedBillItemPayload[];
 }
@@ -74,6 +78,9 @@ const BILL_EXTRACTION_SCHEMA = {
     currency: { type: Type.STRING, nullable: true },
     vatRateDetected: { type: Type.NUMBER, nullable: true },
     isVatInclusive: { type: Type.BOOLEAN, nullable: true },
+    subtotalDetected: { type: Type.NUMBER, nullable: true },
+    vatAmountDetected: { type: Type.NUMBER, nullable: true },
+    grandTotalDetected: { type: Type.NUMBER, nullable: true },
     overallDiscount: { type: Type.NUMBER, nullable: true },
     shippingFreight: { type: Type.NUMBER, nullable: true },
     notes: { type: Type.STRING, nullable: true },
@@ -90,7 +97,7 @@ const BILL_EXTRACTION_SCHEMA = {
           lineDiscount: { type: Type.NUMBER, nullable: true },
           lineVatRate: { type: Type.NUMBER, nullable: true },
           lineTotal: { type: Type.NUMBER, nullable: true },
-          warranty: { type: Type.STRING, nullable: true },
+          pageNumber: { type: Type.INTEGER, nullable: true },
           confidence: { type: Type.STRING },
           uncertaintyReason: { type: Type.STRING, nullable: true },
         },
@@ -102,21 +109,26 @@ const BILL_EXTRACTION_SCHEMA = {
 };
 
 const BILL_EXTRACTION_PROMPT = [
-  'You are an invoice and supplier purchase-bill OCR parser for a retail POS & electronics shop.',
-  'Extract ONLY information that is explicitly and legibly present in the attached supplier bill (PDF or image).',
+  'You are a high-precision supplier invoice / purchase bill OCR parser for a retail POS and electronics inventory system.',
+  'Analyze ALL attached pages and images from page 1 through the final page completely and combine every line item in order.',
+  'Extract ONLY values that are explicitly printed and clearly legible on the supplier bill.',
   'STRICT ACCURACY RULES:',
-  '1. NEVER guess, hallucinate, or estimate missing numbers. If unitCost, quantity, billNumber, billDate, barcodeOrSku, or VAT rate is unreadable, cut off, or absent, set that field to null.',
-  '2. For billDate, normalize to YYYY-MM-DD only when the full day, month, and year are legible; otherwise return null.',
-  '3. unitCost must be the supplier purchase price per unit shown on the bill (do NOT invent retail/selling prices).',
-  '4. If a line item has a visible VAT rate (for example 10 or 0) set lineVatRate to that number; if VAT rate is ambiguous, return null.',
-  '5. Indicate confidence as "high", "medium", or "low" for every item row, and provide uncertaintyReason if any value is blurry or incomplete.',
-  '6. Return JSON strictly matching the requested schema.',
+  '1. NEVER guess, estimate, or hallucinate unclear text, numbers, quantities, or prices. If any quantity, unitCost, lineTotal, billNumber, billDate, barcodeOrSku, or VAT rate is blurry, cut off, missing, or ambiguous, return null for that field.',
+  '2. NEVER output retail/selling prices or warranty terms (do NOT invent or copy them).',
+  '3. unitCost MUST be the unit supplier cost price shown on the bill for that item.',
+  '4. lineTotal MUST be the exact line amount printed on that item row (not guessed).',
+  '5. If quantity is unreadable or ambiguous, return null (do NOT default to 1), set confidence to "low", and explain why in uncertaintyReason.',
+  '6. If unitCost is unreadable or ambiguous, return null (do NOT default to 0), set confidence to "low", and explain why in uncertaintyReason.',
+  '7. Normalize billDate to YYYY-MM-DD ONLY if full day, month, and year are clearly legible; otherwise return null.',
+  '8. For multi-page documents or multiple attached page photos, set pageNumber (1-based) on each item row and extract items from every page.',
+  '9. Extract subtotalDetected, vatAmountDetected, and grandTotalDetected from the bill summary when printed.',
+  '10. Return valid JSON strictly matching the response schema.',
 ].join('\n');
 
 export function createApp() {
   const app = express();
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'quick-bill-api' });
@@ -125,27 +137,59 @@ export function createApp() {
   app.post('/api/quick-purchase/extract-bill', async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
-      const rawData = typeof body.fileData === 'string' ? body.fileData : '';
-      const requestedMime = normalizeMimeType(typeof body.mimeType === 'string' ? body.mimeType : '');
-      const { base64, detectedMime } = stripDataUrlPrefix(rawData);
-      const mimeType = requestedMime || detectedMime || '';
+      const incomingFiles: Array<{ fileData: string; mimeType?: string; fileName?: string }> =
+        Array.isArray(body.files) && body.files.length > 0
+          ? body.files
+          : typeof body.fileData === 'string' && body.fileData.trim().length > 0
+          ? [{ fileData: body.fileData, mimeType: body.mimeType, fileName: body.fileName }]
+          : [];
 
-      if (!base64 || base64.length < 16) {
+      if (incomingFiles.length === 0) {
         return res.status(400).json({
           error: 'No bill file data was received. Please select a PDF, PNG, or JPG file.',
         });
       }
 
-      if (!ALLOWED_BILL_MIME_TYPES.has(mimeType)) {
+      if (incomingFiles.length > 10) {
         return res.status(400).json({
-          error: 'Unsupported bill file format. Allowed formats: PDF, PNG, JPG/JPEG, WebP.',
+          error: 'Too many files in one upload. Please upload up to 10 pages/files at a time.',
         });
       }
 
-      // Limit decoded file size to ~15MB (20M base64 chars)
-      if (base64.length > 20 * 1024 * 1024) {
+      const inlineParts: Array<{ inlineData: { mimeType: string; data: string } }> = [];
+      let totalBase64Chars = 0;
+
+      for (const f of incomingFiles) {
+        const rawData = typeof f?.fileData === 'string' ? f.fileData : '';
+        const requestedMime = normalizeMimeType(typeof f?.mimeType === 'string' ? f.mimeType : '');
+        const { base64, detectedMime } = stripDataUrlPrefix(rawData);
+        const mimeType = requestedMime || detectedMime || '';
+
+        if (!base64 || base64.length < 16) {
+          return res.status(400).json({
+            error: `Empty or invalid file data${f?.fileName ? ` for "${f.fileName}"` : ''}. Please select a valid PDF, PNG, or JPG file.`,
+          });
+        }
+
+        if (!ALLOWED_BILL_MIME_TYPES.has(mimeType)) {
+          return res.status(400).json({
+            error: 'Unsupported bill file format. Allowed formats: PDF, PNG, JPG/JPEG, WebP.',
+          });
+        }
+
+        totalBase64Chars += base64.length;
+        inlineParts.push({
+          inlineData: {
+            mimeType,
+            data: base64,
+          },
+        });
+      }
+
+      // Limit aggregate payload size (~22 MB binary / 30M base64 chars)
+      if (totalBase64Chars > 30 * 1024 * 1024) {
         return res.status(413).json({
-          error: 'Uploaded bill file is too large. Please upload a file under 15 MB.',
+          error: 'Uploaded bill file(s) are too large. Please keep total size under 20 MB.',
         });
       }
 
@@ -153,7 +197,7 @@ export function createApp() {
       if (!apiKey) {
         return res.status(503).json({
           error:
-            'Bill extraction AI is unavailable because GEMINI_API_KEY is not configured on the server. You can continue using Manual Purchase or attach the file directly.',
+            'Bill extraction AI is unavailable because GEMINI_API_KEY is not configured on the server. Check Settings > Secrets or continue with Manual Purchase.',
         });
       }
 
@@ -169,18 +213,12 @@ export function createApp() {
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: [
-          {
-            inlineData: {
-              mimeType,
-              data: base64,
-            },
-          },
-          BILL_EXTRACTION_PROMPT,
+          ...inlineParts,
+          { text: BILL_EXTRACTION_PROMPT },
         ],
         config: {
           responseMimeType: 'application/json',
           responseSchema: BILL_EXTRACTION_SCHEMA,
-          temperature: 0.1,
         },
       });
 
@@ -200,26 +238,28 @@ export function createApp() {
         });
       }
 
+      const safeNumOrNull = (val: unknown, allowZero: boolean = true): number | null => {
+        if (typeof val !== 'number' || isNaN(val) || !isFinite(val)) return null;
+        if (allowZero ? val < 0 : val <= 0) return null;
+        return val;
+      };
+
       const safeItems: ExtractedBillItemPayload[] = Array.isArray(parsed.items)
         ? parsed.items
             .filter((it) => it && typeof it.productName === 'string' && it.productName.trim().length > 0)
             .map((it) => ({
               productName: it.productName.trim(),
               barcodeOrSku: it.barcodeOrSku ? String(it.barcodeOrSku).trim() : null,
-              quantity: typeof it.quantity === 'number' && !isNaN(it.quantity) && it.quantity > 0 ? it.quantity : null,
+              quantity: safeNumOrNull(it.quantity, false),
               unit: it.unit ? String(it.unit).trim() : null,
-              unitCost: typeof it.unitCost === 'number' && !isNaN(it.unitCost) && it.unitCost >= 0 ? it.unitCost : null,
-              lineDiscount:
-                typeof it.lineDiscount === 'number' && !isNaN(it.lineDiscount) && it.lineDiscount >= 0
-                  ? it.lineDiscount
+              unitCost: safeNumOrNull(it.unitCost, true),
+              lineDiscount: safeNumOrNull(it.lineDiscount, true),
+              lineVatRate: safeNumOrNull(it.lineVatRate, true),
+              lineTotal: safeNumOrNull(it.lineTotal, true),
+              pageNumber:
+                typeof it.pageNumber === 'number' && !isNaN(it.pageNumber) && it.pageNumber >= 1
+                  ? Math.round(it.pageNumber)
                   : null,
-              lineVatRate:
-                typeof it.lineVatRate === 'number' && !isNaN(it.lineVatRate) && it.lineVatRate >= 0
-                  ? it.lineVatRate
-                  : null,
-              lineTotal:
-                typeof it.lineTotal === 'number' && !isNaN(it.lineTotal) && it.lineTotal >= 0 ? it.lineTotal : null,
-              warranty: it.warranty ? String(it.warranty).trim() : null,
               confidence:
                 it.confidence === 'high' || it.confidence === 'medium' || it.confidence === 'low'
                   ? it.confidence
@@ -238,19 +278,14 @@ export function createApp() {
             ? String(parsed.billDate).trim()
             : null,
         currency: parsed.currency ? String(parsed.currency).trim() : null,
-        vatRateDetected:
-          typeof parsed.vatRateDetected === 'number' && !isNaN(parsed.vatRateDetected)
-            ? parsed.vatRateDetected
-            : null,
+        vatRateDetected: safeNumOrNull(parsed.vatRateDetected, true),
         isVatInclusive: typeof parsed.isVatInclusive === 'boolean' ? parsed.isVatInclusive : null,
-        overallDiscount:
-          typeof parsed.overallDiscount === 'number' && !isNaN(parsed.overallDiscount) && parsed.overallDiscount >= 0
-            ? parsed.overallDiscount
-            : null,
-        shippingFreight:
-          typeof parsed.shippingFreight === 'number' && !isNaN(parsed.shippingFreight) && parsed.shippingFreight >= 0
-            ? parsed.shippingFreight
-            : null,
+        subtotalDetected: safeNumOrNull(parsed.subtotalDetected, true),
+        vatAmountDetected: safeNumOrNull(parsed.vatAmountDetected, true),
+        grandTotalDetected: safeNumOrNull(parsed.grandTotalDetected, true),
+        overallDiscount: safeNumOrNull(parsed.overallDiscount, true),
+        shippingFreight: safeNumOrNull(parsed.shippingFreight, true),
+        pageCount: inlineParts.length,
         notes: parsed.notes ? String(parsed.notes).trim() : null,
         items: safeItems,
       };

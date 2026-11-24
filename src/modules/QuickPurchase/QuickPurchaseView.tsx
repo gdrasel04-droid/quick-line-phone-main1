@@ -8,19 +8,16 @@ import {
   Sparkles,
   Check,
   AlertCircle,
-  Paperclip,
+  AlertTriangle,
   Barcode as BarcodeIcon,
   Save,
   UserPlus,
-  Search,
   CheckCircle2,
-  Trash2,
   Building2,
 } from 'lucide-react';
-import { Product, PurchaseOrder, Supplier } from '../../types';
+import { Product, Supplier } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
-import { idbStorage } from '../../services/idbStorage';
 import { PurchaseAddItemModal, PurchaseFormItem } from '../Purchases/components/PurchaseAddItemModal';
 import { BarcodePrintModal, BarcodePrintItem } from '../Purchases/components/BarcodePrintModal';
 import { BillUploadModal, UploadedBillPayload } from './components/BillUploadModal';
@@ -32,8 +29,6 @@ import {
   computeDueDateFromTerms,
   calculateQuickPurchaseRowAmounts,
   calculateQuickPurchaseTotals,
-  createCompactBillPreviewDataUrl,
-  buildAttachedBillMeta,
   buildPurchaseItemsForSave,
   generateBatchCode,
 } from './utils/quickPurchaseHelpers';
@@ -53,15 +48,6 @@ function getNowTimeFormatted(): string {
   const ampm = hrs >= 12 ? 'PM' : 'AM';
   const h12 = hrs % 12 || 12;
   return `${String(h12).padStart(2, '0')}:${mins} ${ampm}`;
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read attachment file.'));
-    reader.readAsDataURL(file);
-  });
 }
 
 export const QuickPurchaseView: React.FC = () => {
@@ -154,21 +140,6 @@ export const QuickPurchaseView: React.FC = () => {
   const [orderDiscountInput, setOrderDiscountInput] = useState<string>('');
   const [shippingFreightInput, setShippingFreightInput] = useState<string>('');
   const [adjustmentInput, setAdjustmentInput] = useState<string>('');
-
-  // Attached supplier bill (optional)
-  const [pendingAttachment, setPendingAttachment] = useState<{
-    id: string;
-    fileName: string;
-    mimeType: string;
-    fileSize: number;
-    dataUrl: string;
-    previewDataUrl?: string;
-    uploadedAt: string;
-    extractedSupplierName?: string | null;
-    extractedBillNumber?: string | null;
-    extractedBillDate?: string | null;
-  } | null>(null);
-  const quickAttachInputRef = useRef<HTMLInputElement>(null);
 
   // Modals state
   const [billUploadModalOpen, setBillUploadModalOpen] = useState<boolean>(false);
@@ -386,7 +357,11 @@ export const QuickPurchaseView: React.FC = () => {
               ? prod.sellingPrice.toFixed(3)
               : '',
           warranty: sameWarrantyForAll ? bulkWarrantyText : r.warranty,
+          quantity: r.quantity > 0 ? r.quantity : 1,
+          quantityInput: r.quantity > 0 ? String(r.quantity) : '1',
           matchStatus: 'existing_name' as const,
+          matchConfidence: 'high' as const,
+          uncertaintyReason: null,
         };
       });
       // Ensure at least one trailing blank row stays available
@@ -553,6 +528,7 @@ export const QuickPurchaseView: React.FC = () => {
           ? rows[targetIdx].batchNo
           : generateBatchCode(rows.length),
       quantity: item.quantity || 1,
+      quantityInput: String(item.quantity || 1),
       unit: 'PCS',
       purchaseCostInput: item.costPrice >= 0 ? item.costPrice.toFixed(3) : '',
       salePriceInput: item.sellingPrice > 0 ? item.sellingPrice.toFixed(3) : '',
@@ -587,21 +563,8 @@ export const QuickPurchaseView: React.FC = () => {
     });
   };
 
-  // Apply uploaded bill from BillUploadModal
+  // Apply extracted bill data from temporary BillUploadModal (no bill file persisted)
   const handleApplyUploadedBill = (payload: UploadedBillPayload) => {
-    setPendingAttachment({
-      id: payload.attachmentId,
-      fileName: payload.fileName,
-      mimeType: payload.mimeType,
-      fileSize: payload.fileSize,
-      dataUrl: payload.dataUrl,
-      previewDataUrl: payload.previewDataUrl,
-      uploadedAt: payload.uploadedAt,
-      extractedSupplierName: payload.supplierName,
-      extractedBillNumber: payload.billNumber,
-      extractedBillDate: payload.billDate,
-    });
-
     if (payload.billNumber) setBillNumber(payload.billNumber);
     if (payload.billDate) {
       setBillDate(payload.billDate);
@@ -644,7 +607,9 @@ export const QuickPurchaseView: React.FC = () => {
       const incoming = payload.rows.map((r, i) => ({
         ...r,
         batchNo: generateBatchCode(i),
-        warranty: sameWarrantyForAll ? bulkWarrantyText : r.warranty,
+        // CRITICAL: Never auto-fill Sale Price or Warranty from AI extraction
+        salePriceInput: '',
+        warranty: sameWarrantyForAll ? bulkWarrantyText : '',
       }));
       setRows((prev) => {
         const nonEmptyExisting = payload.replaceExistingRows
@@ -659,11 +624,24 @@ export const QuickPurchaseView: React.FC = () => {
         }
         return merged;
       });
+      const flaggedCount = payload.rows.filter(
+        (r) =>
+          r.matchConfidence === 'low' ||
+          !r.quantity ||
+          r.quantity <= 0 ||
+          r.purchaseCostInput === ''
+      ).length;
+      const sourceLabel =
+        payload.sourceFileNames.length > 0
+          ? ` from ${payload.sourceFileNames.length} temporary file(s)`
+          : '';
       setStatusNotice(
-        `Applied ${payload.rows.length} extracted item(s) and attached "${payload.fileName}". Please review costs & click Save Purchase.`
+        `Applied ${payload.rows.length} extracted item(s)${sourceLabel} (temporary bill cleared). Sale Price & Warranty remain empty for manual entry.${
+          flaggedCount > 0 ? ` ${flaggedCount} row(s) flagged for review.` : ''
+        }`
       );
     } else {
-      setStatusNotice(`Attached "${payload.fileName}" to this purchase. Enter items below.`);
+      setStatusNotice('No line items were extracted. Enter items manually below.');
     }
     setValidationError(null);
   };
@@ -674,6 +652,7 @@ export const QuickPurchaseView: React.FC = () => {
       const base = replaceExisting ? [] : prev.filter((r) => r.name.trim().length > 0);
       const merged = [...base, ...pasted].map((r, i) => ({
         ...r,
+        quantityInput: r.quantityInput ?? (r.quantity > 0 ? String(r.quantity) : '1'),
         batchNo: generateBatchCode(i),
         warranty: sameWarrantyForAll ? bulkWarrantyText : r.warranty,
       }));
@@ -683,33 +662,6 @@ export const QuickPurchaseView: React.FC = () => {
       return merged;
     });
     setStatusNotice(`Inserted ${pasted.length} item(s) from Quick Paste Bill.`);
-  };
-
-  // Quick bottom photo/PDF attach (without AI extraction)
-  const handleQuickAttachFile = async (file: File | undefined | null) => {
-    if (!file) return;
-    const rawMime = (file.type || '').toLowerCase();
-    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime || 'application/octet-stream';
-    if (file.size > 15 * 1024 * 1024) {
-      setValidationError('Attached bill exceeds 15 MB limit.');
-      return;
-    }
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const previewDataUrl = await createCompactBillPreviewDataUrl(dataUrl, mimeType);
-      setPendingAttachment({
-        id: `bill_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        fileName: file.name,
-        mimeType,
-        fileSize: file.size,
-        dataUrl,
-        previewDataUrl,
-        uploadedAt: new Date().toISOString(),
-      });
-      setStatusNotice(`Attached "${file.name}".`);
-    } catch {
-      setValidationError('Could not read attached bill file.');
-    }
   };
 
   // Duplicate barcode check across table & shop catalog
@@ -750,7 +702,6 @@ export const QuickPurchaseView: React.FC = () => {
     setDeliveryLocation('');
     setVehicleNumber('');
     setTransportNotes('');
-    setPendingAttachment(null);
     setPoNumber('');
     const nextIdx = shopPurchases.length + 2;
     setBillNumber(`BILL-${new Date().getFullYear()}-${String(nextIdx).padStart(4, '0')}`);
@@ -839,19 +790,6 @@ export const QuickPurchaseView: React.FC = () => {
     setIsSaving(true);
 
     try {
-      let attachedBillMeta = null;
-      if (pendingAttachment) {
-        await idbStorage.savePurchaseAttachment({
-          id: pendingAttachment.id,
-          fileName: pendingAttachment.fileName,
-          mimeType: pendingAttachment.mimeType,
-          fileSize: pendingAttachment.fileSize,
-          dataUrl: pendingAttachment.dataUrl,
-          uploadedAt: pendingAttachment.uploadedAt,
-        });
-        attachedBillMeta = buildAttachedBillMeta(pendingAttachment);
-      }
-
       const finalItems = buildPurchaseItemsForSave({
         rows: preparedRows,
         supplierVatOn,
@@ -891,7 +829,6 @@ export const QuickPurchaseView: React.FC = () => {
         deliveryLocation: deliveryLocation.trim() || undefined,
         vehicleNumber: vehicleNumber.trim() || undefined,
         deliveryDate: deliveryDate || undefined,
-        attachedBill: attachedBillMeta,
         createdVia: 'quick_purchase',
         items: finalItems as any,
         subtotal: finalTotals.netSubtotalAfterOrderDiscount,
@@ -937,20 +874,17 @@ export const QuickPurchaseView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-3 pb-6">
+    <div className="w-full space-y-3.5 pb-6">
       {/* =================================================================== */}
-      {/* TOP BAR: TITLE + BILL UPLOAD / QUICK PASTE / HISTORY                */}
+      {/* TOP BAR: TITLE + AI BILL UPLOAD / QUICK PASTE / HISTORY             */}
       {/* =================================================================== */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="flex flex-wrap items-baseline gap-2.5">
+          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
             Quick Purchase
           </h1>
-          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-            Tab #1
-          </span>
-          <span className="hidden md:inline-block text-[11px] text-slate-500">
-            Manual entry or upload supplier PDF/Image/Camera bill
+          <span className="text-xs font-medium text-slate-500">
+            Tab #1 &middot; Manual entry or temporary AI supplier bill scan (PDF / PNG / JPG)
           </span>
         </div>
 
@@ -958,27 +892,27 @@ export const QuickPurchaseView: React.FC = () => {
           <button
             type="button"
             onClick={() => setBillUploadModalOpen(true)}
-            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
+            className="h-9 px-3.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer transition-all whitespace-nowrap shrink-0"
           >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Upload Supplier Bill (PDF / Photo)</span>
+            <Upload className="w-3.5 h-3.5 shrink-0" />
+            <span>Upload Supplier Bill (AI Auto-Fill)</span>
           </button>
 
           <button
             type="button"
             onClick={() => setQuickPasteModalOpen(true)}
-            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer transition-all"
+            className="h-9 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer transition-all whitespace-nowrap shrink-0"
           >
-            <ClipboardPaste className="w-3.5 h-3.5" />
+            <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
             <span>Quick Paste Bill</span>
           </button>
 
           <button
             type="button"
             onClick={() => setHistoryModalOpen(true)}
-            className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all"
+            className="h-9 px-3.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all whitespace-nowrap shrink-0"
           >
-            <History className="w-3.5 h-3.5 text-slate-600" />
+            <History className="w-3.5 h-3.5 text-slate-600 shrink-0" />
             <span>Purchase History</span>
           </button>
         </div>
@@ -1020,10 +954,10 @@ export const QuickPurchaseView: React.FC = () => {
       {/* =================================================================== */}
       {/* SUPPLIER, PO, BILL NUMBER & PAYMENT TERMS HEADER CARD               */}
       {/* =================================================================== */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 lg:p-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-4 lg:gap-5">
           {/* Left: Supplier Search + Add Supplier */}
-          <div className="lg:col-span-4 space-y-2" ref={supplierBoxRef}>
+          <div className="xl:col-span-5 space-y-2" ref={supplierBoxRef}>
             <div className="flex items-center justify-between">
               <label className="text-xs font-bold text-slate-700">
                 Search Supplier by Name/Phone <span className="text-rose-600">*</span>
@@ -1031,9 +965,9 @@ export const QuickPurchaseView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => setShowAddSupplierInline((v) => !v)}
-                className="text-xs font-bold text-blue-600 hover:text-blue-800 flex items-center gap-1 cursor-pointer"
+                className="text-xs font-bold text-blue-600 hover:text-blue-800 flex items-center gap-1 cursor-pointer whitespace-nowrap"
               >
-                <Plus className="w-3 h-3" />
+                <Plus className="w-3.5 h-3.5" />
                 <span>Add Supplier</span>
               </button>
             </div>
@@ -1049,10 +983,10 @@ export const QuickPurchaseView: React.FC = () => {
                   setSupplierDropdownOpen(true);
                 }}
                 placeholder="Type supplier name or phone..."
-                className="w-full px-3 py-2 bg-slate-50 focus:bg-white border border-slate-300 focus:border-blue-600 rounded-xl text-xs font-semibold text-slate-900 focus:outline-hidden"
+                className="w-full h-10 px-3.5 bg-slate-50 focus:bg-white border border-slate-300 focus:border-blue-600 rounded-xl text-sm font-semibold text-slate-900 focus:outline-hidden"
               />
               {supplierDropdownOpen && (
-                <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-white border border-slate-200 rounded-xl shadow-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
+                <div className="absolute left-0 right-0 top-full mt-1 z-40 bg-white border border-slate-200 rounded-xl shadow-xl max-h-60 overflow-y-auto divide-y divide-slate-100">
                   {filteredSuppliers.length === 0 ? (
                     <div className="p-3 text-xs text-slate-500 flex items-center justify-between">
                       <span>No matching supplier</span>
@@ -1078,18 +1012,18 @@ export const QuickPurchaseView: React.FC = () => {
                           setSupplierSearch(sup.companyName || sup.name);
                           setSupplierDropdownOpen(false);
                         }}
-                        className="w-full text-left px-3 py-2 hover:bg-blue-50 flex items-center justify-between text-xs cursor-pointer"
+                        className="w-full text-left px-3 py-2.5 hover:bg-blue-50 flex items-center justify-between text-xs cursor-pointer"
                       >
                         <div>
                           <div className="font-bold text-slate-900 flex items-center gap-1.5">
                             <Building2 className="w-3.5 h-3.5 text-slate-400" />
                             <span>{sup.companyName || sup.name}</span>
                           </div>
-                          <div className="text-[10px] text-slate-500 font-mono">
+                          <div className="text-[11px] text-slate-500 font-mono">
                             {sup.phone || 'No Phone'} {sup.vatNumber ? `• TRN: ${sup.vatNumber}` : ''}
                           </div>
                         </div>
-                        <span className="text-[10px] font-mono font-bold text-slate-500">
+                        <span className="text-[11px] font-mono font-bold text-slate-500 tabular-nums">
                           Due: {formatBHD(sup.dueBalance || 0)}
                         </span>
                       </button>
@@ -1100,11 +1034,11 @@ export const QuickPurchaseView: React.FC = () => {
             </div>
 
             {selectedSupplier && (
-              <div className="text-[11px] text-emerald-700 font-semibold flex items-center gap-2">
-                <Check className="w-3.5 h-3.5" />
+              <div className="text-xs text-emerald-700 font-semibold flex items-center gap-2">
+                <Check className="w-3.5 h-3.5 shrink-0" />
                 <span>Selected: {selectedSupplier.companyName}</span>
                 {selectedSupplier.dueBalance > 0 && (
-                  <span className="text-amber-700 font-mono">
+                  <span className="text-amber-700 font-mono tabular-nums">
                     (Current Due: {formatBHD(selectedSupplier.dueBalance)})
                   </span>
                 )}
@@ -1112,25 +1046,25 @@ export const QuickPurchaseView: React.FC = () => {
             )}
 
             {showAddSupplierInline && (
-              <div className="p-2.5 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2">
-                <div className="text-[11px] font-extrabold text-blue-900 flex items-center gap-1">
+              <div className="p-3 bg-blue-50/70 border border-blue-200 rounded-xl space-y-2">
+                <div className="text-xs font-extrabold text-blue-900 flex items-center gap-1.5">
                   <UserPlus className="w-3.5 h-3.5" />
                   <span>Quick Create Supplier</span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
                     type="text"
                     value={newSupName}
                     onChange={(e) => setNewSupName(e.target.value)}
                     placeholder="Company / Supplier Name *"
-                    className="px-2.5 py-1.5 bg-white border border-blue-200 rounded-lg text-xs font-semibold"
+                    className="h-9 px-3 bg-white border border-blue-200 rounded-lg text-xs font-semibold"
                   />
                   <input
                     type="text"
                     value={newSupPhone}
                     onChange={(e) => setNewSupPhone(e.target.value)}
                     placeholder="Phone Number"
-                    className="px-2.5 py-1.5 bg-white border border-blue-200 rounded-lg text-xs font-mono"
+                    className="h-9 px-3 bg-white border border-blue-200 rounded-lg text-xs font-mono"
                   />
                 </div>
                 <div className="flex items-center justify-between gap-2">
@@ -1139,19 +1073,19 @@ export const QuickPurchaseView: React.FC = () => {
                     value={newSupVat}
                     onChange={(e) => setNewSupVat(e.target.value)}
                     placeholder="Supplier TRN / VAT # (optional)"
-                    className="flex-1 px-2.5 py-1 bg-white border border-blue-200 rounded-lg text-xs font-mono"
+                    className="flex-1 h-9 px-3 bg-white border border-blue-200 rounded-lg text-xs font-mono"
                   />
                   <button
                     type="button"
                     onClick={handleCreateInlineSupplier}
-                    className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold cursor-pointer"
+                    className="h-9 px-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold cursor-pointer"
                   >
                     Save
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowAddSupplierInline(false)}
-                    className="px-2 py-1 text-slate-600 text-xs font-bold cursor-pointer"
+                    className="h-9 px-2.5 text-slate-600 text-xs font-bold cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -1160,10 +1094,10 @@ export const QuickPurchaseView: React.FC = () => {
             )}
           </div>
 
-          {/* Center: PO No. & Date */}
-          <div className="lg:col-span-3 space-y-2">
+          {/* Center: PO No. & Entry Date */}
+          <div className="xl:col-span-2 space-y-2.5">
             <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">
+              <label className="block text-xs font-bold text-slate-600 mb-1">
                 PO No. (Ref)
               </label>
               <input
@@ -1171,69 +1105,69 @@ export const QuickPurchaseView: React.FC = () => {
                 value={poNumber}
                 onChange={(e) => setPoNumber(e.target.value)}
                 placeholder={`Auto (${nextPoPreview})`}
-                className="w-full px-3 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800 focus:outline-hidden"
+                className="w-full h-10 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-sm font-mono font-semibold text-slate-800 focus:outline-hidden focus:border-blue-500"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-bold text-slate-500 mb-1">
+              <label className="block text-xs font-bold text-slate-600 mb-1">
                 Entry Date
               </label>
               <input
                 type="date"
                 value={entryDate}
                 onChange={(e) => setEntryDate(e.target.value)}
-                className="w-full px-3 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800 focus:outline-hidden"
+                className="w-full h-10 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-sm font-mono font-semibold text-slate-800 focus:outline-hidden focus:border-blue-500"
               />
             </div>
           </div>
 
           {/* Right: Bill Number, Bill Date, Time, Payment Terms, Due Date, Currency */}
-          <div className="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-2 text-xs">
-            <div className="sm:col-span-2 flex items-center gap-2">
-              <span className="w-24 text-[11px] font-bold text-slate-500 shrink-0 text-right">
-                Bill Number
-              </span>
+          <div className="md:col-span-2 xl:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                Supplier Bill / Invoice Number
+              </label>
               <input
                 type="text"
                 value={billNumber}
                 onChange={(e) => setBillNumber(e.target.value)}
                 placeholder="Supplier Invoice / Bill #"
-                className="flex-1 px-3 py-1.5 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
+                className="w-full h-10 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-sm font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
               />
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="w-24 text-[11px] font-bold text-slate-500 shrink-0 text-right">
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
                 Bill Date
-              </span>
+              </label>
               <input
                 type="date"
                 value={billDate}
                 onChange={(e) => handleBillDateChange(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono font-semibold text-slate-800"
+                className="w-full h-9 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800"
               />
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="w-16 text-[11px] font-bold text-slate-500 shrink-0 text-right">
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
                 Time
-              </span>
+              </label>
               <input
                 type="text"
                 value={billTime}
                 onChange={(e) => setBillTime(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono font-semibold text-slate-800"
+                className="w-full h-9 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800"
               />
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="w-24 text-[11px] font-bold text-slate-500 shrink-0 text-right">
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
                 Payment Terms
-              </span>
+              </label>
               <select
                 value={paymentTerms}
                 onChange={(e) => handlePaymentTermsChange(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-bold text-slate-800"
+                className="w-full h-9 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
               >
                 <option value="Due On Receipt">Due On Receipt</option>
                 <option value="Cash on Delivery">Cash on Delivery</option>
@@ -1243,29 +1177,30 @@ export const QuickPurchaseView: React.FC = () => {
               </select>
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="w-16 text-[11px] font-bold text-slate-500 shrink-0 text-right">
-                Due Date
-              </span>
-              <input
-                type="date"
-                value={dueDate}
-                onChange={(e) => setDueDate(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono font-semibold text-slate-800"
-              />
-            </div>
-
-            <div className="sm:col-span-2 flex items-center gap-2">
-              <span className="w-24 text-[11px] font-bold text-slate-500 shrink-0 text-right">
-                Currency
-              </span>
-              <select
-                value={currency}
-                onChange={(e) => setCurrency(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-bold text-slate-800"
-              >
-                <option value="BHD">BHD - Bahraini Dinar (د.ب)</option>
-              </select>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  Due Date
+                </label>
+                <input
+                  type="date"
+                  value={dueDate}
+                  onChange={(e) => setDueDate(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-semibold text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  Currency
+                </label>
+                <select
+                  value={currency}
+                  onChange={(e) => setCurrency(e.target.value)}
+                  className="w-full h-9 px-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800"
+                >
+                  <option value="BHD">BHD (د.ب)</option>
+                </select>
+              </div>
             </div>
           </div>
         </div>
@@ -1391,17 +1326,17 @@ export const QuickPurchaseView: React.FC = () => {
       </div>
 
       {/* =================================================================== */}
-      {/* SPREADSHEET ITEM ENTRY TABLE                                        */}
+      {/* SPREADSHEET ITEM ENTRY TABLE (FULL-WIDTH RESPONSIVE)                */}
       {/* =================================================================== */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs min-w-[1160px]">
-            <thead className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase text-slate-600 tracking-wide">
+          <table className="w-full text-left border-collapse text-xs min-w-[1260px]">
+            <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-extrabold uppercase text-slate-600 tracking-wide">
               <tr>
-                <th className="py-2.5 px-2 w-8 text-center">#</th>
-                <th className="py-2.5 px-2 min-w-[220px]">ITEM</th>
-                <th className="py-2.5 px-2 w-40">
-                  <div className="flex items-center justify-between gap-1">
+                <th className="py-3 px-2 w-10 text-center">#</th>
+                <th className="py-3 px-2.5 min-w-[260px] w-[24%]">ITEM / PRODUCT</th>
+                <th className="py-3 px-2 w-44">
+                  <div className="flex items-center justify-between gap-1.5">
                     <div>
                       <div>BARCODE</div>
                       <div className="text-[9px] text-indigo-600 font-bold">AUTO / MANUAL</div>
@@ -1409,55 +1344,55 @@ export const QuickPurchaseView: React.FC = () => {
                     <button
                       type="button"
                       onClick={handleAutoCodeAll}
-                      className="px-1.5 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[9px] font-extrabold cursor-pointer"
+                      className="px-2 py-0.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded text-[10px] font-extrabold cursor-pointer whitespace-nowrap"
                     >
                       Auto All
                     </button>
                   </div>
                 </th>
-                <th className="py-2.5 px-2 w-28">SERIAL NO.</th>
-                <th className="py-2.5 px-2 w-40">
-                  <div className="flex items-center justify-between gap-1">
+                <th className="py-3 px-2 w-32">SERIAL NO.</th>
+                <th className="py-3 px-2 w-44">
+                  <div className="flex items-center justify-between gap-1.5">
                     <div>
-                      <div className="text-amber-800">WARRANTY (OPTIONAL)</div>
+                      <div className="text-amber-800">WARRANTY (OPT.)</div>
                       <div className="text-[9px] text-slate-500 normal-case font-normal">
-                        Manual / Custom Per Item
+                        Blank by default
                       </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => handleApplySameWarrantyAll(true, bulkWarrantyText)}
-                      className="px-1.5 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded text-[9px] font-bold cursor-pointer"
+                      className="px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded text-[10px] font-bold cursor-pointer whitespace-nowrap"
                       title="Apply bulk warranty to all rows"
                     >
                       Same All
                     </button>
                   </div>
                 </th>
-                <th className="py-2.5 px-2 w-20">BATCH NO.</th>
-                <th className="py-2.5 px-1.5 w-16 text-center">QTY</th>
-                <th className="py-2.5 px-1.5 w-20 text-center">UNIT</th>
-                <th className="py-2.5 px-2 w-28 text-right">
-                  <div>PRICE/UNIT</div>
-                  <div className="text-[9px] text-slate-400">COST PRICE (BHD)</div>
+                <th className="py-3 px-2 w-24">BATCH NO.</th>
+                <th className="py-3 px-2 w-20 text-center">QTY</th>
+                <th className="py-3 px-2 w-24 text-center">UNIT</th>
+                <th className="py-3 px-2 w-32 text-right">
+                  <div>UNIT COST</div>
+                  <div className="text-[9px] text-slate-400">PURCHASE (BHD)</div>
                 </th>
-                <th className="py-2.5 px-2 w-28 text-right bg-amber-50/60">
+                <th className="py-3 px-2 w-32 text-right bg-amber-50/70">
                   <div className="text-amber-900">SALE PRICE</div>
-                  <div className="text-[9px] text-amber-700">RETAIL (OPTIONAL)</div>
+                  <div className="text-[9px] text-amber-700">MANUAL RETAIL</div>
                 </th>
-                <th className="py-2.5 px-1.5 w-20 text-right">DISCOUNT</th>
-                <th className="py-2.5 px-2 w-24 text-center">
+                <th className="py-3 px-2 w-24 text-right">DISCOUNT</th>
+                <th className="py-3 px-2 w-28 text-center">
                   <div>TAX / VAT</div>
                   <button
                     type="button"
                     onClick={() => handleSetAllRowsVat('10')}
-                    className="mt-0.5 px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[9px] font-bold cursor-pointer"
+                    className="mt-0.5 px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-[9px] font-bold cursor-pointer whitespace-nowrap"
                   >
                     +All VAT (10%)
                   </button>
                 </th>
-                <th className="py-2.5 px-2 w-24 text-right">AMOUNT</th>
-                <th className="py-2.5 px-2 w-8"></th>
+                <th className="py-3 px-2.5 w-28 text-right">AMOUNT</th>
+                <th className="py-3 px-2 w-10"></th>
               </tr>
             </thead>
 
@@ -1472,16 +1407,40 @@ export const QuickPurchaseView: React.FC = () => {
                   ? getRowBarcodeDuplicateError(rowIdx, row.barcode)
                   : null;
                 const isExistingLockedBarcode = Boolean(row.existingProductBarcode);
+                const hasName = row.name.trim().length > 0;
+                const qtyDisplay =
+                  row.quantityInput !== undefined
+                    ? row.quantityInput
+                    : row.quantity > 0
+                    ? String(row.quantity)
+                    : '';
+                const needsQtyCheck = hasName && (!row.quantity || row.quantity <= 0);
+                const needsCostCheck =
+                  hasName &&
+                  (row.purchaseCostInput === '' ||
+                    isNaN(parseFloat(row.purchaseCostInput)) ||
+                    row.matchConfidence === 'low');
+                const billAmountMismatch =
+                  hasName &&
+                  typeof row.extractedLineAmount === 'number' &&
+                  Math.abs(calc.lineTotal - row.extractedLineAmount) > 0.015;
 
                 return (
-                  <tr key={row.rowId} className="hover:bg-slate-50/50">
+                  <tr
+                    key={row.rowId}
+                    className={`transition-colors ${
+                      needsQtyCheck || (hasName && row.matchConfidence === 'low')
+                        ? 'bg-amber-50/40 hover:bg-amber-50/70'
+                        : 'hover:bg-slate-50/60'
+                    }`}
+                  >
                     {/* # */}
-                    <td className="py-2 px-2 text-center font-mono text-slate-400 font-bold">
+                    <td className="py-2 px-2 text-center font-mono text-slate-400 font-bold tabular-nums">
                       {rowIdx + 1}
                     </td>
 
                     {/* ITEM SEARCH / SELECT */}
-                    <td className="py-1.5 px-2">
+                    <td className="py-2 px-2.5">
                       <input
                         ref={(el) => {
                           itemInputRefs.current[rowIdx] = el;
@@ -1493,31 +1452,38 @@ export const QuickPurchaseView: React.FC = () => {
                         onChange={(e) => {
                           updateRow(rowIdx, {
                             name: e.target.value,
-                            // If user renames a matched catalog product cleanly to something else, keep link unless cleared
                           });
                           if (activeDropdownRow !== rowIdx) {
                             openItemDropdownForRow(rowIdx);
                           }
                         }}
                         onKeyDown={(e) => handleItemInputKeyDown(e, rowIdx)}
-                        placeholder="Click search above or scan barcode to add"
-                        className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-semibold focus:outline-hidden transition-colors ${
+                        placeholder="Click to search product or scan barcode..."
+                        className={`w-full h-9 px-3 rounded-lg border text-sm font-semibold focus:outline-hidden transition-colors ${
                           activeDropdownRow === rowIdx
                             ? 'bg-white border-blue-600 ring-2 ring-blue-100 text-slate-900'
-                            : 'bg-white border-slate-200 text-slate-800 hover:border-slate-300'
+                            : 'bg-white border-slate-200 text-slate-900 hover:border-slate-300'
                         }`}
                       />
+                      {hasName && (row.uncertaintyReason || needsQtyCheck) && (
+                        <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-amber-800">
+                          <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                          <span className="truncate">
+                            {row.uncertaintyReason || 'Verify extracted quantity & cost'}
+                          </span>
+                        </div>
+                      )}
                     </td>
 
                     {/* BARCODE */}
-                    <td className="py-1.5 px-2">
+                    <td className="py-2 px-2">
                       <div className="flex items-center gap-1">
                         <input
                           type="text"
                           value={row.barcode}
                           onChange={(e) => updateRow(rowIdx, { barcode: e.target.value })}
                           placeholder="Scan / auto"
-                          className={`w-full px-2 py-1.5 rounded-lg border font-mono text-[11px] font-semibold focus:outline-hidden ${
+                          className={`w-full h-9 px-2.5 rounded-lg border font-mono text-xs font-semibold focus:outline-hidden ${
                             barcodeDupErr
                               ? 'border-rose-400 bg-rose-50 text-rose-800'
                               : 'border-slate-200 bg-white text-slate-800 focus:border-indigo-500'
@@ -1528,7 +1494,7 @@ export const QuickPurchaseView: React.FC = () => {
                           <button
                             type="button"
                             onClick={() => handleAutoBarcodeRow(rowIdx)}
-                            className="px-2 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold shrink-0 cursor-pointer"
+                            className="h-9 px-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold shrink-0 cursor-pointer"
                             title="Generate unique barcode"
                           >
                             Auto
@@ -1536,65 +1502,74 @@ export const QuickPurchaseView: React.FC = () => {
                         )}
                       </div>
                       {barcodeDupErr && (
-                        <div className="text-[9px] text-rose-600 font-bold mt-0.5">
+                        <div className="text-[10px] text-rose-600 font-bold mt-0.5">
                           {barcodeDupErr}
                         </div>
                       )}
                     </td>
 
                     {/* SERIAL / IMEI */}
-                    <td className="py-1.5 px-2">
+                    <td className="py-2 px-2">
                       <input
                         type="text"
                         value={row.serialNo}
                         onChange={(e) => updateRow(rowIdx, { serialNo: e.target.value })}
-                        placeholder="Enter Serial #"
-                        className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg font-mono text-[11px] text-slate-800 focus:outline-hidden focus:border-blue-500"
+                        placeholder="Serial / IMEI"
+                        className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-lg font-mono text-xs text-slate-800 focus:outline-hidden focus:border-blue-500"
                       />
                     </td>
 
-                    {/* WARRANTY */}
-                    <td className="py-1.5 px-2">
+                    {/* WARRANTY (EMPTY ON AI EXTRACTION) */}
+                    <td className="py-2 px-2">
                       <input
                         type="text"
                         value={row.warranty}
                         onChange={(e) => updateRow(rowIdx, { warranty: e.target.value })}
-                        placeholder="Warranty (blank = none)"
-                        className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] text-slate-800 focus:outline-hidden focus:border-amber-500"
+                        placeholder="Blank = none"
+                        className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-800 focus:outline-hidden focus:border-amber-500"
                       />
                     </td>
 
                     {/* BATCH NO. */}
-                    <td className="py-1.5 px-2">
+                    <td className="py-2 px-2">
                       <input
                         type="text"
                         value={row.batchNo}
                         onChange={(e) => updateRow(rowIdx, { batchNo: e.target.value })}
-                        className="w-full px-1.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-[11px] text-slate-700 text-center"
+                        className="w-full h-9 px-2 bg-slate-50 border border-slate-200 rounded-lg font-mono text-xs text-slate-700 text-center"
                       />
                     </td>
 
                     {/* QTY */}
-                    <td className="py-1.5 px-1.5">
+                    <td className="py-2 px-2">
                       <input
                         type="number"
                         min="1"
-                        value={row.quantity}
-                        onChange={(e) =>
+                        step="1"
+                        value={qtyDisplay}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const parsed = parseFloat(raw);
                           updateRow(rowIdx, {
-                            quantity: Math.max(1, parseInt(e.target.value) || 1),
-                          })
-                        }
-                        className="w-full px-1.5 py-1.5 bg-white border border-slate-200 rounded-lg font-mono font-bold text-center text-slate-900 focus:outline-hidden focus:border-blue-500"
+                            quantityInput: raw,
+                            quantity: !isNaN(parsed) && parsed > 0 ? parsed : 0,
+                          });
+                        }}
+                        placeholder="Qty"
+                        className={`w-full h-9 px-2 rounded-lg font-mono font-bold text-sm text-center tabular-nums focus:outline-hidden ${
+                          needsQtyCheck
+                            ? 'bg-amber-50 border-2 border-amber-400 text-amber-900 focus:border-amber-600'
+                            : 'bg-white border border-slate-200 text-slate-900 focus:border-blue-500'
+                        }`}
                       />
                     </td>
 
                     {/* UNIT */}
-                    <td className="py-1.5 px-1.5">
+                    <td className="py-2 px-2">
                       <select
                         value={row.unit}
                         onChange={(e) => updateRow(rowIdx, { unit: e.target.value })}
-                        className="w-full px-1.5 py-1.5 bg-white border border-slate-200 rounded-lg font-bold text-[11px] text-slate-800"
+                        className="w-full h-9 px-2 bg-white border border-slate-200 rounded-lg font-bold text-xs text-slate-800"
                       >
                         <option value="PCS">PCS</option>
                         <option value="BOX">BOX</option>
@@ -1604,7 +1579,7 @@ export const QuickPurchaseView: React.FC = () => {
                     </td>
 
                     {/* PURCHASE COST PRICE */}
-                    <td className="py-1.5 px-2">
+                    <td className="py-2 px-2">
                       <input
                         type="number"
                         step="0.001"
@@ -1614,38 +1589,42 @@ export const QuickPurchaseView: React.FC = () => {
                           updateRow(rowIdx, { purchaseCostInput: e.target.value })
                         }
                         placeholder="0.000"
-                        className="w-full px-2 py-1.5 bg-white border border-slate-200 focus:border-blue-500 rounded-lg font-mono font-bold text-right text-slate-900 focus:outline-hidden"
+                        className={`w-full h-9 px-2.5 rounded-lg font-mono font-bold text-sm text-right tabular-nums focus:outline-hidden ${
+                          needsCostCheck && row.purchaseCostInput === ''
+                            ? 'bg-amber-50 border-2 border-amber-400 text-amber-900 focus:border-amber-600'
+                            : 'bg-white border border-slate-200 text-slate-900 focus:border-blue-500'
+                        }`}
                       />
                     </td>
 
-                    {/* SALE PRICE (OPTIONAL, NEVER COPIED FROM COST) */}
-                    <td className="py-1.5 px-2 bg-amber-50/40">
+                    {/* SALE PRICE (ALWAYS EMPTY AFTER AI EXTRACTION, MANUAL ONLY) */}
+                    <td className="py-2 px-2 bg-amber-50/40">
                       <input
                         type="number"
                         step="0.001"
                         min="0"
                         value={row.salePriceInput}
                         onChange={(e) => updateRow(rowIdx, { salePriceInput: e.target.value })}
-                        placeholder="0.000"
-                        className="w-full px-2 py-1.5 bg-white border border-amber-300 focus:border-amber-500 rounded-lg font-mono font-bold text-right text-slate-900 focus:outline-hidden"
+                        placeholder="Optional"
+                        className="w-full h-9 px-2.5 bg-white border border-amber-300 focus:border-amber-500 rounded-lg font-mono font-bold text-sm text-right tabular-nums text-slate-900 focus:outline-hidden"
                       />
                     </td>
 
                     {/* LINE DISCOUNT */}
-                    <td className="py-1.5 px-1.5">
+                    <td className="py-2 px-2">
                       <input
                         type="number"
                         step="0.001"
                         min="0"
                         value={row.discountInput}
                         onChange={(e) => updateRow(rowIdx, { discountInput: e.target.value })}
-                        placeholder="0"
-                        className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg font-mono text-right text-slate-700 focus:outline-hidden"
+                        placeholder="0.000"
+                        className="w-full h-9 px-2 bg-white border border-slate-200 rounded-lg font-mono text-xs text-right tabular-nums text-slate-700 focus:outline-hidden"
                       />
                     </td>
 
                     {/* TAX / VAT */}
-                    <td className="py-1.5 px-2 text-center">
+                    <td className="py-2 px-2 text-center">
                       <select
                         value={supplierVatOn ? row.vatRate : '0'}
                         disabled={!supplierVatOn}
@@ -1654,7 +1633,7 @@ export const QuickPurchaseView: React.FC = () => {
                             vatRate: e.target.value === '0' ? '0' : '10',
                           })
                         }
-                        className={`w-full px-1.5 py-1.5 rounded-lg border text-[11px] font-extrabold ${
+                        className={`w-full h-9 px-2 rounded-lg border text-xs font-extrabold ${
                           supplierVatOn && row.vatRate === '10'
                             ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
                             : 'bg-slate-100 border-slate-200 text-slate-600'
@@ -1666,12 +1645,17 @@ export const QuickPurchaseView: React.FC = () => {
                     </td>
 
                     {/* AMOUNT */}
-                    <td className="py-1.5 px-2 text-right font-mono font-extrabold text-slate-900 whitespace-nowrap">
-                      {formatBHD(row.name.trim() ? calc.lineTotal : 0)}
+                    <td className="py-2 px-2.5 text-right font-mono font-extrabold text-sm text-slate-900 whitespace-nowrap tabular-nums">
+                      <div>{formatBHD(hasName ? calc.lineTotal : 0)}</div>
+                      {billAmountMismatch && (
+                        <div className="text-[10px] font-bold text-amber-700">
+                          Bill: {formatBHD(row.extractedLineAmount!)}
+                        </div>
+                      )}
                     </td>
 
                     {/* REMOVE ROW */}
-                    <td className="py-1.5 px-1.5 text-center">
+                    <td className="py-2 px-2 text-center">
                       <button
                         type="button"
                         onClick={() => {
@@ -1684,10 +1668,10 @@ export const QuickPurchaseView: React.FC = () => {
                             return prev.filter((_, idx) => idx !== rowIdx);
                           });
                         }}
-                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
                         title="Remove row"
                       >
-                        <X className="w-3.5 h-3.5" />
+                        <X className="w-4 h-4" />
                       </button>
                     </td>
                   </tr>
@@ -1698,7 +1682,7 @@ export const QuickPurchaseView: React.FC = () => {
         </div>
 
         {/* Table Footer Bar */}
-        <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
           <button
             type="button"
             onClick={() =>
@@ -1707,13 +1691,13 @@ export const QuickPurchaseView: React.FC = () => {
                 createEmptyQuickPurchaseRow(prev.length, supplierVatOn ? '10' : '0'),
               ])
             }
-            className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl font-extrabold text-slate-800 flex items-center gap-1 cursor-pointer"
+            className="h-9 px-3.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl font-extrabold text-slate-800 flex items-center gap-1.5 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>ADD ROW</span>
           </button>
 
-          <div className="flex flex-wrap items-center gap-5 font-mono font-bold text-slate-700">
+          <div className="flex flex-wrap items-center gap-6 font-mono text-sm font-bold text-slate-700 tabular-nums">
             <span>
               TOTAL QTY: <strong className="text-slate-900">{totals.totalQuantity}</strong>
             </span>
@@ -1967,43 +1951,8 @@ export const QuickPurchaseView: React.FC = () => {
             />
           </div>
 
-          {/* Attach Bill Receipt Photo/PDF */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => quickAttachInputRef.current?.click()}
-              className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer"
-            >
-              <Paperclip className="w-3.5 h-3.5 text-indigo-600" />
-              <span>
-                {pendingAttachment ? 'Replace Attached Bill' : '+ Attach Bill Receipt Photo / PDF'}
-              </span>
-            </button>
-
-            {pendingAttachment && (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 bg-indigo-50 border border-indigo-200 rounded-lg text-[11px] font-bold text-indigo-800 max-w-full">
-                <span className="truncate max-w-[160px]">{pendingAttachment.fileName}</span>
-                <button
-                  type="button"
-                  onClick={() => setPendingAttachment(null)}
-                  className="text-indigo-500 hover:text-rose-600 cursor-pointer"
-                  title="Remove attachment"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </div>
-            )}
-
-            <input
-              ref={quickAttachInputRef}
-              type="file"
-              accept="application/pdf,image/png,image/jpeg,image/webp"
-              onChange={(e) => {
-                void handleQuickAttachFile(e.target.files?.[0]);
-                e.target.value = '';
-              }}
-              className="hidden"
-            />
+          <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+            Supplier bills scanned via <strong>Upload Supplier Bill (AI Auto-Fill)</strong> stay temporary in memory only and are never saved to cloud storage or database records.
           </div>
         </div>
 

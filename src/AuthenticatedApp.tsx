@@ -581,7 +581,13 @@ export default function AuthenticatedApp() {
             onRefreshData={(msg) => showToast(msg)}
           />
 
-          <main className="flex-1 p-4 lg:p-6 pb-24 lg:pb-10 max-w-7xl w-full mx-auto">
+          <main
+            className={`flex-1 pb-24 lg:pb-8 w-full mx-auto ${
+              currentModule === 'quick_purchase'
+                ? 'p-3 sm:p-4 lg:p-5 max-w-none'
+                : 'p-4 lg:p-6 max-w-7xl'
+            }`}
+          >
             {renderCurrentModule()}
           </main>
         </div>

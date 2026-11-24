@@ -7285,7 +7285,7 @@ export class StorageRepository {
         (p) =>
           (p.shopId || 'branch_1') === assignedShopId &&
           (p.id === (item as any).productId ||
-            p.name.toLowerCase() === item.name.toLowerCase() ||
+            (p.name || '').toLowerCase() === (item.name || (item as any).productName || '').toLowerCase() ||
             (p.sku && (item as any).sku && p.sku.toLowerCase() === (item as any).sku.toLowerCase()))
       );
       if (batchBarcodes.has(cleanLower)) {
@@ -7501,8 +7501,8 @@ export class StorageRepository {
               supplierName: purchase.supplierName,
               purchaseInvoiceNo: newPO.purchaseNumber,
               purchaseDate: nowStr,
-              warranty: (item as any).warranty || '1 Year Warranty',
-              warrantyPeriod: (item as any).warranty || '1 Year Warranty',
+              warranty: (item as any).warranty || (newPO.createdVia === 'quick_purchase' ? '' : '1 Year Warranty'),
+              warrantyPeriod: (item as any).warranty || (newPO.createdVia === 'quick_purchase' ? '' : '1 Year Warranty'),
               createdAt: nowStr,
             };
             this.state.product_imei = [newPhone, ...this.state.product_imei];

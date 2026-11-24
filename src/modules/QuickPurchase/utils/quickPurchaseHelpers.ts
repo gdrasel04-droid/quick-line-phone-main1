@@ -18,11 +18,14 @@ export interface QuickPurchaseRow {
   warranty: string;
   batchNo: string;
   quantity: number;
+  quantityInput?: string;
   unit: string;
   purchaseCostInput: string;
   salePriceInput: string;
   discountInput: string;
   vatRate: '10' | '0';
+  extractedLineAmount?: number | null;
+  pageNumber?: number | null;
   description?: string;
   imeis?: string[];
   matchStatus?: 'existing_barcode' | 'existing_sku' | 'existing_name' | 'fuzzy_name' | 'new_item' | 'manual';
@@ -66,7 +69,8 @@ export interface ExtractedBillItemInput {
   lineDiscount: number | null;
   lineVatRate: number | null;
   lineTotal: number | null;
-  warranty: string | null;
+  pageNumber?: number | null;
+  warranty?: string | null;
   confidence: 'high' | 'medium' | 'low';
   uncertaintyReason: string | null;
 }
@@ -92,6 +96,7 @@ export function createEmptyQuickPurchaseRow(index: number, defaultVat: '10' | '0
     warranty: '',
     batchNo: generateBatchCode(index),
     quantity: 1,
+    quantityInput: '1',
     unit: 'PCS',
     purchaseCostInput: '',
     salePriceInput: '',
@@ -271,6 +276,7 @@ export function matchExtractedItemsToCatalog(params: {
   shopId: string;
   defaultVatRate?: '10' | '0';
   startingIndex?: number;
+  mode?: 'ai_bill' | 'quick_paste';
 }): QuickPurchaseRow[] {
   const {
     extractedItems,
@@ -278,8 +284,10 @@ export function matchExtractedItemsToCatalog(params: {
     shopId,
     defaultVatRate = '10',
     startingIndex = 0,
+    mode = 'ai_bill',
   } = params;
 
+  const isAiBill = mode === 'ai_bill';
   const targetShop = (shopId || 'branch_1').trim();
   const shopProducts = catalogProducts.filter(
     (p) => (p.shopId || 'branch_1').trim() === targetShop
@@ -342,22 +350,42 @@ export function matchExtractedItemsToCatalog(params: {
     const rowVat: '10' | '0' =
       ext.lineVatRate === 0 ? '0' : ext.lineVatRate === 10 ? '10' : defaultVatRate;
 
-    // Never guess cost if AI didn't reliably read unitCost (though if qty & lineTotal are both present cleanly, derive exact division)
-    let costStr = '';
-    if (typeof ext.unitCost === 'number' && !isNaN(ext.unitCost) && ext.unitCost >= 0) {
-      costStr = ext.unitCost.toFixed(3);
-    } else if (
-      typeof ext.lineTotal === 'number' &&
-      typeof ext.quantity === 'number' &&
-      ext.quantity > 0 &&
-      ext.lineTotal >= 0
-    ) {
-      costStr = (ext.lineTotal / ext.quantity).toFixed(3);
-    }
+    // Strict non-guessing rule for AI bills: if unitCost is unreadable/null, leave blank & flag for review
+    const hasLegibleCost =
+      typeof ext.unitCost === 'number' && !isNaN(ext.unitCost) && ext.unitCost >= 0;
+    const costStr = hasLegibleCost ? ext.unitCost!.toFixed(3) : '';
 
-    // Preserve existing product selling price if matched (and NEVER copy purchase cost into sellingPrice!)
-    const existingSaleStr =
-      matched && matched.sellingPrice > 0 ? matched.sellingPrice.toFixed(3) : '';
+    // Strict non-guessing rule for AI bills: if quantity is unreadable/null/<=0, leave blank (0 + '') & flag for review
+    const hasLegibleQty =
+      typeof ext.quantity === 'number' && !isNaN(ext.quantity) && ext.quantity > 0;
+    const resolvedQty = hasLegibleQty
+      ? Math.max(1, Math.round(ext.quantity!))
+      : isAiBill
+      ? 0
+      : 1;
+    const resolvedQtyInput = hasLegibleQty
+      ? String(resolvedQty)
+      : isAiBill
+      ? ''
+      : '1';
+
+    const reasons: string[] = [];
+    if (ext.uncertaintyReason) reasons.push(ext.uncertaintyReason);
+    if (isAiBill && !hasLegibleQty) reasons.push('Quantity unclear on bill — enter manually');
+    if (isAiBill && !hasLegibleCost) reasons.push('Unit cost unclear on bill — enter manually');
+
+    const resolvedConfidence: 'high' | 'medium' | 'low' =
+      isAiBill && (!hasLegibleQty || !hasLegibleCost) ? 'low' : ext.confidence;
+
+    // CRITICAL REQUIREMENT FOR AI BILLS:
+    // Sale Price / Retail Price and Warranty MUST remain EMPTY for manual entry,
+    // and existing catalog product sale prices / warranties are preserved automatically on save when left blank.
+    const resolvedSalePrice = isAiBill
+      ? ''
+      : matched && matched.sellingPrice > 0
+      ? matched.sellingPrice.toFixed(3)
+      : '';
+    const resolvedWarranty = isAiBill ? '' : ext.warranty ? ext.warranty.trim() : '';
 
     return {
       rowId: `qpr_ext_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
@@ -369,20 +397,27 @@ export function matchExtractedItemsToCatalog(params: {
       barcode: matched?.barcode || matched?.code || '',
       sku: matched?.sku || (matchStatus === 'new_item' ? ext.barcodeOrSku || '' : ''),
       serialNo: '',
-      warranty: ext.warranty ? ext.warranty.trim() : '',
+      warranty: resolvedWarranty,
       batchNo: generateBatchCode(startingIndex + idx),
-      quantity: typeof ext.quantity === 'number' && ext.quantity > 0 ? Math.round(ext.quantity) : 1,
+      quantity: resolvedQty,
+      quantityInput: resolvedQtyInput,
       unit: (ext.unit || matched?.unit || 'PCS').toUpperCase(),
       purchaseCostInput: costStr,
-      salePriceInput: existingSaleStr,
+      salePriceInput: resolvedSalePrice,
       discountInput:
         typeof ext.lineDiscount === 'number' && ext.lineDiscount > 0
           ? ext.lineDiscount.toFixed(3)
           : '',
       vatRate: rowVat,
+      extractedLineAmount:
+        typeof ext.lineTotal === 'number' && !isNaN(ext.lineTotal) && ext.lineTotal >= 0
+          ? roundBHD(ext.lineTotal)
+          : null,
+      pageNumber:
+        typeof ext.pageNumber === 'number' && ext.pageNumber >= 1 ? ext.pageNumber : null,
       matchStatus,
-      matchConfidence: ext.confidence,
-      uncertaintyReason: ext.uncertaintyReason,
+      matchConfidence: resolvedConfidence,
+      uncertaintyReason: reasons.length > 0 ? reasons.join(' • ') : null,
     };
   });
 }
@@ -500,6 +535,7 @@ export function parseQuickPasteBillText(
     shopId,
     defaultVatRate,
     startingIndex,
+    mode: 'quick_paste',
   });
 
   // Restore optional explicit sale price if provided in CSV 4th column (never from purchase cost!)

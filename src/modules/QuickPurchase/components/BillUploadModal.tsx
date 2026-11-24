@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   X,
   Upload,
@@ -12,24 +12,22 @@ import {
   Trash2,
   PackageCheck,
   PackagePlus,
-  Paperclip,
+  Plus,
+  ShieldCheck,
 } from 'lucide-react';
 import type { Product } from '../../../types';
+import { formatBHD } from '../../../services/storage';
 import {
   QuickPurchaseRow,
   ExtractedBillItemInput,
   matchExtractedItemsToCatalog,
-  createCompactBillPreviewDataUrl,
+  calculateQuickPurchaseRowAmounts,
+  calculateQuickPurchaseTotals,
+  createEmptyQuickPurchaseRow,
 } from '../utils/quickPurchaseHelpers';
 
 export interface UploadedBillPayload {
-  attachmentId: string;
-  fileName: string;
-  mimeType: string;
-  fileSize: number;
-  dataUrl: string;
-  previewDataUrl?: string;
-  uploadedAt: string;
+  sourceFileNames: string[];
   supplierName: string | null;
   billNumber: string | null;
   billDate: string | null;
@@ -50,6 +48,13 @@ interface BillUploadModalProps {
   onApplyBill: (payload: UploadedBillPayload) => void;
 }
 
+interface TempFileSummary {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
 const ACCEPTED_MIME_TYPES = new Set([
   'application/pdf',
   'image/png',
@@ -62,9 +67,22 @@ function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.onerror = () => reject(new Error(`Failed to read file "${file.name}".`));
     reader.readAsDataURL(file);
   });
+}
+
+function normalizeBillMime(file: File): string {
+  const rawMime = (file.type || '').toLowerCase();
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  let mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  if (!mime) {
+    if (ext === 'pdf') mime = 'application/pdf';
+    else if (ext === 'png') mime = 'image/png';
+    else if (ext === 'jpg' || ext === 'jpeg') mime = 'image/jpeg';
+    else if (ext === 'webp') mime = 'image/webp';
+  }
+  return mime;
 }
 
 export const BillUploadModal: React.FC<BillUploadModalProps> = ({
@@ -78,15 +96,11 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
 
-  const [selectedFileMeta, setSelectedFileMeta] = useState<{
-    id: string;
-    name: string;
-    mimeType: string;
-    size: number;
-    dataUrl: string;
-    previewDataUrl?: string;
-    uploadedAt: string;
-  } | null>(null);
+  // Only lightweight file metadata is retained briefly in UI state for display;
+  // raw base64 file bytes exist strictly inside extractFilesFromMemory() and are cleared immediately once extraction finishes.
+  const [tempFileSummaries, setTempFileSummaries] = useState<TempFileSummary[]>([]);
+  const [tempPreviewUrls, setTempPreviewUrls] = useState<Array<{ name: string; mimeType: string; objectUrl: string }>>([]);
+  const [activePreviewIdx, setActivePreviewIdx] = useState<number>(0);
 
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
@@ -96,101 +110,161 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
   const [supplierName, setSupplierName] = useState<string>('');
   const [billNumber, setBillNumber] = useState<string>('');
   const [billDate, setBillDate] = useState<string>('');
+  const [currencyDetected, setCurrencyDetected] = useState<string>('');
   const [vatRateDetected, setVatRateDetected] = useState<number | null>(null);
   const [isVatInclusive, setIsVatInclusive] = useState<boolean>(false);
   const [overallDiscount, setOverallDiscount] = useState<string>('');
   const [shippingFreight, setShippingFreight] = useState<string>('');
+  const [billDetectedSummary, setBillDetectedSummary] = useState<{
+    subtotal: number | null;
+    vat: number | null;
+    grandTotal: number | null;
+    pageCount: number;
+  } | null>(null);
   const [extractedRows, setExtractedRows] = useState<QuickPurchaseRow[]>([]);
   const [replaceExistingRows, setReplaceExistingRows] = useState<boolean>(true);
 
-  if (!isOpen) return null;
+  const revokePreviewUrls = (urls: Array<{ objectUrl: string }>) => {
+    for (const u of urls) {
+      try {
+        URL.revokeObjectURL(u.objectUrl);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
 
   const resetModalState = () => {
-    setSelectedFileMeta(null);
+    revokePreviewUrls(tempPreviewUrls);
+    setTempPreviewUrls([]);
+    setTempFileSummaries([]);
+    setActivePreviewIdx(0);
     setIsExtracting(false);
     setExtractError(null);
     setHasExtracted(false);
     setSupplierName('');
     setBillNumber('');
     setBillDate('');
+    setCurrencyDetected('');
     setVatRateDetected(null);
     setIsVatInclusive(false);
     setOverallDiscount('');
     setShippingFreight('');
+    setBillDetectedSummary(null);
     setExtractedRows([]);
   };
+
+  // Ensure temporary object URLs and in-memory state are purged on close or unmount
+  useEffect(() => {
+    if (!isOpen) {
+      revokePreviewUrls(tempPreviewUrls);
+      if (tempPreviewUrls.length > 0 || tempFileSummaries.length > 0) {
+        setTempPreviewUrls([]);
+        setTempFileSummaries([]);
+      }
+    }
+    return () => {
+      revokePreviewUrls(tempPreviewUrls);
+    };
+  }, [isOpen]);
+
+  const supplierVatOn = vatRateDetected === 0 ? false : true;
+  const vatPricingMode: 'exclusive' | 'inclusive' = isVatInclusive ? 'inclusive' : 'exclusive';
+
+  const calculatedPreviewTotals = useMemo(
+    () =>
+      calculateQuickPurchaseTotals({
+        rows: extractedRows,
+        supplierVatOn,
+        vatPricingMode,
+        orderDiscountInput: overallDiscount,
+        shippingFreightInput: shippingFreight,
+        adjustmentInput: '0',
+        paymentChoice: 'paid',
+        paidAmountInput: '',
+      }),
+    [extractedRows, supplierVatOn, vatPricingMode, overallDiscount, shippingFreight]
+  );
+
+  if (!isOpen) return null;
 
   const handleClose = () => {
     resetModalState();
     onClose();
   };
 
-  const handleFilePicked = async (file: File | undefined | null) => {
-    if (!file) return;
-    const rawMime = (file.type || '').toLowerCase();
-    const ext = (file.name.split('.').pop() || '').toLowerCase();
-    let normalizedMime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-    if (!normalizedMime) {
-      if (ext === 'pdf') normalizedMime = 'application/pdf';
-      else if (ext === 'png') normalizedMime = 'image/png';
-      else if (ext === 'jpg' || ext === 'jpeg') normalizedMime = 'image/jpeg';
-      else if (ext === 'webp') normalizedMime = 'image/webp';
+  const handleFilesPicked = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+
+    const pickedFiles = Array.from(fileList).slice(0, 10);
+    const validFiles: Array<{ file: File; mimeType: string }> = [];
+    let totalBytes = 0;
+
+    for (const file of pickedFiles) {
+      const mimeType = normalizeBillMime(file);
+      if (!ACCEPTED_MIME_TYPES.has(mimeType)) {
+        setExtractError(
+          `Unsupported file format (${file.name}). Please upload PDF, PNG, JPG/JPEG, or WebP bills.`
+        );
+        return;
+      }
+      totalBytes += file.size;
+      validFiles.push({ file, mimeType });
     }
 
-    if (!ACCEPTED_MIME_TYPES.has(normalizedMime)) {
-      setExtractError('Unsupported file format. Please upload a PDF, PNG, JPG/JPEG, or WebP bill.');
+    if (totalBytes > 20 * 1024 * 1024) {
+      setExtractError('Selected bill file(s) exceed 20 MB total limit. Please upload smaller files.');
       return;
     }
 
-    if (file.size > 15 * 1024 * 1024) {
-      setExtractError('File exceeds 15 MB limit. Please upload a smaller scan or photo.');
-      return;
-    }
+    // Revoke any previous preview URLs before creating temporary in-memory previews for review
+    revokePreviewUrls(tempPreviewUrls);
 
+    const summaries: TempFileSummary[] = validFiles.map(({ file, mimeType }, idx) => ({
+      id: `tmp_${Date.now()}_${idx}`,
+      name: file.name || `supplier-bill-page-${idx + 1}`,
+      mimeType,
+      size: file.size,
+    }));
+
+    const previews = validFiles.map(({ file, mimeType }) => ({
+      name: file.name,
+      mimeType,
+      objectUrl: URL.createObjectURL(file),
+    }));
+
+    setTempFileSummaries(summaries);
+    setTempPreviewUrls(previews);
+    setActivePreviewIdx(0);
     setExtractError(null);
     setHasExtracted(false);
-
-    try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const previewDataUrl = await createCompactBillPreviewDataUrl(dataUrl, normalizedMime);
-      const meta = {
-        id: `bill_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        name: file.name || `supplier-bill-${Date.now()}.${ext || 'jpg'}`,
-        mimeType: normalizedMime,
-        size: file.size,
-        dataUrl,
-        previewDataUrl,
-        uploadedAt: new Date().toISOString(),
-      };
-      setSelectedFileMeta(meta);
-
-      // Automatically trigger server-side bill reading
-      await runBillExtraction(meta.dataUrl, meta.mimeType, meta.name);
-    } catch (err: any) {
-      setExtractError(err?.message || 'Unable to read uploaded file.');
-    }
-  };
-
-  const runBillExtraction = async (dataUrl: string, mimeType: string, fileName: string) => {
     setIsExtracting(true);
-    setExtractError(null);
 
+    // Read into ephemeral local variables only, send to server API, then immediately drop references
+    let encodedPayloads: Array<{ fileData: string; mimeType: string; fileName: string }> = [];
     try {
+      encodedPayloads = await Promise.all(
+        validFiles.map(async ({ file, mimeType }) => ({
+          fileData: await readFileAsDataUrl(file),
+          mimeType,
+          fileName: file.name,
+        }))
+      );
+
       const resp = await fetch('/api/quick-purchase/extract-bill', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileData: dataUrl,
-          mimeType,
-          fileName,
-        }),
+        body: JSON.stringify({ files: encodedPayloads }),
       });
+
+      // Clear raw base64 payloads from local array immediately after request dispatch/response
+      encodedPayloads.length = 0;
 
       const payload = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         setExtractError(
           payload?.error ||
-            'Automatic reading failed. You can still attach this bill and enter items manually.'
+            'Automatic bill reading failed. No files were saved — please try clearer images or use Manual Purchase.'
         );
         setIsExtracting(false);
         return;
@@ -199,6 +273,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       setSupplierName(payload.supplierName || '');
       setBillNumber(payload.billNumber || '');
       setBillDate(payload.billDate || '');
+      setCurrencyDetected(payload.currency || '');
       setVatRateDetected(
         typeof payload.vatRateDetected === 'number' ? payload.vatRateDetected : null
       );
@@ -213,40 +288,44 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
           ? payload.shippingFreight.toFixed(3)
           : ''
       );
+      setBillDetectedSummary({
+        subtotal: typeof payload.subtotalDetected === 'number' ? payload.subtotalDetected : null,
+        vat: typeof payload.vatAmountDetected === 'number' ? payload.vatAmountDetected : null,
+        grandTotal: typeof payload.grandTotalDetected === 'number' ? payload.grandTotalDetected : null,
+        pageCount: typeof payload.pageCount === 'number' ? payload.pageCount : validFiles.length,
+      });
 
       const itemsList: ExtractedBillItemInput[] = Array.isArray(payload.items) ? payload.items : [];
       const rowDefaultVat: '10' | '0' =
         payload.vatRateDetected === 0 ? '0' : payload.vatRateDetected === 10 ? '10' : defaultVatRate;
 
+      // Strict 'ai_bill' mode: leaves Sale Price & Warranty EMPTY and never guesses unclear qty/cost
       const matched = matchExtractedItemsToCatalog({
         extractedItems: itemsList,
         catalogProducts,
         shopId,
         defaultVatRate: rowDefaultVat,
+        mode: 'ai_bill',
       });
 
       setExtractedRows(matched);
       setHasExtracted(true);
     } catch (err: any) {
+      encodedPayloads.length = 0;
       setExtractError(
         err?.message ||
-          'Network error while reading supplier bill. File remains attached for manual entry.'
+          'Network error while reading supplier bill. Temporary file data has been discarded.'
       );
     } finally {
+      encodedPayloads.length = 0;
       setIsExtracting(false);
     }
   };
 
-  const handleApplyExtracted = (attachOnly: boolean) => {
-    if (!selectedFileMeta) return;
+  const handleApplyExtracted = () => {
+    const fileNames = tempFileSummaries.map((f) => f.name);
     onApplyBill({
-      attachmentId: selectedFileMeta.id,
-      fileName: selectedFileMeta.name,
-      mimeType: selectedFileMeta.mimeType,
-      fileSize: selectedFileMeta.size,
-      dataUrl: selectedFileMeta.dataUrl,
-      previewDataUrl: selectedFileMeta.previewDataUrl,
-      uploadedAt: selectedFileMeta.uploadedAt,
+      sourceFileNames: fileNames,
       supplierName: supplierName.trim() || null,
       billNumber: billNumber.trim() || null,
       billDate: billDate.trim() || null,
@@ -254,10 +333,17 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       isVatInclusive,
       overallDiscount: overallDiscount ? parseFloat(overallDiscount) || null : null,
       shippingFreight: shippingFreight ? parseFloat(shippingFreight) || null : null,
-      rows: attachOnly ? [] : extractedRows,
-      replaceExistingRows: attachOnly ? false : replaceExistingRows,
+      // Guarantee Sale Price and Warranty are empty strings on applied AI rows
+      rows: extractedRows.map((r) => ({
+        ...r,
+        salePriceInput: '',
+        warranty: '',
+      })),
+      replaceExistingRows,
     });
-    handleClose();
+    // Purge all temporary file previews & state immediately after applying
+    resetModalState();
+    onClose();
   };
 
   const updateExtractedRow = (idx: number, patch: Partial<QuickPurchaseRow>) => {
@@ -269,66 +355,92 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
   };
 
   const matchedCount = extractedRows.filter((r) => Boolean(r.productId)).length;
-  const missingCostCount = extractedRows.filter(
-    (r) => !r.purchaseCostInput || parseFloat(r.purchaseCostInput) <= 0
+  const needsReviewCount = extractedRows.filter(
+    (r) =>
+      r.matchConfidence === 'low' ||
+      !r.quantity ||
+      r.quantity <= 0 ||
+      !r.purchaseCostInput ||
+      parseFloat(r.purchaseCostInput) < 0
   ).length;
+  const activePreview = tempPreviewUrls[activePreviewIdx] || null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-[96vw] xl:max-w-[1440px] max-h-[94vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between shrink-0 border-b border-slate-800">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600/25 border border-indigo-400/30 text-indigo-300 flex items-center justify-center">
-              <Upload className="w-4 h-4" />
+        <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-4 shrink-0 border-b border-slate-800">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600/25 border border-indigo-400/30 text-indigo-300 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
             </div>
-            <div>
-              <h2 className="text-sm sm:text-base font-extrabold tracking-tight">
-                Upload Supplier Bill (PDF, Image, or Camera)
+            <div className="min-w-0">
+              <h2 className="text-base font-bold tracking-tight">
+                AI Supplier Bill Extraction (PDF, PNG, JPG &amp; Multi-Page)
               </h2>
-              <p className="text-[11px] text-slate-400">
-                Reads supplier items, quantities, purchase costs, bill number &amp; VAT without creating duplicates. Missing fields stay blank for manual review.
+              <p className="text-xs text-slate-300 truncate">
+                Extracts items, quantities, purchase costs &amp; VAT for review. Sale price &amp; warranty remain blank for manual entry.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={handleClose}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+            className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer shrink-0"
+            aria-label="Close bill upload"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
+        {/* Privacy & Temporary Processing Guarantee Strip */}
+        <div className="px-5 py-2 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900 shrink-0">
+          <div className="flex items-center gap-2 font-semibold">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              Temporary in-memory processing only — bill images/PDFs are never uploaded to Firebase Storage or saved in browser/device storage and are cleared when closed or cancelled.
+            </span>
+          </div>
+          {tempFileSummaries.length > 0 && (
+            <button
+              type="button"
+              onClick={resetModalState}
+              className="text-xs font-bold text-rose-700 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear Temporary File(s)</span>
+            </button>
+          )}
+        </div>
+
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-slate-50">
-          {/* File Dropzone / Camera Triggers */}
-          {!selectedFileMeta ? (
-            <div className="bg-white border-2 border-dashed border-indigo-300 rounded-2xl p-8 text-center space-y-4">
-              <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
-                <FileText className="w-7 h-7" />
+          {tempFileSummaries.length === 0 ? (
+            <div className="bg-white border-2 border-dashed border-indigo-300 rounded-2xl p-10 text-center space-y-4">
+              <div className="w-16 h-16 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                <FileText className="w-8 h-8" />
               </div>
-              <div>
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  Select a Supplier Invoice / Bill to Read &amp; Attach
+              <div className="max-w-xl mx-auto">
+                <h3 className="text-base font-bold text-slate-900">
+                  Upload Supplier Bill (PDF, PNG, JPG, or Multiple Page Photos)
                 </h3>
-                <p className="text-xs text-slate-500 mt-1">
-                  Supports PDF documents, PNG, JPG / JPEG photos, or direct camera capture
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Select a single or multi-page PDF, or select multiple bill photos at once. Unclear amounts stay blank and flagged so nothing is guessed.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center justify-center gap-3">
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Upload className="w-4 h-4" />
-                  <span>Choose PDF / Image File</span>
+                  <span>Choose PDF / Image(s)</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => cameraInputRef.current?.click()}
-                  className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
+                  className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Camera className="w-4 h-4" />
                   <span>Take Photo (Camera)</span>
@@ -336,84 +448,97 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Left Preview Column */}
-              <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-3 flex flex-col gap-3">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* Left: Temporary In-Memory Preview Panel */}
+              <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-3.5 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900 truncate flex items-center gap-1.5">
-                      <Paperclip className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                      <span>{selectedFileMeta.name}</span>
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {tempFileSummaries.length === 1
+                        ? tempFileSummaries[0].name
+                        : `${tempFileSummaries.length} Pages / Files Selected`}
                     </div>
-                    <div className="text-[10px] text-slate-500 font-mono">
-                      {selectedFileMeta.mimeType} • {(selectedFileMeta.size / 1024).toFixed(0)} KB
+                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      {(
+                        tempFileSummaries.reduce((s, f) => s + f.size, 0) / 1024
+                      ).toFixed(0)}{' '}
+                      KB · Temporary Preview Only
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        runBillExtraction(
-                          selectedFileMeta.dataUrl,
-                          selectedFileMeta.mimeType,
-                          selectedFileMeta.name
-                        )
-                      }
-                      disabled={isExtracting}
-                      className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>Re-Read</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={resetModalState}
-                      className="p-1 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
-                      title="Remove file"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isExtracting}
+                    className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    Upload New
+                  </button>
                 </div>
 
-                {selectedFileMeta.mimeType.startsWith('image/') ? (
-                  <div className="flex-1 min-h-[260px] max-h-[420px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex items-center justify-center">
+                {tempPreviewUrls.length > 1 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                    {tempPreviewUrls.map((p, i) => (
+                      <button
+                        key={p.objectUrl}
+                        type="button"
+                        onClick={() => setActivePreviewIdx(i)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 ${
+                          activePreviewIdx === i
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        Page {i + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activePreview && activePreview.mimeType.startsWith('image/') ? (
+                  <div className="min-h-[300px] max-h-[480px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex items-center justify-center">
                     <img
-                      src={selectedFileMeta.dataUrl}
-                      alt={selectedFileMeta.name}
-                      className="max-w-full max-h-[400px] object-contain"
+                      src={activePreview.objectUrl}
+                      alt={activePreview.name}
+                      className="max-w-full max-h-[460px] object-contain"
+                    />
+                  </div>
+                ) : activePreview && activePreview.mimeType === 'application/pdf' ? (
+                  <div className="min-h-[300px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex flex-col">
+                    <iframe
+                      src={activePreview.objectUrl}
+                      title={activePreview.name}
+                      className="w-full h-[380px] border-0 bg-white"
                     />
                   </div>
                 ) : (
-                  <div className="flex-1 min-h-[260px] bg-slate-100 rounded-lg border border-slate-200 flex flex-col items-center justify-center p-4 text-center">
-                    <FileText className="w-12 h-12 text-rose-500 mb-2" />
-                    <div className="text-xs font-bold text-slate-800">{selectedFileMeta.name}</div>
-                    <div className="text-[11px] text-slate-500 mt-1">
-                      PDF Document ready to attach to purchase record
+                  <div className="min-h-[260px] bg-slate-100 rounded-lg border border-slate-200 flex flex-col items-center justify-center p-4 text-center">
+                    <FileText className="w-12 h-12 text-indigo-500 mb-2" />
+                    <div className="text-xs font-bold text-slate-800">
+                      {tempFileSummaries[0]?.name}
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* Right Extraction & Verification Column */}
+              {/* Right: Extracted Bill Data Review & Correction */}
               <div className="lg:col-span-8 space-y-3">
                 {isExtracting && (
-                  <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-3 text-indigo-900">
+                  <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-3 text-indigo-950">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-600 shrink-0" />
                     <div>
-                      <div className="text-xs font-extrabold">Reading supplier bill...</div>
-                      <div className="text-[11px] text-indigo-700">
-                        Extracting product names, quantities, purchase costs, invoice number, and VAT.
+                      <div className="text-sm font-bold">Reading supplier bill pages with AI...</div>
+                      <div className="text-xs text-indigo-700">
+                        Extracting item names, quantities, unit cost prices, line amounts &amp; VAT. Nothing is stored permanently.
                       </div>
                     </div>
                   </div>
                 )}
 
                 {extractError && (
-                  <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-amber-900">
+                  <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-amber-950">
                     <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <div className="text-xs space-y-1">
-                      <div className="font-bold">Could not auto-extract all fields</div>
+                      <div className="font-bold">Extraction Notice</div>
                       <div>{extractError}</div>
                     </div>
                   </div>
@@ -422,30 +547,36 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                 {hasExtracted && (
                   <>
                     {/* Header verification */}
-                    <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2.5">
+                    <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                        <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                           <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                          <span>Review Extracted Header</span>
+                          <span>Review &amp; Correct Extracted Bill Details</span>
                         </span>
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
-                            {matchedCount} Matched in Catalog
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold">
-                            {extractedRows.length - matchedCount} New Items
-                          </span>
-                          {missingCostCount > 0 && (
-                            <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-bold">
-                              {missingCostCount} Need Cost Review
-                            </span>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                          <span>{matchedCount} matched in catalog</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{extractedRows.length - matchedCount} new items</span>
+                          {billDetectedSummary?.pageCount ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{billDetectedSummary.pageCount} file(s)</span>
+                            </>
+                          ) : null}
+                          {needsReviewCount > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-bold text-amber-700">
+                                {needsReviewCount} row(s) flagged for manual verification
+                              </span>
+                            </>
                           )}
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                         <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
                             Supplier Name
                           </label>
                           <input
@@ -453,11 +584,11 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                             value={supplierName}
                             onChange={(e) => setSupplierName(e.target.value)}
                             placeholder="Not detected"
-                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-semibold text-slate-900"
+                            className="w-full px-2.5 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-semibold text-slate-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
                             Bill Number
                           </label>
                           <input
@@ -465,31 +596,50 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                             value={billNumber}
                             onChange={(e) => setBillNumber(e.target.value)}
                             placeholder="Not detected"
-                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono font-semibold text-slate-900"
+                            className="w-full px-2.5 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono font-semibold text-slate-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
                             Bill Date
                           </label>
                           <input
                             type="date"
                             value={billDate}
                             onChange={(e) => setBillDate(e.target.value)}
-                            className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-mono text-slate-900"
+                            className="w-full px-2.5 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono text-slate-900"
                           />
                         </div>
                         <div>
-                          <label className="block text-[10px] font-bold text-slate-500 uppercase mb-0.5">
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
                             Detected VAT Mode
                           </label>
                           <select
-                            value={isVatInclusive ? 'inclusive' : 'exclusive'}
-                            onChange={(e) => setIsVatInclusive(e.target.value === 'inclusive')}
-                            className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg font-semibold text-slate-900"
+                            value={
+                              vatRateDetected === 0
+                                ? 'no_vat'
+                                : isVatInclusive
+                                ? 'inclusive'
+                                : 'exclusive'
+                            }
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              if (v === 'no_vat') {
+                                setVatRateDetected(0);
+                                setIsVatInclusive(false);
+                              } else if (v === 'inclusive') {
+                                setVatRateDetected(10);
+                                setIsVatInclusive(true);
+                              } else {
+                                setVatRateDetected(10);
+                                setIsVatInclusive(false);
+                              }
+                            }}
+                            className="w-full px-2.5 py-2 bg-slate-50 border border-slate-200 rounded-lg font-semibold text-slate-900"
                           >
-                            <option value="exclusive">Excl. VAT ({vatRateDetected ?? 10}%)</option>
-                            <option value="inclusive">Incl. VAT ({vatRateDetected ?? 10}%)</option>
+                            <option value="exclusive">Excl. VAT (10%)</option>
+                            <option value="inclusive">Incl. VAT (10%)</option>
+                            <option value="no_vat">No VAT (0%)</option>
                           </select>
                         </div>
                       </div>
@@ -497,11 +647,26 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
 
                     {/* Extracted Line Items Editable Verification Table */}
                     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                      <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-xs">
-                        <span className="font-bold text-slate-800">
-                          Extracted Items ({extractedRows.length}) — Edit before applying
-                        </span>
-                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                      <div className="px-3.5 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-3">
+                          <span className="font-bold text-slate-900">
+                            Extracted Items ({extractedRows.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExtractedRows((prev) => [
+                                ...prev,
+                                createEmptyQuickPurchaseRow(prev.length, supplierVatOn ? '10' : '0'),
+                              ])
+                            }
+                            className="px-2 py-1 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Add Row</span>
+                          </button>
+                        </div>
+                        <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={replaceExistingRows}
@@ -513,60 +678,88 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                       </div>
 
                       {extractedRows.length === 0 ? (
-                        <div className="p-6 text-center text-xs text-slate-500">
-                          No line items were clearly detected. You can still attach this bill and enter items manually.
+                        <div className="p-8 text-center text-xs text-slate-500">
+                          No line items were clearly detected. Use Add Row above or close to enter items manually.
                         </div>
                       ) : (
-                        <div className="max-h-64 overflow-y-auto">
-                          <table className="w-full text-left border-collapse text-xs">
-                            <thead className="bg-slate-50 text-[10px] uppercase text-slate-500 font-bold border-b border-slate-200 sticky top-0">
+                        <div className="max-h-[340px] overflow-auto">
+                          <table className="w-full text-left border-collapse text-xs min-w-[740px]">
+                            <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 font-bold border-b border-slate-200 sticky top-0 z-10">
                               <tr>
-                                <th className="py-2 px-2.5">Product Name &amp; Match</th>
-                                <th className="py-2 px-2 w-28">Barcode/SKU</th>
-                                <th className="py-2 px-2 w-16 text-center">Qty</th>
-                                <th className="py-2 px-2 w-24 text-right">Purchase Cost</th>
-                                <th className="py-2 px-2 w-20 text-center">VAT</th>
-                                <th className="py-2 px-2 w-8"></th>
+                                <th className="py-2.5 px-2.5 w-10 text-center">#</th>
+                                <th className="py-2.5 px-2.5">Item / Product Name</th>
+                                <th className="py-2.5 px-2 w-28">Barcode/SKU</th>
+                                <th className="py-2.5 px-2 w-20 text-center">Qty</th>
+                                <th className="py-2.5 px-2 w-28 text-right">Unit Cost</th>
+                                <th className="py-2.5 px-2 w-20 text-center">VAT</th>
+                                <th className="py-2.5 px-2.5 w-28 text-right">Amount</th>
+                                <th className="py-2.5 px-2 w-9"></th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100">
                               {extractedRows.map((row, idx) => {
+                                const missingQty = !row.quantity || row.quantity <= 0;
                                 const missingCost =
-                                  !row.purchaseCostInput || parseFloat(row.purchaseCostInput) <= 0;
+                                  row.purchaseCostInput === '' ||
+                                  isNaN(parseFloat(row.purchaseCostInput)) ||
+                                  parseFloat(row.purchaseCostInput) < 0;
+                                const calc = calculateQuickPurchaseRowAmounts(
+                                  row,
+                                  supplierVatOn,
+                                  vatPricingMode
+                                );
+                                const lineMismatch =
+                                  typeof row.extractedLineAmount === 'number' &&
+                                  row.extractedLineAmount > 0 &&
+                                  !missingQty &&
+                                  !missingCost &&
+                                  Math.abs(calc.lineTotal - row.extractedLineAmount) > 0.02;
+
                                 return (
-                                  <tr key={row.rowId} className="hover:bg-slate-50/70">
-                                    <td className="py-1.5 px-2.5">
+                                  <tr
+                                    key={row.rowId}
+                                    className={
+                                      missingQty || missingCost
+                                        ? 'bg-amber-50/40'
+                                        : 'hover:bg-slate-50/70'
+                                    }
+                                  >
+                                    <td className="py-2 px-2.5 text-center font-mono text-slate-500 tabular-nums">
+                                      <div>{idx + 1}</div>
+                                      {row.pageNumber && row.pageNumber > 1 && (
+                                        <div className="text-[10px] text-slate-400">p.{row.pageNumber}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-2.5">
                                       <input
                                         type="text"
                                         value={row.name}
                                         onChange={(e) =>
                                           updateExtractedRow(idx, { name: e.target.value })
                                         }
-                                        className="w-full px-2 py-1 bg-white border border-slate-200 rounded font-bold text-slate-900"
+                                        className="w-full px-2.5 py-1.5 bg-white border border-slate-200 focus:border-indigo-500 rounded-lg font-semibold text-slate-900"
                                       />
-                                      <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                                      <div className="flex items-center gap-2 mt-1 flex-wrap text-[11px]">
                                         {row.productId ? (
-                                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
-                                            <PackageCheck className="w-3 h-3" />
-                                            <span>
-                                              Matched Existing ({row.matchStatus?.replace('_', ' ')})
-                                            </span>
+                                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                                            <PackageCheck className="w-3.5 h-3.5" />
+                                            <span>Catalog Match ({row.matchStatus?.replace('_', ' ')})</span>
                                           </span>
                                         ) : (
-                                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
-                                            <PackagePlus className="w-3 h-3" />
+                                          <span className="inline-flex items-center gap-1 font-semibold text-indigo-700">
+                                            <PackagePlus className="w-3.5 h-3.5" />
                                             <span>New Item</span>
                                           </span>
                                         )}
-                                        {row.matchConfidence === 'low' && (
-                                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded">
-                                            <AlertCircle className="w-3 h-3" />
-                                            <span>{row.uncertaintyReason || 'Verify clarity'}</span>
+                                        {(row.matchConfidence === 'low' || row.uncertaintyReason) && (
+                                          <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                            <span>{row.uncertaintyReason || 'Verify unclear text/amount'}</span>
                                           </span>
                                         )}
                                       </div>
                                     </td>
-                                    <td className="py-1.5 px-2">
+                                    <td className="py-2 px-2">
                                       <input
                                         type="text"
                                         value={row.barcode || row.sku}
@@ -574,23 +767,37 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                                           updateExtractedRow(idx, { barcode: e.target.value })
                                         }
                                         placeholder="Optional"
-                                        className="w-full px-2 py-1 bg-white border border-slate-200 rounded font-mono text-[11px]"
+                                        className="w-full px-2 py-1.5 bg-white border border-slate-200 rounded-lg font-mono text-xs"
                                       />
                                     </td>
-                                    <td className="py-1.5 px-2">
+                                    <td className="py-2 px-2">
                                       <input
                                         type="number"
                                         min="1"
-                                        value={row.quantity}
-                                        onChange={(e) =>
-                                          updateExtractedRow(idx, {
-                                            quantity: Math.max(1, parseInt(e.target.value) || 1),
-                                          })
+                                        value={
+                                          row.quantityInput !== undefined
+                                            ? row.quantityInput
+                                            : row.quantity > 0
+                                            ? String(row.quantity)
+                                            : ''
                                         }
-                                        className="w-full px-1.5 py-1 bg-white border border-slate-200 rounded text-center font-mono font-bold"
+                                        onChange={(e) => {
+                                          const raw = e.target.value;
+                                          const num = parseInt(raw, 10);
+                                          updateExtractedRow(idx, {
+                                            quantityInput: raw,
+                                            quantity: !isNaN(num) && num > 0 ? num : 0,
+                                          });
+                                        }}
+                                        placeholder="?"
+                                        className={`w-full px-2 py-1.5 rounded-lg text-center font-mono font-bold tabular-nums border ${
+                                          missingQty
+                                            ? 'bg-amber-50 border-amber-400 text-amber-900'
+                                            : 'bg-white border-slate-200 text-slate-900'
+                                        }`}
                                       />
                                     </td>
-                                    <td className="py-1.5 px-2">
+                                    <td className="py-2 px-2">
                                       <input
                                         type="number"
                                         step="0.001"
@@ -601,35 +808,51 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                                             purchaseCostInput: e.target.value,
                                           })
                                         }
-                                        placeholder="Enter cost"
-                                        className={`w-full px-2 py-1 rounded text-right font-mono font-bold border ${
+                                        placeholder="?"
+                                        className={`w-full px-2 py-1.5 rounded-lg text-right font-mono font-bold tabular-nums border ${
                                           missingCost
                                             ? 'bg-amber-50 border-amber-400 text-amber-900'
                                             : 'bg-white border-slate-200 text-slate-900'
                                         }`}
                                       />
                                     </td>
-                                    <td className="py-1.5 px-2 text-center">
+                                    <td className="py-2 px-2 text-center">
                                       <select
-                                        value={row.vatRate}
+                                        value={supplierVatOn ? row.vatRate : '0'}
+                                        disabled={!supplierVatOn}
                                         onChange={(e) =>
                                           updateExtractedRow(idx, {
                                             vatRate: e.target.value === '0' ? '0' : '10',
                                           })
                                         }
-                                        className="px-1.5 py-1 bg-white border border-slate-200 rounded text-[11px] font-bold"
+                                        className="w-full px-1.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-bold"
                                       >
                                         <option value="10">10%</option>
                                         <option value="0">0%</option>
                                       </select>
                                     </td>
-                                    <td className="py-1.5 px-2 text-center">
+                                    <td className="py-2 px-2.5 text-right font-mono tabular-nums">
+                                      <div className="font-bold text-slate-900">
+                                        {missingQty || missingCost ? '—' : formatBHD(calc.lineTotal)}
+                                      </div>
+                                      {typeof row.extractedLineAmount === 'number' && (
+                                        <div
+                                          className={`text-[10px] ${
+                                            lineMismatch ? 'text-amber-700 font-bold' : 'text-slate-500'
+                                          }`}
+                                        >
+                                          Bill: {formatBHD(row.extractedLineAmount)}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-2 text-center">
                                       <button
                                         type="button"
                                         onClick={() => removeExtractedRow(idx)}
-                                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                        className="p-1.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                                        title="Remove row"
                                       >
-                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <Trash2 className="w-4 h-4" />
                                       </button>
                                     </td>
                                   </tr>
@@ -639,6 +862,31 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                           </table>
                         </div>
                       )}
+
+                      {/* Calculated vs Bill Totals Strip */}
+                      <div className="px-3.5 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="text-slate-600">
+                          Sale Price &amp; Warranty remain <strong>blank</strong> for manual entry after applying.
+                        </div>
+                        <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums font-bold text-slate-800">
+                          <span>
+                            Subtotal: {formatBHD(calculatedPreviewTotals.netSubtotalAfterOrderDiscount)}
+                          </span>
+                          <span className="text-emerald-700">
+                            VAT: {formatBHD(calculatedPreviewTotals.finalVatTotal)}
+                          </span>
+                          <span className="text-blue-700">
+                            Calculated Total: {formatBHD(calculatedPreviewTotals.grandTotal)}
+                            {currencyDetected ? ` (${currencyDetected})` : ''}
+                          </span>
+                          {billDetectedSummary?.grandTotal !== null &&
+                            billDetectedSummary?.grandTotal !== undefined && (
+                              <span className="text-slate-500">
+                                Bill Printed Total: {formatBHD(billDetectedSummary.grandTotal)}
+                              </span>
+                            )}
+                        </div>
+                      </div>
                     </div>
                   </>
                 )}
@@ -646,14 +894,14 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
             </div>
           )}
 
-          {/* Hidden File Inputs */}
+          {/* Hidden File Inputs (multiple pages supported) */}
           <input
             ref={fileInputRef}
             type="file"
+            multiple
             accept="application/pdf,image/png,image/jpeg,image/webp"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              void handleFilePicked(f);
+              void handleFilesPicked(e.target.files);
               e.target.value = '';
             }}
             className="hidden"
@@ -664,8 +912,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
             accept="image/*"
             capture="environment"
             onChange={(e) => {
-              const f = e.target.files?.[0];
-              void handleFilePicked(f);
+              void handleFilesPicked(e.target.files);
               e.target.value = '';
             }}
             className="hidden"
@@ -673,36 +920,27 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="text-[11px] text-slate-500">
-            Original uploaded bill stays attached to the saved purchase record.
+        <div className="px-5 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="text-xs text-slate-600">
+            Temporary file data is cleared automatically when you close, cancel, or apply.
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={handleClose}
-              className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
             >
-              Cancel
+              Cancel &amp; Clear
             </button>
-            {selectedFileMeta && (
+            {tempFileSummaries.length > 0 && extractedRows.length > 0 && (
               <button
                 type="button"
-                onClick={() => handleApplyExtracted(true)}
-                className="px-4 py-2 rounded-xl border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
-              >
-                Attach File Only (Manual Entry)
-              </button>
-            )}
-            {selectedFileMeta && extractedRows.length > 0 && (
-              <button
-                type="button"
-                onClick={() => handleApplyExtracted(false)}
+                onClick={handleApplyExtracted}
                 disabled={isExtracting}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50"
+                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Apply {extractedRows.length} Items &amp; Attach Bill</span>
+                <span>Apply {extractedRows.length} Items to Quick Purchase</span>
               </button>
             )}
           </div>
