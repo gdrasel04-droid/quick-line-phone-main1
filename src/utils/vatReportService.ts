@@ -1224,8 +1224,17 @@ export function exportVatReportToCsv(
   URL.revokeObjectURL(url);
 }
 
+export {
+  generateSalesVatInvoicesPdfBlob,
+  generateOutputVatInvoicesPdfBlob,
+  resolveSaleVatInvoiceData,
+} from './vatInvoicePdfGenerator';
+
 /**
- * Generates an official Bahrain NBR Standard Tax Return Form PDF (A4 multi-page with shop logo & repeating headers).
+ * Generates an official Bahrain NBR Standard Tax Return Form PDF (A4 multi-page with shop logo,
+ * all 4 executive KPI cards, statutory & prior-period comparison banner, NBR Boxes 1-8,
+ * Supplier-wise Input VAT Audit, Sales Output VAT Schedule, Input VAT Document Ledger,
+ * Credit Notes & Adjustments, Monthly/Quarterly Breakdowns, and NBR Validation Checklist).
  */
 export async function generateVatReturnPdfBlob(params: {
   result: VatReportCalculationResult;
@@ -1233,8 +1242,9 @@ export async function generateVatReturnPdfBlob(params: {
   shopName: string;
   shopCr?: string;
   shopVatNumber?: string;
+  sales?: Sale[];
 }): Promise<Blob> {
-  const { result, settings, shopName, shopCr = '', shopVatNumber = '' } = params;
+  const { result, settings, shopName, shopCr = '', shopVatNumber = '', sales = [] } = params;
 
   const mergedSettings: Partial<StoreSettings> = {
     ...settings,
@@ -1244,39 +1254,79 @@ export async function generateVatReturnPdfBlob(params: {
     vatNumber: shopVatNumber || settings?.vatNumber,
   };
 
+  const saleLookup = new Map<string, Sale>();
+  sales.forEach((s) => {
+    if (s.id) saleLookup.set(s.id, s);
+    if (s.invoiceNumber) saleLookup.set(s.invoiceNumber, s);
+  });
+
+  const prev = result.previousPeriodComparison;
+  const varianceSign = prev.variance >= 0 ? '+' : '';
+  const totalSalesNetAfterRefunds = Math.max(0, roundBHD(result.taxableSalesNet - result.salesRefundNetAmount));
+
+  const sumSupplierNet = roundBHD(result.supplierSummaries.reduce((s, r) => s + r.netPurchases, 0));
+  const sumSupplierBilled = roundBHD(result.supplierSummaries.reduce((s, r) => s + r.totalInputVat, 0));
+  const sumSupplierEligible = roundBHD(result.supplierSummaries.reduce((s, r) => s + r.eligibleRecoverableVat, 0));
+  const sumSupplierDisallowed = roundBHD(result.supplierSummaries.reduce((s, r) => s + r.nonRecoverableVat, 0));
+
+  const sumSalesTaxable = roundBHD(result.salesVatLedger.reduce((s, r) => s + r.taxableNet, 0));
+  const sumSalesNonTaxable = roundBHD(
+    result.salesVatLedger.reduce((s, r) => s + r.zeroRatedNet + r.exemptNet + r.outOfScopeNet, 0)
+  );
+  const sumSalesVat = roundBHD(result.salesVatLedger.reduce((s, r) => s + r.outputVat, 0));
+  const sumSalesGross = roundBHD(result.salesVatLedger.reduce((s, r) => s + r.grandTotal, 0));
+
+  const sumInputNet = roundBHD(result.inputVatLedger.reduce((s, r) => s + r.netAmount, 0));
+  const sumInputVat = roundBHD(result.inputVatLedger.reduce((s, r) => s + r.inputVat, 0));
+  const sumInputRec = roundBHD(result.inputVatLedger.reduce((s, r) => s + r.recoverableVat, 0));
+  const sumInputDisallowed = roundBHD(result.inputVatLedger.reduce((s, r) => s + r.nonRecoverableVat, 0));
+  const sumInputGross = roundBHD(result.inputVatLedger.reduce((s, r) => s + r.grossAmount, 0));
+
+  const sumCreditNet = roundBHD(result.creditNoteLedger.reduce((s, r) => s + r.netAmount, 0));
+  const sumCreditVat = roundBHD(result.creditNoteLedger.reduce((s, r) => s + r.vatCredit, 0));
+
   return generateReportPdfBlob({
     title: 'KINGDOM OF BAHRAIN — NBR VAT RETURN & AUDIT SCHEDULE',
-    subtitle: `Decree-Law No. (48) of 2018 • Standard Rate: ${result.taxRate}% • Sales Invoices: ${result.salesVatLedger.length} • Input Docs: ${result.inputVatLedger.length}`,
+    subtitle: `Decree-Law No. (48) of 2018 • Standard Rate: ${result.taxRate}% • Sales: ${result.salesVatLedger.length} • Input Docs: ${result.inputVatLedger.length} • Suppliers: ${result.supplierSummaries.length}`,
     periodLabel: result.periodLabel,
     settings: mergedSettings,
     shopName,
     orientation: 'portrait',
     summaryCards: [
       {
-        label: 'Net Output VAT (Sales)',
+        label: 'Output VAT (Sales)',
         value: fmtBHD(result.netOutputVat),
         sublabel: `Taxable Net: ${fmtBHD(result.taxableSalesNet)}`,
         tone: 'emerald',
       },
       {
-        label: 'Recoverable Input VAT',
-        value: fmtBHD(result.eligibleRecoverableInputVat),
-        sublabel: `Disallowed: ${fmtBHD(result.nonRecoverableInputVat)}`,
+        label: 'Total Input VAT (Purchases)',
+        value: fmtBHD(result.totalInputVatBilled),
+        sublabel: `Net Purchases (Incl. Exp): ${fmtBHD(result.totalPurchasesNet)}`,
         tone: 'blue',
       },
       {
-        label: result.position === 'payable' ? 'Net VAT Payable to NBR' : 'Net VAT Refund / Credit',
+        label: 'Eligible Recoverable VAT',
+        value: fmtBHD(result.eligibleRecoverableInputVat),
+        sublabel: `Disallowed / Blocked: -${fmtBHD(result.nonRecoverableInputVat)}`,
+        tone: 'indigo',
+      },
+      {
+        label: result.position === 'payable' ? 'Estimated Net VAT Payable' : 'Estimated Net VAT Credit',
         value: fmtBHD(Math.abs(result.estimatedNetVat)),
-        sublabel: `Adjustments: ${fmtBHD(result.totalVatAdjustmentsImpact)}`,
+        sublabel: `Prev Variance: ${varianceSign}${fmtBHD(prev.variance)}`,
         tone: result.position === 'payable' ? 'rose' : 'emerald',
       },
     ],
+    infoBanner:
+      `Bahrain NBR Standard Preparation Return (Decree-Law No. 48 of 2018): Standard-rated (${result.taxRate}%), zero-rated (0%), exempt, and out-of-scope supplies alongside PO, consignment, and VAT-eligible expenses are reconciled below. Export for manual submission on the official NBR portal.   |   ` +
+      `Previous Period Comparison (${prev.previousPeriodLabel}): Net Output VAT ${fmtBHD(prev.prevNetOutputVat)}, Recoverable Input VAT ${fmtBHD(prev.prevRecoverableInputVat)}, Prev Net VAT ${fmtBHD(prev.prevEstimatedNetVat)}, Variance ${varianceSign}${fmtBHD(prev.variance)}.`,
     sections: [
       {
-        title: '1. Official NBR Tax Return Calculation Boxes',
+        title: '1. Bahrain NBR VAT Return Boxes & Tax Treatment Summary',
         columns: [
-          { key: 'box', label: 'Box', widthRatio: 0.65, bold: true },
-          { key: 'desc', label: 'VAT Return Category', widthRatio: 2.8 },
+          { key: 'box', label: 'NBR Box', widthRatio: 0.7, bold: true },
+          { key: 'desc', label: 'Supply / Deduction Classification', widthRatio: 3.1 },
           { key: 'net', label: 'Net Base (BHD)', align: 'right', widthRatio: 1.15 },
           { key: 'vat', label: 'VAT Amount (BHD)', align: 'right', widthRatio: 1.15, bold: true },
         ],
@@ -1289,7 +1339,7 @@ export async function generateVatReturnPdfBlob(params: {
           },
           {
             box: 'Box 2',
-            desc: 'Zero-Rated Sales & Supplies (0%)',
+            desc: 'Zero-Rated Supplies (0%)',
             net: result.zeroRatedSalesAmount.toFixed(3),
             vat: '0.000',
           },
@@ -1310,25 +1360,37 @@ export async function generateVatReturnPdfBlob(params: {
             desc: `Sales Refunds & Credit Notes (${result.salesRefundCount})`,
             net: `-${result.salesRefundNetAmount.toFixed(3)}`,
             vat: `-${result.salesRefundVatCredit.toFixed(3)}`,
+            _highlight: result.salesRefundVatCredit > 0 ? 'rose' : undefined,
           },
           {
             box: 'A',
-            desc: 'TOTAL NET OUTPUT TAX DUE (A)',
-            net: (result.taxableSalesNet - result.salesRefundNetAmount).toFixed(3),
+            desc: 'TOTAL NET OUTPUT VAT DUE (A)',
+            net: totalSalesNetAfterRefunds.toFixed(3),
             vat: result.netOutputVat.toFixed(3),
             _isSubtotal: true,
+            _highlight: 'emerald',
           },
           {
             box: 'Box 5',
-            desc: 'Standard-Rated Purchases (PO + Consignment + VAT Expenses)',
+            desc:
+              result.expenseInputVatBilled > 0
+                ? `Input Supplies (PO + Consignment + VAT Expenses incl. ${fmtBHD(result.expenseInputVatBilled)} exp VAT)`
+                : 'Standard-Rated Input Supplies (PO + Consignment + VAT Expenses)',
             net: result.totalPurchasesNet.toFixed(3),
             vat: result.totalInputVatBilled.toFixed(3),
           },
           {
             box: 'Box 6',
-            desc: 'Disallowed / Non-Recoverable Input Tax',
+            desc: 'Blocked / Non-Recoverable Input Tax',
             net: '-',
             vat: `-${result.nonRecoverableInputVat.toFixed(3)}`,
+            _highlight: result.nonRecoverableInputVat > 0 ? 'rose' : undefined,
+          },
+          {
+            box: 'Box 7',
+            desc: 'Eligible Recoverable Input Tax (Post Apportionment)',
+            net: result.totalPurchasesNet.toFixed(3),
+            vat: result.eligibleRecoverableInputVat.toFixed(3),
           },
           {
             box: 'B',
@@ -1339,7 +1401,7 @@ export async function generateVatReturnPdfBlob(params: {
           },
           {
             box: 'Box 8',
-            desc: `Manual VAT & Bad Debt Adjustments (${result.manualAdjustments.length})`,
+            desc: `Manual Adjustments & Bad Debt Relief (${result.manualAdjustments.length})`,
             net: '-',
             vat: result.totalVatAdjustmentsImpact.toFixed(3),
           },
@@ -1357,49 +1419,281 @@ export async function generateVatReturnPdfBlob(params: {
         ],
       },
       {
-        title: `2. Supplier-wise Input VAT Audit (All ${result.supplierSummaries.length} Suppliers)`,
+        title: `2. Supplier-wise Input VAT & Recoverability Audit (${result.supplierSummaries.length} Suppliers)`,
+        emptyMessage: 'No purchases recorded for this period.',
         columns: [
-          { key: 'supplier', label: 'Supplier', widthRatio: 1.9, bold: true },
-          { key: 'trn', label: 'TRN', widthRatio: 1.3 },
+          { key: 'supplier', label: 'Supplier Name', widthRatio: 1.85, bold: true },
+          { key: 'sources', label: 'Sources', widthRatio: 0.9 },
+          { key: 'trn', label: 'TRN Number', widthRatio: 1.2 },
           { key: 'status', label: 'Status', widthRatio: 0.9 },
-          { key: 'net', label: 'Net (BHD)', align: 'right', widthRatio: 0.9 },
+          { key: 'docs', label: 'Docs', align: 'center', widthRatio: 0.5 },
+          { key: 'net', label: 'Net Purchases', align: 'right', widthRatio: 0.95 },
           { key: 'billed', label: 'Input VAT', align: 'right', widthRatio: 0.9 },
-          { key: 'pct', label: 'Rec %', align: 'right', widthRatio: 0.6 },
+          { key: 'recovery', label: 'Recovery', align: 'center', widthRatio: 1.0 },
           { key: 'rec', label: 'Eligible VAT', align: 'right', widthRatio: 0.95, bold: true },
+          { key: 'disallowed', label: 'Disallowed', align: 'right', widthRatio: 0.85 },
         ],
-        rows: result.supplierSummaries.map((s) => ({
-          supplier: s.supplierName,
-          trn: s.trn,
-          status: s.isRegistered ? 'Registered' : 'Unregistered',
-          net: s.netPurchases.toFixed(3),
-          billed: s.totalInputVat.toFixed(3),
-          pct: `${s.recoveryPercentage}%`,
-          rec: s.eligibleRecoverableVat.toFixed(3),
+        rows: [
+          ...result.supplierSummaries.map((s) => ({
+            supplier: s.supplierName,
+            sources: (s.sourceTypes || ['po']).join(' + ').toUpperCase(),
+            trn: s.trn,
+            status: s.isRegistered ? 'Registered TRN' : 'Unregistered',
+            docs: s.purchaseCount,
+            net: s.netPurchases.toFixed(3),
+            billed: s.totalInputVat.toFixed(3),
+            recovery: `${s.recoveryPercentage}% (${s.recoveryOverride === 'fully_recoverable' ? 'Eligible' : s.recoveryOverride === 'non_recoverable' ? 'Blocked' : 'Custom'})`,
+            rec: s.eligibleRecoverableVat.toFixed(3),
+            disallowed: s.nonRecoverableVat.toFixed(3),
+          })),
+          ...(result.supplierSummaries.length > 0
+            ? [
+                {
+                  supplier: 'SUPPLIER AUDIT TOTALS',
+                  sources: '-',
+                  trn: '-',
+                  status: '-',
+                  docs: result.supplierSummaries.reduce((sum, s) => sum + s.purchaseCount, 0),
+                  net: sumSupplierNet.toFixed(3),
+                  billed: sumSupplierBilled.toFixed(3),
+                  recovery: '-',
+                  rec: sumSupplierEligible.toFixed(3),
+                  disallowed: sumSupplierDisallowed.toFixed(3),
+                  _isTotal: true,
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        title: `3. Sales & Output VAT Schedule (All ${result.salesVatLedger.length} Invoices)`,
+        emptyMessage: 'No sales invoices recorded in this period.',
+        columns: [
+          { key: 'date', label: 'Date', widthRatio: 0.95 },
+          { key: 'inv', label: 'Invoice No.', widthRatio: 1.2, bold: true },
+          { key: 'cust', label: 'Customer', widthRatio: 1.45 },
+          { key: 'status', label: 'Status', align: 'center', widthRatio: 0.85 },
+          { key: 'pay', label: 'Payment', align: 'center', widthRatio: 0.85 },
+          { key: 'treat', label: 'Treatment', widthRatio: 1.0 },
+          { key: 'net', label: 'Taxable Net', align: 'right', widthRatio: 0.95 },
+          { key: 'nontax', label: 'Zero/Ex/OOS', align: 'right', widthRatio: 0.9 },
+          { key: 'rate', label: 'VAT %', align: 'center', widthRatio: 0.55 },
+          { key: 'vat', label: 'Output VAT', align: 'right', widthRatio: 0.9, bold: true },
+          { key: 'gross', label: 'Total (Incl.)', align: 'right', widthRatio: 0.95 },
+        ],
+        rows: [
+          ...result.salesVatLedger.map((r) => {
+            const matchedSale = saleLookup.get(r.saleId) || saleLookup.get(r.invoiceNumber);
+            const nonTax = roundBHD(r.zeroRatedNet + r.exemptNet + r.outOfScopeNet);
+            const statusText =
+              r.status === 'refunded'
+                ? 'Refunded'
+                : matchedSale && (matchedSale.dueAmount || 0) > 0.0001
+                ? 'Partial Due'
+                : 'Paid';
+            const payText = matchedSale?.paymentMethod
+              ? matchedSale.paymentMethod.replace(/_/g, ' ').toUpperCase()
+              : '-';
+            return {
+              date: r.date,
+              inv: r.invoiceNumber,
+              cust: r.customerName,
+              status: statusText,
+              pay: payText,
+              treat: r.taxTreatmentLabel,
+              net: r.taxableNet.toFixed(3),
+              nontax: nonTax.toFixed(3),
+              rate: `${r.vatRate}%`,
+              vat: r.outputVat.toFixed(3),
+              gross: r.grandTotal.toFixed(3),
+              _highlight: r.status === 'refunded' ? ('rose' as const) : undefined,
+            };
+          }),
+          ...(result.salesVatLedger.length > 0
+            ? [
+                {
+                  date: 'TOTALS',
+                  inv: `${result.salesVatLedger.length} Invoices`,
+                  cust: '-',
+                  status: '-',
+                  pay: '-',
+                  treat: '-',
+                  net: sumSalesTaxable.toFixed(3),
+                  nontax: sumSalesNonTaxable.toFixed(3),
+                  rate: '-',
+                  vat: sumSalesVat.toFixed(3),
+                  gross: sumSalesGross.toFixed(3),
+                  _isTotal: true,
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        title: `4. Input VAT Document Ledger — PO, Consignment & Expenses (${result.inputVatLedger.length} Entries)`,
+        emptyMessage: 'No input VAT documents recorded in this period.',
+        columns: [
+          { key: 'date', label: 'Date', widthRatio: 0.95 },
+          { key: 'src', label: 'Source', widthRatio: 1.0 },
+          { key: 'ref', label: 'Reference', widthRatio: 1.1, bold: true },
+          { key: 'supp', label: 'Supplier / Payee', widthRatio: 1.55 },
+          { key: 'trn', label: 'TRN', widthRatio: 1.15 },
+          { key: 'net', label: 'Net Cost', align: 'right', widthRatio: 0.9 },
+          { key: 'vat', label: 'Input VAT', align: 'right', widthRatio: 0.9 },
+          { key: 'rec', label: 'Recoverable', align: 'right', widthRatio: 0.9, bold: true },
+          { key: 'dis', label: 'Disallowed', align: 'right', widthRatio: 0.85 },
+          { key: 'gross', label: 'Gross', align: 'right', widthRatio: 0.9 },
+        ],
+        rows: [
+          ...result.inputVatLedger.map((r) => ({
+            date: r.date,
+            src: r.sourceType,
+            ref: r.reference,
+            supp: r.supplierName,
+            trn: r.supplierTrn,
+            net: r.netAmount.toFixed(3),
+            vat: r.inputVat.toFixed(3),
+            rec: r.recoverableVat.toFixed(3),
+            dis: r.nonRecoverableVat.toFixed(3),
+            gross: r.grossAmount.toFixed(3),
+          })),
+          ...(result.inputVatLedger.length > 0
+            ? [
+                {
+                  date: 'TOTALS',
+                  src: '-',
+                  ref: `${result.inputVatLedger.length} Docs`,
+                  supp: '-',
+                  trn: '-',
+                  net: sumInputNet.toFixed(3),
+                  vat: sumInputVat.toFixed(3),
+                  rec: sumInputRec.toFixed(3),
+                  dis: sumInputDisallowed.toFixed(3),
+                  gross: sumInputGross.toFixed(3),
+                  _isTotal: true,
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        title: `5. Credit Notes & Refund Output VAT Credits (${result.creditNoteLedger.length} Entries)`,
+        emptyMessage: 'No refunded invoices or credit notes recorded in this period.',
+        columns: [
+          { key: 'date', label: 'Date', widthRatio: 0.9 },
+          { key: 'type', label: 'Type', widthRatio: 1.05, bold: true },
+          { key: 'ref', label: 'Reference', widthRatio: 1.15 },
+          { key: 'orig', label: 'Orig. Invoice', widthRatio: 1.1 },
+          { key: 'cust', label: 'Customer', widthRatio: 1.35 },
+          { key: 'net', label: 'Net Credit', align: 'right', widthRatio: 0.9 },
+          { key: 'vat', label: 'VAT Credit', align: 'right', widthRatio: 0.9, bold: true },
+          { key: 'reason', label: 'Reason', widthRatio: 1.55 },
+        ],
+        rows: [
+          ...result.creditNoteLedger.map((cn) => ({
+            date: cn.date,
+            type: cn.source,
+            ref: cn.reference,
+            orig: cn.originalInvoice || '-',
+            cust: cn.customerName,
+            net: cn.netAmount.toFixed(3),
+            vat: `-${cn.vatCredit.toFixed(3)}`,
+            reason: cn.reason,
+            _highlight: 'rose' as const,
+          })),
+          ...(result.creditNoteLedger.length > 0
+            ? [
+                {
+                  date: 'TOTALS',
+                  type: `${result.creditNoteLedger.length} Entries`,
+                  ref: '-',
+                  orig: '-',
+                  cust: '-',
+                  net: sumCreditNet.toFixed(3),
+                  vat: `-${sumCreditVat.toFixed(3)}`,
+                  reason: 'Total Output VAT Credit',
+                  _isTotal: true,
+                },
+              ]
+            : []),
+        ],
+      },
+      {
+        title: `6. Manual VAT Adjustments & Bad Debt Relief (${result.manualAdjustments.length} Entries)`,
+        emptyMessage: 'No manual VAT adjustments recorded for this period.',
+        columns: [
+          { key: 'date', label: 'Date', widthRatio: 0.95 },
+          { key: 'type', label: 'Adjustment Type', widthRatio: 1.6, bold: true },
+          { key: 'ref', label: 'Reference', widthRatio: 1.1 },
+          { key: 'impact', label: 'Impact on Payable', align: 'right', widthRatio: 1.05, bold: true },
+          { key: 'by', label: 'Recorded By', widthRatio: 1.0 },
+          { key: 'reason', label: 'Reason & Statutory Justification', widthRatio: 2.0 },
+        ],
+        rows: result.manualAdjustments.map((adj) => ({
+          date: adj.date,
+          type: adj.typeLabel,
+          ref: adj.referenceNo,
+          impact: `${adj.direction === 'increase_payable' ? '+' : '-'}${adj.amount.toFixed(3)}`,
+          by: adj.recordedBy,
+          reason: adj.reason,
+          _highlight: adj.direction === 'increase_payable' ? ('rose' as const) : ('emerald' as const),
         })),
       },
       {
-        title: `3. Sales Invoice Output VAT Schedule (All ${result.salesVatLedger.length} Invoices)`,
+        title: `7. Quarterly & Monthly NBR VAT Breakdown (${result.quarterlyVatSummary.length} Quarters, ${result.monthlyVatSummary.length} Months)`,
+        emptyMessage: 'No periodic VAT history available.',
         columns: [
-          { key: 'date', label: 'Date', widthRatio: 0.95 },
-          { key: 'inv', label: 'Invoice No.', widthRatio: 1.25, bold: true },
-          { key: 'cust', label: 'Customer', widthRatio: 1.55 },
-          { key: 'treat', label: 'Treatment', widthRatio: 1.0 },
-          { key: 'net', label: 'Net (BHD)', align: 'right', widthRatio: 0.9 },
-          { key: 'vat', label: 'VAT (BHD)', align: 'right', widthRatio: 0.85, bold: true },
-          { key: 'gross', label: 'Total', align: 'right', widthRatio: 0.9 },
+          { key: 'period', label: 'Period', widthRatio: 1.9, bold: true },
+          { key: 'net', label: 'Taxable Sales Net', align: 'right', widthRatio: 1.05 },
+          { key: 'outVat', label: 'Output VAT', align: 'right', widthRatio: 0.95 },
+          { key: 'refund', label: 'Refund Credit', align: 'right', widthRatio: 0.95 },
+          { key: 'netOut', label: 'Net Output', align: 'right', widthRatio: 0.95, bold: true },
+          { key: 'recIn', label: 'Recov. Input', align: 'right', widthRatio: 1.0 },
+          { key: 'adj', label: 'Adj.', align: 'right', widthRatio: 0.75 },
+          { key: 'payable', label: 'Net Payable', align: 'right', widthRatio: 1.05, bold: true },
         ],
-        rows: result.salesVatLedger.map((r) => ({
-          date: r.date,
-          inv: r.invoiceNumber,
-          cust: r.customerName,
-          treat: r.taxTreatmentLabel,
-          net: r.taxableNet.toFixed(3),
-          vat: r.outputVat.toFixed(3),
-          gross: r.grandTotal.toFixed(3),
-          _highlight: r.status === 'refunded' ? 'rose' : undefined,
+        rows: [
+          ...result.quarterlyVatSummary.map((q) => ({
+            period: q.label,
+            net: q.taxableSalesNet.toFixed(3),
+            outVat: q.outputVat.toFixed(3),
+            refund: `-${q.refundVatCredit.toFixed(3)}`,
+            netOut: q.netOutputVat.toFixed(3),
+            recIn: q.recoverableInputVat.toFixed(3),
+            adj: q.adjustmentsImpact.toFixed(3),
+            payable: q.netVatPayable.toFixed(3),
+            _isSubtotal: true,
+          })),
+          ...result.monthlyVatSummary.map((m) => ({
+            period: `Month ${m.label}`,
+            net: m.taxableSalesNet.toFixed(3),
+            outVat: m.outputVat.toFixed(3),
+            refund: `-${m.refundVatCredit.toFixed(3)}`,
+            netOut: m.netOutputVat.toFixed(3),
+            recIn: m.recoverableInputVat.toFixed(3),
+            adj: m.adjustmentsImpact.toFixed(3),
+            payable: m.netVatPayable.toFixed(3),
+          })),
+        ],
+      },
+      {
+        title: `8. Bahrain NBR Pre-Filing Validation Checklist (${result.nbrChecklist.length} Checks)`,
+        columns: [
+          { key: 'status', label: 'Status', align: 'center', widthRatio: 0.85, bold: true },
+          { key: 'severity', label: 'Severity', align: 'center', widthRatio: 0.85 },
+          { key: 'check', label: 'Validation Check', widthRatio: 1.9, bold: true },
+          { key: 'detail', label: 'Finding & Compliance Detail', widthRatio: 3.4 },
+        ],
+        rows: result.nbrChecklist.map((c) => ({
+          status: c.passed ? 'PASS' : c.severity === 'error' ? 'ERROR' : 'ALERT',
+          severity: c.severity.toUpperCase(),
+          check: c.label,
+          detail: c.detail,
+          _highlight: c.passed ? ('emerald' as const) : c.severity === 'error' ? ('rose' as const) : ('amber' as const),
         })),
       },
     ],
     footerNote: 'Bahrain NBR Preparation Return • Verified Financial Audit Pack (Submit via Official NBR Portal)',
   });
 }
+

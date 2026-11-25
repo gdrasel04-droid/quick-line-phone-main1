@@ -38,6 +38,7 @@ import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getSaleRevenue, getSaleCost, getSaleProfit, getSaleAttributionDate, getUnifiedSalesAndRepairInvoices } from '../../services/storage';
 import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoicePdfGenerator';
+import { generateSalesVatInvoicesPdfBlob } from '../../utils/vatInvoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
 import {
@@ -108,6 +109,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [isProcessingReturn, setIsProcessingReturn] = useState<boolean>(false);
   const [returnError, setReturnError] = useState<string>('');
   const [isGeneratingDirectPdf, setIsGeneratingDirectPdf] = useState<boolean>(false);
+  const [isGeneratingSalesVatPdf, setIsGeneratingSalesVatPdf] = useState<boolean>(false);
 
   // Customized Invoice Date & Time State (Requirement: past or future date customization for accounting & reports)
   const [editInvoiceDate, setEditInvoiceDate] = useState<string>('');
@@ -692,6 +694,52 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     }
   };
 
+  const handleDownloadSalesVatPdf = async (targetSales: Sale[], invoiceRef?: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    if (isGeneratingSalesVatPdf) return;
+    try {
+      setIsGeneratingSalesVatPdf(true);
+      const refShopId =
+        targetSales.length === 1 && targetSales[0]?.shopId && targetSales[0].shopId !== 'all'
+          ? targetSales[0].shopId
+          : state.activeShopId && state.activeShopId !== 'all'
+          ? state.activeShopId
+          : 'branch_1';
+      const resolvedSettings = storage.getShopSettings(refShopId);
+      const activeShopObj = (state.shops || []).find((sh) => sh.id === refShopId);
+      const blob = await generateSalesVatInvoicesPdfBlob({
+        sales: targetSales,
+        settings: resolvedSettings,
+        periodLabel,
+        shopName: activeShopObj?.name || resolvedSettings.shopName || 'QUICK BILL',
+        shopCr: activeShopObj?.crNumber || resolvedSettings.crNumber,
+        shopVatNumber:
+          resolvedSettings.vatNumber ||
+          activeShopObj?.vatNumber ||
+          (resolvedSettings as { trnNumber?: string }).trnNumber,
+        customers: state.customers || [],
+        products: state.products || [],
+        salesmen: state.salesmen || [],
+        imeiPhones: state.imeiPhones || [],
+        searchQuery: invoiceRef ? '' : searchTerm,
+      });
+      const filename = invoiceRef
+        ? `${invoiceRef.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Sales_VAT.pdf`
+        : `sales_vat_invoices_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.pdf`;
+      triggerBlobDownload(blob, filename);
+      setActionSuccessNotice(
+        invoiceRef
+          ? `Downloaded Sales VAT Invoice PDF (${invoiceRef})`
+          : `Downloaded Sales VAT Invoices PDF (${targetSales.length} invoices)`
+      );
+      setTimeout(() => setActionSuccessNotice(''), 3500);
+    } catch (err) {
+      console.error('Failed to download Sales VAT Invoice PDF', err);
+    } finally {
+      setIsGeneratingSalesVatPdf(false);
+    }
+  };
+
   const handleOpenRefundModal = (sale: Sale) => {
     if (!canEditInvoice) {
       setPermissionNotice('Access Denied: Your assigned role does not allow processing invoice refunds.');
@@ -1128,6 +1176,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           >
             <FileText className="w-4 h-4" />
             <span>Download Detailed PDF</span>
+          </button>
+
+          {/* Dedicated Sales VAT Invoices PDF Download */}
+          <button
+            type="button"
+            onClick={() => handleDownloadSalesVatPdf(filteredSales)}
+            disabled={isGeneratingSalesVatPdf || filteredSales.length === 0}
+            className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+            title="Download Complete Sales VAT Invoices PDF with itemized prices, discounts, taxable base, VAT rate & total"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isGeneratingSalesVatPdf ? 'Generating...' : 'Sales VAT PDF'}</span>
           </button>
         </div>
       </div>
@@ -1603,6 +1663,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                 >
                                   <Download className="w-3 h-3 text-slate-400" />
                                   <span>Direct Download A4 PDF</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    setActiveActionMenuSaleId(null);
+                                    handleDownloadSalesVatPdf([sale], sale.invoiceNumber, e);
+                                  }}
+                                  className="w-full text-left px-3 py-1.5 font-medium flex items-center gap-2 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-900 transition-colors cursor-pointer pl-12 text-[11px]"
+                                >
+                                  <Download className="w-3 h-3 text-emerald-600" />
+                                  <span>Download Sales VAT Invoice PDF</span>
                                 </button>
                               </div>
 

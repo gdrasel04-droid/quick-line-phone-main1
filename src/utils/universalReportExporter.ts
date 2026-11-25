@@ -33,6 +33,7 @@ export interface ReportPdfOptions {
   shopName?: string;
   orientation?: 'portrait' | 'landscape';
   summaryCards?: ReportPdfSummaryCard[];
+  infoBanner?: string;
   sections: ReportPdfTableSection[];
   footerNote?: string;
   fileName?: string;
@@ -201,8 +202,8 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
   const logoInfo = await loadLogoAsPng(settings.logoUrl || settings.logo);
 
   const drawTopShopHeader = (isContinuation: boolean): number => {
-    let y = 10;
-    const headerH = isContinuation ? 14 : 24;
+    const y = 10;
+    const headerH = isContinuation ? 14 : 25;
     doc.setFillColor(15, 23, 42);
     doc.roundedRect(marginX, y, contentW, headerH, 2, 2, 'F');
 
@@ -230,12 +231,12 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
     }
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(isContinuation ? 9.5 : 12);
+    doc.setFontSize(isContinuation ? 9.5 : 11.5);
     doc.setTextColor(255, 255, 255);
-    doc.text(options.title.toUpperCase(), textStartX, y + (isContinuation ? 6 : 7.5));
+    doc.text(options.title.toUpperCase(), textStartX, y + (isContinuation ? 6 : 7));
 
     doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
+    doc.setFontSize(7.2);
     doc.setTextColor(203, 213, 225);
 
     if (isContinuation) {
@@ -246,18 +247,22 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
     const identityParts = [shopName];
     if (shopAddress) identityParts.push(shopAddress);
     if (shopPhone) identityParts.push(`Tel: ${shopPhone}`);
-    doc.text(identityParts.join('  •  ').slice(0, 125), textStartX, y + 13);
+    const availW = marginX + contentW - textStartX - 3;
+    const identityLine = (doc.splitTextToSize(identityParts.join('  •  '), availW) as string[])[0] || shopName;
+    doc.text(identityLine, textStartX, y + 12.2);
 
     const regParts: string[] = [];
     if (shopCr) regParts.push(`CR: ${shopCr}`);
     if (shopVat) regParts.push(`VAT TRN: ${shopVat}`);
     regParts.push(`Period: ${options.periodLabel}`);
-    doc.text(regParts.join('   |   ').slice(0, 130), textStartX, y + 18.2);
+    const regLine = (doc.splitTextToSize(regParts.join('   |   '), availW) as string[])[0] || '';
+    doc.text(regLine, textStartX, y + 17.2);
 
     if (options.subtitle) {
-      doc.setFontSize(6.8);
+      doc.setFontSize(6.6);
       doc.setTextColor(148, 163, 184);
-      doc.text(options.subtitle.slice(0, 130), textStartX, y + 22);
+      const subLine = (doc.splitTextToSize(options.subtitle, availW) as string[])[0] || '';
+      doc.text(subLine, textStartX, y + 21.8);
     }
 
     return y + headerH + 4;
@@ -268,8 +273,11 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
   // Summary Cards Grid (up to 4 cards per row)
   if (options.summaryCards && options.summaryCards.length > 0) {
     const cards = options.summaryCards;
-    const perRow = Math.min(4, Math.max(1, cards.length === 3 ? 3 : orientation === 'landscape' ? 4 : cards.length === 2 ? 2 : 3));
-    const gap = 2.8;
+    const perRow = Math.min(
+      4,
+      Math.max(1, cards.length === 4 ? 4 : cards.length === 3 ? 3 : orientation === 'landscape' ? 4 : cards.length === 2 ? 2 : 3)
+    );
+    const gap = 2.5;
     const cardW = (contentW - gap * (perRow - 1)) / perRow;
     const cardH = 15.5;
 
@@ -291,21 +299,41 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
       doc.roundedRect(cx, y, cardW, cardH, 1.5, 1.5, 'FD');
 
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(6.5);
+      doc.setFontSize(perRow === 4 && orientation === 'portrait' ? 5.6 : 6.4);
       doc.setTextColor(...tone.text);
-      doc.text(card.label.toUpperCase().slice(0, 38), cx + 2.5, y + 4.4);
+      doc.text(card.label.toUpperCase().slice(0, 38), cx + 2.2, y + 4.3);
 
-      doc.setFontSize(9.5);
-      doc.text(card.value.slice(0, 26), cx + 2.5, y + 10.2);
+      doc.setFontSize(perRow === 4 && orientation === 'portrait' ? 8.4 : 9.4);
+      doc.text(card.value.slice(0, 26), cx + 2.2, y + 9.9);
 
       if (card.sublabel) {
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(6);
+        doc.setFontSize(perRow === 4 && orientation === 'portrait' ? 5.3 : 5.9);
         doc.setTextColor(100, 116, 139);
-        doc.text(card.sublabel.slice(0, 38), cx + 2.5, y + 13.8);
+        const subWrapped = (doc.splitTextToSize(card.sublabel, cardW - 4.4) as string[])[0] || '';
+        doc.text(subWrapped, cx + 2.2, y + 13.7);
       }
     }
-    y += cardH + 4.5;
+    y += cardH + 4;
+  }
+
+  // Optional Info / Statutory Notice Banner
+  if (options.infoBanner && options.infoBanner.trim()) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.6);
+    const bannerLines = doc.splitTextToSize(options.infoBanner.trim(), contentW - 6) as string[];
+    const bannerH = Math.max(8, bannerLines.length * 3.1 + 4);
+    if (y + bannerH > bottomLimit) {
+      doc.addPage();
+      y = drawTopShopHeader(true);
+    }
+    doc.setFillColor(239, 246, 255);
+    doc.setDrawColor(191, 219, 254);
+    doc.setLineWidth(0.25);
+    doc.roundedRect(marginX, y, contentW, bannerH, 1.5, 1.5, 'FD');
+    doc.setTextColor(30, 58, 138);
+    doc.text(bannerLines, marginX + 3, y + 4.2);
+    y += bannerH + 4;
   }
 
   // Table Sections with Repeating Headers on Continuation Pages
@@ -320,22 +348,34 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
       runningX += w;
     }
 
+    const isDensePortrait = cols.length >= 9 && orientation === 'portrait';
+    const headerFontSize = isDensePortrait ? 5.6 : 6.5;
+    const cellFontSize = isDensePortrait ? 5.8 : 6.4;
+
     const drawSectionHeaderBar = (withSectionTitle: boolean) => {
       if (section.title && withSectionTitle) {
-        if (y + 16 > bottomLimit) {
+        if (y + 18 > bottomLimit) {
           doc.addPage();
           y = drawTopShopHeader(true);
         }
         doc.setFillColor(30, 41, 59);
         doc.rect(marginX, y, contentW, 6.2, 'F');
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.5);
+        doc.setFontSize(7.4);
         doc.setTextColor(255, 255, 255);
         doc.text(section.title.toUpperCase(), marginX + 2.5, y + 4.3);
         y += 6.2;
       }
 
-      if (y + 10 > bottomLimit) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(headerFontSize);
+      const wrappedHeaders = cols.map((col, i) =>
+        doc.splitTextToSize(col.label, Math.max(6, colWidths[i] - 2.4)) as string[]
+      );
+      const maxHeaderLines = Math.max(1, ...wrappedHeaders.map((h) => h.length));
+      const thH = Math.max(6.4, maxHeaderLines * 3.0 + 2.4);
+
+      if (y + thH + 4 > bottomLimit) {
         doc.addPage();
         y = drawTopShopHeader(true);
       }
@@ -343,26 +383,30 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
       doc.setFillColor(241, 245, 249);
       doc.setDrawColor(203, 213, 225);
       doc.setLineWidth(0.2);
-      doc.rect(marginX, y, contentW, 6.5, 'FD');
+      doc.rect(marginX, y, contentW, thH, 'FD');
 
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(6.6);
+      doc.setFontSize(headerFontSize);
       doc.setTextColor(30, 41, 59);
 
       cols.forEach((col, i) => {
         const cw = colWidths[i];
         const x = colXs[i];
-        const pad = 1.6;
-        if (col.align === 'right') {
-          doc.text(col.label, x + cw - pad, y + 4.4, { align: 'right' });
-        } else if (col.align === 'center') {
-          doc.text(col.label, x + cw / 2, y + 4.4, { align: 'center' });
-        } else {
-          doc.text(col.label, x + pad, y + 4.4);
-        }
+        const pad = 1.2;
+        const hLines = wrappedHeaders[i];
+        hLines.forEach((line, lIdx) => {
+          const hy = y + 3.4 + lIdx * 2.9;
+          if (col.align === 'right') {
+            doc.text(line, x + cw - pad, hy, { align: 'right' });
+          } else if (col.align === 'center') {
+            doc.text(line, x + cw / 2, hy, { align: 'center' });
+          } else {
+            doc.text(line, x + pad, hy);
+          }
+        });
       });
 
-      y += 6.5;
+      y += thH;
     };
 
     drawSectionHeaderBar(true);
@@ -377,15 +421,18 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
     }
 
     section.rows.forEach((row, rIdx) => {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(row._isTotal ? Math.max(cellFontSize, 6.4) : cellFontSize);
       const wrappedCells = cols.map((col, i) => {
         const raw = row[col.key];
         const str = raw === undefined || raw === null ? '' : String(raw);
-        const maxW = Math.max(8, colWidths[i] - 3);
+        const maxW = Math.max(6, colWidths[i] - 2.4);
         const lines = doc.splitTextToSize(str, maxW) as string[];
-        return lines.slice(0, 3);
+        return lines;
       });
       const maxLines = Math.max(1, ...wrappedCells.map((c) => c.length));
-      const rowH = Math.max(5.5, maxLines * 3.3 + 2.2);
+      const lineStep = isDensePortrait ? 3.0 : 3.3;
+      const rowH = Math.max(5.2, maxLines * lineStep + 2.0);
 
       if (y + rowH > bottomLimit) {
         doc.addPage();
@@ -411,7 +458,7 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
       cols.forEach((col, i) => {
         const isBold = Boolean(row._isTotal || row._isSubtotal || col.bold);
         doc.setFont('helvetica', isBold ? 'bold' : 'normal');
-        doc.setFontSize(row._isTotal ? 7 : 6.5);
+        doc.setFontSize(row._isTotal ? Math.max(cellFontSize, 6.5) : cellFontSize);
 
         if (row._highlight === 'rose') doc.setTextColor(190, 18, 60);
         else if (row._highlight === 'emerald') doc.setTextColor(6, 95, 70);
@@ -422,9 +469,9 @@ export async function generateReportPdfBlob(options: ReportPdfOptions): Promise<
         const lines = wrappedCells[i];
         const x = colXs[i];
         const cw = colWidths[i];
-        const pad = 1.6;
+        const pad = 1.2;
         lines.forEach((line, lIdx) => {
-          const ly = y + 3.6 + lIdx * 3.3;
+          const ly = y + 3.4 + lIdx * lineStep;
           if (col.align === 'right') {
             doc.text(line, x + cw - pad, ly, { align: 'right' });
           } else if (col.align === 'center') {

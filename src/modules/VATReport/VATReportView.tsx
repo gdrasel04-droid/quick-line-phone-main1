@@ -36,6 +36,8 @@ import {
   computeVatReport,
   exportVatReportToExcel,
   generateVatReturnPdfBlob,
+  generateSalesVatInvoicesPdfBlob,
+  generateOutputVatInvoicesPdfBlob,
   saveVatRecoveryOverride,
   saveVatManualAdjustment,
   VatReportCalculationResult,
@@ -91,6 +93,8 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
   const [auditCategoryFilter, setAuditCategoryFilter] = useState<string>('all');
   const [recoveryModalSupplier, setRecoveryModalSupplier] = useState<any | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const [isExportingSalesVatPdf, setIsExportingSalesVatPdf] = useState<boolean>(false);
+  const [isExportingOutputVatPdf, setIsExportingOutputVatPdf] = useState<boolean>(false);
   const [isExportingAuditPdf, setIsExportingAuditPdf] = useState<boolean>(false);
   const [showAllAuditRows, setShowAllAuditRows] = useState<boolean>(false);
   const [showAllVatSales, setShowAllVatSales] = useState<boolean>(false);
@@ -286,6 +290,10 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
   // Filtered Sales in VAT Report
   const filteredVatSales = useMemo(() => {
     const list = (state.sales || []).filter((s) => {
+      if (currentShopId && currentShopId !== 'all') {
+        const matchesShop = s.shopId === currentShopId || (!s.shopId && currentShopId === 'branch_1');
+        if (!matchesShop) return false;
+      }
       const d = s.date || s.createdAt;
       if (startDateStr && d && d.slice(0, 10) < startDateStr) return false;
       if (endDateStr && d && d.slice(0, 10) > endDateStr) return false;
@@ -300,7 +308,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
         (s.customerName && s.customerName.toLowerCase().includes(q)) ||
         (s.customerPhone && s.customerPhone.includes(q))
     );
-  }, [state.sales, startDateStr, endDateStr, searchQuery]);
+  }, [state.sales, currentShopId, startDateStr, endDateStr, searchQuery]);
 
   // Filtered Suppliers in VAT Report
   const filteredSupplierSummaries = useMemo(() => {
@@ -313,7 +321,19 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
     );
   }, [vatCalculation.supplierSummaries, searchQuery]);
 
-  // Handle PDF Export for VAT Declaration
+  // Helper to download a PDF Blob safely
+  const triggerVatPdfDownload = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // Handle PDF Export for NBR Return
   const handleExportVatPdf = async () => {
     if (isExportingPdf) return;
     setIsExportingPdf(true);
@@ -324,21 +344,88 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
         shopName,
         shopCr,
         shopVatNumber,
+        sales: state.sales || [],
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `bahrain_vat_declaration_${periodLabel.replace(/\s+/g, '_').toLowerCase()}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setNotification('VAT Return Declaration PDF downloaded successfully!');
+      triggerVatPdfDownload(
+        blob,
+        `bahrain_nbr_vat_return_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.pdf`
+      );
+      setNotification('Complete Bahrain NBR VAT Return PDF downloaded successfully!');
       setTimeout(() => setNotification(null), 3500);
     } catch (err) {
       console.error('Failed to export VAT PDF', err);
     } finally {
       setIsExportingPdf(false);
+    }
+  };
+
+  // Handle Sales VAT Invoice(s) PDF Export
+  const handleExportSalesVatInvoicesPdf = async (
+    targetSales: Sale[] = filteredVatSales,
+    invoiceRef?: string
+  ) => {
+    if (isExportingSalesVatPdf) return;
+    setIsExportingSalesVatPdf(true);
+    try {
+      const blob = await generateSalesVatInvoicesPdfBlob({
+        sales: targetSales,
+        settings: shopSettings,
+        periodLabel,
+        shopName,
+        shopCr,
+        shopVatNumber,
+        customers: state.customers || [],
+        products: state.products || [],
+        salesmen: state.salesmen || [],
+        imeiPhones: state.imeiPhones || [],
+        searchQuery: invoiceRef ? '' : searchQuery,
+      });
+      const safeRef = invoiceRef
+        ? `sales_vat_invoice_${invoiceRef.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pdf`
+        : `sales_vat_invoices_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.pdf`;
+      triggerVatPdfDownload(blob, safeRef);
+      setNotification(
+        invoiceRef
+          ? `Sales VAT Invoice PDF (${invoiceRef}) downloaded!`
+          : `Sales VAT Invoices PDF (${targetSales.length} invoices) downloaded!`
+      );
+      setTimeout(() => setNotification(null), 3500);
+    } catch (err) {
+      console.error('Failed to export Sales VAT Invoices PDF', err);
+    } finally {
+      setIsExportingSalesVatPdf(false);
+    }
+  };
+
+  // Handle Output VAT Invoice(s) PDF Export
+  const handleExportOutputVatInvoicesPdf = async (targetSales: Sale[] = filteredVatSales) => {
+    if (isExportingOutputVatPdf) return;
+    setIsExportingOutputVatPdf(true);
+    try {
+      const blob = await generateOutputVatInvoicesPdfBlob({
+        sales: targetSales,
+        result: vatCalculation,
+        settings: shopSettings,
+        periodLabel,
+        shopName,
+        shopCr,
+        shopVatNumber,
+        customers: state.customers || [],
+        products: state.products || [],
+        salesmen: state.salesmen || [],
+        imeiPhones: state.imeiPhones || [],
+        searchQuery,
+      });
+      triggerVatPdfDownload(
+        blob,
+        `output_vat_invoices_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.pdf`
+      );
+      setNotification(`Output VAT Invoices PDF (${targetSales.length} invoices) downloaded!`);
+      setTimeout(() => setNotification(null), 3500);
+    } catch (err) {
+      console.error('Failed to export Output VAT Invoices PDF', err);
+    } finally {
+      setIsExportingOutputVatPdf(false);
     }
   };
 
@@ -534,10 +621,30 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                 onClick={handleExportVatPdf}
                 disabled={isExportingPdf}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
-                title="Download official NBR standard VAT return declaration PDF"
+                title="Download complete Bahrain NBR VAT return & audit schedule PDF"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+                <span>{isExportingPdf ? 'Exporting NBR...' : 'NBR Report PDF'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportSalesVatInvoicesPdf(filteredVatSales)}
+                disabled={isExportingSalesVatPdf}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                title="Download complete Sales VAT Invoices PDF (all filtered invoices with itemized discounts, taxable base, VAT rate & totals)"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>{isExportingSalesVatPdf ? 'Exporting...' : 'Sales VAT PDF'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportOutputVatInvoicesPdf(filteredVatSales)}
+                disabled={isExportingOutputVatPdf}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                title="Download Output VAT Invoices PDF (invoice-level & item-level VAT breakdown)"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isExportingOutputVatPdf ? 'Exporting...' : 'Output VAT PDF'}</span>
               </button>
               <button
                 type="button"
@@ -1057,15 +1164,37 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                       )}
                     </p>
                   </div>
-                  {filteredVatSales.length > 50 && (
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => setShowAllVatSales((v) => !v)}
-                      className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+                      onClick={() => handleExportSalesVatInvoicesPdf(filteredVatSales)}
+                      disabled={isExportingSalesVatPdf}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold cursor-pointer"
+                      title="Download Sales VAT Invoices PDF for all matching invoices"
                     >
-                      {showAllVatSales ? 'Show First 50' : `Show All ${filteredVatSales.length} Invoices`}
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{isExportingSalesVatPdf ? 'Exporting...' : 'Sales VAT Invoices PDF'}</span>
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => handleExportOutputVatInvoicesPdf(filteredVatSales)}
+                      disabled={isExportingOutputVatPdf}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 text-xs font-bold cursor-pointer"
+                      title="Download Output VAT Invoice-Level & Item-Level Breakdown PDF"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{isExportingOutputVatPdf ? 'Exporting...' : 'Output VAT PDF'}</span>
+                    </button>
+                    {filteredVatSales.length > 50 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllVatSales((v) => !v)}
+                        className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+                      >
+                        {showAllVatSales ? 'Show First 50' : `Show All ${filteredVatSales.length} Invoices`}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="overflow-x-auto">
@@ -1081,12 +1210,13 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                         <th className="py-2.5 px-3 text-center">VAT Rate</th>
                         <th className="py-2.5 px-3 text-right">Output VAT</th>
                         <th className="py-2.5 px-3 text-right">Total (Incl. VAT)</th>
+                        <th className="py-2.5 px-3 text-center">VAT PDF</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                       {filteredVatSales.length === 0 ? (
                         <tr>
-                          <td colSpan={9} className="py-6 text-center text-slate-400">
+                          <td colSpan={10} className="py-6 text-center text-slate-400">
                             No sales invoices found for this period.
                           </td>
                         </tr>
@@ -1143,6 +1273,17 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                             </td>
                             <td className="py-2.5 px-3 text-right font-mono font-bold text-slate-900">
                               {formatBHD(sale.grandTotal)}
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleExportSalesVatInvoicesPdf([sale], sale.invoiceNumber)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[10px] transition-colors cursor-pointer"
+                                title={`Download Sales VAT Invoice PDF for ${sale.invoiceNumber}`}
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>PDF</span>
+                              </button>
                             </td>
                           </tr>
                           );
