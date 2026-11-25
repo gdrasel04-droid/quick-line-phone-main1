@@ -34,10 +34,12 @@ import {
   Lock,
   AlertCircle,
   Barcode,
+  Download,
 } from 'lucide-react';
 import { RepairJob, RepairStatus, RepairPaymentStatus, PaymentMethod, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getRepairFinancials, isRepairRevenueRecognized } from '../../services/storage';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { formatDateTime12h, getCurrentTime12h } from '../../utils/dateUtils';
 import { SparePartsCatalogModal } from './components/SparePartsCatalogModal';
 import { isSparePartProduct } from '../Inventory/components/SparePartsView';
@@ -62,6 +64,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sparePartsCatalogOpen, setSparePartsCatalogOpen] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Modals
   const [newTicketModalOpen, setNewTicketModalOpen] = useState(false);
@@ -726,8 +729,111 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
+            disabled={isExportingPdf}
+            onClick={async () => {
+              if (isExportingPdf) return;
+              setIsExportingPdf(true);
+              try {
+                const shopSettings = storage.getShopSettings();
+                const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+                const totalBilled = filteredRepairs.reduce((s, r) => s + (r.finalCost || r.estimatedCost || 0), 0);
+                const totalDue = filteredRepairs.reduce((s, r) => s + (r.balanceDue || 0), 0);
+                await downloadReportPdf({
+                  fileName: `Repair_Tickets_${new Date().toISOString().slice(0, 10)}.pdf`,
+                  title: 'REPAIR MANAGEMENT & SERVICE TICKETS REGISTER',
+                  subtitle: `${filteredRepairs.length} Matching Repair Ticket(s)`,
+                  periodLabel: statusFilter === 'all' ? 'All Statuses' : `Status: ${statusFilter.toUpperCase()}`,
+                  settings: shopSettings,
+                  shopName,
+                  orientation: 'landscape',
+                  summaryCards: [
+                    { label: 'Tickets Listed', value: String(filteredRepairs.length), tone: 'blue' },
+                    { label: 'Total Estimated / Final', value: formatBHD(totalBilled), tone: 'emerald' },
+                    { label: 'Outstanding Balance', value: formatBHD(totalDue), tone: totalDue > 0 ? 'rose' : 'slate' },
+                  ],
+                  sections: [
+                    {
+                      title: `Service Tickets (${filteredRepairs.length})`,
+                      columns: [
+                        { key: 'ticket', label: 'Ticket #', widthRatio: 0.95, bold: true },
+                        { key: 'date', label: 'Received', widthRatio: 0.9 },
+                        { key: 'cust', label: 'Customer', widthRatio: 1.3 },
+                        { key: 'dev', label: 'Device', widthRatio: 1.4 },
+                        { key: 'tech', label: 'Technician', widthRatio: 0.95 },
+                        { key: 'status', label: 'Status', widthRatio: 0.9 },
+                        { key: 'billed', label: 'Billed', align: 'right', widthRatio: 0.8, bold: true },
+                        { key: 'due', label: 'Due', align: 'right', widthRatio: 0.8 },
+                      ],
+                      rows: filteredRepairs.map((r) => ({
+                        ticket: r.ticketNumber,
+                        date: (r.receivedDate || r.createdAt || '').slice(0, 10),
+                        cust: r.customerName,
+                        dev: `${r.deviceBrand || ''} ${r.deviceModel || ''}`.trim(),
+                        tech: r.technicianName || '-',
+                        status: formatRepairStatusText(r.status),
+                        billed: (r.finalCost || r.estimatedCost || 0).toFixed(3),
+                        due: (r.balanceDue || 0).toFixed(3),
+                      })),
+                    },
+                  ],
+                });
+              } finally {
+                setIsExportingPdf(false);
+              }
+            }}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs transition-all shadow-xs cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const shopSettings = storage.getShopSettings();
+              const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+              exportReportToExcel({
+                fileName: `Repair_Tickets_${new Date().toISOString().slice(0, 10)}.xlsx`,
+                reportTitle: 'REPAIR MANAGEMENT & SERVICE TICKETS REGISTER',
+                shopName,
+                shopAddress: shopSettings?.address || shopSettings?.location,
+                shopPhone: shopSettings?.phone,
+                shopCr: shopSettings?.crNumber,
+                shopVat: shopSettings?.vatNumber,
+                periodLabel: `Filtered (${filteredRepairs.length} Tickets)`,
+                sheets: [
+                  {
+                    sheetName: 'Repair Tickets',
+                    headers: ['Ticket No', 'Received Date', 'Customer Name', 'Phone', 'Brand', 'Model', 'IMEI', 'Issue', 'Technician', 'Status', 'Est./Final Cost', 'Advance Paid', 'Balance Due'],
+                    rows: filteredRepairs.map((r) => [
+                      r.ticketNumber,
+                      r.receivedDate || r.createdAt || '',
+                      r.customerName,
+                      r.customerPhone || '',
+                      r.deviceBrand || '',
+                      r.deviceModel || '',
+                      r.deviceImei || '',
+                      r.issueDescription || '',
+                      r.technicianName || '',
+                      formatRepairStatusText(r.status),
+                      r.finalCost || r.estimatedCost || 0,
+                      r.advancePaid || 0,
+                      r.balanceDue || 0,
+                    ]),
+                  },
+                ],
+              });
+            }}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition-all shadow-xs cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSparePartsCatalogOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 font-bold text-xs border border-purple-200 transition-all shadow-xs"
+            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-800 font-bold text-xs border border-purple-200 transition-all shadow-xs cursor-pointer"
             title="Browse all shop spare parts stock and pricing"
           >
             <Wrench className="w-4 h-4 text-purple-600" />
@@ -737,7 +843,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
           <button
             type="button"
             onClick={() => setNewTicketModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition-all"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>New Repair Ticket</span>

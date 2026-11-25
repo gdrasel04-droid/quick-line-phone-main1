@@ -19,6 +19,15 @@ import {
   Wrench,
   Smartphone,
   CreditCard,
+  Banknote,
+  Building2,
+  FileCheck2,
+  ArrowLeftRight,
+  Tag,
+  Receipt,
+  Scale,
+  FileSpreadsheet,
+  UserCheck,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatDateTime12h } from '../../utils/dateUtils';
@@ -41,8 +50,37 @@ import { CustomerDueReportSection } from './components/CustomerDueReportSection'
 import { SupplierDueReportSection } from './components/SupplierDueReportSection';
 import { RepairsReportSection } from './components/RepairsReportSection';
 import { IMEIReportSection } from './components/IMEIReportSection';
+import { BalanceSheetSection } from './components/BalanceSheetSection';
+import { CashBankReportsSection } from './components/CashBankReportsSection';
+import { ProfitAndStockReportsSection } from './components/ProfitAndStockReportsSection';
+import {
+  resolveReportDateRange,
+  computeCashFlowReport,
+  computeBankAccountReport,
+  computePaymentReconciliationReport,
+  computeChequePdcReport,
+  computeItemWiseProfitReport,
+  computeStockMovementReport,
+  computeInventoryValuationAsOfDate,
+  computeDiscountReport,
+  computeTaxAndExpenseSummary,
+  computeBalanceSheetAsOfDate,
+} from '../../utils/financialReportsEngine';
+import {
+  downloadReportPdf,
+  exportReportToExcel,
+} from '../../utils/universalReportExporter';
 
-export type ReportDateFilter = 'today' | 'this_week' | 'this_month' | 'this_year' | 'all' | 'custom';
+export type ReportDateFilter =
+  | 'today'
+  | 'yesterday'
+  | 'this_week'
+  | 'this_month'
+  | 'last_month'
+  | 'this_year'
+  | 'all'
+  | 'custom';
+
 export type ActiveReportTab =
   | 'analytics'
   | 'sales'
@@ -51,16 +89,32 @@ export type ActiveReportTab =
   | 'customer_due'
   | 'supplier_due'
   | 'repairs'
-  | 'imei';
+  | 'imei'
+  | 'cash_flow'
+  | 'bank_accounts'
+  | 'payment_reconciliation'
+  | 'cheques_pdc'
+  | 'item_profit'
+  | 'staff_profit'
+  | 'stock_movement'
+  | 'inventory_valuation'
+  | 'discounts'
+  | 'tax_expense'
+  | 'balance_sheet';
 
 export const ReportsView: React.FC = () => {
-  const { state, storage } = useStorage();
+  const { state, storage, activeUser } = useStorage();
   const canAdvancedReports = storage.hasFeatureAccess('special.advanced_reports');
   const canViewProfitAndCost = storage.hasSpecialPermission('viewProfitAndCost');
+  const canManageSettings = storage.hasSpecialPermission('modifyShopSettings') || storage.getUserPermissions(activeUser).isAdmin || storage.getUserPermissions(activeUser).isSuperAdmin;
   const canProfitAnalysis =
     storage.hasFeatureAccess('special.profit_analysis') && canViewProfitAndCost;
   const canExportCsv =
     canAdvancedReports || storage.hasFeatureAccess('action.bulk_catalog_export');
+
+  const currentShopId = state.activeShopId || 'branch_1';
+  const shopSettings = storage.getShopSettings(currentShopId);
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'QUICK BILL';
 
   const allowedReportTabs = useMemo(() => {
     const allTabs: ActiveReportTab[] = [
@@ -72,12 +126,22 @@ export const ReportsView: React.FC = () => {
       'supplier_due',
       'repairs',
       'imei',
+      'cash_flow',
+      'bank_accounts',
+      'payment_reconciliation',
+      'cheques_pdc',
+      ...(canViewProfitAndCost ? (['item_profit', 'staff_profit'] as ActiveReportTab[]) : []),
+      'stock_movement',
+      'inventory_valuation',
+      'discounts',
+      'tax_expense',
+      ...(canViewProfitAndCost ? (['balance_sheet'] as ActiveReportTab[]) : []),
     ];
     const filtered = allTabs.filter((t) => storage.isTabAllowed('reports', t));
     return filtered.length > 0
       ? filtered
       : ([canAdvancedReports ? 'analytics' : 'sales'] as ActiveReportTab[]);
-  }, [canAdvancedReports, storage, state.users, state.custom_roles]);
+  }, [canAdvancedReports, canViewProfitAndCost, storage, state.users, state.custom_roles]);
 
   const [activeReport, setActiveReport] = useState<ActiveReportTab>(
     allowedReportTabs[0] || (canAdvancedReports ? 'analytics' : 'sales')
@@ -88,20 +152,26 @@ export const ReportsView: React.FC = () => {
       setActiveReport(allowedReportTabs[0]);
     }
   }, [allowedReportTabs, activeReport]);
+
   const [dateFilter, setDateFilter] = useState<ReportDateFilter>('this_month');
   const [dateBasis, setDateBasis] = useState<'accounting_date' | 'sale_date'>('accounting_date');
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
   const [searchFilter, setSearchFilter] = useState<string>('');
   const [isPrintModalOpen, setIsPrintModalOpen] = useState<boolean>(false);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
+  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>('all');
+  const [asOfDate, setAsOfDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
 
-  // Date helpers & dynamic active period labeling
+  // Date helpers & dynamic active period labeling (including Yesterday & Last Month)
   const {
     todayStr,
     startOfWeekStr,
     endOfWeekStr,
     thisMonthStr,
     thisYearStr,
+    resolvedStartDate,
+    resolvedEndDate,
     periodLabel,
   } = useMemo(() => {
     const now = new Date();
@@ -116,32 +186,23 @@ export const ReportsView: React.FC = () => {
     const thisMonthStr = todayStr.slice(0, 7);
     const thisYearStr = todayStr.slice(0, 4);
 
-    // Week calculation: Start of week (Sunday) to end of week (Saturday)
     const startOfWeekDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay());
     const startOfWeekStr = formatLocalDate(startOfWeekDate);
     const endOfWeekDate = new Date(startOfWeekDate.getFullYear(), startOfWeekDate.getMonth(), startOfWeekDate.getDate() + 6);
     const endOfWeekStr = formatLocalDate(endOfWeekDate);
 
-    let label = 'All Time';
-    if (dateFilter === 'today') {
-      label = `Today (${todayStr})`;
-    } else if (dateFilter === 'this_week') {
+    const resolved = resolveReportDateRange(dateFilter, customStartDate, customEndDate, todayStr);
+
+    let label = resolved.label;
+    if (dateFilter === 'this_week') {
       label = `This Week (${startOfWeekStr} to ${endOfWeekStr})`;
     } else if (dateFilter === 'this_month') {
       const monthName = now.toLocaleString('default', { month: 'long', year: 'numeric' });
       label = `This Month (${monthName})`;
-    } else if (dateFilter === 'this_year') {
-      label = `This Year (${thisYearStr})`;
-    } else if (dateFilter === 'custom') {
-      if (customStartDate && customEndDate) {
-        label = `Custom Range: ${customStartDate} to ${customEndDate}`;
-      } else if (customStartDate) {
-        label = `Custom Range: From ${customStartDate}`;
-      } else if (customEndDate) {
-        label = `Custom Range: Up to ${customEndDate}`;
-      } else {
-        label = 'Custom Date Range (Select Dates)';
-      }
+    } else if (dateFilter === 'last_month') {
+      const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+      const monthName = prev.toLocaleString('default', { month: 'long', year: 'numeric' });
+      label = `Last Month (${monthName})`;
     }
 
     return {
@@ -150,34 +211,22 @@ export const ReportsView: React.FC = () => {
       endOfWeekStr,
       thisMonthStr,
       thisYearStr,
+      resolvedStartDate: dateFilter === 'this_week' ? startOfWeekStr : resolved.startDate,
+      resolvedEndDate: dateFilter === 'this_week' ? endOfWeekStr : resolved.endDate,
       periodLabel: label,
     };
   }, [dateFilter, customStartDate, customEndDate]);
 
   // Unified helper to test whether a given date falls within the active period
   const isDateInPeriod = (dateVal: string | undefined): boolean => {
+    if (dateFilter === 'all') return true;
     if (!dateVal) return false;
     const d = dateVal.trim().split('T')[0].split(' ')[0].slice(0, 10);
     if (!d) return false;
 
-    if (dateFilter === 'today') {
-      return d === todayStr;
-    }
-    if (dateFilter === 'this_week') {
-      return d >= startOfWeekStr && d <= endOfWeekStr;
-    }
-    if (dateFilter === 'this_month') {
-      return d.startsWith(thisMonthStr);
-    }
-    if (dateFilter === 'this_year') {
-      return d.startsWith(thisYearStr);
-    }
-    if (dateFilter === 'custom') {
-      if (customStartDate && d < customStartDate) return false;
-      if (customEndDate && d > customEndDate) return false;
-      return true;
-    }
-    return true; // 'all'
+    if (resolvedStartDate && d < resolvedStartDate) return false;
+    if (resolvedEndDate && d > resolvedEndDate) return false;
+    return true;
   };
 
   // 1. Filter POS sales and completed repairs based on active period & date basis
@@ -451,143 +500,800 @@ export const ReportsView: React.FC = () => {
     }).length;
   }, [state.repairs, isDateInPeriod]);
 
-  // CSV Export adapted to active report
-  const exportCSV = () => {
+  const engineDateBasis = dateBasis === 'accounting_date' ? 'settlement_date' : 'sale_date';
+
+  // Specialized Financial Engine Reports (computed lazily for active tab)
+  const cashFlowResult = useMemo(
+    () =>
+      activeReport === 'cash_flow'
+        ? computeCashFlowReport({
+            sales: state.sales || [],
+            purchases: state.purchases || [],
+            expenses: state.expenses || [],
+            payments: state.payments || [],
+            repairs: state.repairs || [],
+            salesmen: state.salesmen || [],
+            cashHandovers: state.cash_handovers || [],
+            customerAdvances: state.customer_advances || [],
+            businessPayments: state.business_payments || [],
+            staffCommissionPayments: state.staff_commission_payments || [],
+            settings: shopSettings,
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+          })
+        : undefined,
+    [activeReport, state, shopSettings, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
+  );
+
+  const bankResult = useMemo(
+    () =>
+      activeReport === 'bank_accounts'
+        ? computeBankAccountReport({
+            bankAccounts: state.bank_accounts || [],
+            sales: state.sales || [],
+            purchases: state.purchases || [],
+            expenses: state.expenses || [],
+            payments: state.payments || [],
+            repairs: state.repairs || [],
+            cheques: state.cheques || [],
+            customerAdvances: state.customer_advances || [],
+            businessPayments: state.business_payments || [],
+            staffCommissionPayments: state.staff_commission_payments || [],
+            settings: shopSettings,
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+            selectedBankAccountId,
+            dateBasis: engineDateBasis,
+          })
+        : undefined,
+    [activeReport, state, shopSettings, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel, selectedBankAccountId, engineDateBasis]
+  );
+
+  const paymentReconResult = useMemo(
+    () =>
+      activeReport === 'payment_reconciliation'
+        ? computePaymentReconciliationReport({
+            sales: state.sales || [],
+            payments: state.payments || [],
+            cheques: state.cheques || [],
+            businessPayments: state.business_payments || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+            dateBasis: engineDateBasis,
+          })
+        : undefined,
+    [activeReport, state.sales, state.payments, state.cheques, state.business_payments, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel, engineDateBasis]
+  );
+
+  const chequeResult = useMemo(
+    () =>
+      activeReport === 'cheques_pdc'
+        ? computeChequePdcReport({
+            cheques: state.cheques || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+          })
+        : undefined,
+    [activeReport, state.cheques, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
+  );
+
+  const itemProfitResult = useMemo(
+    () =>
+      activeReport === 'item_profit'
+        ? computeItemWiseProfitReport({
+            sales: state.sales || [],
+            products: state.products || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+            dateBasis: engineDateBasis,
+          })
+        : undefined,
+    [activeReport, state.sales, state.products, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel, engineDateBasis]
+  );
+
+  const stockMovementResult = useMemo(
+    () =>
+      activeReport === 'stock_movement'
+        ? computeStockMovementReport({
+            products: state.products || [],
+            stockMovements: state.stock_movements || [],
+            consignmentBatches: state.consignment_batches || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+          })
+        : undefined,
+    [activeReport, state.products, state.stock_movements, state.consignment_batches, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
+  );
+
+  const valuationResult = useMemo(
+    () =>
+      activeReport === 'inventory_valuation'
+        ? computeInventoryValuationAsOfDate({
+            products: state.products || [],
+            stockMovements: state.stock_movements || [],
+            consignmentBatches: state.consignment_batches || [],
+            consignmentSales: state.consignment_sales || [],
+            shopId: currentShopId,
+            asOfDate,
+          })
+        : undefined,
+    [activeReport, state.products, state.stock_movements, state.consignment_batches, state.consignment_sales, currentShopId, asOfDate]
+  );
+
+  const discountResult = useMemo(
+    () =>
+      activeReport === 'discounts'
+        ? computeDiscountReport({
+            sales: state.sales || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+          })
+        : undefined,
+    [activeReport, state.sales, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
+  );
+
+  const taxExpenseResult = useMemo(
+    () =>
+      activeReport === 'tax_expense'
+        ? computeTaxAndExpenseSummary({
+            expenses: state.expenses || [],
+            sales: state.sales || [],
+            shopId: currentShopId,
+            startDate: resolvedStartDate,
+            endDate: resolvedEndDate,
+            periodLabel,
+          })
+        : undefined,
+    [activeReport, state.expenses, state.sales, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
+  );
+
+  const balanceSheetResult = useMemo(
+    () =>
+      activeReport === 'balance_sheet'
+        ? computeBalanceSheetAsOfDate({
+            sales: state.sales || [],
+            purchases: state.purchases || [],
+            products: state.products || [],
+            customers: state.customers || [],
+            suppliers: state.suppliers || [],
+            expenses: state.expenses || [],
+            payments: state.payments || [],
+            repairs: state.repairs || [],
+            salesmen: state.salesmen || [],
+            cashHandovers: state.cash_handovers || [],
+            bankAccounts: state.bank_accounts || [],
+            cheques: state.cheques || [],
+            stockMovements: state.stock_movements || [],
+            customerAdvances: state.customer_advances || [],
+            businessPayments: state.business_payments || [],
+            staffCommissionPayments: state.staff_commission_payments || [],
+            consignmentBatches: state.consignment_batches || [],
+            consignmentSales: state.consignment_sales || [],
+            settings: shopSettings,
+            shopId: currentShopId,
+            asOfDate,
+          })
+        : undefined,
+    [activeReport, state, shopSettings, currentShopId, asOfDate]
+  );
+
+  // Unified multi-sheet Excel (.xlsx) Export for active report (exports ALL filtered records)
+  const exportActiveExcel = () => {
     const fileSuffix =
       dateFilter === 'custom' && (customStartDate || customEndDate)
         ? `${customStartDate || 'start'}_to_${customEndDate || 'end'}`
         : dateFilter;
 
-    let headers = '';
-    let rows = '';
-    let filename = '';
-
     if (activeReport === 'sales' || activeReport === 'analytics') {
-      headers = canViewProfitAndCost
-        ? 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Cost,Profit,Paid,Due\n'
-        : 'Invoice Number,Sale Date,Settlement Date,Customer,Payment Method,Grand Total,Card POS Fee,Net Sales,Paid,Due\n';
-      rows = filteredSales
-        .map((s) =>
-          canViewProfitAndCost
-            ? `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${getSaleCost(s)}","${getSaleProfit(s)}","${s.paidAmount}","${s.dueAmount}"`
-            : `"${s.invoiceNumber}","${formatDateTime12h(s.date || s.createdAt)}","${s.settlementDate || ''}","${s.customerName}","${s.paymentMethod}","${s.grandTotal}","${s.cardFeeAmount || 0}","${s.netSalesAmount ?? s.grandTotal}","${s.paidAmount}","${s.dueAmount}"`
-        )
-        .join('\n');
-      filename = `quick_line_sales_analytics_${dateBasis}_${fileSuffix}.csv`;
+      exportReportToExcel({
+        fileName: `Sales_PnL_Report_${dateBasis}_${fileSuffix}.xlsx`,
+        reportTitle: 'SALES & PROFITABILITY (P&L) REPORT',
+        shopName,
+        shopAddress: shopSettings?.address || shopSettings?.location,
+        shopPhone: shopSettings?.phone,
+        shopCr: shopSettings?.crNumber,
+        shopVat: shopSettings?.vatNumber,
+        periodLabel,
+        summaryRows: [
+          { label: 'Recognized Net Sales (BHD)', value: totalRevenue },
+          ...(canViewProfitAndCost ? [{ label: 'COGS (BHD)', value: totalCost }, { label: 'Gross Profit (BHD)', value: grossProfit }, { label: 'Period Expenses (BHD)', value: periodExpenses }, { label: 'Net Profit (BHD)', value: netProfit }] : []),
+        ],
+        sheets: [
+          {
+            sheetName: 'Sales Ledger',
+            title: `All Filtered Sales (${finalSales.length} Records)`,
+            headers: canViewProfitAndCost
+              ? ['Invoice No', 'Sale Date', 'Settlement Date', 'Customer', 'Payment Method', 'Grand Total', 'Card Fee', 'Net Sales', 'Cost', 'Profit', 'Paid', 'Due']
+              : ['Invoice No', 'Sale Date', 'Settlement Date', 'Customer', 'Payment Method', 'Grand Total', 'Card Fee', 'Net Sales', 'Paid', 'Due'],
+            rows: finalSales.map((s) =>
+              canViewProfitAndCost
+                ? [s.invoiceNumber, formatDateTime12h(s.date || s.createdAt), s.settlementDate || '', s.customerName, s.paymentMethod, s.grandTotal, s.cardFeeAmount || 0, s.netSalesAmount ?? s.grandTotal, getSaleCost(s), getSaleProfit(s), s.paidAmount, s.dueAmount]
+                : [s.invoiceNumber, formatDateTime12h(s.date || s.createdAt), s.settlementDate || '', s.customerName, s.paymentMethod, s.grandTotal, s.cardFeeAmount || 0, s.netSalesAmount ?? s.grandTotal, s.paidAmount, s.dueAmount]
+            ),
+          },
+        ],
+      });
     } else if (activeReport === 'purchases') {
-      headers = 'PO Number,Supplier Invoice,Date,Supplier,Grand Total (BHD),Paid (BHD),Due (BHD),Payment Status,Payment Method\n';
-      rows = filteredPurchases
-        .map(
-          (p) =>
-            `"${p.purchaseNumber}","${p.supplierInvoiceNo || ''}","${formatDateTime12h(p.date || p.createdAt)}","${p.supplierName || p.supplier || ''}","${p.grandTotal}","${p.paidAmount || 0}","${p.dueAmount || 0}","${p.paymentStatus}","${p.paymentMethod || ''}"`
-        )
-        .join('\n');
-      filename = `quick_line_purchases_report_${fileSuffix}.csv`;
+      exportReportToExcel({
+        fileName: `Purchases_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'PURCHASE ORDERS REPORT',
+        shopName,
+        shopAddress: shopSettings?.address || shopSettings?.location,
+        shopCr: shopSettings?.crNumber,
+        shopVat: shopSettings?.vatNumber,
+        periodLabel,
+        sheets: [
+          {
+            sheetName: 'Purchases',
+            title: `Filtered Purchases (${finalPurchases.length} Orders)`,
+            headers: ['PO Number', 'Supplier Invoice', 'Date', 'Supplier', 'Grand Total', 'Paid', 'Due', 'Status', 'Method'],
+            rows: finalPurchases.map((p) => [
+              p.purchaseNumber,
+              p.supplierInvoiceNo || '',
+              formatDateTime12h(p.date || p.createdAt),
+              p.supplierName || p.supplier || '',
+              p.grandTotal,
+              p.paidAmount || 0,
+              p.dueAmount || 0,
+              p.paymentStatus,
+              p.paymentMethod || '',
+            ]),
+          },
+        ],
+      });
     } else if (activeReport === 'customer_due') {
-      headers = 'Customer Name,Phone,CPR Number,Total Purchases (BHD),Total Paid (BHD),Current Due (BHD),Payment Status,Related Invoices,Due Dates\n';
-      rows = (state.customers || [])
-        .map((c) => {
-          const custSales = (state.sales || []).filter(
-            (s) =>
-              (s.customerId && s.customerId === c.id) ||
-              (s.customerName && s.customerName.toLowerCase() === c.name.toLowerCase())
-          );
-          const dueSales = custSales.filter((s) => (s.dueAmount || 0) > 0);
-          const currentDue = c.dueBalance ?? c.balanceDue ?? 0;
-          const totalPurchases = c.totalPurchases || custSales.reduce((sum, s) => sum + s.grandTotal, 0);
-          const totalPaid = c.totalPaid !== undefined ? c.totalPaid : Math.max(0, totalPurchases - currentDue);
-          const status = currentDue <= 0 ? 'Settled' : totalPaid > 0 ? 'Partial Due' : 'Full Due';
-          const invs = dueSales.map((s) => s.invoiceNumber).join('; ');
-          const dates = dueSales.map((s) => (s.date ? s.date.split(' ')[0] : '')).join('; ');
-          return `"${c.name}","${c.phone || ''}","${c.cprNumber || ''}","${totalPurchases.toFixed(3)}","${totalPaid.toFixed(3)}","${currentDue.toFixed(3)}","${status}","${invs}","${dates}"`;
-        })
-        .join('\n');
-      filename = `quick_line_customer_due_report_${fileSuffix}.csv`;
+      const custRows = (state.customers || []).filter(
+        (c) =>
+          !searchQuery ||
+          c.name.toLowerCase().includes(searchQuery) ||
+          (c.phone && c.phone.includes(searchQuery))
+      );
+      exportReportToExcel({
+        fileName: `Customer_Due_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'CUSTOMER RECEIVABLES & DUE REPORT',
+        shopName,
+        periodLabel,
+        sheets: [
+          {
+            sheetName: 'Customer Dues',
+            headers: ['Customer Name', 'Phone', 'CPR', 'Total Purchases', 'Total Paid', 'Current Due', 'Advance Balance'],
+            rows: custRows.map((c) => [
+              c.name,
+              c.phone || '',
+              c.cprNumber || '',
+              c.totalPurchases || 0,
+              c.totalPaid || 0,
+              c.dueBalance ?? c.balanceDue ?? 0,
+              c.advanceBalance || 0,
+            ]),
+          },
+        ],
+      });
     } else if (activeReport === 'supplier_due') {
-      headers = 'Supplier Name,Contact Person,Phone,Total Purchases (BHD),Total Paid (BHD),Current Due (BHD),Payment Status,Related POs,Supplier Invoices,Due Dates\n';
-      rows = (state.suppliers || [])
-        .map((sup) => {
-          const supPOs = (state.purchases || []).filter(
-            (p) =>
-              (p.supplierId && p.supplierId === sup.id) ||
-              (p.supplierName && p.supplierName.toLowerCase() === sup.companyName.toLowerCase())
-          );
-          const duePOs = supPOs.filter((p) => (p.dueAmount || 0) > 0);
-          const currentDue = sup.dueBalance ?? sup.balanceDue ?? 0;
-          const totalPurchases =
-            sup.totalPurchases ||
-            sup.totalPurchased ||
-            supPOs.reduce((sum, p) => sum + (p.grandTotal || 0), 0);
-          const totalPaid = Math.max(
-            0,
-            supPOs.reduce((sum, p) => sum + (p.paidAmount || 0), 0) || totalPurchases - currentDue
-          );
-          const status = currentDue <= 0 ? 'Settled' : totalPaid > 0 ? 'Partial Due' : 'Unpaid';
-          const pos = duePOs.map((p) => p.purchaseNumber).join('; ');
-          const invs = duePOs.map((p) => p.supplierInvoiceNo).filter(Boolean).join('; ');
-          const dates = duePOs.map((p) => (p.date ? p.date.split('T')[0] : '')).join('; ');
-          return `"${sup.companyName}","${sup.contactPerson || ''}","${sup.phone || ''}","${totalPurchases.toFixed(3)}","${totalPaid.toFixed(3)}","${currentDue.toFixed(3)}","${status}","${pos}","${invs}","${dates}"`;
-        })
-        .join('\n');
-      filename = `quick_line_supplier_due_report_${fileSuffix}.csv`;
+      const suppRows = (state.suppliers || []).filter(
+        (s) =>
+          !searchQuery ||
+          (s.companyName || '').toLowerCase().includes(searchQuery) ||
+          (s.phone && s.phone.includes(searchQuery))
+      );
+      exportReportToExcel({
+        fileName: `Supplier_Due_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'SUPPLIER PAYABLES & DUE REPORT',
+        shopName,
+        periodLabel,
+        sheets: [
+          {
+            sheetName: 'Supplier Dues',
+            headers: ['Supplier Company', 'Contact', 'Phone', 'TRN', 'Total Purchased', 'Current Due'],
+            rows: suppRows.map((s) => [
+              s.companyName,
+              s.contactPerson || '',
+              s.phone || '',
+              s.vatNumber || '',
+              s.totalPurchases || s.totalPurchased || 0,
+              s.dueBalance ?? s.balanceDue ?? 0,
+            ]),
+          },
+        ],
+      });
     } else if (activeReport === 'repairs') {
-      headers = 'Ticket Number,Received Date,Customer Name,Phone,Brand,Model,Technician,Status,Parts Cost (BHD),Labor Cost (BHD),Total Billed (BHD),Advance Paid (BHD),Balance Due (BHD)\n';
       const pReps = (state.repairs || []).filter((r) => isDateInPeriod(r.receivedDate || r.createdAt || ''));
-      rows = pReps
-        .map((r) => {
-          const pCost =
-            r.partsCost !== undefined
-              ? r.partsCost
-              : (r.spareParts || []).reduce((sum, sp) => sum + (sp.costPrice || 0) * (sp.quantity || 1), 0);
-          const fCost = r.finalCost || r.estimatedCost || 0;
-          const lCost = r.laborCost !== undefined ? r.laborCost : Math.max(0, fCost - pCost);
-          return `"${r.ticketNumber}","${formatDateTime12h(r.receivedDate || r.createdAt || '')}","${r.customerName}","${r.customerPhone || ''}","${r.deviceBrand}","${r.deviceModel}","${r.technicianName}","${r.status}","${pCost.toFixed(3)}","${lCost.toFixed(3)}","${fCost.toFixed(3)}","${(r.advancePaid || 0).toFixed(3)}","${(r.balanceDue || 0).toFixed(3)}"`;
-        })
-        .join('\n');
-      filename = `quick_line_repairs_report_${fileSuffix}.csv`;
+      exportReportToExcel({
+        fileName: `Repairs_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'REPAIR WORKSHOP REPORT',
+        shopName,
+        periodLabel,
+        sheets: [
+          {
+            sheetName: 'Repairs',
+            headers: ['Ticket No.', 'Received Date', 'Customer', 'Device', 'Technician', 'Status', 'Total Billed', 'Advance Paid', 'Balance Due'],
+            rows: pReps.map((r) => [
+              r.ticketNumber,
+              formatDateTime12h(r.receivedDate || r.createdAt || ''),
+              r.customerName,
+              `${r.deviceBrand} ${r.deviceModel}`,
+              r.technicianName,
+              r.status,
+              r.finalCost || r.estimatedCost || 0,
+              r.advancePaid || 0,
+              r.balanceDue || 0,
+            ]),
+          },
+        ],
+      });
     } else if (activeReport === 'imei') {
-      headers = canViewProfitAndCost
-        ? 'IMEI 1,IMEI 2,Serial Number,Brand,Model,Storage,Color,Condition,Status,Supplier,Purchase Date,Purchase Cost (BHD),Sold Customer,Sold Invoice,Sold Date,Sold Price (BHD)\n'
-        : 'IMEI 1,IMEI 2,Serial Number,Brand,Model,Storage,Color,Condition,Status,Supplier,Purchase Date,Sold Customer,Sold Invoice,Sold Date,Sold Price (BHD)\n';
-      rows = imeiRecords
-        .map((item) => {
-          const cost = item.purchasePrice ?? item.purchaseCost ?? item.costPrice ?? 0;
-          const price = item.soldPrice ?? item.sellingPrice ?? 0;
-          return canViewProfitAndCost
-            ? `"${item.imei1}","${item.imei2 || ''}","${item.serialNumber || ''}","${item.brand}","${item.model}","${item.storage || ''}","${item.color || ''}","${item.condition || ''}","${item.status}","${item.supplier || ''}","${item.purchaseDate || ''}","${cost.toFixed(3)}","${item.soldCustomerName || ''}","${item.soldInvoiceNo || ''}","${item.soldDate || ''}","${price.toFixed(3)}"`
-            : `"${item.imei1}","${item.imei2 || ''}","${item.serialNumber || ''}","${item.brand}","${item.model}","${item.storage || ''}","${item.color || ''}","${item.condition || ''}","${item.status}","${item.supplier || ''}","${item.purchaseDate || ''}","${item.soldCustomerName || ''}","${item.soldInvoiceNo || ''}","${item.soldDate || ''}","${price.toFixed(3)}"`;
-        })
-        .join('\n');
-      filename = `quick_line_imei_audit_report_${fileSuffix}.csv`;
-    } else {
-      headers = canViewProfitAndCost
-        ? 'Product Name,SKU,Barcode,Category,Stock Units,Reorder Level,Cost Price (BHD),Selling Price (BHD),Total Cost Value (BHD),Total Retail Value (BHD),Status\n'
-        : 'Product Name,SKU,Barcode,Category,Stock Units,Reorder Level,Selling Price (BHD),Total Retail Value (BHD),Status\n';
-      rows = (state.products || [])
-        .map((p) => {
-          const stock = p.stock ?? p.quantity ?? 0;
-          const cost = p.costPrice ?? p.purchasePrice ?? 0;
-          const selling = p.sellingPrice ?? 0;
-          const isOut = stock <= 0;
-          const isLow = stock > 0 && stock <= (p.minimumStock ?? p.reorderLevel ?? 5);
-          const status = isOut ? 'Out of Stock' : isLow ? 'Low Stock' : 'In Stock';
-          return canViewProfitAndCost
-            ? `"${p.name}","${p.sku || ''}","${p.barcode || ''}","${p.category || ''}","${stock}","${p.minimumStock ?? p.reorderLevel ?? 5}","${cost}","${selling}","${(cost * stock).toFixed(3)}","${(selling * stock).toFixed(3)}","${status}"`
-            : `"${p.name}","${p.sku || ''}","${p.barcode || ''}","${p.category || ''}","${stock}","${p.minimumStock ?? p.reorderLevel ?? 5}","${selling}","${(selling * stock).toFixed(3)}","${status}"`;
-        })
-        .join('\n');
-      filename = `quick_line_inventory_valuation.csv`;
+      exportReportToExcel({
+        fileName: `IMEI_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'IMEI TRACKING REPORT',
+        shopName,
+        periodLabel,
+        sheets: [
+          {
+            sheetName: 'IMEI Register',
+            headers: ['IMEI 1', 'Brand', 'Model', 'Storage', 'Color', 'Status', 'Supplier', 'Purchase Date', 'Sold Invoice', 'Sold Price'],
+            rows: imeiRecords.map((it) => [
+              it.imei1,
+              it.brand,
+              it.model,
+              it.storage || '',
+              it.color || '',
+              it.status,
+              it.supplier || '',
+              it.purchaseDate || '',
+              it.soldInvoiceNo || '',
+              it.soldPrice ?? it.sellingPrice ?? 0,
+            ]),
+          },
+        ],
+      });
+    } else if (activeReport === 'inventory') {
+      exportReportToExcel({
+        fileName: `Inventory_Report_${fileSuffix}.xlsx`,
+        reportTitle: 'CURRENT INVENTORY VALUATION REPORT',
+        shopName,
+        periodLabel: 'Current Catalog Snapshot',
+        sheets: [
+          {
+            sheetName: 'Inventory',
+            headers: canViewProfitAndCost
+              ? ['Product Name', 'SKU', 'Barcode', 'Category', 'Stock', 'Cost Price', 'Selling Price', 'Total Cost', 'Total Retail']
+              : ['Product Name', 'SKU', 'Barcode', 'Category', 'Stock', 'Selling Price', 'Total Retail'],
+            rows: (state.products || []).map((p) => {
+              const stk = p.stock ?? p.quantity ?? 0;
+              const cst = p.costPrice ?? p.purchasePrice ?? 0;
+              const sell = p.sellingPrice ?? 0;
+              return canViewProfitAndCost
+                ? [p.name, p.sku || '', p.barcode || '', p.category || '', stk, cst, sell, cst * stk, sell * stk]
+                : [p.name, p.sku || '', p.barcode || '', p.category || '', stk, sell, sell * stk];
+            }),
+          },
+        ],
+      });
+    }
+  };
+
+  // Direct A4 PDF download for active report
+  const handleDownloadActivePdf = async () => {
+    if (isExportingPdf) return;
+    const specializedTabs: ActiveReportTab[] = [
+      'cash_flow',
+      'bank_accounts',
+      'payment_reconciliation',
+      'cheques_pdc',
+      'item_profit',
+      'staff_profit',
+      'stock_movement',
+      'inventory_valuation',
+      'discounts',
+      'tax_expense',
+      'balance_sheet',
+    ];
+    if (specializedTabs.includes(activeReport)) {
+      // Specialized tabs have their own top-bar Download PDF (A4) button; also fallback cleanly for Sales/Analytics/Operational tabs below
+      if (activeReport === 'balance_sheet' && balanceSheetResult) {
+        setIsExportingPdf(true);
+        try {
+          await downloadReportPdf({
+            fileName: `Balance_Sheet_${balanceSheetResult.asOfDate}.pdf`,
+            title: 'STATEMENT OF FINANCIAL POSITION (BALANCE SHEET)',
+            periodLabel: `As of ${balanceSheetResult.asOfDate}`,
+            settings: shopSettings,
+            shopName,
+            sections: [
+              {
+                title: 'Balance Sheet Summary',
+                columns: [
+                  { key: 'sec', label: 'Section', widthRatio: 1.0 },
+                  { key: 'acc', label: 'Account', widthRatio: 2.2, bold: true },
+                  { key: 'amt', label: 'Amount (BHD)', align: 'right', widthRatio: 1.0, bold: true },
+                ],
+                rows: [
+                  ...balanceSheetResult.assets.map((a) => ({ sec: 'Assets', acc: a.label, amt: a.amount.toFixed(3) })),
+                  ...balanceSheetResult.liabilities.map((l) => ({ sec: 'Liabilities', acc: l.label, amt: l.amount.toFixed(3) })),
+                  ...balanceSheetResult.equity.map((eq) => ({ sec: 'Equity', acc: eq.label, amt: eq.amount.toFixed(3) })),
+                ],
+              },
+            ],
+          });
+        } finally {
+          setIsExportingPdf(false);
+        }
+      }
+      return;
     }
 
-    const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    setIsExportingPdf(true);
+    try {
+      if (activeReport === 'sales' || activeReport === 'analytics') {
+        await downloadReportPdf({
+          fileName: `Sales_PnL_Report_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_')}.pdf`,
+          title: 'SALES & PROFITABILITY (P&L) REPORT',
+          subtitle: `Attribution: ${dateBasis === 'accounting_date' ? 'Settlement Date' : 'Actual Sale Date'} • ${finalSales.length} Invoices`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Recognized Net Sales', value: formatBHD(totalRevenue), tone: 'blue' },
+            ...(canViewProfitAndCost
+              ? [
+                  { label: 'COGS', value: formatBHD(totalCost), tone: 'slate' as const },
+                  { label: 'Gross Profit', value: formatBHD(grossProfit), sublabel: `Margin: ${grossMargin}%`, tone: 'emerald' as const },
+                  { label: 'Net Profit', value: formatBHD(netProfit), sublabel: `Expenses: -${formatBHD(periodExpenses)}`, tone: (netProfit >= 0 ? 'indigo' : 'rose') as 'indigo' | 'rose' },
+                ]
+              : []),
+          ],
+          sections: [
+            {
+              title: `Sales & Repair Invoices (${finalSales.length})`,
+              columns: [
+                { key: 'inv', label: 'Invoice No.', widthRatio: 1.15, bold: true },
+                { key: 'date', label: 'Date', widthRatio: 1.0 },
+                { key: 'cust', label: 'Customer', widthRatio: 1.5 },
+                { key: 'pm', label: 'Method', widthRatio: 0.9 },
+                { key: 'total', label: 'Grand Total', align: 'right', widthRatio: 0.95, bold: true },
+                ...(canViewProfitAndCost
+                  ? [
+                      { key: 'cost', label: 'Cost', align: 'right' as const, widthRatio: 0.85 },
+                      { key: 'profit', label: 'Profit', align: 'right' as const, widthRatio: 0.9, bold: true },
+                    ]
+                  : []),
+              ],
+              rows: finalSales.map((s) => ({
+                inv: s.invoiceNumber,
+                date: (s.date || s.createdAt || '').slice(0, 10),
+                cust: s.customerName,
+                pm: s.paymentMethod,
+                total: (s.grandTotal || 0).toFixed(3),
+                cost: getSaleCost(s).toFixed(3),
+                profit: getSaleProfit(s).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeReport === 'purchases') {
+        const totalPo = finalPurchases.reduce((s, p) => s + (p.grandTotal || 0), 0);
+        const totalPaid = finalPurchases.reduce((s, p) => s + (p.paidAmount || 0), 0);
+        const totalDue = finalPurchases.reduce((s, p) => s + (p.dueAmount || 0), 0);
+        await downloadReportPdf({
+          fileName: `Purchases_Report_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_')}.pdf`,
+          title: 'PURCHASE ORDERS REPORT',
+          subtitle: `${finalPurchases.length} Purchase Order(s)`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Total Purchased', value: formatBHD(totalPo), tone: 'blue' },
+            { label: 'Paid to Suppliers', value: formatBHD(totalPaid), tone: 'emerald' },
+            { label: 'Outstanding Due', value: formatBHD(totalDue), tone: totalDue > 0 ? 'rose' : 'slate' },
+          ],
+          sections: [
+            {
+              title: `Purchase Orders (${finalPurchases.length})`,
+              columns: [
+                { key: 'po', label: 'PO Number', widthRatio: 1.0, bold: true },
+                { key: 'inv', label: 'Supplier Inv', widthRatio: 1.0 },
+                { key: 'date', label: 'Date', widthRatio: 0.9 },
+                { key: 'supp', label: 'Supplier', widthRatio: 1.5 },
+                { key: 'status', label: 'Status', widthRatio: 0.8 },
+                { key: 'total', label: 'Total (BHD)', align: 'right', widthRatio: 0.9, bold: true },
+                { key: 'paid', label: 'Paid', align: 'right', widthRatio: 0.85 },
+                { key: 'due', label: 'Due', align: 'right', widthRatio: 0.85, bold: true },
+              ],
+              rows: finalPurchases.map((p) => ({
+                po: p.purchaseNumber || '-',
+                inv: p.supplierInvoiceNo || '-',
+                date: (p.date || p.createdAt || '').slice(0, 10),
+                supp: p.supplierName || p.supplier || '-',
+                status: p.paymentStatus || '-',
+                total: (p.grandTotal || 0).toFixed(3),
+                paid: (p.paidAmount || 0).toFixed(3),
+                due: (p.dueAmount || 0).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeReport === 'inventory') {
+        const products = (state.products || []).filter(
+          (p) =>
+            !searchQuery ||
+            (p.name || '').toLowerCase().includes(searchQuery) ||
+            (p.sku || '').toLowerCase().includes(searchQuery) ||
+            (p.barcode || '').toLowerCase().includes(searchQuery)
+        );
+        const totalUnits = products.reduce((s, p) => s + (p.stock ?? p.quantity ?? 0), 0);
+        const totalCostVal = products.reduce(
+          (s, p) => s + (p.stock ?? p.quantity ?? 0) * (p.costPrice ?? p.purchasePrice ?? 0),
+          0
+        );
+        const totalRetailVal = products.reduce(
+          (s, p) => s + (p.stock ?? p.quantity ?? 0) * (p.sellingPrice ?? 0),
+          0
+        );
+        await downloadReportPdf({
+          fileName: `Inventory_Snapshot_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'CURRENT INVENTORY VALUATION REPORT',
+          subtitle: `${products.length} SKU(s) • ${totalUnits} Total Units`,
+          periodLabel: 'Current Catalog Snapshot',
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Total SKUs', value: String(products.length), tone: 'blue' },
+            { label: 'Total Stock Qty', value: `${totalUnits} pcs`, tone: 'slate' },
+            ...(canViewProfitAndCost
+              ? [{ label: 'Inventory Cost Value', value: formatBHD(totalCostVal), tone: 'emerald' as const }]
+              : []),
+            { label: 'Retail Valuation', value: formatBHD(totalRetailVal), tone: 'indigo' },
+          ],
+          sections: [
+            {
+              title: `Shop-Owned Catalog Valuation (${products.length})`,
+              columns: [
+                { key: 'name', label: 'Product Name', widthRatio: 2.0, bold: true },
+                { key: 'sku', label: 'SKU / Barcode', widthRatio: 1.0 },
+                { key: 'cat', label: 'Category', widthRatio: 0.9 },
+                { key: 'qty', label: 'Stock', align: 'right', widthRatio: 0.6, bold: true },
+                ...(canViewProfitAndCost
+                  ? [
+                      { key: 'cost', label: 'Unit Cost', align: 'right' as const, widthRatio: 0.8 },
+                      { key: 'tcost', label: 'Total Cost', align: 'right' as const, widthRatio: 0.9, bold: true },
+                    ]
+                  : []),
+                { key: 'sell', label: 'Retail Price', align: 'right', widthRatio: 0.8 },
+                { key: 'tretail', label: 'Retail Value', align: 'right', widthRatio: 0.9 },
+              ],
+              rows: products.map((p) => {
+                const stk = p.stock ?? p.quantity ?? 0;
+                const cst = p.costPrice ?? p.purchasePrice ?? 0;
+                const sell = p.sellingPrice ?? 0;
+                return {
+                  name: p.name,
+                  sku: p.sku || p.barcode || '-',
+                  cat: p.category || '-',
+                  qty: String(stk),
+                  cost: cst.toFixed(3),
+                  tcost: (cst * stk).toFixed(3),
+                  sell: sell.toFixed(3),
+                  tretail: (sell * stk).toFixed(3),
+                };
+              }),
+            },
+          ],
+        });
+      } else if (activeReport === 'customer_due') {
+        const custRows = (state.customers || []).filter(
+          (c) =>
+            !searchQuery ||
+            c.name.toLowerCase().includes(searchQuery) ||
+            (c.phone && c.phone.includes(searchQuery))
+        );
+        const totalDue = custRows.reduce((s, c) => s + (c.dueBalance ?? c.balanceDue ?? 0), 0);
+        const totalAdv = custRows.reduce((s, c) => s + (c.advanceBalance || 0), 0);
+        await downloadReportPdf({
+          fileName: `Customer_Receivables_Report_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'CUSTOMER RECEIVABLES & DUE REPORT',
+          subtitle: `${custRows.length} Customer Account(s)`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          summaryCards: [
+            { label: 'Total Customer Due', value: formatBHD(totalDue), tone: totalDue > 0 ? 'rose' : 'emerald' },
+            { label: 'Customer Advances', value: formatBHD(totalAdv), tone: 'indigo' },
+            { label: 'Accounts Listed', value: String(custRows.length), tone: 'slate' },
+          ],
+          sections: [
+            {
+              title: `Customer Balances (${custRows.length})`,
+              columns: [
+                { key: 'name', label: 'Customer Name', widthRatio: 1.7, bold: true },
+                { key: 'phone', label: 'Phone', widthRatio: 1.0 },
+                { key: 'purch', label: 'Total Purchased', align: 'right', widthRatio: 1.0 },
+                { key: 'paid', label: 'Total Paid', align: 'right', widthRatio: 1.0 },
+                { key: 'due', label: 'Current Due', align: 'right', widthRatio: 1.0, bold: true },
+                { key: 'adv', label: 'Advance', align: 'right', widthRatio: 0.9 },
+              ],
+              rows: custRows.map((c) => ({
+                name: c.name,
+                phone: c.phone || '-',
+                purch: (c.totalPurchases || 0).toFixed(3),
+                paid: (c.totalPaid || 0).toFixed(3),
+                due: (c.dueBalance ?? c.balanceDue ?? 0).toFixed(3),
+                adv: (c.advanceBalance || 0).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeReport === 'supplier_due') {
+        const suppRows = (state.suppliers || []).filter(
+          (s) =>
+            !searchQuery ||
+            (s.companyName || '').toLowerCase().includes(searchQuery) ||
+            (s.phone && s.phone.includes(searchQuery))
+        );
+        const totalDue = suppRows.reduce((s, x) => s + (x.dueBalance ?? x.balanceDue ?? 0), 0);
+        await downloadReportPdf({
+          fileName: `Supplier_Payables_Report_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'SUPPLIER PAYABLES & DUE REPORT',
+          subtitle: `${suppRows.length} Supplier Account(s)`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          summaryCards: [
+            { label: 'Total Supplier Due', value: formatBHD(totalDue), tone: totalDue > 0 ? 'rose' : 'emerald' },
+            { label: 'Suppliers Listed', value: String(suppRows.length), tone: 'slate' },
+          ],
+          sections: [
+            {
+              title: `Supplier Balances (${suppRows.length})`,
+              columns: [
+                { key: 'name', label: 'Supplier Company', widthRatio: 1.8, bold: true },
+                { key: 'phone', label: 'Phone', widthRatio: 1.0 },
+                { key: 'trn', label: 'VAT TRN', widthRatio: 1.0 },
+                { key: 'purch', label: 'Total Purchased', align: 'right', widthRatio: 1.0 },
+                { key: 'due', label: 'Current Due', align: 'right', widthRatio: 1.0, bold: true },
+              ],
+              rows: suppRows.map((s) => ({
+                name: s.companyName,
+                phone: s.phone || '-',
+                trn: s.vatNumber || '-',
+                purch: (s.totalPurchases || s.totalPurchased || 0).toFixed(3),
+                due: (s.dueBalance ?? s.balanceDue ?? 0).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeReport === 'repairs') {
+        const pReps = (state.repairs || []).filter(
+          (r) =>
+            isDateInPeriod(r.receivedDate || r.createdAt || '') &&
+            (!searchQuery ||
+              (r.ticketNumber || '').toLowerCase().includes(searchQuery) ||
+              (r.customerName || '').toLowerCase().includes(searchQuery) ||
+              (r.deviceModel || '').toLowerCase().includes(searchQuery))
+        );
+        const totalBilled = pReps.reduce((s, r) => s + (r.finalCost || r.estimatedCost || 0), 0);
+        const totalAdv = pReps.reduce((s, r) => s + (r.advancePaid || 0), 0);
+        const totalDue = pReps.reduce((s, r) => s + (r.balanceDue || 0), 0);
+        await downloadReportPdf({
+          fileName: `Repair_Workshop_Report_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_')}.pdf`,
+          title: 'REPAIR WORKSHOP REPORT',
+          subtitle: `${pReps.length} Repair Ticket(s)`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Tickets', value: String(pReps.length), tone: 'blue' },
+            { label: 'Total Billed', value: formatBHD(totalBilled), tone: 'emerald' },
+            { label: 'Advance Paid', value: formatBHD(totalAdv), tone: 'indigo' },
+            { label: 'Balance Due', value: formatBHD(totalDue), tone: totalDue > 0 ? 'rose' : 'slate' },
+          ],
+          sections: [
+            {
+              title: `Repair Tickets (${pReps.length})`,
+              columns: [
+                { key: 'ticket', label: 'Ticket No.', widthRatio: 1.0, bold: true },
+                { key: 'date', label: 'Received', widthRatio: 0.9 },
+                { key: 'cust', label: 'Customer', widthRatio: 1.3 },
+                { key: 'dev', label: 'Device', widthRatio: 1.4 },
+                { key: 'tech', label: 'Technician', widthRatio: 1.0 },
+                { key: 'status', label: 'Status', widthRatio: 0.9 },
+                { key: 'billed', label: 'Billed', align: 'right', widthRatio: 0.8, bold: true },
+                { key: 'due', label: 'Due', align: 'right', widthRatio: 0.8 },
+              ],
+              rows: pReps.map((r) => ({
+                ticket: r.ticketNumber,
+                date: (r.receivedDate || r.createdAt || '').slice(0, 10),
+                cust: r.customerName,
+                dev: `${r.deviceBrand || ''} ${r.deviceModel || ''}`.trim(),
+                tech: r.technicianName || '-',
+                status: r.status || '-',
+                billed: (r.finalCost || r.estimatedCost || 0).toFixed(3),
+                due: (r.balanceDue || 0).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeReport === 'imei') {
+        const filteredImei = imeiRecords.filter(
+          (it) =>
+            !searchQuery ||
+            (it.imei1 || '').toLowerCase().includes(searchQuery) ||
+            (it.brand || '').toLowerCase().includes(searchQuery) ||
+            (it.model || '').toLowerCase().includes(searchQuery) ||
+            (it.soldInvoiceNo || '').toLowerCase().includes(searchQuery)
+        );
+        await downloadReportPdf({
+          fileName: `IMEI_Register_Report_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'IMEI SERIALIZED INVENTORY REPORT',
+          subtitle: `${filteredImei.length} Handset Record(s)`,
+          periodLabel,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          sections: [
+            {
+              title: `IMEI Register (${filteredImei.length})`,
+              columns: [
+                { key: 'imei', label: 'IMEI 1', widthRatio: 1.3, bold: true },
+                { key: 'dev', label: 'Brand & Model', widthRatio: 1.5 },
+                { key: 'spec', label: 'Spec / Color', widthRatio: 1.0 },
+                { key: 'status', label: 'Status', widthRatio: 0.8 },
+                { key: 'supp', label: 'Supplier', widthRatio: 1.1 },
+                { key: 'pdate', label: 'Purchase Date', widthRatio: 0.9 },
+                { key: 'inv', label: 'Sold Invoice', widthRatio: 1.0 },
+                { key: 'price', label: 'Sold Price', align: 'right', widthRatio: 0.85, bold: true },
+              ],
+              rows: filteredImei.map((it) => ({
+                imei: it.imei1,
+                dev: `${it.brand || ''} ${it.model || ''}`.trim(),
+                spec: [it.storage, it.color].filter(Boolean).join(' / ') || '-',
+                status: it.status,
+                supp: it.supplier || '-',
+                pdate: (it.purchaseDate || '').slice(0, 10) || '-',
+                inv: it.soldInvoiceNo || '-',
+                price: (it.soldPrice ?? it.sellingPrice ?? 0).toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else {
+        setIsPrintModalOpen(true);
+      }
+    } finally {
+      setIsExportingPdf(false);
+    }
   };
+
+  const isSpecializedTab = [
+    'cash_flow',
+    'bank_accounts',
+    'payment_reconciliation',
+    'cheques_pdc',
+    'item_profit',
+    'staff_profit',
+    'stock_movement',
+    'inventory_valuation',
+    'discounts',
+    'tax_expense',
+    'balance_sheet',
+  ].includes(activeReport);
 
   return (
     <div className="space-y-5 pb-12">
@@ -595,10 +1301,10 @@ export const ReportsView: React.FC = () => {
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h2 className="text-xl lg:text-2xl font-black text-slate-900 tracking-tight">
-            Financial Analytics &amp; Reports
+            Financial Analytics, Statements &amp; Accounting Reports
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Sales performance, purchases tracking, customer &amp; supplier dues, and inventory valuation
+            P&amp;L, Cash Flow, Multi-Bank &amp; Cheques, Item &amp; Staff Profit, FIFO Inventory Valuation, and Balance Sheet
           </p>
         </div>
 
@@ -607,17 +1313,19 @@ export const ReportsView: React.FC = () => {
           <div className="flex flex-wrap items-center bg-white border border-slate-300 rounded-xl p-0.5 text-xs font-semibold shadow-xs">
             {[
               { id: 'today', label: 'Today' },
+              { id: 'yesterday', label: 'Yesterday' },
               { id: 'this_week', label: 'This Week' },
               { id: 'this_month', label: 'This Month' },
+              { id: 'last_month', label: 'Last Month' },
               { id: 'this_year', label: 'This Year' },
               { id: 'all', label: 'All Time' },
-              { id: 'custom', label: 'Custom Range' },
+              { id: 'custom', label: 'Custom' },
             ].map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setDateFilter(tab.id as ReportDateFilter)}
-                className={`px-3 py-1.5 rounded-lg transition-all ${
+                className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer whitespace-nowrap ${
                   dateFilter === tab.id
                     ? 'bg-blue-600 text-white font-bold shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
@@ -636,7 +1344,7 @@ export const ReportsView: React.FC = () => {
               placeholder="Search reports..."
               value={searchFilter}
               onChange={(e) => setSearchFilter(e.target.value)}
-              className="pl-8 pr-7 py-1.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 w-32 sm:w-44 shadow-xs"
+              className="pl-8 pr-7 py-1.5 bg-white border border-slate-300 rounded-xl text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500 w-32 sm:w-40 shadow-xs"
             />
             {searchFilter && (
               <button
@@ -649,209 +1357,190 @@ export const ReportsView: React.FC = () => {
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsPrintModalOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs"
-            title="Print professional A4 report or Save as PDF"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print / Save PDF</span>
-          </button>
+          {!isSpecializedTab && (
+            <>
+              <button
+                type="button"
+                onClick={handleDownloadActivePdf}
+                disabled={isExportingPdf}
+                className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer whitespace-nowrap"
+                title="Download full A4 PDF Report"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+              </button>
 
-          {canExportCsv && (
-            <button
-              type="button"
-              onClick={exportCSV}
-              className="flex items-center gap-1.5 px-3 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-bold transition-all shadow-xs"
-              title={`Download CSV for ${
-                activeReport === 'analytics'
-                  ? 'analytics and sales'
-                  : activeReport === 'sales'
-                  ? 'sales'
-                  : activeReport === 'purchases'
-                  ? 'purchases'
-                  : activeReport === 'inventory'
-                  ? 'inventory'
-                  : activeReport === 'customer_due'
-                  ? 'customer due'
-                  : activeReport === 'supplier_due'
-                  ? 'supplier due'
-                  : activeReport === 'repairs'
-                  ? 'repairs'
-                  : 'IMEI records'
-              }`}
-            >
-              <Download className="w-3.5 h-3.5 text-blue-600" />
-              <span>
-                Export{' '}
-                {activeReport === 'analytics'
-                  ? 'Analytics'
-                  : activeReport === 'sales'
-                  ? 'Sales'
-                  : activeReport === 'purchases'
-                  ? 'Purchases'
-                  : activeReport === 'inventory'
-                  ? 'Stock'
-                  : activeReport === 'customer_due'
-                  ? 'Customer Due'
-                  : activeReport === 'supplier_due'
-                  ? 'Supplier Due'
-                  : activeReport === 'repairs'
-                  ? 'Repairs'
-                  : 'IMEI'}{' '}
-                CSV
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setIsPrintModalOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer whitespace-nowrap"
+                title="Open A4 Print Preview"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Print Preview</span>
+              </button>
+
+              {canExportCsv && (
+                <button
+                  type="button"
+                  onClick={exportActiveExcel}
+                  className="flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer whitespace-nowrap"
+                  title="Download complete filtered dataset to Excel (.xlsx)"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>Download Excel (.xlsx)</span>
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
 
-      {/* Report Module Switcher Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-2xl border border-slate-200 w-fit">
-        {canAdvancedReports && allowedReportTabs.includes('analytics') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('analytics')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'analytics'
-                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <BarChart3 className="w-4 h-4 text-cyan-600" />
-            <span>Analytics &amp; Charts</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-cyan-50 text-cyan-700 font-bold">
-              6 Charts
-            </span>
-          </button>
-        )}
+      {/* Categorized Report Module Switcher Tabs */}
+      <div className="space-y-2">
+        {/* Operational & Standard Reports */}
+        <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-100 rounded-2xl border border-slate-200 w-fit">
+          {canAdvancedReports && allowedReportTabs.includes('analytics') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('analytics')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'analytics'
+                  ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-cyan-600" />
+              <span>Analytics</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('sales') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('sales')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'sales' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <TrendingUp className="w-3.5 h-3.5 text-blue-600" />
+              <span>Sales &amp; P&amp;L ({filteredSales.length})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('purchases') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('purchases')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'purchases' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <ShoppingBag className="w-3.5 h-3.5 text-purple-600" />
+              <span>Purchases ({filteredPurchases.length})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('inventory') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('inventory')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'inventory' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Inventory ({state.products.length})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('customer_due') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('customer_due')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'customer_due' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-rose-600" />
+              <span>Customer Due ({customersWithDueCount})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('supplier_due') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('supplier_due')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'supplier_due' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Truck className="w-3.5 h-3.5 text-amber-600" />
+              <span>Supplier Due ({suppliersWithDueCount})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('repairs') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('repairs')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'repairs' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5 text-blue-600" />
+              <span>Repairs ({periodRepairsCount})</span>
+            </button>
+          )}
+          {allowedReportTabs.includes('imei') && (
+            <button
+              type="button"
+              onClick={() => setActiveReport('imei')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeReport === 'imei' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
+              <span>IMEI ({imeiRecords.length})</span>
+            </button>
+          )}
+        </div>
 
-        {allowedReportTabs.includes('sales') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('sales')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'sales'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <TrendingUp className="w-4 h-4 text-blue-600" />
-            <span>Sales &amp; P&amp;L Report</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700">
-              {filteredSales.length}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('purchases') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('purchases')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'purchases'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <ShoppingBag className="w-4 h-4 text-purple-600" />
-            <span>Purchase Report</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-purple-50 text-purple-700">
-              {filteredPurchases.length}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('inventory') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('inventory')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'inventory'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Package className="w-4 h-4 text-indigo-600" />
-            <span>Inventory Report</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-slate-200 text-slate-700">
-              {state.products.length}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('customer_due') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('customer_due')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'customer_due'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Users className="w-4 h-4 text-rose-600" />
-            <span>Customer Due</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-rose-50 text-rose-700 font-bold">
-              {customersWithDueCount}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('supplier_due') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('supplier_due')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'supplier_due'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Truck className="w-4 h-4 text-amber-600" />
-            <span>Supplier Due</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-50 text-amber-700 font-bold">
-              {suppliersWithDueCount}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('repairs') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('repairs')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'repairs'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Wrench className="w-4 h-4 text-blue-600" />
-            <span>Repair Report</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-50 text-blue-700 font-bold">
-              {periodRepairsCount}
-            </span>
-          </button>
-        )}
-
-        {allowedReportTabs.includes('imei') && (
-          <button
-            type="button"
-            onClick={() => setActiveReport('imei')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-              activeReport === 'imei'
-                ? 'bg-white text-slate-900 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <Smartphone className="w-4 h-4 text-emerald-600" />
-            <span>IMEI Report</span>
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-50 text-emerald-700 font-bold">
-              {imeiRecords.length}
-            </span>
-          </button>
-        )}
+        {/* Financial Statements, Cash/Bank, Profit & Valuation Suite */}
+        <div className="flex flex-wrap items-center gap-1.5 p-1 bg-indigo-50/70 rounded-2xl border border-indigo-200/80 w-fit">
+          {[
+            { id: 'cash_flow', label: 'Cash Flow', icon: Banknote, color: 'text-emerald-600' },
+            { id: 'bank_accounts', label: 'Bank Accounts', icon: Building2, color: 'text-blue-600' },
+            { id: 'payment_reconciliation', label: 'Payment Reconciliation', icon: CreditCard, color: 'text-indigo-600' },
+            { id: 'cheques_pdc', label: 'Cheques / PDC', icon: FileCheck2, color: 'text-purple-600' },
+            ...(canViewProfitAndCost
+              ? [
+                  { id: 'item_profit', label: 'Item-Wise Profit', icon: TrendingUp, color: 'text-emerald-700' },
+                  { id: 'staff_profit', label: 'Staff & Agent Profit', icon: UserCheck, color: 'text-blue-700' },
+                ]
+              : []),
+            { id: 'stock_movement', label: 'Stock Movement', icon: ArrowLeftRight, color: 'text-indigo-700' },
+            { id: 'inventory_valuation', label: 'FIFO Valuation', icon: Layers, color: 'text-blue-600' },
+            { id: 'discounts', label: 'Discounts', icon: Tag, color: 'text-amber-600' },
+            { id: 'tax_expense', label: 'Tax & Expenses', icon: Receipt, color: 'text-rose-600' },
+            ...(canViewProfitAndCost
+              ? [{ id: 'balance_sheet', label: 'Balance Sheet', icon: Scale, color: 'text-slate-900' }]
+              : []),
+          ]
+            .filter((item) => allowedReportTabs.includes(item.id as ActiveReportTab))
+            .map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveReport(item.id as ActiveReportTab)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                    activeReport === item.id
+                      ? 'bg-white text-indigo-900 shadow-xs ring-1 ring-indigo-300'
+                      : 'text-slate-700 hover:text-slate-900 hover:bg-white/60'
+                  }`}
+                >
+                  <Icon className={`w-3.5 h-3.5 ${item.color}`} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+        </div>
       </div>
 
       {/* Custom Date Range Picker Banner (shows when Custom Range is active) */}
@@ -1464,6 +2153,66 @@ export const ReportsView: React.FC = () => {
           imeiList={imeiRecords}
           periodLabel={periodLabel}
           isDateInPeriod={isDateInPeriod}
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Cash & Bank Financial Reports */}
+      {(activeReport === 'cash_flow' ||
+        activeReport === 'bank_accounts' ||
+        activeReport === 'payment_reconciliation' ||
+        activeReport === 'cheques_pdc') && (
+        <CashBankReportsSection
+          mode={activeReport}
+          cashFlowResult={cashFlowResult}
+          bankResult={bankResult}
+          paymentReconResult={paymentReconResult}
+          chequeResult={chequeResult}
+          selectedBankAccountId={selectedBankAccountId}
+          onSelectBankAccountId={setSelectedBankAccountId}
+          settings={shopSettings}
+          shopName={shopName}
+          periodLabel={periodLabel}
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Profit, Inventory Movement, FIFO Valuation, Discounts & Tax/Expenses */}
+      {(activeReport === 'item_profit' ||
+        activeReport === 'staff_profit' ||
+        activeReport === 'stock_movement' ||
+        activeReport === 'inventory_valuation' ||
+        activeReport === 'discounts' ||
+        activeReport === 'tax_expense') && (
+        <ProfitAndStockReportsSection
+          mode={activeReport}
+          canViewProfitAndCost={canViewProfitAndCost}
+          itemProfitResult={itemProfitResult}
+          stockMovementResult={stockMovementResult}
+          valuationResult={valuationResult}
+          valuationAsOfDate={asOfDate}
+          onChangeValuationAsOfDate={setAsOfDate}
+          discountResult={discountResult}
+          taxExpenseResult={taxExpenseResult}
+          settings={shopSettings}
+          shopName={shopName}
+          periodLabel={periodLabel}
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Balance Sheet As Of Selected Date */}
+      {activeReport === 'balance_sheet' && balanceSheetResult && (
+        <BalanceSheetSection
+          result={balanceSheetResult}
+          asOfDate={asOfDate}
+          onChangeAsOfDate={setAsOfDate}
+          settings={shopSettings}
+          shopName={shopName}
+          canManageSettings={canManageSettings}
+          onSaveConfig={(balanceSheetConfig) =>
+            storage.updateSettings({ balanceSheetConfig }, currentShopId)
+          }
           formatBHD={formatBHD}
         />
       )}

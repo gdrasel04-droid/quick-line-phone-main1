@@ -41,6 +41,7 @@ import {
 } from '../../types';
 import { formatBHD } from '../../services/storage';
 import { downloadOwnerHandoverPdf } from '../../utils/ownerHandoverPdfGenerator';
+import { exportReportToExcel } from '../../utils/universalReportExporter';
 
 interface OwnerHandoverViewProps {
   onNavigate?: (module: ModuleId) => void;
@@ -627,6 +628,46 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
     }
   };
 
+  // Multi-sheet Excel (.xlsx) Export
+  const handleExportExcel = () => {
+    const targetShop = (state.branches || []).find((b) => b.id === activeShopId);
+    const shopSettings = storage.getShopSettings(activeShopId === 'all' ? 'branch_1' : activeShopId);
+    exportReportToExcel({
+      fileName: `Owner_Handover_${activeShopId}_${fromDate}_to_${toDate}.xlsx`,
+      reportTitle: 'STATEMENT OF OWNER HANDOVER ACCOUNT',
+      shopName: shopDisplayName,
+      shopAddress: targetShop?.location || shopSettings?.address || shopSettings?.location,
+      shopPhone: targetShop?.phone || shopSettings?.phone,
+      shopCr: targetShop?.crNumber || shopSettings?.crNumber,
+      shopVat: targetShop?.vatNumber || shopSettings?.vatNumber,
+      periodLabel: `${fromDate} to ${toDate}`,
+      summaryRows: [
+        { label: 'Total Sales (BHD)', value: totalSalesAmount },
+        ...(canViewProfitAndCost ? [{ label: 'Gross Profit (BHD)', value: totalGrossProfit }] : []),
+        { label: 'Manual Purchases Deducted (BHD)', value: totalPurchasesAmount },
+        { label: 'Other Shop Expenses Deducted (BHD)', value: totalExpensesAmount },
+        { label: 'FINAL HANDOVER AMOUNT (BHD)', value: finalHandoverAmount },
+      ],
+      sheets: [
+        {
+          sheetName: 'Summary & Ledger',
+          title: `Handover Deductions (${periodPurchases.length} Purchases, ${periodExpenses.length} Expenses)`,
+          headers: ['Type', 'Particulars / Supplier', 'Date', 'Amount (BHD)', 'Notes'],
+          rows: [
+            ...periodPurchases.map((p) => ['Manual Purchase', p.supplierOrShopName, p.billDate, p.amount, p.notes || '']),
+            ...periodExpenses.map((e) => ['Other Shop Expense', e.expenseName, e.date, e.amount, e.notes || '']),
+          ],
+        },
+        {
+          sheetName: 'Sales In Period',
+          title: `Completed Sales (${salesInRange.length})`,
+          headers: ['Invoice No', 'Date', 'Customer', 'Payment Method', 'Grand Total'],
+          rows: salesInRange.map((s) => [s.invoiceNumber, (s.date || s.createdAt || '').slice(0, 10), s.customerName, s.paymentMethod, s.grandTotal]),
+        },
+      ],
+    });
+  };
+
   // CSV Export
   const handleExportCSV = () => {
     const rows = [
@@ -722,12 +763,23 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
           </button>
 
           <button
+            type="button"
             onClick={() => handleDownloadPdf()}
-            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 text-xs sm:text-sm font-semibold rounded-xl shadow-md transition-all active:scale-95"
+            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white border border-slate-600 text-xs sm:text-sm font-semibold rounded-xl shadow-md transition-all active:scale-95 cursor-pointer"
             title="Generate and download official A4 PDF statement"
           >
             <Download className="w-4 h-4 text-emerald-400" />
             <span>Download A4 PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportExcel}
+            className="flex items-center gap-1.5 px-3.5 py-2.5 bg-emerald-700 hover:bg-emerald-600 text-white text-xs sm:text-sm font-semibold rounded-xl shadow-md transition-all active:scale-95 cursor-pointer"
+            title="Download complete Owner Handover statement to Excel (.xlsx)"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
           </button>
 
           {/* Complete Handover Button (Requirement 4) */}

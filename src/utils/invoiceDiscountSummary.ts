@@ -539,3 +539,55 @@ export function computeSaleInvoiceTotals(params: {
     grandTotal,
   };
 }
+
+/**
+ * Computes effective net sales revenue excluding Output VAT and Card POS processing fees
+ * for accounting P&L, Item-Wise Profit, and Balance Sheet calculations.
+ */
+export function getSaleEffectiveRevenue(sale?: Sale | null): number {
+  if (!sale || sale.status === 'refunded') return 0;
+  const gross = Number(sale.grandTotal || 0);
+  const vat = Number(sale.taxAmount || 0);
+  const cardFee = typeof sale.cardFeeAmount === 'number' && sale.cardFeeAmount > 0 ? sale.cardFeeAmount : 0;
+  return roundBHD(Math.max(0, gross - vat - cardFee));
+}
+
+/**
+ * Computes authoritative FIFO cost of goods sold for a sale (including batch allocations when available).
+ */
+export function getSaleActualCost(sale?: Sale | null): number {
+  if (!sale || sale.status === 'refunded') return 0;
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  if (items.length === 0) {
+    return typeof sale.totalCost === 'number' && !Number.isNaN(sale.totalCost)
+      ? roundBHD(Math.max(0, sale.totalCost))
+      : 0;
+  }
+  const sumCost = items.reduce((sum, it) => {
+    const qty = Math.max(0, Number(it.quantity) || 0);
+    if (Array.isArray(it.batchAllocations) && it.batchAllocations.length > 0) {
+      return (
+        sum +
+        it.batchAllocations.reduce(
+          (bSum, b) => bSum + Number(b.quantity || 0) * Number(b.unitCost || 0),
+          0
+        )
+      );
+    }
+    if (typeof it.totalCost === 'number' && !Number.isNaN(it.totalCost) && it.totalCost >= 0) {
+      return sum + it.totalCost;
+    }
+    const uCost = Number(it.unitCost ?? it.purchasePrice ?? 0) || 0;
+    return sum + uCost * qty;
+  }, 0);
+  return roundBHD(Math.max(0, sumCost));
+}
+
+/**
+ * Computes gross profit for a sale (Net Revenue Excl. VAT & Card Fee minus FIFO Cost).
+ */
+export function getSaleGrossProfit(sale?: Sale | null): number {
+  if (!sale || sale.status === 'refunded') return 0;
+  return roundBHD(getSaleEffectiveRevenue(sale) - getSaleActualCost(sale));
+}
+

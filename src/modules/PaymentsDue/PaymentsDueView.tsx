@@ -13,10 +13,13 @@ import {
   Banknote,
   Receipt,
   FileText,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { Customer, Supplier } from '../../types';
 import { CollectDueModal } from './CollectDueModal';
 
@@ -37,6 +40,7 @@ export const PaymentsDueView: React.FC = () => {
     }
   }, [allowedPaymentTabs, activeTab]);
   const [searchTerm, setSearchTerm] = useState('');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Collect Customer Due Modal
   const [selectedCust, setSelectedCust] = useState<Customer | null>(null);
@@ -82,6 +86,122 @@ export const PaymentsDueView: React.FC = () => {
     setSupAmount('');
   };
 
+  const shopSettings = storage.getShopSettings();
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadDuesPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const sections: any[] = [];
+      if (activeTab === 'all' || activeTab === 'customers') {
+        sections.push({
+          title: `Outstanding Customer Receivables (${filteredCustomerDues.length} Invoices)`,
+          columns: [
+            { key: 'cust', label: 'Customer', widthRatio: 1.5, bold: true },
+            { key: 'phone', label: 'Phone', widthRatio: 1.0 },
+            { key: 'inv', label: 'Invoice #', widthRatio: 1.1, bold: true },
+            { key: 'date', label: 'Date', widthRatio: 0.9 },
+            { key: 'total', label: 'Total', align: 'right', widthRatio: 0.85 },
+            { key: 'paid', label: 'Paid', align: 'right', widthRatio: 0.85 },
+            { key: 'due', label: 'Due (BHD)', align: 'right', widthRatio: 0.9, bold: true },
+          ],
+          rows: filteredCustomerDues.map((r) => ({
+            cust: r.customerName,
+            phone: r.customerPhone || '-',
+            inv: r.invoiceNumber,
+            date: (r.invoiceDate || '').slice(0, 10),
+            total: (r.grandTotal || 0).toFixed(3),
+            paid: (r.paidAmount || 0).toFixed(3),
+            due: (r.dueAmount || 0).toFixed(3),
+          })),
+        });
+      }
+      if (activeTab === 'all' || activeTab === 'suppliers') {
+        sections.push({
+          title: `Outstanding Supplier Payables (${supplierDues.length} Vendors)`,
+          columns: [
+            { key: 'comp', label: 'Supplier Company', widthRatio: 1.8, bold: true },
+            { key: 'contact', label: 'Contact Person', widthRatio: 1.3 },
+            { key: 'phone', label: 'Phone', widthRatio: 1.0 },
+            { key: 'purch', label: 'Total Purchased', align: 'right', widthRatio: 1.0 },
+            { key: 'due', label: 'Due (BHD)', align: 'right', widthRatio: 1.0, bold: true },
+          ],
+          rows: supplierDues.map((s) => ({
+            comp: s.companyName,
+            contact: s.contactPerson || '-',
+            phone: s.phone || '-',
+            purch: (s.totalPurchased || s.totalPurchases || 0).toFixed(3),
+            due: (s.dueBalance || s.balanceDue || 0).toFixed(3),
+          })),
+        });
+      }
+      await downloadReportPdf({
+        fileName: `Payments_Due_Ledger_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'PAYMENTS & DUE BALANCES LEDGER',
+        subtitle: `Customer Receivables: ${formatBHD(totalCustomerDue)} • Supplier Payables: ${formatBHD(totalSupplierDue)}`,
+        periodLabel: `View: ${activeTab.toUpperCase()}`,
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Customer Receivables', value: formatBHD(totalCustomerDue), tone: 'amber' },
+          { label: 'Supplier Payables', value: formatBHD(totalSupplierDue), tone: 'rose' },
+          { label: 'Net Position', value: formatBHD(Math.abs(totalCustomerDue - totalSupplierDue)), tone: totalCustomerDue >= totalSupplierDue ? 'emerald' : 'slate' },
+        ],
+        sections,
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadDuesExcel = () => {
+    exportReportToExcel({
+      fileName: `Payments_Due_Ledger_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'PAYMENTS & DUE BALANCES LEDGER',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel: `As of ${new Date().toISOString().slice(0, 10)}`,
+      summaryRows: [
+        { label: 'Total Customer Receivables (BHD)', value: totalCustomerDue },
+        { label: 'Total Supplier Payables (BHD)', value: totalSupplierDue },
+      ],
+      sheets: [
+        {
+          sheetName: 'Customer Dues',
+          title: `Filtered Customer Due Invoices (${filteredCustomerDues.length})`,
+          headers: ['Customer Name', 'Phone', 'Invoice #', 'Invoice Date', 'Grand Total', 'Paid', 'Remaining Due'],
+          rows: filteredCustomerDues.map((r) => [
+            r.customerName,
+            r.customerPhone || '',
+            r.invoiceNumber,
+            r.invoiceDate || '',
+            r.grandTotal || 0,
+            r.paidAmount || 0,
+            r.dueAmount || 0,
+          ]),
+        },
+        {
+          sheetName: 'Supplier Dues',
+          title: `Filtered Supplier Payables (${supplierDues.length})`,
+          headers: ['Supplier Company', 'Contact', 'Phone', 'TRN', 'Total Purchased', 'Due Balance'],
+          rows: supplierDues.map((s) => [
+            s.companyName,
+            s.contactPerson || '',
+            s.phone || '',
+            s.vatNumber || '',
+            s.totalPurchased || s.totalPurchases || 0,
+            s.dueBalance || s.balanceDue || 0,
+          ]),
+        },
+      ],
+    });
+  };
+
   return (
     <div className="space-y-5 pb-12">
       {/* Header */}
@@ -93,6 +213,26 @@ export const PaymentsDueView: React.FC = () => {
           <p className="text-xs text-slate-500 mt-0.5">
             Centralized control of receivables (customer credits) and payables (supplier dues)
           </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadDuesPdf}
+            disabled={isExportingPdf}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadDuesExcel}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
         </div>
       </div>
 

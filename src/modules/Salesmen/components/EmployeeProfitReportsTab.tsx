@@ -19,6 +19,7 @@ import {
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import { formatDateTime12h } from '../../../utils/dateUtils';
+import { exportReportToExcel } from '../../../utils/universalReportExporter';
 import {
   downloadCombinedEmployeeProfitPdf,
   downloadEmployeeProfitPdf,
@@ -258,6 +259,52 @@ export const EmployeeProfitReportsTab: React.FC<EmployeeProfitReportsTabProps> =
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const meta = resolveShopMeta();
+              exportReportToExcel({
+                fileName: `Employee_Profit_Report_${new Date().toISOString().slice(0, 10)}.xlsx`,
+                reportTitle: 'STAFF & FIELD AGENT PROFITABILITY REPORT',
+                shopName: meta.shopName,
+                shopAddress: meta.shopLocation,
+                shopPhone: meta.shopPhone,
+                shopCr: meta.shopCr,
+                shopVat: meta.shopVatNumber,
+                periodLabel: baseCombined.periodLabel,
+                summaryRows: [
+                  { label: 'Total Net Sales (BHD)', value: displayedTotals.netSales },
+                  { label: 'Total FIFO Cost (BHD)', value: displayedTotals.totalCost },
+                  { label: 'Total Gross Profit (BHD)', value: displayedTotals.totalProfit },
+                  { label: 'Total Earned Commission (BHD)', value: displayedTotals.totalEarnedCommission },
+                ],
+                sheets: [
+                  {
+                    sheetName: 'Employee Profit Summary',
+                    title: `Filtered Staff & Agents (${filteredRows.length})`,
+                    headers: ['Employee Name', 'Role / Type', 'Invoices', 'Items Sold', 'Gross Sales', 'Discounts', 'Net Sales', 'FIFO Cost', 'Gross Profit', 'Margin (%)', 'Earned Commission'],
+                    rows: filteredRows.map((r) => [
+                      r.name,
+                      r.roleLabel,
+                      r.totalInvoices,
+                      r.totalItemsSold,
+                      r.grossSales,
+                      r.totalDiscounts,
+                      r.netSales,
+                      r.totalCost,
+                      r.totalProfit,
+                      r.profitMarginPct,
+                      r.earnedCommission,
+                    ]),
+                  },
+                ],
+              });
+            }}
+            className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
           <button
             type="button"
             onClick={() =>

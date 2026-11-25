@@ -13,11 +13,13 @@ import {
   PieChart,
   Printer,
   FileSpreadsheet,
+  Download,
 } from 'lucide-react';
 import { ExpenseItem, ExpenseCategory, PaymentMethod } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { PrintExpenseVoucherModal, categoryDisplayNames } from './components/PrintExpenseVoucherModal';
 import { PrintExpenseStatementModal } from './components/PrintExpenseStatementModal';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
@@ -50,6 +52,12 @@ export const ExpensesView: React.FC = () => {
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('benefit_pay');
   const [receiptNumber, setReceiptNumber] = useState('');
   const [notes, setNotes] = useState('');
+  const [vatApplicable, setVatApplicable] = useState(false);
+  const [vatRate, setVatRate] = useState('10');
+  const [vatAmount, setVatAmount] = useState('');
+  const [isRecoverableVat, setIsRecoverableVat] = useState(true);
+  const [supplierTrn, setSupplierTrn] = useState('');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Form (Edit)
   const [editingExpense, setEditingExpense] = useState<ExpenseItem | null>(null);
@@ -61,6 +69,11 @@ export const ExpensesView: React.FC = () => {
   const [editPaymentMethod, setEditPaymentMethod] = useState<PaymentMethod>('benefit_pay');
   const [editReceiptNumber, setEditReceiptNumber] = useState('');
   const [editNotes, setEditNotes] = useState('');
+  const [editVatApplicable, setEditVatApplicable] = useState(false);
+  const [editVatRate, setEditVatRate] = useState('10');
+  const [editVatAmount, setEditVatAmount] = useState('');
+  const [editIsRecoverableVat, setEditIsRecoverableVat] = useState(true);
+  const [editSupplierTrn, setEditSupplierTrn] = useState('');
 
   // Print & Delete Modals
   const [voucherExpense, setVoucherExpense] = useState<ExpenseItem | null>(null);
@@ -214,6 +227,13 @@ export const ExpensesView: React.FC = () => {
       .sort((a, b) => b.total - a.total);
   }, [filteredExpenses, totalExpenseSum]);
 
+  const calcInclusiveVat = (grossStr: string, rateStr: string): string => {
+    const gross = parseFloat(grossStr) || 0;
+    const rate = parseFloat(rateStr) || 0;
+    if (gross <= 0 || rate <= 0) return '0.000';
+    return ((gross * rate) / (100 + rate)).toFixed(3);
+  };
+
   const handleAddExpense = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canCreateExpense) return;
@@ -221,6 +241,11 @@ export const ExpensesView: React.FC = () => {
 
     const amountNum = parseFloat(amount) || 0;
     if (amountNum <= 0) return;
+
+    const rateNum = vatApplicable ? parseFloat(vatRate) || 10 : 0;
+    const vatNum = vatApplicable
+      ? Number((parseFloat(vatAmount || calcInclusiveVat(amount, vatRate)) || 0).toFixed(3))
+      : 0;
 
     storage.addExpense({
       category,
@@ -231,6 +256,12 @@ export const ExpensesView: React.FC = () => {
       paidTo: paidTo.trim() || undefined,
       receiptNumber: receiptNumber.trim() || undefined,
       notes: notes.trim() || undefined,
+      vatApplicable,
+      vatRate: vatApplicable ? rateNum : 0,
+      vatAmount: vatNum,
+      isRecoverableVat: vatApplicable ? isRecoverableVat : false,
+      supplierName: paidTo.trim() || undefined,
+      supplierTrn: vatApplicable && supplierTrn.trim() ? supplierTrn.trim() : undefined,
       recordedBy: activeUser.name,
     });
 
@@ -240,6 +271,11 @@ export const ExpensesView: React.FC = () => {
     setPaidTo('');
     setReceiptNumber('');
     setNotes('');
+    setVatApplicable(false);
+    setVatRate('10');
+    setVatAmount('');
+    setIsRecoverableVat(true);
+    setSupplierTrn('');
   };
 
   const handleOpenEditModal = (expense: ExpenseItem) => {
@@ -247,12 +283,17 @@ export const ExpensesView: React.FC = () => {
     setEditingExpense(expense);
     setEditCategory(expense.category);
     setEditTitle(expense.title);
-    setEditPaidTo(expense.paidTo || '');
+    setEditPaidTo(expense.paidTo || expense.supplierName || '');
     setEditAmount((expense.amount ?? 0).toString());
     setEditDate(expense.date);
     setEditPaymentMethod(expense.paymentMethod);
     setEditReceiptNumber(expense.receiptNumber || '');
     setEditNotes(expense.notes || '');
+    setEditVatApplicable(Boolean(expense.vatApplicable));
+    setEditVatRate(String(expense.vatRate ?? 10));
+    setEditVatAmount(expense.vatAmount !== undefined ? expense.vatAmount.toFixed(3) : '');
+    setEditIsRecoverableVat(expense.isRecoverableVat !== false);
+    setEditSupplierTrn(expense.supplierTrn || '');
   };
 
   const handleSaveEditExpense = (e: React.FormEvent) => {
@@ -264,6 +305,11 @@ export const ExpensesView: React.FC = () => {
     const amountNum = parseFloat(editAmount) || 0;
     if (amountNum <= 0) return;
 
+    const rateNum = editVatApplicable ? parseFloat(editVatRate) || 10 : 0;
+    const vatNum = editVatApplicable
+      ? Number((parseFloat(editVatAmount || calcInclusiveVat(editAmount, editVatRate)) || 0).toFixed(3))
+      : 0;
+
     storage.updateExpense(editingExpense.id, {
       category: editCategory,
       title: editTitle.trim(),
@@ -273,9 +319,109 @@ export const ExpensesView: React.FC = () => {
       paymentMethod: editPaymentMethod,
       receiptNumber: editReceiptNumber.trim() || undefined,
       notes: editNotes.trim() || undefined,
+      vatApplicable: editVatApplicable,
+      vatRate: editVatApplicable ? rateNum : 0,
+      vatAmount: vatNum,
+      isRecoverableVat: editVatApplicable ? editIsRecoverableVat : false,
+      supplierName: editPaidTo.trim() || undefined,
+      supplierTrn: editVatApplicable && editSupplierTrn.trim() ? editSupplierTrn.trim() : undefined,
     });
 
     setEditingExpense(null);
+  };
+
+  const shopSettings = useMemo(() => storage.getShopSettings(), [storage, state.settings]);
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadExpensesPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const totalVat = filteredExpenses.reduce(
+        (s, exp) => s + (exp.vatApplicable && (exp.vatAmount || 0) > 0 ? exp.vatAmount || 0 : 0),
+        0
+      );
+      await downloadReportPdf({
+        fileName: `Expenses_Statement_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'SHOP EXPENSES STATEMENT',
+        subtitle: `${filteredExpenses.length} Expense Record(s) • Filter: ${categoryFilterLabel}`,
+        periodLabel,
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Total Expenses', value: formatBHD(totalExpenseSum), tone: 'rose' },
+          { label: 'Claimable Input VAT', value: formatBHD(totalVat), tone: 'emerald' },
+          { label: 'Records Count', value: String(filteredExpenses.length), tone: 'slate' },
+        ],
+        sections: [
+          {
+            title: `Expense Ledger (${filteredExpenses.length})`,
+            columns: [
+              { key: 'date', label: 'Date', widthRatio: 0.9 },
+              { key: 'title', label: 'Expense Title', widthRatio: 1.8, bold: true },
+              { key: 'vendor', label: 'Vendor / Paid To', widthRatio: 1.2 },
+              { key: 'cat', label: 'Category', widthRatio: 1.0 },
+              { key: 'pm', label: 'Method', widthRatio: 0.85 },
+              { key: 'ref', label: 'Receipt #', widthRatio: 0.9 },
+              { key: 'vat', label: 'Input VAT', align: 'right', widthRatio: 0.8 },
+              { key: 'amt', label: 'Amount (BHD)', align: 'right', widthRatio: 0.95, bold: true },
+            ],
+            rows: filteredExpenses.map((exp) => ({
+              date: (exp.date || '').slice(0, 10),
+              title: exp.title,
+              vendor: exp.paidTo || exp.supplierName || '-',
+              cat: categoryDisplayNames[exp.category] || exp.category.replace(/_/g, ' '),
+              pm: exp.paymentMethod.replace('_', ' '),
+              ref: exp.receiptNumber || exp.referenceNo || '-',
+              vat: exp.vatApplicable && (exp.vatAmount || 0) > 0 ? (exp.vatAmount || 0).toFixed(3) : '0.000',
+              amt: exp.amount.toFixed(3),
+            })),
+          },
+        ],
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadExpensesExcel = () => {
+    exportReportToExcel({
+      fileName: `Expenses_Statement_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'SHOP EXPENSES & OVERHEAD STATEMENT',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel,
+      summaryRows: [
+        { label: 'Total Filtered Expenses (BHD)', value: totalExpenseSum },
+        { label: 'Total Matching Records', value: filteredExpenses.length },
+      ],
+      sheets: [
+        {
+          sheetName: 'Expenses',
+          title: `All Matching Expenses (${filteredExpenses.length} Records)`,
+          headers: ['Date', 'Title', 'Category', 'Paid To / Vendor', 'Supplier TRN', 'Payment Method', 'Receipt #', 'Amount (BHD)', 'VAT Applicable', 'VAT Rate (%)', 'VAT Amount (BHD)', 'Recoverable VAT', 'Notes'],
+          rows: filteredExpenses.map((exp) => [
+            exp.date,
+            exp.title,
+            categoryDisplayNames[exp.category] || exp.category.replace(/_/g, ' '),
+            exp.paidTo || exp.supplierName || '',
+            exp.supplierTrn || '',
+            exp.paymentMethod,
+            exp.receiptNumber || exp.referenceNo || '',
+            exp.amount,
+            exp.vatApplicable ? 'Yes' : 'No',
+            exp.vatRate || 0,
+            exp.vatAmount || 0,
+            exp.vatApplicable && exp.isRecoverableVat !== false ? 'Yes' : 'No',
+            exp.notes || '',
+          ]),
+        },
+      ],
+    });
   };
 
   return (
@@ -291,22 +437,41 @@ export const ExpensesView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadExpensesPdf}
+            disabled={isExportingPdf}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadExpensesExcel}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setPrintStatementOpen(true)}
-            className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-all"
-            title="Print or export statement of currently filtered expenses"
+            className="flex items-center gap-2 px-3 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs shadow-xs transition-all cursor-pointer"
+            title="Print preview statement of currently filtered expenses"
           >
             <Printer className="w-4 h-4 text-rose-600" />
-            <span>Print Expense Statement</span>
+            <span>Print Statement</span>
           </button>
 
           {canCreateExpense && (
             <button
               type="button"
               onClick={() => setAddModalOpen(true)}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-sm transition-all"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               <span>Record Expense</span>
@@ -551,7 +716,12 @@ export const ExpensesView: React.FC = () => {
                     {expense.receiptNumber || '-'}
                   </td>
                   <td className="p-3 text-right font-mono font-bold text-rose-700">
-                    {formatBHD(expense.amount)}
+                    <div>{formatBHD(expense.amount)}</div>
+                    {expense.vatApplicable && (expense.vatAmount || 0) > 0 && (
+                      <div className="text-[10px] font-mono font-semibold text-emerald-700">
+                        VAT: {formatBHD(expense.vatAmount || 0)}
+                      </div>
+                    )}
                   </td>
                   <td className="p-3 text-right">
                     <div className="flex items-center justify-end gap-1">
@@ -680,7 +850,11 @@ export const ExpensesView: React.FC = () => {
                     step="0.001"
                     required
                     value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAmount(val);
+                      if (vatApplicable) setVatAmount(calcInclusiveVat(val, vatRate));
+                    }}
                     placeholder="25.000"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold text-rose-700"
                   />
@@ -711,6 +885,76 @@ export const ExpensesView: React.FC = () => {
                   placeholder="e.g. EWA-092188"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
                 />
+              </div>
+
+              {/* Optional Input VAT Details */}
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="font-bold text-emerald-900">Includes Claimable Bahrain VAT</span>
+                  <input
+                    type="checkbox"
+                    checked={vatApplicable}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setVatApplicable(checked);
+                      if (checked && !vatAmount && amount) {
+                        setVatAmount(calcInclusiveVat(amount, vatRate));
+                      }
+                    }}
+                    className="w-4 h-4 accent-emerald-600"
+                  />
+                </label>
+                {vatApplicable && (
+                  <div className="space-y-2 pt-1 border-t border-emerald-200">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">VAT Rate (%)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={vatRate}
+                          onChange={(e) => {
+                            setVatRate(e.target.value);
+                            if (amount) setVatAmount(calcInclusiveVat(amount, e.target.value));
+                          }}
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">VAT Amount (BHD)</label>
+                        <input
+                          type="number"
+                          step="0.001"
+                          value={vatAmount}
+                          onChange={(e) => setVatAmount(e.target.value)}
+                          placeholder="0.000"
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono font-bold text-emerald-800"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 items-center">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">Supplier VAT TRN (Opt.)</label>
+                        <input
+                          type="text"
+                          value={supplierTrn}
+                          onChange={(e) => setSupplierTrn(e.target.value)}
+                          placeholder="2000..."
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono"
+                        />
+                      </div>
+                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-900 pt-4 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isRecoverableVat}
+                          onChange={(e) => setIsRecoverableVat(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-emerald-600"
+                        />
+                        <span>Recoverable in VAT Return</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -836,7 +1080,11 @@ export const ExpensesView: React.FC = () => {
                     step="0.001"
                     required
                     value={editAmount}
-                    onChange={(e) => setEditAmount(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEditAmount(val);
+                      if (editVatApplicable) setEditVatAmount(calcInclusiveVat(val, editVatRate));
+                    }}
                     placeholder="25.000"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold text-rose-700 focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   />
@@ -867,6 +1115,76 @@ export const ExpensesView: React.FC = () => {
                   placeholder="e.g. EWA-092188"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
                 />
+              </div>
+
+              {/* Optional Input VAT Details */}
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span className="font-bold text-emerald-900">Includes Claimable Bahrain VAT</span>
+                  <input
+                    type="checkbox"
+                    checked={editVatApplicable}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setEditVatApplicable(checked);
+                      if (checked && (!editVatAmount || parseFloat(editVatAmount) === 0) && editAmount) {
+                        setEditVatAmount(calcInclusiveVat(editAmount, editVatRate));
+                      }
+                    }}
+                    className="w-4 h-4 accent-emerald-600"
+                  />
+                </label>
+                {editVatApplicable && (
+                  <div className="space-y-2 pt-1 border-t border-emerald-200">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">VAT Rate (%)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={editVatRate}
+                          onChange={(e) => {
+                            setEditVatRate(e.target.value);
+                            if (editAmount) setEditVatAmount(calcInclusiveVat(editAmount, e.target.value));
+                          }}
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">VAT Amount (BHD)</label>
+                        <input
+                          type="number"
+                          step="0.001"
+                          value={editVatAmount}
+                          onChange={(e) => setEditVatAmount(e.target.value)}
+                          placeholder="0.000"
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono font-bold text-emerald-800"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 items-center">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-emerald-900 mb-0.5">Supplier VAT TRN (Opt.)</label>
+                        <input
+                          type="text"
+                          value={editSupplierTrn}
+                          onChange={(e) => setEditSupplierTrn(e.target.value)}
+                          placeholder="2000..."
+                          className="w-full px-2.5 py-1.5 border border-emerald-300 rounded-lg bg-white font-mono"
+                        />
+                      </div>
+                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-900 pt-4 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editIsRecoverableVat}
+                          onChange={(e) => setEditIsRecoverableVat(e.target.checked)}
+                          className="w-3.5 h-3.5 accent-emerald-600"
+                        />
+                        <span>Recoverable in VAT Return</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div>

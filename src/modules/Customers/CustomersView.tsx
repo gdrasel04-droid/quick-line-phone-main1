@@ -18,11 +18,14 @@ import {
   Archive,
   RotateCcw,
   AlertTriangle,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Customer } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { CustomerStatementModal } from './components/CustomerStatementModal';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 
@@ -42,6 +45,7 @@ export const CustomersView: React.FC = () => {
   const [statementCustomer, setStatementCustomer] = useState<Customer | null>(null);
   const [collectDueCustomer, setCollectDueCustomer] = useState<Customer | null>(null);
   const [actionNotice, setActionNotice] = useState<string>('');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Advance Deposit / Refund / Correction Modal state
   const [advanceModalCustomer, setAdvanceModalCustomer] = useState<Customer | null>(null);
@@ -308,6 +312,93 @@ export const CustomersView: React.FC = () => {
     setIsEditingNotes(false);
   };
 
+  const shopSettings = storage.getShopSettings();
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadCustomersPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const fDue = filteredCustomers.reduce((s, c) => s + (c.dueBalance ?? c.balanceDue ?? 0), 0);
+      const fAdv = filteredCustomers.reduce((s, c) => s + (c.advanceBalance || 0), 0);
+      await downloadReportPdf({
+        fileName: `Customers_Directory_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'CUSTOMER DIRECTORY & CREDIT LEDGER',
+        subtitle: `${filteredCustomers.length} Customer Record(s)`,
+        periodLabel: filterDueOnly ? 'Outstanding Due Only' : 'All Matching Customers',
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Total Customers', value: String(filteredCustomers.length), tone: 'blue' },
+          { label: 'Total Receivables Due', value: formatBHD(fDue), tone: fDue > 0 ? 'amber' : 'emerald' },
+          { label: 'Total Advances Held', value: formatBHD(fAdv), tone: 'indigo' },
+        ],
+        sections: [
+          {
+            title: `Customers (${filteredCustomers.length})`,
+            columns: [
+              { key: 'name', label: 'Customer Name', widthRatio: 1.6, bold: true },
+              { key: 'phone', label: 'Phone', widthRatio: 1.0 },
+              { key: 'cpr', label: 'CPR', widthRatio: 0.9 },
+              { key: 'purch', label: 'Purchased', align: 'right', widthRatio: 0.9 },
+              { key: 'paid', label: 'Paid', align: 'right', widthRatio: 0.9 },
+              { key: 'due', label: 'Due (BHD)', align: 'right', widthRatio: 0.9, bold: true },
+              { key: 'adv', label: 'Advance', align: 'right', widthRatio: 0.85 },
+            ],
+            rows: filteredCustomers.map((c) => ({
+              name: c.name,
+              phone: c.phone || '-',
+              cpr: c.cprNumber || '-',
+              purch: (c.totalPurchases || 0).toFixed(3),
+              paid: getCustomerTotalPaid(c).toFixed(3),
+              due: (c.dueBalance ?? c.balanceDue ?? 0).toFixed(3),
+              adv: (c.advanceBalance || 0).toFixed(3),
+            })),
+          },
+        ],
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadCustomersExcel = () => {
+    exportReportToExcel({
+      fileName: `Customers_Directory_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'CUSTOMER DIRECTORY & CREDIT LEDGER',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel: `Filtered (${filteredCustomers.length} Clients)`,
+      summaryRows: [
+        { label: 'Filtered Outstanding Due (BHD)', value: filteredCustomers.reduce((s, c) => s + (c.dueBalance ?? c.balanceDue ?? 0), 0) },
+        { label: 'Filtered Advance Balances (BHD)', value: filteredCustomers.reduce((s, c) => s + (c.advanceBalance || 0), 0) },
+      ],
+      sheets: [
+        {
+          sheetName: 'Customers',
+          headers: ['Customer Name', 'Phone', 'CPR Number', 'Email', 'Address', 'Total Purchases', 'Total Paid', 'Current Due', 'Advance Balance', 'Status', 'Notes'],
+          rows: filteredCustomers.map((c) => [
+            c.name,
+            c.phone || '',
+            c.cprNumber || '',
+            c.email || '',
+            c.address || '',
+            c.totalPurchases || 0,
+            getCustomerTotalPaid(c),
+            c.dueBalance ?? c.balanceDue ?? 0,
+            c.advanceBalance || 0,
+            c.status || 'active',
+            c.notes || '',
+          ]),
+        },
+      ],
+    });
+  };
+
   return (
     <div className="space-y-5 pb-12">
       {/* Header */}
@@ -321,14 +412,33 @@ export const CustomersView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAddModalOpen(true)}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all"
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Customer</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadCustomersPdf}
+            disabled={isExportingPdf}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadCustomersExcel}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAddModalOpen(true)}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Customer</span>
+          </button>
+        </div>
       </div>
 
       {/* Stats Bar */}

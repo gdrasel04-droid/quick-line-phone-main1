@@ -36,9 +36,12 @@ import {
   Ban,
   Power,
   FileCheck,
+  ArrowRightLeft,
+  Download,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import {
   CashBankTransaction,
   CashBankSource,
@@ -159,6 +162,17 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
 
   // Delete Cheque Modal
   const [deleteChequeTarget, setDeleteChequeTarget] = useState<ChequeRecord | null>(null);
+
+  // Inter-Bank Transfer Modal
+  const [transferModalOpen, setTransferModalOpen] = useState<boolean>(false);
+  const [trfFromAcctId, setTrfFromAcctId] = useState<string>('');
+  const [trfToAcctId, setTrfToAcctId] = useState<string>('');
+  const [trfAmount, setTrfAmount] = useState<string>('');
+  const [trfDate, setTrfDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [trfReference, setTrfReference] = useState<string>('');
+  const [trfNotes, setTrfNotes] = useState<string>('');
+  const [trfError, setTrfError] = useState<string>('');
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
 
   // User Notifications
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
@@ -632,9 +646,285 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
     };
   }, [cheques]);
 
+  // Inter-Bank Transfer Helpers
+  const handleOpenTransferModal = () => {
+    if (!canEditCashBank) {
+      showPermError('Access Denied: Permission required to record Inter-Bank Transfers.');
+      return;
+    }
+    if (activeBankAccounts.length < 2) {
+      showPermError('At least 2 active bank accounts are required to perform an Inter-Bank Transfer.');
+      return;
+    }
+    setTrfFromAcctId(activeBankAccounts[0].id);
+    setTrfToAcctId(activeBankAccounts[1].id);
+    setTrfAmount('');
+    setTrfDate(new Date().toISOString().slice(0, 10));
+    setTrfReference('');
+    setTrfNotes('');
+    setTrfError('');
+    setTransferModalOpen(true);
+  };
+
+  const handleSaveTransfer = (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = parseFloat(trfAmount);
+    if (isNaN(amt) || amt <= 0) {
+      setTrfError('Please enter a valid positive transfer amount in BHD.');
+      return;
+    }
+    if (!trfFromAcctId || !trfToAcctId || trfFromAcctId === trfToAcctId) {
+      setTrfError('Source and Destination bank accounts must be different.');
+      return;
+    }
+    const res = storage.recordInterBankTransfer({
+      fromBankAccountId: trfFromAcctId,
+      toBankAccountId: trfToAcctId,
+      amount: amt,
+      date: trfDate,
+      reference: trfReference,
+      notes: trfNotes,
+    });
+    if (!res.success) {
+      setTrfError(res.error || 'Failed to record inter-bank transfer.');
+      return;
+    }
+    showSuccess(`Inter-Bank Transfer of ${formatBHD(amt)} recorded (P&L unaffected).`);
+    setTransferModalOpen(false);
+  };
+
   // Printable Report Trigger
   const handlePrintLedger = () => {
     window.print();
+  };
+
+  const shopSettings = useMemo(() => storage.getShopSettings(), [storage, state.settings]);
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadTabPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      if (activeTab === 'ledger') {
+        const totalIn = filteredTransactions
+          .filter((t) => t.direction === 'in')
+          .reduce((s, t) => s + t.amount, 0);
+        const totalOut = filteredTransactions
+          .filter((t) => t.direction === 'out')
+          .reduce((s, t) => s + t.amount, 0);
+        await downloadReportPdf({
+          fileName: `Cash_Bank_Ledger_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'CASH & BANK LEDGER STATEMENT',
+          subtitle: `${filteredTransactions.length} Matching Transaction(s)`,
+          periodLabel: `Filter: ${dateRange.toUpperCase()}`,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Main Cash Balance', value: formatBHD(summary.cashBalance), tone: 'emerald' },
+            { label: 'Total Bank Balance', value: formatBHD(summary.bankBalance), tone: 'blue' },
+            { label: 'Filtered Inflows', value: `+${formatBHD(totalIn)}`, tone: 'emerald' },
+            { label: 'Filtered Outflows', value: `-${formatBHD(totalOut)}`, tone: 'rose' },
+          ],
+          sections: [
+            {
+              title: `Ledger Transactions (${filteredTransactions.length})`,
+              columns: [
+                { key: 'date', label: 'Date', widthRatio: 0.9 },
+                { key: 'src', label: 'Channel', widthRatio: 0.9 },
+                { key: 'type', label: 'Type', widthRatio: 1.1 },
+                { key: 'ref', label: 'Reference', widthRatio: 1.0, bold: true },
+                { key: 'party', label: 'Party / Account', widthRatio: 1.4 },
+                { key: 'dir', label: 'Dir', widthRatio: 0.5 },
+                { key: 'amt', label: 'Amount (BHD)', align: 'right', widthRatio: 0.95, bold: true },
+              ],
+              rows: filteredTransactions.map((tx) => ({
+                date: tx.date,
+                src: tx.bankAccountName ? `${tx.source.toUpperCase()} (${tx.bankAccountName})` : tx.source.toUpperCase(),
+                type: tx.typeLabel || tx.type,
+                ref: tx.reference || '-',
+                party: tx.partyName || '-',
+                dir: tx.direction === 'in' ? 'IN' : 'OUT',
+                amt: `${tx.direction === 'in' ? '+' : '-'}${tx.amount.toFixed(3)}`,
+              })),
+            },
+          ],
+        });
+      } else if (activeTab === 'bank_accounts') {
+        const accounts = summary.accountBalances || [];
+        await downloadReportPdf({
+          fileName: `Bank_Accounts_Summary_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'CORPORATE BANK ACCOUNTS SUMMARY',
+          subtitle: `${accounts.length} Bank Account(s) • Total Bank Liquidity: ${formatBHD(summary.bankBalance)}`,
+          periodLabel: `As of ${new Date().toISOString().slice(0, 10)}`,
+          settings: shopSettings,
+          shopName,
+          summaryCards: [
+            { label: 'Total Bank Balance', value: formatBHD(summary.bankBalance), tone: 'blue' },
+            { label: 'Active Accounts', value: String(activeBankAccounts.length), tone: 'slate' },
+          ],
+          sections: [
+            {
+              title: `Bank Accounts (${accounts.length})`,
+              columns: [
+                { key: 'bank', label: 'Bank Name', widthRatio: 1.3, bold: true },
+                { key: 'acct', label: 'Account Name', widthRatio: 1.4 },
+                { key: 'num', label: 'Account No.', widthRatio: 1.2 },
+                { key: 'open', label: 'Opening', align: 'right', widthRatio: 0.9 },
+                { key: 'in', label: 'Inflows', align: 'right', widthRatio: 0.9 },
+                { key: 'out', label: 'Outflows', align: 'right', widthRatio: 0.9 },
+                { key: 'bal', label: 'Live Balance', align: 'right', widthRatio: 1.0, bold: true },
+              ],
+              rows: accounts.map((ab) => ({
+                bank: ab.account.bankName,
+                acct: ab.account.accountName,
+                num: ab.account.accountNumber,
+                open: ab.openingBalance.toFixed(3),
+                in: ab.totalIn.toFixed(3),
+                out: ab.totalOut.toFixed(3),
+                bal: ab.currentBalance.toFixed(3),
+              })),
+            },
+          ],
+        });
+      } else if (activeTab === 'cheques') {
+        await downloadReportPdf({
+          fileName: `Cheques_PDC_Register_${new Date().toISOString().slice(0, 10)}.pdf`,
+          title: 'CHEQUES & POST-DATED CHEQUES (PDC) REGISTER',
+          subtitle: `${filteredCheques.length} Matching Cheque(s) • Cleared cheques only impact bank balance`,
+          periodLabel: `Status: ${chequeStatusFilter.toUpperCase()}`,
+          settings: shopSettings,
+          shopName,
+          orientation: 'landscape',
+          summaryCards: [
+            { label: 'Pending In', value: formatBHD(chequeSummary.pendingInAmount), tone: 'emerald' },
+            { label: 'Pending Out', value: formatBHD(chequeSummary.pendingOutAmount), tone: 'amber' },
+            { label: 'Cleared In', value: formatBHD(chequeSummary.clearedInAmount), tone: 'blue' },
+            { label: 'Cleared Out', value: formatBHD(chequeSummary.clearedOutAmount), tone: 'rose' },
+          ],
+          sections: [
+            {
+              title: `Cheque & PDC Register (${filteredCheques.length})`,
+              columns: [
+                { key: 'no', label: 'Cheque #', widthRatio: 0.9, bold: true },
+                { key: 'dir', label: 'Direction', widthRatio: 0.8 },
+                { key: 'party', label: 'Party', widthRatio: 1.4 },
+                { key: 'bank', label: 'Bank', widthRatio: 1.1 },
+                { key: 'issue', label: 'Issue Date', widthRatio: 0.85 },
+                { key: 'due', label: 'Due Date', widthRatio: 0.85 },
+                { key: 'status', label: 'Status', widthRatio: 0.85, bold: true },
+                { key: 'amt', label: 'Amount (BHD)', align: 'right', widthRatio: 0.9, bold: true },
+              ],
+              rows: filteredCheques.map((ch) => ({
+                no: ch.chequeNumber,
+                dir: ch.direction === 'incoming' ? 'Incoming' : 'Outgoing',
+                party: ch.partyName,
+                bank: ch.bankAccountName || ch.bankName,
+                issue: ch.issueDate,
+                due: ch.dueDate,
+                status: ch.status.toUpperCase(),
+                amt: ch.amount.toFixed(3),
+              })),
+            },
+          ],
+        });
+      }
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadTabExcel = () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (activeTab === 'ledger') {
+      exportReportToExcel({
+        fileName: `Cash_Bank_Ledger_${todayIso}.xlsx`,
+        reportTitle: 'CASH & BANK LEDGER STATEMENT',
+        shopName,
+        shopAddress: shopSettings?.address || shopSettings?.location,
+        shopPhone: shopSettings?.phone,
+        shopCr: shopSettings?.crNumber,
+        shopVat: shopSettings?.vatNumber,
+        periodLabel: `Filter: ${dateRange.toUpperCase()}`,
+        summaryRows: [
+          { label: 'Main Shop Cash Balance (BHD)', value: summary.cashBalance },
+          { label: 'Total Corporate Bank Balance (BHD)', value: summary.bankBalance },
+        ],
+        sheets: [
+          {
+            sheetName: 'Cash & Bank Ledger',
+            title: `All Matching Transactions (${filteredTransactions.length})`,
+            headers: ['Date', 'Source', 'Bank Account', 'Direction', 'Type', 'Reference', 'Party', 'Method', 'Amount (BHD)', 'Notes'],
+            rows: filteredTransactions.map((tx) => [
+              tx.date,
+              tx.source,
+              tx.bankAccountName || tx.bankName || '',
+              tx.direction.toUpperCase(),
+              tx.typeLabel || tx.type,
+              tx.reference || '',
+              tx.partyName || '',
+              tx.paymentMethod || '',
+              tx.direction === 'in' ? tx.amount : -tx.amount,
+              tx.notes || '',
+            ]),
+          },
+        ],
+      });
+    } else if (activeTab === 'bank_accounts') {
+      const accounts = summary.accountBalances || [];
+      exportReportToExcel({
+        fileName: `Bank_Accounts_Summary_${todayIso}.xlsx`,
+        reportTitle: 'CORPORATE BANK ACCOUNTS SUMMARY',
+        shopName,
+        periodLabel: `As of ${todayIso}`,
+        summaryRows: [{ label: 'Total Bank Liquidity (BHD)', value: summary.bankBalance }],
+        sheets: [
+          {
+            sheetName: 'Bank Accounts',
+            headers: ['Bank Name', 'Account Name', 'Account No', 'IBAN', 'Status', 'Opening Balance', 'Total In', 'Total Out', 'Current Balance'],
+            rows: accounts.map((ab) => [
+              ab.account.bankName,
+              ab.account.accountName,
+              ab.account.accountNumber,
+              ab.account.iban || '',
+              ab.account.active !== false ? 'Active' : 'Inactive',
+              ab.openingBalance,
+              ab.totalIn,
+              ab.totalOut,
+              ab.currentBalance,
+            ]),
+          },
+        ],
+      });
+    } else if (activeTab === 'cheques') {
+      exportReportToExcel({
+        fileName: `Cheques_PDC_Register_${todayIso}.xlsx`,
+        reportTitle: 'CHEQUES & PDC REGISTER',
+        shopName,
+        periodLabel: `Filter: ${chequeStatusFilter.toUpperCase()}`,
+        sheets: [
+          {
+            sheetName: 'Cheques & PDC',
+            headers: ['Cheque No', 'Direction', 'Party Type', 'Party Name', 'Bank Name', 'Shop Bank Account', 'Issue Date', 'Due Date', 'Cleared Date', 'Status', 'Amount (BHD)', 'Reference', 'Notes'],
+            rows: filteredCheques.map((ch) => [
+              ch.chequeNumber,
+              ch.direction,
+              ch.partyType,
+              ch.partyName,
+              ch.bankName,
+              ch.bankAccountName || '',
+              ch.issueDate,
+              ch.dueDate,
+              ch.clearedDate || '',
+              ch.status.toUpperCase(),
+              ch.amount,
+              ch.referenceNo || '',
+              ch.notes || '',
+            ]),
+          },
+        ],
+      });
+    }
   };
 
   return (
@@ -691,38 +981,73 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={handleOpenAddBankAccount}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Bank Account</span>
           </button>
 
+          {activeBankAccounts.length >= 2 && (
+            <button
+              type="button"
+              onClick={handleOpenTransferModal}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-teal-700 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 transition shadow-xs cursor-pointer"
+              title="Move funds between two shop bank accounts (does not inflate Sales or Expenses)"
+            >
+              <ArrowRightLeft className="w-4 h-4" />
+              <span>Bank Transfer</span>
+            </button>
+          )}
+
           <button
+            type="button"
             onClick={handleOpenAddCheque}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition shadow-xs cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Cheque / PDC</span>
           </button>
 
           <button
+            type="button"
             onClick={handleOpenOpeningModal}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs cursor-pointer"
             title={canEditOpeningBalances ? 'Configure Cash & Bank Opening Balances' : 'Edit permission required'}
           >
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
-            <span>Set Opening Balances</span>
+            <span>Opening Balances</span>
           </button>
 
           <button
+            type="button"
+            onClick={handleDownloadTabPdf}
+            disabled={isExportingPdf}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg transition shadow-xs cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadTabExcel}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition shadow-xs cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handlePrintLedger}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 transition shadow-xs cursor-pointer"
           >
             <Printer className="w-4 h-4 text-gray-500" />
-            <span>Print Ledger</span>
+            <span>Print</span>
           </button>
         </div>
       </div>
@@ -1530,14 +1855,26 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                 Configure multiple bank accounts. Single active account auto-selects at POS; multiple accounts prompt selection during Bank / BenefitPay / Card checkout.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleOpenAddBankAccount}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add New Bank Account</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeBankAccounts.length >= 2 && (
+                <button
+                  type="button"
+                  onClick={handleOpenTransferModal}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg shadow-xs cursor-pointer"
+                >
+                  <ArrowRightLeft className="w-4 h-4" />
+                  <span>Transfer Between Accounts</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleOpenAddBankAccount}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg shadow-xs cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add New Bank Account</span>
+              </button>
+            </div>
           </div>
 
           {bankAccounts.length === 0 ? (
@@ -3339,6 +3676,138 @@ export const CashBankView: React.FC<CashBankViewProps> = ({ onNavigateModule }) 
                 Confirm Delete
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Inter-Bank Transfer Modal */}
+      {transferModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-2xs">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 relative">
+            <button
+              type="button"
+              onClick={() => setTransferModalOpen(false)}
+              className="absolute right-4 top-4 text-gray-400 hover:text-gray-600 p-1 rounded-lg"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="flex items-center gap-3 mb-4">
+              <div className="p-2.5 bg-teal-50 text-teal-700 rounded-xl border border-teal-200">
+                <ArrowRightLeft className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-gray-900">Inter-Bank Fund Transfer</h3>
+                <p className="text-xs text-gray-500">Moves balance between bank accounts without affecting P&amp;L</p>
+              </div>
+            </div>
+
+            {trfError && (
+              <div className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                {trfError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveTransfer} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">From Bank Account *</label>
+                <select
+                  required
+                  value={trfFromAcctId}
+                  onChange={(e) => setTrfFromAcctId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-900 font-semibold"
+                >
+                  {activeBankAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">To Bank Account *</label>
+                <select
+                  required
+                  value={trfToAcctId}
+                  onChange={(e) => setTrfToAcctId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-900 font-semibold"
+                >
+                  {activeBankAccounts.map((acc) => (
+                    <option key={acc.id} value={acc.id}>
+                      {acc.bankName} — {acc.accountName} ({acc.accountNumber})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Transfer Amount (BHD) *</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0.001"
+                    required
+                    value={trfAmount}
+                    onChange={(e) => setTrfAmount(e.target.value)}
+                    placeholder="0.000"
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 font-mono font-bold text-gray-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-gray-700 mb-1">Transfer Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={trfDate}
+                    onChange={(e) => setTrfDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Reference / Fawri+ Ref (Optional)</label>
+                <input
+                  type="text"
+                  value={trfReference}
+                  onChange={(e) => setTrfReference(e.target.value)}
+                  placeholder="e.g. FAWRI-90881"
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-gray-700 mb-1">Notes (Optional)</label>
+                <input
+                  type="text"
+                  value={trfNotes}
+                  onChange={(e) => setTrfNotes(e.target.value)}
+                  placeholder="Optional internal transfer note"
+                  className="w-full px-3 py-2 rounded-lg border border-gray-300 text-gray-900"
+                />
+              </div>
+
+              <div className="p-2.5 bg-teal-50 border border-teal-200 rounded-lg text-[11px] text-teal-900">
+                Creates matched Outflow &amp; Inflow bank ledger entries. Excluded from Sales, Expenses, and P&amp;L totals.
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setTransferModalOpen(false)}
+                  className="px-4 py-2 font-semibold text-gray-700 hover:bg-gray-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-lg shadow-xs"
+                >
+                  Confirm Transfer
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -21,11 +21,14 @@ import {
   ArrowRight,
   Package,
   Barcode,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { PurchaseOrder, PurchaseItem, ProductCategory, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { NewPurchaseModal } from './components/NewPurchaseModal';
 import { BarcodePrintModal, BarcodePrintItem } from './components/BarcodePrintModal';
 
@@ -45,6 +48,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   const [selectedPO, setSelectedPO] = useState<PurchaseOrder | null>(null);
   const [printPO, setPrintPO] = useState<PurchaseOrder | null>(null);
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('a4');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   // Pay Due Modal State
   const [payModalOpen, setPayModalOpen] = useState(false);
@@ -194,6 +198,97 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
     setPrintFormat('a4');
   };
 
+  const shopSettings = storage.getShopSettings();
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadPurchasesPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const fTotal = filteredPurchases.reduce((s, p) => s + (p.grandTotal || 0), 0);
+      const fPaid = filteredPurchases.reduce((s, p) => s + (p.paidAmount || 0), 0);
+      const fDue = filteredPurchases.reduce((s, p) => s + (p.dueAmount || 0), 0);
+      await downloadReportPdf({
+        fileName: `Purchase_Orders_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'PURCHASE ORDERS REGISTER',
+        subtitle: `${filteredPurchases.length} Matching Purchase Order(s)`,
+        periodLabel: statusFilter === 'all' ? 'All Statuses' : `Status: ${statusFilter.toUpperCase()}`,
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Total Purchased', value: formatBHD(fTotal), tone: 'blue' },
+          { label: 'Paid to Suppliers', value: formatBHD(fPaid), tone: 'emerald' },
+          { label: 'Outstanding Due', value: formatBHD(fDue), tone: fDue > 0 ? 'rose' : 'slate' },
+        ],
+        sections: [
+          {
+            title: `Purchase Orders (${filteredPurchases.length})`,
+            columns: [
+              { key: 'po', label: 'PO Number', widthRatio: 1.0, bold: true },
+              { key: 'inv', label: 'Supplier Inv #', widthRatio: 1.0 },
+              { key: 'date', label: 'Date', widthRatio: 0.9 },
+              { key: 'supp', label: 'Supplier', widthRatio: 1.6 },
+              { key: 'status', label: 'Status', widthRatio: 0.8 },
+              { key: 'total', label: 'Grand Total', align: 'right', widthRatio: 0.9, bold: true },
+              { key: 'paid', label: 'Paid', align: 'right', widthRatio: 0.85 },
+              { key: 'due', label: 'Due', align: 'right', widthRatio: 0.85, bold: true },
+            ],
+            rows: filteredPurchases.map((po) => ({
+              po: po.purchaseNumber,
+              inv: po.supplierInvoiceNo || '-',
+              date: (po.date || po.createdAt || '').slice(0, 10),
+              supp: po.supplierName || '-',
+              status: po.paymentStatus.toUpperCase(),
+              total: (po.grandTotal || 0).toFixed(3),
+              paid: (po.paidAmount || 0).toFixed(3),
+              due: (po.dueAmount || 0).toFixed(3),
+            })),
+          },
+        ],
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadPurchasesExcel = () => {
+    exportReportToExcel({
+      fileName: `Purchase_Orders_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'PURCHASE ORDERS REGISTER',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel: `Filtered (${filteredPurchases.length} Orders)`,
+      summaryRows: [
+        { label: 'Filtered Purchase Value (BHD)', value: filteredPurchases.reduce((s, p) => s + (p.grandTotal || 0), 0) },
+        { label: 'Filtered Outstanding Due (BHD)', value: filteredPurchases.reduce((s, p) => s + (p.dueAmount || 0), 0) },
+      ],
+      sheets: [
+        {
+          sheetName: 'Purchase Orders',
+          headers: ['PO Number', 'Supplier Invoice', 'Date', 'Supplier', 'Items Count', 'Subtotal', 'VAT', 'Grand Total', 'Paid', 'Due', 'Status', 'Method'],
+          rows: filteredPurchases.map((po) => [
+            po.purchaseNumber,
+            po.supplierInvoiceNo || '',
+            po.date || po.createdAt || '',
+            po.supplierName || '',
+            (po.items || []).reduce((s, it) => s + (it.quantity || 1), 0),
+            po.subtotal || 0,
+            po.vatAmount || 0,
+            po.grandTotal || 0,
+            po.paidAmount || 0,
+            po.dueAmount || 0,
+            po.paymentStatus,
+            po.paymentMethod || '',
+          ]),
+        },
+      ],
+    });
+  };
+
   return (
     <div className="space-y-5 pb-12">
       {/* Header */}
@@ -207,15 +302,34 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
           </p>
         </div>
 
-        <button
-          type="button"
-          id="btn-main-purchase"
-          onClick={handleOpenAddModal}
-          className="flex items-center gap-2 px-4.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-extrabold text-xs shadow-sm hover:shadow-blue-500/20 transition-all cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>New Purchase</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadPurchasesPdf}
+            disabled={isExportingPdf}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadPurchasesExcel}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+          <button
+            type="button"
+            id="btn-main-purchase"
+            onClick={handleOpenAddModal}
+            className="flex items-center gap-2 px-4.5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white font-extrabold text-xs shadow-sm hover:shadow-blue-500/20 transition-all cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>New Purchase</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Cards */}

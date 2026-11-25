@@ -16,11 +16,14 @@ import {
   RotateCcw,
   AlertTriangle,
   FileText,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Supplier } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { SupplierStatementModal } from './components/SupplierStatementModal';
 
 export const SuppliersView: React.FC = () => {
@@ -38,6 +41,7 @@ export const SuppliersView: React.FC = () => {
   const [payMethod, setPayMethod] = useState('bank_transfer');
   const [actionNotice, setActionNotice] = useState<string>('');
   const [statementSupplier, setStatementSupplier] = useState<Supplier | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const permissions = storage.getUserPermissions();
   const canDeleteSupplier = permissions.isSuperAdmin || permissions.isAdmin || permissions.canDeleteRecords;
@@ -190,6 +194,90 @@ export const SuppliersView: React.FC = () => {
     setSelectedSupplier(null);
   };
 
+  const shopSettings = storage.getShopSettings();
+  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+
+  const handleDownloadSuppliersPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const fDue = filteredSuppliers.reduce((s, x) => s + (x.dueBalance ?? x.balanceDue ?? 0), 0);
+      const fPurch = filteredSuppliers.reduce((s, x) => s + (x.totalPurchased || x.totalPurchases || 0), 0);
+      await downloadReportPdf({
+        fileName: `Suppliers_Directory_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'SUPPLIER & WHOLESALER DIRECTORY',
+        subtitle: `${filteredSuppliers.length} Matching Vendor(s)`,
+        periodLabel: showArchived ? 'All Vendors (Incl. Archived)' : 'Active Vendors',
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Vendors Listed', value: String(filteredSuppliers.length), tone: 'blue' },
+          { label: 'Total Stock Sourced', value: formatBHD(fPurch), tone: 'slate' },
+          { label: 'Total Payable Due', value: formatBHD(fDue), tone: fDue > 0 ? 'rose' : 'emerald' },
+        ],
+        sections: [
+          {
+            title: `Suppliers (${filteredSuppliers.length})`,
+            columns: [
+              { key: 'comp', label: 'Company Name', widthRatio: 1.7, bold: true },
+              { key: 'contact', label: 'Contact', widthRatio: 1.1 },
+              { key: 'phone', label: 'Phone', widthRatio: 0.95 },
+              { key: 'trn', label: 'VAT TRN', widthRatio: 1.0 },
+              { key: 'purch', label: 'Total Purchased', align: 'right', widthRatio: 1.0 },
+              { key: 'due', label: 'Due (BHD)', align: 'right', widthRatio: 1.0, bold: true },
+            ],
+            rows: filteredSuppliers.map((s) => ({
+              comp: s.companyName || s.name || '-',
+              contact: s.contactPerson || '-',
+              phone: s.phone || '-',
+              trn: s.vatNumber || '-',
+              purch: (s.totalPurchased || s.totalPurchases || 0).toFixed(3),
+              due: (s.dueBalance ?? s.balanceDue ?? 0).toFixed(3),
+            })),
+          },
+        ],
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadSuppliersExcel = () => {
+    exportReportToExcel({
+      fileName: `Suppliers_Directory_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'SUPPLIER & WHOLESALER DIRECTORY',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel: `Filtered (${filteredSuppliers.length} Vendors)`,
+      summaryRows: [
+        { label: 'Filtered Outstanding Due (BHD)', value: filteredSuppliers.reduce((s, x) => s + (x.dueBalance ?? x.balanceDue ?? 0), 0) },
+      ],
+      sheets: [
+        {
+          sheetName: 'Suppliers',
+          headers: ['Company Name', 'Contact Person', 'Phone', 'Email', 'CR / CPR', 'VAT TRN', 'Address', 'Total Purchased', 'Due Balance', 'Status', 'Notes'],
+          rows: filteredSuppliers.map((s) => [
+            s.companyName || s.name || '',
+            s.contactPerson || '',
+            s.phone || '',
+            s.email || '',
+            s.crNumber || s.cprNumber || '',
+            s.vatNumber || '',
+            s.address || '',
+            s.totalPurchased || s.totalPurchases || 0,
+            s.dueBalance ?? s.balanceDue ?? 0,
+            s.status || 'active',
+            s.notes || '',
+          ]),
+        },
+      ],
+    });
+  };
+
   return (
     <div className="space-y-5 pb-12">
       {/* Header */}
@@ -203,14 +291,33 @@ export const SuppliersView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAddModalOpen(true)}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Supplier</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadSuppliersPdf}
+            disabled={isExportingPdf}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <Download className="w-4 h-4" />
+            <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleDownloadSuppliersExcel}
+            className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-all cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>Download Excel (.xlsx)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAddModalOpen(true)}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm transition-all cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Supplier</span>
+          </button>
+        </div>
       </div>
 
       {/* KPI Cards */}

@@ -291,6 +291,7 @@ export interface PurchaseItem {
   total: number;
   imeis?: string[];
   warranty?: string;
+  taxTreatment?: TaxTreatment;
   shopId?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -461,6 +462,7 @@ export interface SaleItem {
   taxAmount?: number;
   totalInclVat?: number;
   sellingVatMode?: 'exclusive' | 'inclusive' | 'exempt';
+  taxTreatment?: TaxTreatment;
   returnStatus?: 'returned' | 'refunded' | null;
   isRefunded?: boolean;
   isReturned?: boolean;
@@ -594,6 +596,9 @@ export interface BusinessPaymentTransaction {
   partyPhone?: string;
   reference?: string; // Optional reference / cheque / bank slip / invoice reference
   notes?: string;
+  isInterBankTransfer?: boolean;
+  transferPairId?: string;
+  transferAccountName?: string;
   createdById?: string;
   createdByName?: string;
   shopId?: string;
@@ -804,6 +809,12 @@ export interface Expense {
   recordedBy?: string;
   paidTo?: string;
   notes?: string;
+  vatApplicable?: boolean;
+  vatRate?: number;
+  vatAmount?: number;
+  isRecoverableVat?: boolean;
+  supplierName?: string;
+  supplierTrn?: string;
   shopId?: string;
   createdAt: string;
   updatedAt?: string;
@@ -1424,7 +1435,35 @@ export interface StoreSettings {
   appPasscodeHash?: string; // Salted SHA-256 hash (never plain text)
   appPasscodeSalt?: string; // Cryptographic salt
   appPasscodeUpdatedAt?: string;
+  balanceSheetConfig?: BalanceSheetConfig;
   updatedAt?: string;
+}
+
+export type TaxTreatment = 'standard' | 'zero_rated' | 'exempt' | 'out_of_scope';
+
+export interface BalanceSheetCustomLine {
+  id: string;
+  label: string;
+  amount: number;
+  notes?: string;
+}
+
+export interface BalanceSheetConfig {
+  openingOwnerCapital?: number | null;
+  additionalOwnerCapital?: number | null;
+  ownerDrawings?: number | null;
+  retainedEarnings?: number | null;
+  otherAssets?: number | null;
+  otherReceivables?: number | null;
+  unpaidExpenses?: number | null;
+  outstandingLoans?: number | null;
+  otherLiabilities?: number | null;
+  customAssets?: BalanceSheetCustomLine[];
+  customLiabilities?: BalanceSheetCustomLine[];
+  customEquity?: BalanceSheetCustomLine[];
+  notes?: string;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 export type ShopSettings = StoreSettings;
@@ -1509,7 +1548,9 @@ export type CashBankTransactionType =
   | 'business_payment_in'
   | 'business_payment_out'
   | 'cheque_cleared_in'
-  | 'cheque_cleared_out';
+  | 'cheque_cleared_out'
+  | 'bank_transfer_in'
+  | 'bank_transfer_out';
 
 export interface CashBankTransaction {
   id: string;
@@ -1856,7 +1897,9 @@ export type AuditActionCategory =
   | 'returns_refunds'
   | 'payments'
   | 'stock_adjustments'
-  | 'vat_adjustments';
+  | 'vat_adjustments'
+  | 'bank_accounts'
+  | 'cheques_pdc';
 
 export type AuditActionType =
   | 'sale_created'
@@ -1870,9 +1913,21 @@ export type AuditActionType =
   | 'purchase_updated'
   | 'payment_received'
   | 'payment_made'
+  | 'expense_created'
+  | 'expense_updated'
+  | 'expense_deleted'
   | 'stock_adjusted'
   | 'vat_adjustment'
-  | 'vat_return_filed';
+  | 'vat_return_filed'
+  | 'bank_account_created'
+  | 'bank_account_updated'
+  | 'bank_account_deleted'
+  | 'bank_transfer'
+  | 'cheque_created'
+  | 'cheque_updated'
+  | 'cheque_status_changed'
+  | 'cheque_deleted'
+  | 'balance_sheet_config_updated';
 
 export interface AuditLogEntry {
   id: string;
@@ -1892,6 +1947,8 @@ export interface AuditLogEntry {
   vatAmount?: number;
   vatAdjustmentType?: 'output_vat' | 'input_vat' | 'credit_note' | 'debit_note' | 'bad_debt' | 'none';
   vatImpact?: number; // +/- impact on net VAT payable to NBR
+  beforeValue?: string;
+  afterValue?: string;
   details: string;
   metadata?: Record<string, any>;
   createdAt?: string;

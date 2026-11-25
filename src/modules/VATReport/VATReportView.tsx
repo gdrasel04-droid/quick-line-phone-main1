@@ -34,7 +34,7 @@ import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
 import {
   computeVatReport,
-  exportVatReportToCsv,
+  exportVatReportToExcel,
   generateVatReturnPdfBlob,
   saveVatRecoveryOverride,
   saveVatManualAdjustment,
@@ -45,7 +45,7 @@ import { resolveSaleVatPresentation } from '../../utils/invoiceDiscountSummary';
 import {
   getSynthesizedAuditLogs,
   recordAuditEvent,
-  exportAuditLogsToCsv,
+  exportAuditLogsToExcel,
   generateAuditLogsPdfBlob,
 } from '../../utils/auditLogger';
 import {
@@ -55,6 +55,7 @@ import {
   AuditActionCategory,
   PurchaseVatRecoveryOverride,
 } from '../../types';
+import { FileSpreadsheet, Lock } from 'lucide-react';
 
 interface VATReportViewProps {
   initialTab?: 'vat_report' | 'audit_log';
@@ -80,6 +81,9 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
   const { state, storage, activeUser } = useStorage();
 
   const [activeTab, setActiveTab] = useState<'vat_report' | 'audit_log'>(initialTab);
+  const [vatSubTab, setVatSubTab] = useState<
+    'overview' | 'sales_ledger' | 'input_ledger' | 'credit_notes' | 'periodic' | 'checklist'
+  >('overview');
   const [dateFilter, setDateFilter] = useState<VatDateFilter>('this_month');
   const [customStartDate, setCustomStartDate] = useState<string>('');
   const [customEndDate, setCustomEndDate] = useState<string>('');
@@ -88,6 +92,8 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
   const [recoveryModalSupplier, setRecoveryModalSupplier] = useState<any | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [isExportingAuditPdf, setIsExportingAuditPdf] = useState<boolean>(false);
+  const [showAllAuditRows, setShowAllAuditRows] = useState<boolean>(false);
+  const [showAllVatSales, setShowAllVatSales] = useState<boolean>(false);
   const [notification, setNotification] = useState<string | null>(null);
 
   // Manual VAT Adjustment Modal
@@ -197,15 +203,29 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       purchases: state.purchases || [],
       suppliers: state.suppliers || [],
       consignmentBatches: state.consignment_batches || [],
+      expenses: state.expenses || [],
+      creditNotes: state.credit_notes || [],
       settings: shopSettings,
       periodLabel,
       startDate: startDateStr,
       endDate: endDateStr,
       shopId: currentShopId,
     });
-  }, [state.sales, state.purchases, state.suppliers, state.consignment_batches, shopSettings, periodLabel, startDateStr, endDateStr, currentShopId]);
+  }, [
+    state.sales,
+    state.purchases,
+    state.suppliers,
+    state.consignment_batches,
+    state.expenses,
+    state.credit_notes,
+    shopSettings,
+    periodLabel,
+    startDateStr,
+    endDateStr,
+    currentShopId,
+  ]);
 
-  // Unified Audit Trail Logs
+  // Unified Audit Trail Logs (Immutable Read-Only View)
   const auditLogs: AuditLogEntry[] = useMemo(() => {
     return getSynthesizedAuditLogs({
       sales: state.sales || [],
@@ -213,11 +233,28 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       payments: state.payments || [],
       stockMovements: state.stock_movements || [],
       staffAssignmentLogs: state.staff_assignment_logs || [],
+      expenses: state.expenses || [],
+      bankAccounts: state.bank_accounts || [],
+      cheques: state.cheques || [],
+      businessPayments: state.business_payments || [],
       shopId: currentShopId,
       branches: state.branches || [],
       users: state.users || [],
     });
-  }, [state.sales, state.purchases, state.payments, state.stock_movements, state.staff_assignment_logs, currentShopId, state.branches, state.users]);
+  }, [
+    state.sales,
+    state.purchases,
+    state.payments,
+    state.stock_movements,
+    state.staff_assignment_logs,
+    state.expenses,
+    state.bank_accounts,
+    state.cheques,
+    state.business_payments,
+    currentShopId,
+    state.branches,
+    state.users,
+  ]);
 
   // Filtered Audit Logs based on category, search, and date
   const filteredAuditLogs = useMemo(() => {
@@ -305,13 +342,15 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
     }
   };
 
-  // Handle Excel/CSV Export for VAT
-  const handleExportVatCsv = () => {
-    exportVatReportToCsv(
+  // Handle Excel (.xlsx) Export for VAT
+  const handleExportVatExcel = () => {
+    exportVatReportToExcel(
       vatCalculation,
-      `bahrain_vat_return_${periodLabel.replace(/\s+/g, '_').toLowerCase()}.csv`
+      shopSettings,
+      shopName || 'QUICK BILL',
+      `bahrain_vat_return_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.xlsx`
     );
-    setNotification('VAT Report Excel/CSV file downloaded!');
+    setNotification('Multi-sheet Bahrain VAT Return Excel (.xlsx) downloaded!');
     setTimeout(() => setNotification(null), 3500);
   };
 
@@ -327,6 +366,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
         shopCr,
         categoryFilter: auditCategoryFilter,
         searchFilter: searchQuery,
+        settings: shopSettings,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -336,7 +376,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      setNotification('Audit Trail PDF downloaded successfully!');
+      setNotification('Audit Trail A4 PDF downloaded successfully!');
       setTimeout(() => setNotification(null), 3500);
     } catch (err) {
       console.error('Failed to export Audit PDF', err);
@@ -345,13 +385,16 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
     }
   };
 
-  // Handle Audit CSV Export
-  const handleExportAuditCsv = () => {
-    exportAuditLogsToCsv(
-      filteredAuditLogs,
-      `audit_trail_${periodLabel.replace(/\s+/g, '_').toLowerCase()}.csv`
-    );
-    setNotification('Audit Trail Excel/CSV file downloaded!');
+  // Handle Audit Excel (.xlsx) Export
+  const handleExportAuditExcel = () => {
+    exportAuditLogsToExcel({
+      logs: filteredAuditLogs,
+      periodLabel,
+      shopName: shopName || 'QUICK BILL',
+      settings: shopSettings,
+      fileName: `audit_trail_${periodLabel.replace(/[^a-zA-Z0-9]+/g, '_').toLowerCase()}.xlsx`,
+    });
+    setNotification('System Audit Log Excel (.xlsx) downloaded!');
     setTimeout(() => setNotification(null), 3500);
   };
 
@@ -490,20 +533,20 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                 type="button"
                 onClick={handleExportVatPdf}
                 disabled={isExportingPdf}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
                 title="Download official NBR standard VAT return declaration PDF"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{isExportingPdf ? 'Exporting...' : 'Export NBR PDF'}</span>
+                <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
               </button>
               <button
                 type="button"
-                onClick={handleExportVatCsv}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
-                title="Export report data to Excel / CSV"
+                onClick={handleExportVatExcel}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                title="Export full multi-sheet VAT workbook to Excel (.xlsx)"
               >
-                <FileText className="w-3.5 h-3.5" />
-                <span>Excel (CSV)</span>
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Download Excel (.xlsx)</span>
               </button>
             </>
           )}
@@ -514,20 +557,20 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                 type="button"
                 onClick={handleExportAuditPdf}
                 disabled={isExportingAuditPdf}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
                 title="Download A4 System Audit Trail PDF"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{isExportingAuditPdf ? 'Exporting...' : 'Audit PDF'}</span>
+                <span>{isExportingAuditPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
               </button>
               <button
                 type="button"
-                onClick={handleExportAuditCsv}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
-                title="Export Audit Trail to CSV"
+                onClick={handleExportAuditExcel}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                title="Export ALL filtered Audit Trail events to Excel (.xlsx)"
               >
-                <FileText className="w-3.5 h-3.5" />
-                <span>Audit CSV</span>
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Download Excel (.xlsx)</span>
               </button>
             </>
           )}
@@ -701,7 +744,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                     {formatBHD(vatCalculation.totalInputVatBilled)}
                   </div>
                   <div className="text-[11px] text-slate-500 flex justify-between border-t border-slate-100 pt-1.5">
-                    <span>Net Purchases Cost:</span>
+                    <span>Net Purchases Cost (Incl. Exp):</span>
                     <span className="font-mono font-bold text-slate-700">{formatBHD(vatCalculation.totalPurchasesNet)}</span>
                   </div>
                 </div>
@@ -747,34 +790,161 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                     {formatBHD(Math.abs(vatCalculation.estimatedNetVat))}
                   </div>
                   <div className="text-[11px] text-slate-600 border-t border-slate-200 pt-1.5 flex justify-between">
-                    <span>Tax Position:</span>
-                    <span className="font-bold">
-                      {vatCalculation.position === 'payable'
-                        ? 'Payment due to Bahrain NBR'
-                        : 'Carry-forward credit from NBR'}
+                    <span>Prev Period Variance:</span>
+                    <span className="font-mono font-bold">
+                      {vatCalculation.previousPeriodComparison.variance >= 0 ? '+' : ''}
+                      {formatBHD(vatCalculation.previousPeriodComparison.variance)}
                     </span>
                   </div>
                 </div>
               </div>
 
-              {/* Statutory Note on Input VAT Recoverability */}
+              {/* VAT Return Sub-Tabs Switcher */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-2xl border border-slate-200 w-fit text-xs">
+                {[
+                  { id: 'overview', label: 'NBR Boxes & Supplier Audit' },
+                  { id: 'sales_ledger', label: `Sales Output Ledger (${vatCalculation.salesVatLedger.length})` },
+                  { id: 'input_ledger', label: `Input VAT Ledger (${vatCalculation.inputVatLedger.length})` },
+                  { id: 'credit_notes', label: `Credit Notes & Adj (${vatCalculation.creditNoteLedger.length + vatCalculation.manualAdjustments.length})` },
+                  { id: 'periodic', label: 'Monthly & Quarterly' },
+                  { id: 'checklist', label: `NBR Pre-Filing Check (${vatCalculation.nbrChecklist.filter((c) => !c.passed).length} alerts)` },
+                ].map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setVatSubTab(st.id as any)}
+                    className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer whitespace-nowrap ${
+                      vatSubTab === st.id
+                        ? 'bg-white text-blue-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Statutory Note on Input VAT Recoverability & NBR Filing Notice */}
               <div className="p-3 bg-blue-50/80 border border-blue-200 rounded-xl text-xs text-blue-950 flex items-start gap-2.5">
                 <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
                 <div className="leading-relaxed">
-                  <strong>Bahrain NBR Input Tax Recovery Standard:</strong> Pursuant to Decree-Law No. (48) of 2018, input tax is only recoverable on purchases made from VAT-registered suppliers with a valid TRN and official tax invoices for business taxable activities. Unregistered suppliers, personal expenses, and blocked goods are excluded from recovery. You can audit and customize supplier eligibility in the table below.
+                  <strong>Bahrain NBR Standard Preparation Return (Decree-Law No. 48 of 2018):</strong> Standard-rated (10%), zero-rated (0%), exempt, and out-of-scope supplies alongside PO, consignment, and VAT-eligible expenses are reconciled below. Export the NBR PDF or Excel workbook for manual submission on the official NBR portal.
                 </div>
               </div>
 
+              {vatSubTab === 'overview' && (
+                <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                      <Calculator className="w-4 h-4 text-blue-600" />
+                      <span>Bahrain NBR VAT Return Return Boxes &amp; Tax Treatment Summary</span>
+                    </h3>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      Compared vs {vatCalculation.previousPeriodComparison.previousPeriodLabel}:{' '}
+                      <strong>{formatBHD(vatCalculation.previousPeriodComparison.prevEstimatedNetVat)}</strong>
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                          <th className="py-2 px-3 w-20">NBR Box</th>
+                          <th className="py-2 px-3">Supply / Deduction Classification</th>
+                          <th className="py-2 px-3 text-right">Net Base (BHD)</th>
+                          <th className="py-2 px-3 text-right">VAT Amount (BHD)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 1</td>
+                          <td className="py-2 px-3">Standard-Rated Domestic Sales ({vatCalculation.taxRate}%)</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.taxableSalesNet)}</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-emerald-700">{formatBHD(vatCalculation.outputVatCollected)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 2</td>
+                          <td className="py-2 px-3">Zero-Rated Supplies (0%)</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.zeroRatedSalesAmount)}</td>
+                          <td className="py-2 px-3 text-right font-mono">0.000 BHD</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 3</td>
+                          <td className="py-2 px-3">Exempt Supplies</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.exemptSalesAmount)}</td>
+                          <td className="py-2 px-3 text-right font-mono">0.000 BHD</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 3b</td>
+                          <td className="py-2 px-3">Out-of-Scope Transactions</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.outOfScopeSalesAmount)}</td>
+                          <td className="py-2 px-3 text-right font-mono">0.000 BHD</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 4</td>
+                          <td className="py-2 px-3">Sales Refunds &amp; Credit Notes ({vatCalculation.salesRefundCount})</td>
+                          <td className="py-2 px-3 text-right font-mono text-rose-600">-{formatBHD(vatCalculation.salesRefundNetAmount)}</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold text-rose-600">-{formatBHD(vatCalculation.salesRefundVatCredit)}</td>
+                        </tr>
+                        <tr className="bg-emerald-50/70 font-bold">
+                          <td className="py-2 px-3 font-mono">A</td>
+                          <td className="py-2 px-3">Total Net Output VAT Due (A)</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(Math.max(0, vatCalculation.taxableSalesNet - vatCalculation.salesRefundNetAmount))}</td>
+                          <td className="py-2 px-3 text-right font-mono text-emerald-800">{formatBHD(vatCalculation.netOutputVat)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 5</td>
+                          <td className="py-2 px-3">
+                            Input Supplies (PO + Consignment + VAT Expenses {vatCalculation.expenseInputVatBilled > 0 ? `incl. ${formatBHD(vatCalculation.expenseInputVatBilled)} exp VAT` : ''})
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.totalPurchasesNet)}</td>
+                          <td className="py-2 px-3 text-right font-mono text-blue-700">{formatBHD(vatCalculation.totalInputVatBilled)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 6</td>
+                          <td className="py-2 px-3">Blocked / Non-Recoverable Input Tax</td>
+                          <td className="py-2 px-3 text-right font-mono">-</td>
+                          <td className="py-2 px-3 text-right font-mono text-rose-600">-{formatBHD(vatCalculation.nonRecoverableInputVat)}</td>
+                        </tr>
+                        <tr className="bg-blue-50/70 font-bold">
+                          <td className="py-2 px-3 font-mono">B</td>
+                          <td className="py-2 px-3">Eligible Recoverable Input Tax (B)</td>
+                          <td className="py-2 px-3 text-right font-mono">{formatBHD(vatCalculation.totalPurchasesNet)}</td>
+                          <td className="py-2 px-3 text-right font-mono text-blue-800">{formatBHD(vatCalculation.eligibleRecoverableInputVat)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-2 px-3 font-mono font-bold text-slate-700">Box 8</td>
+                          <td className="py-2 px-3">Manual Adjustments &amp; Bad Debt Relief ({vatCalculation.manualAdjustments.length})</td>
+                          <td className="py-2 px-3 text-right font-mono">-</td>
+                          <td className="py-2 px-3 text-right font-mono font-bold">{formatBHD(vatCalculation.totalVatAdjustmentsImpact)}</td>
+                        </tr>
+                        <tr className={vatCalculation.position === 'payable' ? 'bg-rose-50 font-black' : 'bg-emerald-50 font-black'}>
+                          <td className="py-2.5 px-3 font-mono">NET</td>
+                          <td className="py-2.5 px-3">
+                            {vatCalculation.position === 'payable' ? 'Estimated Net VAT Payable to NBR (A - B + C)' : 'Estimated Net VAT Credit Carry-Forward (A - B + C)'}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono">-</td>
+                          <td className={`py-2.5 px-3 text-right font-mono text-sm ${vatCalculation.position === 'payable' ? 'text-rose-700' : 'text-emerald-700'}`}>
+                            {formatBHD(vatCalculation.estimatedNetVat)}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {vatSubTab === 'overview' && (
+                <>
               {/* Supplier-wise Purchases / Input VAT Breakdown */}
               <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden space-y-3 p-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
                       <Building2 className="w-4 h-4 text-blue-600" />
-                      <span>Supplier-wise Input VAT &amp; Recoverability Audit (PO + Consignment)</span>
+                      <span>Supplier-wise Input VAT &amp; Recoverability Audit (PO + Consignment + VAT Expenses)</span>
                     </h3>
                     <p className="text-xs text-slate-500">
-                      Total Purchases: {formatBHD(vatCalculation.totalPurchasesGross)} • Eligible Reclaimable VAT:{' '}
+                      Total Input Base: {formatBHD(vatCalculation.totalPurchasesGross)} • Eligible Reclaimable VAT:{' '}
                       <strong className="text-indigo-700">{formatBHD(vatCalculation.eligibleRecoverableInputVat)}</strong>
                       {vatCalculation.consignmentPurchasesNet > 0 && (
                         <span>
@@ -793,7 +963,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                         <th className="py-2.5 px-3">Supplier Name</th>
                         <th className="py-2.5 px-3 font-mono">TRN Number</th>
                         <th className="py-2.5 px-3 text-center">Status</th>
-                        <th className="py-2.5 px-3 text-center">Invoices</th>
+                        <th className="py-2.5 px-3 text-center">Docs</th>
                         <th className="py-2.5 px-3 text-right">Net Purchases</th>
                         <th className="py-2.5 px-3 text-right">Input VAT Billed</th>
                         <th className="py-2.5 px-3 text-center">Recovery Status</th>
@@ -818,6 +988,11 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                                 {(s.sourceTypes || []).includes('consignment') && (
                                   <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 border border-purple-200 text-[9px] font-bold uppercase">
                                     Consignment
+                                  </span>
+                                )}
+                                {(s.sourceTypes || []).includes('expense') && (
+                                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-bold uppercase">
+                                    Expense VAT
                                   </span>
                                 )}
                               </div>
@@ -864,14 +1039,16 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                   </table>
                 </div>
               </div>
+                </>
+              )}
 
-              {/* Sales / Output VAT Invoices Section */}
+              {(vatSubTab === 'overview' || vatSubTab === 'sales_ledger') && (
               <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden space-y-3 p-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
                       <FileText className="w-4 h-4 text-emerald-600" />
-                      <span>Sales &amp; Output VAT Invoices</span>
+                      <span>Sales &amp; Output VAT Schedule ({filteredVatSales.length} Invoices)</span>
                     </h3>
                     <p className="text-xs text-slate-500">
                       Total Output Tax Collected: <strong className="text-emerald-700">{formatBHD(vatCalculation.outputVatCollected)}</strong>
@@ -880,6 +1057,15 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                       )}
                     </p>
                   </div>
+                  {filteredVatSales.length > 50 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllVatSales((v) => !v)}
+                      className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+                    >
+                      {showAllVatSales ? 'Show First 50' : `Show All ${filteredVatSales.length} Invoices`}
+                    </button>
+                  )}
                 </div>
 
                 <div className="overflow-x-auto">
@@ -905,7 +1091,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                           </td>
                         </tr>
                       ) : (
-                        filteredVatSales.slice(0, 50).map((sale) => {
+                        (showAllVatSales ? filteredVatSales : filteredVatSales.slice(0, 50)).map((sale) => {
                           const saleNetTaxable = Math.max(
                             0,
                             Number(
@@ -966,6 +1152,255 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                   </table>
                 </div>
               </div>
+              )}
+
+              {vatSubTab === 'input_ledger' && (
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                  <h3 className="text-sm font-black text-slate-900">
+                    Input VAT Document Ledger (Purchases, Consignment &amp; VAT Expenses) — {vatCalculation.inputVatLedger.length} Entries
+                  </h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                          <th className="py-2 px-3">Date</th>
+                          <th className="py-2 px-3">Source</th>
+                          <th className="py-2 px-3">Reference</th>
+                          <th className="py-2 px-3">Supplier / Payee</th>
+                          <th className="py-2 px-3 font-mono">TRN</th>
+                          <th className="py-2 px-3 text-right">Net Cost</th>
+                          <th className="py-2 px-3 text-right">Input VAT</th>
+                          <th className="py-2 px-3 text-right">Recoverable</th>
+                          <th className="py-2 px-3 text-right">Disallowed</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {vatCalculation.inputVatLedger.length === 0 ? (
+                          <tr>
+                            <td colSpan={9} className="py-6 text-center text-slate-400">
+                              No input VAT documents recorded in this period.
+                            </td>
+                          </tr>
+                        ) : (
+                          vatCalculation.inputVatLedger.map((r) => (
+                            <tr key={r.id} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-mono text-slate-600">{r.date}</td>
+                              <td className="py-2 px-3 font-bold text-slate-700">{r.sourceType}</td>
+                              <td className="py-2 px-3 font-mono font-bold text-blue-700">{r.reference}</td>
+                              <td className="py-2 px-3 font-semibold text-slate-800">{r.supplierName}</td>
+                              <td className="py-2 px-3 font-mono text-slate-600">{r.supplierTrn || '-'}</td>
+                              <td className="py-2 px-3 text-right font-mono">{formatBHD(r.netAmount)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-blue-700">{formatBHD(r.inputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-bold text-indigo-700">{formatBHD(r.recoverableVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-rose-600">{formatBHD(r.nonRecoverableVat)}</td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {vatSubTab === 'credit_notes' && (
+                <div className="space-y-4">
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                    <h3 className="text-sm font-black text-slate-900">
+                      Credit Notes &amp; Refund Output VAT Credits ({vatCalculation.creditNoteLedger.length})
+                    </h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Type</th>
+                            <th className="py-2 px-3">Reference</th>
+                            <th className="py-2 px-3">Original Invoice</th>
+                            <th className="py-2 px-3">Customer</th>
+                            <th className="py-2 px-3 text-right">Net Credit</th>
+                            <th className="py-2 px-3 text-right">VAT Credit</th>
+                            <th className="py-2 px-3">Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {vatCalculation.creditNoteLedger.length === 0 ? (
+                            <tr>
+                              <td colSpan={8} className="py-6 text-center text-slate-400">
+                                No refunded invoices or credit notes recorded in this period.
+                              </td>
+                            </tr>
+                          ) : (
+                            vatCalculation.creditNoteLedger.map((cn) => (
+                              <tr key={cn.id} className="hover:bg-slate-50">
+                                <td className="py-2 px-3 font-mono text-slate-600">{cn.date}</td>
+                                <td className="py-2 px-3 font-bold text-rose-700">{cn.source}</td>
+                                <td className="py-2 px-3 font-mono font-bold text-slate-800">{cn.reference}</td>
+                                <td className="py-2 px-3 font-mono text-blue-700">{cn.originalInvoice || '-'}</td>
+                                <td className="py-2 px-3 font-semibold">{cn.customerName}</td>
+                                <td className="py-2 px-3 text-right font-mono">{formatBHD(cn.netAmount)}</td>
+                                <td className="py-2 px-3 text-right font-mono font-bold text-rose-700">-{formatBHD(cn.vatCredit)}</td>
+                                <td className="py-2 px-3 text-slate-600">{cn.reason}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-black text-slate-900">
+                        Manual VAT Adjustments &amp; Bad Debt Relief ({vatCalculation.manualAdjustments.length})
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setAdjustmentModalOpen(true)}
+                        className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        + Add Adjustment
+                      </button>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            <th className="py-2 px-3">Date</th>
+                            <th className="py-2 px-3">Type</th>
+                            <th className="py-2 px-3">Ref</th>
+                            <th className="py-2 px-3 text-right">Impact on Payable</th>
+                            <th className="py-2 px-3">Recorded By</th>
+                            <th className="py-2 px-3">Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {vatCalculation.manualAdjustments.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="py-6 text-center text-slate-400">
+                                No manual VAT adjustments recorded for this period.
+                              </td>
+                            </tr>
+                          ) : (
+                            vatCalculation.manualAdjustments.map((adj) => (
+                              <tr key={adj.id}>
+                                <td className="py-2 px-3 font-mono">{adj.date}</td>
+                                <td className="py-2 px-3 font-bold">{adj.typeLabel}</td>
+                                <td className="py-2 px-3 font-mono">{adj.referenceNo}</td>
+                                <td className={`py-2 px-3 text-right font-mono font-bold ${adj.direction === 'increase_payable' ? 'text-rose-700' : 'text-emerald-700'}`}>
+                                  {adj.direction === 'increase_payable' ? '+' : '-'}{formatBHD(adj.amount)}
+                                </td>
+                                <td className="py-2 px-3">{adj.recordedBy}</td>
+                                <td className="py-2 px-3 text-slate-600">{adj.reason}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {vatSubTab === 'periodic' && (
+                <div className="grid grid-cols-1 gap-5">
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                    <h3 className="text-sm font-black text-slate-900">Quarterly NBR VAT Summary ({vatCalculation.quarterlyVatSummary.length} Quarters)</h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            <th className="py-2 px-3">Quarter</th>
+                            <th className="py-2 px-3 text-right">Taxable Sales Net</th>
+                            <th className="py-2 px-3 text-right">Output VAT</th>
+                            <th className="py-2 px-3 text-right">Refund Credit</th>
+                            <th className="py-2 px-3 text-right">Net Output VAT</th>
+                            <th className="py-2 px-3 text-right">Recoverable Input</th>
+                            <th className="py-2 px-3 text-right">Net VAT Payable</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {vatCalculation.quarterlyVatSummary.map((q) => (
+                            <tr key={q.periodKey} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-bold text-slate-900">{q.label}</td>
+                              <td className="py-2 px-3 text-right font-mono">{formatBHD(q.taxableSalesNet)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-emerald-700">{formatBHD(q.outputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-rose-600">-{formatBHD(q.refundVatCredit)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-bold">{formatBHD(q.netOutputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-blue-700">{formatBHD(q.recoverableInputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-black">{formatBHD(q.netVatPayable)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                    <h3 className="text-sm font-black text-slate-900">Monthly NBR VAT Breakdown ({vatCalculation.monthlyVatSummary.length} Months)</h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200">
+                            <th className="py-2 px-3">Month</th>
+                            <th className="py-2 px-3 text-right">Taxable Sales Net</th>
+                            <th className="py-2 px-3 text-right">Output VAT</th>
+                            <th className="py-2 px-3 text-right">Refund Credit</th>
+                            <th className="py-2 px-3 text-right">Net Output VAT</th>
+                            <th className="py-2 px-3 text-right">Recoverable Input</th>
+                            <th className="py-2 px-3 text-right">Net VAT Payable</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {vatCalculation.monthlyVatSummary.map((m) => (
+                            <tr key={m.periodKey} className="hover:bg-slate-50">
+                              <td className="py-2 px-3 font-mono font-bold text-slate-900">{m.label}</td>
+                              <td className="py-2 px-3 text-right font-mono">{formatBHD(m.taxableSalesNet)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-emerald-700">{formatBHD(m.outputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-rose-600">-{formatBHD(m.refundVatCredit)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-bold">{formatBHD(m.netOutputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono text-blue-700">{formatBHD(m.recoverableInputVat)}</td>
+                              <td className="py-2 px-3 text-right font-mono font-black">{formatBHD(m.netVatPayable)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {vatSubTab === 'checklist' && (
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-3">
+                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-600" />
+                    <span>Bahrain NBR Pre-Filing Validation Checklist</span>
+                  </h3>
+                  <div className="space-y-2.5">
+                    {vatCalculation.nbrChecklist.map((item) => (
+                      <div
+                        key={item.id}
+                        className={`p-3.5 rounded-xl border flex items-start gap-3 text-xs ${
+                          item.passed
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                            : item.severity === 'error'
+                            ? 'bg-rose-50/80 border-rose-300 text-rose-950'
+                            : 'bg-amber-50/80 border-amber-300 text-amber-950'
+                        }`}
+                      >
+                        {item.passed ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                        ) : (
+                          <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${item.severity === 'error' ? 'text-rose-600' : 'text-amber-600'}`} />
+                        )}
+                        <div>
+                          <div className="font-bold">{item.label}</div>
+                          <div className="text-[11px] opacity-85 mt-0.5">{item.detail}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -976,10 +1411,23 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
       {/* ========================================================================= */}
       {activeTab === 'audit_log' && (
         <div className="space-y-4">
+          {/* Read-Only Compliance Notice */}
+          <div className="p-3 bg-slate-900 text-slate-100 rounded-xl text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Read-Only Immutable Audit Trail:</strong> Financial, inventory, bank, cheque, and VAT compliance events cannot be edited or deleted.
+              </span>
+            </div>
+            <span className="text-[11px] font-mono text-slate-300 whitespace-nowrap">
+              {filteredAuditLogs.length} Verified Events
+            </span>
+          </div>
+
           {/* Audit Action Category Filters */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none text-xs">
-            <span className="text-slate-400 font-bold uppercase text-[10px] mr-1 flex items-center gap-1">
-              <Filter className="w-3 h-3" /> Action Category:
+            <span className="text-slate-400 font-bold uppercase text-[10px] mr-1 flex items-center gap-1 shrink-0">
+              <Filter className="w-3 h-3" /> Category:
             </span>
             {(
               [
@@ -988,7 +1436,9 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                 { id: 'purchases', label: 'Purchases' },
                 { id: 'invoice_edits', label: 'Invoice Edits' },
                 { id: 'returns_refunds', label: 'Returns & Refunds' },
-                { id: 'payments', label: 'Payments' },
+                { id: 'payments', label: 'Payments & Expenses' },
+                { id: 'bank_accounts', label: 'Bank Accounts' },
+                { id: 'cheques_pdc', label: 'Cheques & PDC' },
                 { id: 'stock_adjustments', label: 'Stock Adjustments' },
                 { id: 'vat_adjustments', label: 'VAT Adjustments' },
               ] as const
@@ -1010,16 +1460,25 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
 
           {/* Audit Trail Table */}
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex items-center justify-between">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-blue-600" />
                   <span>Compliance &amp; Operational Audit Trail</span>
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Showing {filteredAuditLogs.length} verified transaction events in selected period
+                  Showing {filteredAuditLogs.length} verified transaction events in selected period (full filtered set exported to PDF &amp; Excel)
                 </p>
               </div>
+              {filteredAuditLogs.length > 100 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllAuditRows((v) => !v)}
+                  className="px-3 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer shrink-0"
+                >
+                  {showAllAuditRows ? 'Show Latest 100' : `Show All ${filteredAuditLogs.length} Events`}
+                </button>
+              )}
             </div>
 
             <div className="overflow-x-auto">
@@ -1033,7 +1492,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                     <th className="py-2.5 px-3">Reference No.</th>
                     <th className="py-2.5 px-3 text-right">Amount (BHD)</th>
                     <th className="py-2.5 px-3 text-right">VAT Impact</th>
-                    <th className="py-2.5 px-3">Details &amp; Audit Remarks</th>
+                    <th className="py-2.5 px-3">Before / After &amp; Audit Remarks</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1044,7 +1503,7 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredAuditLogs.slice(0, 100).map((log) => (
+                    (showAllAuditRows ? filteredAuditLogs : filteredAuditLogs.slice(0, 100)).map((log) => (
                       <tr key={log.id} className="hover:bg-slate-50 transition-colors">
                         <td className="py-2.5 px-3 font-mono text-slate-600 whitespace-nowrap">
                           {log.dateTime}
@@ -1064,6 +1523,10 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                               ? 'bg-emerald-100 text-emerald-800'
                               : log.actionCategory === 'purchases'
                               ? 'bg-blue-100 text-blue-800'
+                              : log.actionCategory === 'bank_accounts'
+                              ? 'bg-indigo-100 text-indigo-800'
+                              : log.actionCategory === 'cheques_pdc'
+                              ? 'bg-purple-100 text-purple-800'
                               : log.actionCategory === 'returns_refunds'
                               ? 'bg-rose-100 text-rose-800'
                               : log.actionCategory === 'vat_adjustments'
@@ -1088,8 +1551,15 @@ export const VATReportView: React.FC<VATReportViewProps> = ({
                             <span className="text-slate-400">-</span>
                           )}
                         </td>
-                        <td className="py-2.5 px-3 text-slate-600 max-w-xs break-words">
-                          {log.details}
+                        <td className="py-2.5 px-3 text-slate-600 max-w-sm break-words space-y-1">
+                          {(log.beforeValue || log.afterValue) && (
+                            <div className="text-[10px] font-mono bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 text-slate-800">
+                              <span className="text-slate-500">{log.beforeValue || 'N/A'}</span>
+                              <span className="mx-1 text-blue-600 font-bold">→</span>
+                              <span className="font-bold">{log.afterValue || 'N/A'}</span>
+                            </div>
+                          )}
+                          <div>{log.details}</div>
                         </td>
                       </tr>
                     ))

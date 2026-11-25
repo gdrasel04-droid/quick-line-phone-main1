@@ -14,9 +14,11 @@ import {
   TrendingUp,
   CheckCircle2,
   AlertCircle,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
+import { exportReportToExcel } from '../../../utils/universalReportExporter';
 import {
   downloadStaffDocumentPdf,
   downloadStaffSalesHistoryPdf,
@@ -420,7 +422,54 @@ export const UnifiedPayrollReportTab: React.FC<UnifiedPayrollReportTabProps> = (
               className="px-3.5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>{isGeneratingPdf ? 'Generating...' : 'Download Payroll PDF'}</span>
+              <span>{isGeneratingPdf ? 'Generating...' : 'Download PDF (A4)'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const meta = resolveShopMeta();
+                exportReportToExcel({
+                  fileName: `Monthly_Payroll_${selectedMonth}.xlsx`,
+                  reportTitle: 'MONTHLY STAFF & FIELD AGENT PAYROLL STATEMENT',
+                  shopName: meta.shopName,
+                  shopAddress: meta.shopLocation,
+                  shopPhone: meta.shopPhone,
+                  shopCr: meta.shopCr,
+                  shopVat: meta.shopVatNumber,
+                  periodLabel: `Month ${selectedMonth}`,
+                  summaryRows: [
+                    { label: 'Total Base Salaries (BHD)', value: totals.salary },
+                    { label: 'Total Earned Commission (BHD)', value: totals.earnedCommission },
+                    { label: 'Total Remaining Payable (BHD)', value: totals.totalRemaining },
+                  ],
+                  sheets: [
+                    {
+                      sheetName: 'Payroll Statement',
+                      title: `All Matching Employees (${filteredRows.length})`,
+                      headers: ['Employee Name', 'Role / Type', 'Invoices', 'Eligible Sales', 'Basic Salary', 'Salary Paid', 'Rem. Salary', 'Earned Comm.', 'Adjustments', 'Comm. Paid', 'Rem. Comm.', 'Total Remaining'],
+                      rows: filteredRows.map((r) => [
+                        r.name,
+                        r.roleLabel,
+                        r.invoiceCount,
+                        r.totalEligibleSales,
+                        r.monthlySalary,
+                        r.salaryPaid,
+                        r.remainingSalary,
+                        r.earnedCommission,
+                        r.netAdjustments,
+                        r.commissionPaid,
+                        r.remainingCommission,
+                        r.totalRemaining,
+                      ]),
+                    },
+                  ],
+                });
+              }}
+              className="px-3 py-2 rounded-xl text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white flex items-center gap-1.5 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Download Excel (.xlsx)</span>
             </button>
 
             <button

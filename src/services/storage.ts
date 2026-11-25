@@ -111,6 +111,7 @@ import {
   computeSaleInvoiceTotals,
   resolveSaleVatPresentation,
 } from '../utils/invoiceDiscountSummary';
+import { recordAuditEvent } from '../utils/auditLogger';
 import {
   initialProducts,
   initialCategories,
@@ -6148,6 +6149,22 @@ export class StorageRepository {
       });
 
       this.persist();
+      recordAuditEvent({
+        userId: (isObj && reasonOrOptions.performedById) || this.getActiveUser()?.id,
+        userName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser()?.name || 'Inventory Manager',
+        userRole: this.getActiveUser()?.role || 'manager',
+        shopId: assignedShopId,
+        shopName: this.getAllShopsRaw().find((s) => s.id === assignedShopId)?.name || 'Main Shop',
+        action: 'stock_adjusted',
+        actionLabel: 'Stock Added (+)',
+        actionCategory: 'stock_adjustments',
+        reference: customRefNumber,
+        referenceId: prod.id,
+        amount: Number((addedQty * newCostPrice).toFixed(3)),
+        beforeValue: `${prevStock} pcs`,
+        afterValue: `${safeNewStock} pcs`,
+        details: `${prod.name}: +${addedQty} pcs (${reason || 'Manual addition'})`,
+      });
       return {
         success: true,
         previousStock: prevStock,
@@ -6196,6 +6213,22 @@ export class StorageRepository {
     });
 
     this.persist();
+    recordAuditEvent({
+      userId: (isObj && reasonOrOptions.performedById) || this.getActiveUser()?.id,
+      userName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser()?.name || 'Inventory Manager',
+      userRole: this.getActiveUser()?.role || 'manager',
+      shopId: assignedShopId,
+      shopName: this.getAllShopsRaw().find((s) => s.id === assignedShopId)?.name || 'Main Shop',
+      action: 'stock_adjusted',
+      actionLabel: 'Stock Adjusted (-)',
+      actionCategory: 'stock_adjustments',
+      reference: customRefNumber,
+      referenceId: prod.id,
+      amount: fifoResult.totalCost,
+      beforeValue: `${prevStock} pcs`,
+      afterValue: `${safeNewStock} pcs`,
+      details: `${prod.name}: -${reduceQty} pcs (${reason || 'Manual reduction'})`,
+    });
     return {
       success: true,
       previousStock: prevStock,
@@ -9002,6 +9035,25 @@ export class StorageRepository {
     }
     this.reconcileCustomerDues();
     this.persist();
+    recordAuditEvent({
+      userId: this.getActiveUser()?.id,
+      userName: this.getActiveUser()?.name || 'Admin / Manager',
+      userRole: this.getActiveUser()?.role || 'admin',
+      shopId: sale.shopId || this.getActiveShopId() || 'branch_1',
+      shopName: this.getAllShopsRaw().find((b) => b.id === (sale.shopId || this.getActiveShopId()))?.name || 'Main Shop',
+      action: 'refund_processed',
+      actionLabel: 'Invoice Refund / Cancel',
+      actionCategory: 'returns_refunds',
+      reference: sale.invoiceNumber,
+      referenceId: sale.id,
+      amount: sale.grandTotal,
+      vatAmount: sale.taxAmount || 0,
+      vatAdjustmentType: 'credit_note',
+      vatImpact: -(Number(sale.taxAmount) || 0),
+      beforeValue: `${sale.status} • Total ${formatBHD(sale.grandTotal)}`,
+      afterValue: `refunded • VAT Credit -${formatBHD(sale.taxAmount || 0)}`,
+      details: `Invoice ${sale.invoiceNumber} refunded/cancelled for ${sale.customerName}`,
+    });
     if (refundedSale) {
       this.publishSalePublicInvoice(refundedSale, true);
     }
@@ -10091,6 +10143,26 @@ export class StorageRepository {
     this.reconcileCustomerDues();
     this.persist();
     this.publishSalePublicInvoice(updatedSaleRecord, true);
+
+    recordAuditEvent({
+      userId: activeUser?.id,
+      userName: activeUser?.name || 'Admin / Manager',
+      userRole: activeUser?.role || 'admin',
+      shopId: sale.shopId || this.getActiveShopId() || 'branch_1',
+      shopName: this.getAllShopsRaw().find((b) => b.id === (sale.shopId || this.getActiveShopId()))?.name || 'Main Shop',
+      action: 'invoice_edited',
+      actionLabel: 'Invoice Edited',
+      actionCategory: 'invoice_edits',
+      reference: sale.invoiceNumber,
+      referenceId: sale.id,
+      amount: updatedSaleRecord.grandTotal,
+      vatAmount: updatedSaleRecord.taxAmount,
+      vatAdjustmentType: 'output_vat',
+      vatImpact: Number(((updatedSaleRecord.taxAmount || 0) - (sale.taxAmount || 0)).toFixed(3)),
+      beforeValue: `Total ${formatBHD(sale.grandTotal)} (${sale.items?.length || 0} lines, VAT ${formatBHD(sale.taxAmount || 0)})`,
+      afterValue: `Total ${formatBHD(updatedSaleRecord.grandTotal)} (${updatedSaleRecord.items?.length || 0} lines, VAT ${formatBHD(updatedSaleRecord.taxAmount || 0)})`,
+      details: `Edited invoice ${sale.invoiceNumber} for ${sale.customerName}`,
+    });
 
     return {
       success: true,
@@ -12292,6 +12364,26 @@ export class StorageRepository {
     };
     this.state.expenses = [newExp, ...this.state.expenses];
     this.persist();
+    const expActor = this.getActiveUser();
+    recordAuditEvent({
+      userId: expActor?.id,
+      userName: exp.recordedBy || expActor?.name || 'Accounts Staff',
+      userRole: expActor?.role || 'manager',
+      shopId: assignedShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === assignedShopId)?.name || 'Main Shop',
+      action: 'expense_created',
+      actionLabel: 'Expense Recorded',
+      actionCategory: 'payments',
+      reference: newExp.referenceNo || newExp.receiptNumber || `EXP-${newExp.id.slice(-5)}`,
+      referenceId: newExp.id,
+      amount: newExp.amount,
+      vatAmount: newExp.vatAmount || 0,
+      vatAdjustmentType: newExp.vatApplicable && (newExp.vatAmount || 0) > 0 ? 'input_vat' : 'none',
+      vatImpact: newExp.vatApplicable && newExp.isRecoverableVat !== false ? -(Number(newExp.vatAmount) || 0) : 0,
+      beforeValue: 'New Expense',
+      afterValue: `${newExp.title} (${formatBHD(newExp.amount)})`,
+      details: `Expense "${newExp.title}" (${newExp.category}) via ${newExp.paymentMethod}`,
+    });
     return newExp;
   }
 
@@ -12299,10 +12391,30 @@ export class StorageRepository {
     const target = this.state.expenses.find((e) => e.id === id);
     if (!target || !this.isItemAccessible(target.shopId)) return false;
     if (!this.isSuperAdmin()) delete updates.shopId;
+    const updatedExp = { ...target, ...updates, updatedAt: new Date().toISOString() };
     this.state.expenses = this.state.expenses.map((e) =>
-      e.id === id ? { ...e, ...updates, updatedAt: new Date().toISOString() } : e
+      e.id === id ? updatedExp : e
     );
     this.persist();
+    const expActor = this.getActiveUser();
+    const expShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    recordAuditEvent({
+      userId: expActor?.id,
+      userName: expActor?.name || 'Admin / Manager',
+      userRole: expActor?.role || 'admin',
+      shopId: expShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === expShopId)?.name || 'Main Shop',
+      action: 'expense_updated',
+      actionLabel: 'Expense Updated',
+      actionCategory: 'payments',
+      reference: updatedExp.referenceNo || updatedExp.receiptNumber || `EXP-${target.id.slice(-5)}`,
+      referenceId: target.id,
+      amount: updatedExp.amount,
+      vatAmount: updatedExp.vatAmount || 0,
+      beforeValue: `${target.title} (${formatBHD(target.amount)}, ${target.category})`,
+      afterValue: `${updatedExp.title} (${formatBHD(updatedExp.amount)}, ${updatedExp.category})`,
+      details: `Updated expense "${updatedExp.title}"`,
+    });
     return true;
   }
 
@@ -12328,6 +12440,22 @@ export class StorageRepository {
 
     this.state.expenses = this.state.expenses.filter((e) => e.id !== id);
     this.persist();
+    recordAuditEvent({
+      userId: activeUser?.id,
+      userName: activeUser?.name || 'Admin',
+      userRole: activeUser?.role || 'admin',
+      shopId: expShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === expShopId)?.name || 'Main Shop',
+      action: 'expense_deleted',
+      actionLabel: 'Expense Deleted',
+      actionCategory: 'payments',
+      reference: target.referenceNo || target.receiptNumber || `EXP-${target.id.slice(-5)}`,
+      referenceId: target.id,
+      amount: target.amount,
+      beforeValue: `${target.title} (${formatBHD(target.amount)})`,
+      afterValue: 'Deleted',
+      details: `Deleted expense "${target.title}" (${target.category})`,
+    });
     return true;
   }
 
@@ -13072,6 +13200,118 @@ export class StorageRepository {
     this.state.business_payments = list.filter((bp) => bp.id !== id);
     this.persist();
     return { success: true };
+  }
+
+  public recordInterBankTransfer(params: {
+    fromBankAccountId: string;
+    toBankAccountId: string;
+    amount: number;
+    date?: string;
+    reference?: string;
+    notes?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; outTx?: BusinessPaymentTransaction; inTx?: BusinessPaymentTransaction } {
+    const numAmount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(numAmount) || numAmount <= 0) {
+      return { success: false, error: 'Transfer amount must be greater than 0.000 BHD.' };
+    }
+    if (!params.fromBankAccountId || !params.toBankAccountId || params.fromBankAccountId === params.toBankAccountId) {
+      return { success: false, error: 'Please select two distinct bank accounts for the transfer.' };
+    }
+    const resolvedShopId = params.shopId || this.getActiveShopId() || 'branch_1';
+    const accounts = (this.state.bank_accounts || []).filter((a) => !a.isDeleted && (a.shopId || 'branch_1') === resolvedShopId);
+    const fromAcc = accounts.find((a) => a.id === params.fromBankAccountId);
+    const toAcc = accounts.find((a) => a.id === params.toBankAccountId);
+    if (!fromAcc || !toAcc) {
+      return { success: false, error: 'One or both selected bank accounts were not found for this shop.' };
+    }
+
+    const fromLabel = `${fromAcc.bankName} — ${fromAcc.accountName}`;
+    const toLabel = `${toAcc.bankName} — ${toAcc.accountName}`;
+    const pairId = `trf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const transferDate = params.date || new Date().toISOString().slice(0, 10);
+    const currentUser = this.getActiveUser();
+    const nowIso = new Date().toISOString();
+
+    if (!Array.isArray(this.state.business_payments)) {
+      this.state.business_payments = [];
+    }
+
+    const outNum = this.generateNextBusinessPaymentNumber('out', resolvedShopId);
+    const outTx: BusinessPaymentTransaction = {
+      id: `bp_${pairId}_out`,
+      paymentNumber: outNum,
+      direction: 'out',
+      amount: numAmount,
+      date: transferDate,
+      destinationSource: 'bank',
+      paymentMethod: 'bank_transfer',
+      bankAccountId: fromAcc.id,
+      bankAccountName: fromLabel,
+      bankName: fromAcc.bankName,
+      partyType: 'other',
+      partyName: toLabel,
+      reference: params.reference?.trim() || pairId.toUpperCase(),
+      notes: params.notes?.trim() || `Inter-Bank Transfer to ${toLabel}`,
+      isInterBankTransfer: true,
+      transferPairId: pairId,
+      transferAccountName: toLabel,
+      createdById: currentUser?.id,
+      createdByName: currentUser?.name || 'Admin',
+      shopId: resolvedShopId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    // Temporarily include outTx so generateNextBusinessPaymentNumber('in') sequences cleanly
+    this.state.business_payments = [outTx, ...this.state.business_payments];
+    const inNum = this.generateNextBusinessPaymentNumber('in', resolvedShopId);
+    const inTx: BusinessPaymentTransaction = {
+      id: `bp_${pairId}_in`,
+      paymentNumber: inNum,
+      direction: 'in',
+      amount: numAmount,
+      date: transferDate,
+      destinationSource: 'bank',
+      paymentMethod: 'bank_transfer',
+      bankAccountId: toAcc.id,
+      bankAccountName: toLabel,
+      bankName: toAcc.bankName,
+      partyType: 'other',
+      partyName: fromLabel,
+      reference: params.reference?.trim() || pairId.toUpperCase(),
+      notes: params.notes?.trim() || `Inter-Bank Transfer from ${fromLabel}`,
+      isInterBankTransfer: true,
+      transferPairId: pairId,
+      transferAccountName: fromLabel,
+      createdById: currentUser?.id,
+      createdByName: currentUser?.name || 'Admin',
+      shopId: resolvedShopId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.business_payments = [inTx, ...this.state.business_payments];
+    this.persist();
+
+    recordAuditEvent({
+      userId: currentUser?.id,
+      userName: currentUser?.name || 'Admin / Accounts',
+      userRole: currentUser?.role || 'admin',
+      shopId: resolvedShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === resolvedShopId)?.name || 'Main Shop',
+      action: 'bank_transfer',
+      actionLabel: 'Inter-Bank Transfer',
+      actionCategory: 'bank_accounts',
+      reference: params.reference?.trim() || `${outNum} -> ${inNum}`,
+      referenceId: pairId,
+      amount: numAmount,
+      beforeValue: `From: ${fromLabel}`,
+      afterValue: `To: ${toLabel} (+${formatBHD(numAmount)})`,
+      details: `Inter-bank transfer of ${formatBHD(numAmount)} from ${fromLabel} to ${toLabel}`,
+    });
+
+    return { success: true, outTx, inTx };
   }
 
   // ==========================================
@@ -16718,6 +16958,26 @@ export class StorageRepository {
     }
 
     this.persist();
+
+    if (settings.balanceSheetConfig !== undefined) {
+      const actor = this.getActiveUser();
+      const prevCfg = existingSettings.balanceSheetConfig;
+      const nextCfg = settings.balanceSheetConfig;
+      recordAuditEvent({
+        userId: actor?.id,
+        userName: actor?.name || 'Admin',
+        userRole: actor?.role || 'admin',
+        shopId,
+        shopName: cleanShopName || 'Main Shop',
+        action: 'balance_sheet_config_updated',
+        actionLabel: 'Balance Sheet Equity Config Updated',
+        actionCategory: 'vat_adjustments',
+        reference: `BS-CFG-${shopId}`,
+        beforeValue: prevCfg ? `Cap ${formatBHD(prevCfg.openingOwnerCapital || 0)}, Ret ${formatBHD(prevCfg.retainedEarnings || 0)}` : 'Unconfigured',
+        afterValue: nextCfg ? `Cap ${formatBHD(nextCfg.openingOwnerCapital || 0)}, Ret ${formatBHD(nextCfg.retainedEarnings || 0)}` : 'Updated',
+        details: `Updated Balance Sheet opening capital / equity / manual asset & liability items for ${cleanShopName}`,
+      });
+    }
   }
 
   // ==========================================
@@ -20733,14 +20993,25 @@ export class StorageRepository {
       const dt = parseDateTime(bp.date || bp.createdAt);
       const isCash = bp.destinationSource === 'cash';
       const isPaymentIn = bp.direction === 'in';
+      const txType: CashBankTransactionType = bp.isInterBankTransfer
+        ? isPaymentIn
+          ? 'bank_transfer_in'
+          : 'bank_transfer_out'
+        : isPaymentIn
+        ? 'business_payment_in'
+        : 'business_payment_out';
       txs.push({
         id: `biz_pay_${bp.id}`,
         date: dt.date,
         time: dt.time,
         dateTime: dt.dateTime,
         timestamp: dt.timestamp,
-        type: isPaymentIn ? 'business_payment_in' : 'business_payment_out',
-        typeLabel: isPaymentIn
+        type: txType,
+        typeLabel: bp.isInterBankTransfer
+          ? isPaymentIn
+            ? 'Inter-Bank Transfer In'
+            : 'Inter-Bank Transfer Out'
+          : isPaymentIn
           ? `Payment In (${isCash ? 'Shop Cash' : 'Bank'})`
           : `Payment Out (${isCash ? 'Shop Cash' : 'Bank'})`,
         direction: isPaymentIn ? 'in' : 'out',
@@ -20865,18 +21136,20 @@ export class StorageRepository {
         }
       } else {
         // Bank
-        if (tx.direction === 'in') {
-          if (tx.type === 'bank_sale') bankSalesIn += tx.amount;
-          else if (tx.type === 'customer_due_collection') customerDueBankIn += tx.amount;
-          else if (tx.type === 'repair_payment') repairBankIn += tx.amount;
-          else if (tx.type === 'cheque_cleared_in') clearedChequesIn += tx.amount;
-          else otherBankIn += tx.amount;
-        } else {
-          if (tx.type === 'bank_purchase') bankPurchasesOut += tx.amount;
-          else if (tx.type === 'bank_expense') bankExpensesOut += tx.amount;
-          else if (tx.type === 'supplier_due_payment') supplierDueBankOut += tx.amount;
-          else if (tx.type === 'cheque_cleared_out') clearedChequesOut += tx.amount;
-          else otherBankOut += tx.amount;
+        if (tx.type !== 'bank_transfer_in' && tx.type !== 'bank_transfer_out') {
+          if (tx.direction === 'in') {
+            if (tx.type === 'bank_sale') bankSalesIn += tx.amount;
+            else if (tx.type === 'customer_due_collection') customerDueBankIn += tx.amount;
+            else if (tx.type === 'repair_payment') repairBankIn += tx.amount;
+            else if (tx.type === 'cheque_cleared_in') clearedChequesIn += tx.amount;
+            else otherBankIn += tx.amount;
+          } else {
+            if (tx.type === 'bank_purchase') bankPurchasesOut += tx.amount;
+            else if (tx.type === 'bank_expense') bankExpensesOut += tx.amount;
+            else if (tx.type === 'supplier_due_payment') supplierDueBankOut += tx.amount;
+            else if (tx.type === 'cheque_cleared_out') clearedChequesOut += tx.amount;
+            else otherBankOut += tx.amount;
+          }
         }
 
         const bucket = tx.bankAccountId ? accountBucketMap.get(tx.bankAccountId) : undefined;
@@ -24683,6 +24956,23 @@ export class StorageRepository {
 
     this.state.bank_accounts = [...this.state.bank_accounts, account];
     this.persist();
+    const baActor = this.getActiveUser();
+    recordAuditEvent({
+      userId: baActor?.id,
+      userName: baActor?.name || 'Admin',
+      userRole: baActor?.role || 'admin',
+      shopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === shopId)?.name || 'Main Shop',
+      action: 'bank_account_created',
+      actionLabel: 'Bank Account Added',
+      actionCategory: 'bank_accounts',
+      reference: account.accountNumber,
+      referenceId: account.id,
+      amount: account.openingBalance,
+      beforeValue: 'New Account',
+      afterValue: `${account.bankName} — ${account.accountName} (Opening ${formatBHD(account.openingBalance)})`,
+      details: `Created bank account "${account.bankName} — ${account.accountName}"`,
+    });
     return { success: true, account };
   }
 
@@ -24733,6 +25023,23 @@ export class StorageRepository {
     });
 
     this.persist();
+    const baActor = this.getActiveUser();
+    recordAuditEvent({
+      userId: baActor?.id,
+      userName: baActor?.name || 'Admin',
+      userRole: baActor?.role || 'admin',
+      shopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === shopId)?.name || 'Main Shop',
+      action: 'bank_account_updated',
+      actionLabel: 'Bank Account Updated',
+      actionCategory: 'bank_accounts',
+      reference: updatedAccount.accountNumber,
+      referenceId: updatedAccount.id,
+      amount: updatedAccount.openingBalance,
+      beforeValue: `${target.bankName} — ${target.accountName} (Opening ${formatBHD(target.openingBalance)}, Active=${target.active})`,
+      afterValue: `${updatedAccount.bankName} — ${updatedAccount.accountName} (Opening ${formatBHD(updatedAccount.openingBalance)}, Active=${updatedAccount.active})`,
+      details: `Updated bank account "${updatedAccount.bankName} — ${updatedAccount.accountName}"`,
+    });
     return { success: true, account: updatedAccount };
   }
 
@@ -24759,6 +25066,23 @@ export class StorageRepository {
       }
     }
     this.persist();
+    const baActor = this.getActiveUser();
+    recordAuditEvent({
+      userId: baActor?.id,
+      userName: baActor?.name || 'Admin',
+      userRole: baActor?.role || 'admin',
+      shopId: acctShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === acctShopId)?.name || 'Main Shop',
+      action: 'bank_account_deleted',
+      actionLabel: 'Bank Account Deleted',
+      actionCategory: 'bank_accounts',
+      reference: target.accountNumber,
+      referenceId: target.id,
+      amount: target.openingBalance,
+      beforeValue: `${target.bankName} — ${target.accountName} (Opening ${formatBHD(target.openingBalance)})`,
+      afterValue: 'Deleted',
+      details: `Deleted bank account "${target.bankName} — ${target.accountName}"`,
+    });
     return { success: true };
   }
 
@@ -24905,6 +25229,22 @@ export class StorageRepository {
 
     this.state.cheques = [cheque, ...this.state.cheques];
     this.persist();
+    recordAuditEvent({
+      userId: actor?.id,
+      userName: actor?.name || 'Staff',
+      userRole: actor?.role || 'admin',
+      shopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === shopId)?.name || 'Main Shop',
+      action: 'cheque_created',
+      actionLabel: 'Cheque / PDC Recorded',
+      actionCategory: 'cheques_pdc',
+      reference: `CHQ-${cheque.chequeNumber}`,
+      referenceId: cheque.id,
+      amount: cheque.amount,
+      beforeValue: 'New Cheque',
+      afterValue: `${cheque.direction} • ${cheque.status.toUpperCase()} • ${formatBHD(cheque.amount)} • Due ${cheque.dueDate}`,
+      details: `${cheque.direction === 'incoming' ? 'Incoming' : 'Outgoing'} Cheque #${cheque.chequeNumber} (${cheque.partyName}, ${cheque.bankName})`,
+    });
     return { success: true, cheque };
   }
 
@@ -24954,6 +25294,24 @@ export class StorageRepository {
 
     this.state.cheques = list.map((c) => (c.id === id ? updated : c));
     this.persist();
+    const actor = this.getActiveUser();
+    const chqShopId = target.shopId || 'branch_1';
+    recordAuditEvent({
+      userId: actor?.id,
+      userName: actor?.name || 'Admin',
+      userRole: actor?.role || 'admin',
+      shopId: chqShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === chqShopId)?.name || 'Main Shop',
+      action: 'cheque_updated',
+      actionLabel: 'Cheque Edited',
+      actionCategory: 'cheques_pdc',
+      reference: `CHQ-${updated.chequeNumber}`,
+      referenceId: updated.id,
+      amount: updated.amount,
+      beforeValue: `${target.status.toUpperCase()} • ${formatBHD(target.amount)} • Due ${target.dueDate}`,
+      afterValue: `${updated.status.toUpperCase()} • ${formatBHD(updated.amount)} • Due ${updated.dueDate}`,
+      details: `Updated Cheque #${updated.chequeNumber} (${updated.partyName})`,
+    });
     return { success: true, cheque: updated };
   }
 
@@ -25016,6 +25374,24 @@ export class StorageRepository {
 
     this.state.cheques = list.map((c) => (c.id === id ? updated : c));
     this.persist();
+    const actor = this.getActiveUser();
+    const chqShopId = target.shopId || 'branch_1';
+    recordAuditEvent({
+      userId: actor?.id,
+      userName: actor?.name || 'Admin',
+      userRole: actor?.role || 'admin',
+      shopId: chqShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === chqShopId)?.name || 'Main Shop',
+      action: 'cheque_status_changed',
+      actionLabel: `Cheque -> ${nextStatus.toUpperCase()}`,
+      actionCategory: 'cheques_pdc',
+      reference: `CHQ-${updated.chequeNumber}`,
+      referenceId: updated.id,
+      amount: updated.amount,
+      beforeValue: target.status.toUpperCase(),
+      afterValue: `${nextStatus.toUpperCase()}${updated.clearedDate ? ` (Cleared ${updated.clearedDate})` : ''}${updated.bouncedReason ? ` (${updated.bouncedReason})` : ''}`,
+      details: `${updated.direction === 'incoming' ? 'Incoming' : 'Outgoing'} Cheque #${updated.chequeNumber} status changed from ${target.status} to ${nextStatus}`,
+    });
     return { success: true, cheque: updated };
   }
 
@@ -25037,6 +25413,23 @@ export class StorageRepository {
 
     this.state.cheques = list.filter((c) => c.id !== id);
     this.persist();
+    const actor = this.getActiveUser();
+    recordAuditEvent({
+      userId: actor?.id,
+      userName: actor?.name || 'Admin',
+      userRole: actor?.role || 'admin',
+      shopId: chqShopId,
+      shopName: this.getAllShopsRaw().find((b) => b.id === chqShopId)?.name || 'Main Shop',
+      action: 'cheque_deleted',
+      actionLabel: 'Cheque Deleted',
+      actionCategory: 'cheques_pdc',
+      reference: `CHQ-${target.chequeNumber}`,
+      referenceId: target.id,
+      amount: target.amount,
+      beforeValue: `${target.status.toUpperCase()} • ${formatBHD(target.amount)}`,
+      afterValue: 'Deleted',
+      details: `Deleted Cheque #${target.chequeNumber} (${target.partyName})`,
+    });
     return { success: true };
   }
 }

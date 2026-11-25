@@ -1,8 +1,5 @@
-import { jsPDF } from 'jspdf';
 import {
   AuditLogEntry,
-  AuditActionType,
-  AuditActionCategory,
   Sale,
   PurchaseOrder,
   PaymentTransaction,
@@ -10,10 +7,17 @@ import {
   ShopBranch,
   UserStaff,
   StaffAssignmentHistoryEntry,
+  BankAccount,
+  ChequeRecord,
+  Expense,
+  BusinessPaymentTransaction,
+  StoreSettings,
 } from '../types';
-import { formatBHD } from '../services/storage';
 import { formatDateTime12h } from './dateUtils';
 import { idbStorage } from '../services/idbStorage';
+import { exportReportToExcel, generateReportPdfBlob } from './universalReportExporter';
+
+const fmtBHD = (val?: number) => `${Number(val || 0).toFixed(3)} BHD`;
 
 const AUDIT_LOGS_STORAGE_KEY = 'qlp_audit_logs_v1';
 let cachedIdbLogs: AuditLogEntry[] = [];
@@ -51,9 +55,15 @@ if (typeof window !== 'undefined') {
 }
 
 /**
- * Persists an explicit audit entry into browser storage.
+ * Persists an explicit immutable audit entry into browser storage (append-only).
  */
-export function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'dateTime'> & { id?: string; timestamp?: string; dateTime?: string }): AuditLogEntry {
+export function recordAuditEvent(
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp' | 'dateTime'> & {
+    id?: string;
+    timestamp?: string;
+    dateTime?: string;
+  }
+): AuditLogEntry {
   const now = new Date();
   const iso = entry.timestamp || now.toISOString();
   const dt = entry.dateTime || formatDateTime12h(iso);
@@ -80,20 +90,18 @@ export function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp' |
     cachedIdbLogs = fullList;
 
     if (typeof localStorage !== 'undefined') {
-      // Keep last 100 explicit logs in localStorage to avoid 5MB quota overflow
-      const updated = fullList.slice(0, 100);
+      const updated = fullList.slice(0, 120);
       try {
         localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
       } catch {
         try {
           localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(fullList.slice(0, 30)));
         } catch {
-          // ignore
+          // ignore quota issue
         }
       }
     }
 
-    // Persist full 2000-entry trail in IndexedDB
     void idbStorage.saveAuditLogs(fullList);
   } catch (err) {
     console.warn('Failed to save audit log to local storage', err);
@@ -125,9 +133,8 @@ export function getExplicitAuditLogs(targetShopId?: string): AuditLogEntry[] {
 }
 
 /**
- * Builds a unified, complete audit trail merging explicit audit events and
- * existing operational transactions (sales, purchases, invoice edits, returns/refunds,
- * payments, and stock movements) without requiring data migration.
+ * Builds a unified, complete read-only compliance audit trail merging explicit
+ * immutable audit events with operational records scoped strictly by shopId.
  */
 export function getSynthesizedAuditLogs(params: {
   sales?: Sale[];
@@ -135,6 +142,10 @@ export function getSynthesizedAuditLogs(params: {
   payments?: PaymentTransaction[];
   stockMovements?: StockMovement[];
   staffAssignmentLogs?: StaffAssignmentHistoryEntry[];
+  bankAccounts?: BankAccount[];
+  cheques?: ChequeRecord[];
+  expenses?: Expense[];
+  businessPayments?: BusinessPaymentTransaction[];
   shopId?: string;
   branches?: ShopBranch[];
   users?: UserStaff[];
@@ -145,6 +156,10 @@ export function getSynthesizedAuditLogs(params: {
     payments = [],
     stockMovements = [],
     staffAssignmentLogs = [],
+    bankAccounts = [],
+    cheques = [],
+    expenses = [],
+    businessPayments = [],
     shopId = 'all',
     branches = [],
     users = [],
@@ -171,7 +186,7 @@ export function getSynthesizedAuditLogs(params: {
     return sId === shopId;
   };
 
-  // 1. Explicit logs from localStorage
+  // 1. Explicit logs (immutable ledger)
   const explicitLogs = getExplicitAuditLogs(shopId);
 
   // 2. Synthesized logs from Sales
@@ -181,14 +196,13 @@ export function getSynthesizedAuditLogs(params: {
     const isRefunded = sale.status === 'refunded';
     const vatVal = Number(sale.taxAmount || 0);
 
-    // Regular sale creation entry
     salesLogs.push({
       id: `syn_sale_${sale.id}`,
       timestamp: sDate.includes('T') ? sDate : `${sDate}T12:00:00Z`,
       dateTime: formatDateTime12h(sDate),
-      userId: (sale as any).userId || (sale as any).salesmanId,
-      userName: (sale as any).salesmanName || (sale as any).staffName || 'Counter Cashier',
-      userRole: 'salesman',
+      userId: (sale as any).userId || sale.salesmanId || sale.cashierId,
+      userName: sale.assignedStaffName || sale.salesmanName || sale.cashierName || 'Counter Cashier',
+      userRole: sale.assignmentMode === 'field_agent' ? 'salesman' : 'cashier',
       shopId: sale.shopId || 'branch_1',
       shopName: getShopName(sale.shopId),
       action: 'sale_created',
@@ -200,11 +214,12 @@ export function getSynthesizedAuditLogs(params: {
       vatAmount: vatVal,
       vatAdjustmentType: 'output_vat',
       vatImpact: vatVal,
-      details: `Sale invoice to ${sale.customerName || 'Walk-in'} (${sale.items?.length || 1} items) • Subtotal: ${formatBHD(sale.subtotal)} • Output VAT: ${formatBHD(vatVal)}`,
+      beforeValue: 'New Invoice',
+      afterValue: `Total ${fmtBHD(sale.grandTotal)} • Paid ${fmtBHD(sale.paidAmount)} • VAT ${fmtBHD(vatVal)}`,
+      details: `Sale invoice to ${sale.customerName || 'Walk-in'} (${sale.items?.length || 1} items) • Subtotal: ${fmtBHD(sale.subtotal)} • Output VAT: ${fmtBHD(vatVal)}`,
       metadata: { itemsCount: sale.items?.length || 0, paymentMethod: sale.paymentMethod },
     });
 
-    // If invoice was refunded, add refund/return audit entry
     if (isRefunded) {
       const refDate = (sale as any).refundedAt || sale.updatedAt || sDate;
       salesLogs.push({
@@ -224,7 +239,9 @@ export function getSynthesizedAuditLogs(params: {
         vatAmount: vatVal,
         vatAdjustmentType: 'credit_note',
         vatImpact: -vatVal,
-        details: `Invoice ${sale.invoiceNumber} cancelled/refunded • Output VAT Credit Adjustment: -${formatBHD(vatVal)} BHD`,
+        beforeValue: `Completed (${fmtBHD(sale.grandTotal)})`,
+        afterValue: `Refunded (VAT Credit -${fmtBHD(vatVal)})`,
+        details: `Invoice ${sale.invoiceNumber} cancelled/refunded • Output VAT Credit Adjustment: -${fmtBHD(vatVal)}`,
         metadata: { originalInvoice: sale.invoiceNumber },
       });
     }
@@ -253,7 +270,9 @@ export function getSynthesizedAuditLogs(params: {
       vatAmount: vatVal,
       vatAdjustmentType: 'input_vat',
       vatImpact: -vatVal,
-      details: `Inward Purchase from ${po.supplierName || 'Supplier'} (Inv: ${po.supplierInvoiceNo || 'N/A'}) • Input VAT: ${formatBHD(vatVal)}`,
+      beforeValue: 'PO Draft',
+      afterValue: `Grand Total ${fmtBHD(po.grandTotal)} • Input VAT ${fmtBHD(vatVal)}`,
+      details: `Inward Purchase from ${po.supplierName || 'Supplier'} (Inv: ${po.supplierInvoiceNo || 'N/A'}) • Input VAT: ${fmtBHD(vatVal)}`,
       metadata: { supplierId: po.supplierId, itemsCount: po.items?.length || 0 },
     });
   });
@@ -281,18 +300,17 @@ export function getSynthesizedAuditLogs(params: {
       vatAmount: 0,
       vatAdjustmentType: 'none',
       vatImpact: 0,
+      beforeValue: typeof pay.previousBalance === 'number' ? `Balance ${fmtBHD(pay.previousBalance)}` : undefined,
+      afterValue: typeof pay.newBalance === 'number' ? `Balance ${fmtBHD(pay.newBalance)}` : `Paid ${fmtBHD(pay.amount)}`,
       details: `${isSupplier ? 'Paid to supplier' : 'Collected from customer'} ${pay.partyName} via ${pay.paymentMethod || 'cash'}${pay.referenceInvoice ? ` (Ref: ${pay.referenceInvoice})` : ''}`,
       metadata: { partyId: pay.partyId, method: pay.paymentMethod },
     });
   });
 
-  // 5. Synthesized logs from Stock Movements (Manual adjustments, Damages)
+  // 5. Synthesized logs from Stock Movements
   const stockLogs: AuditLogEntry[] = [];
   stockMovements.filter((sm) => matchesShop(sm.shopId)).forEach((sm) => {
-    if (sm.referenceType === 'sale' || sm.referenceType === 'purchase') {
-      // Already covered by sales and purchases logs
-      return;
-    }
+    if (sm.referenceType === 'sale' || sm.referenceType === 'purchase') return;
     const smDate = sm.createdAt || new Date().toISOString();
 
     stockLogs.push({
@@ -304,7 +322,7 @@ export function getSynthesizedAuditLogs(params: {
       shopId: sm.shopId || 'branch_1',
       shopName: getShopName(sm.shopId),
       action: 'stock_adjusted',
-      actionLabel: sm.movementType === 'adjustment_in' ? 'Stock Added (+)' : 'Stock Adjusted (-)',
+      actionLabel: sm.quantity > 0 ? 'Stock Added (+)' : 'Stock Adjusted (-)',
       actionCategory: 'stock_adjustments',
       reference: sm.referenceNumber || sm.sku || 'STK-ADJ',
       referenceId: sm.id,
@@ -312,6 +330,8 @@ export function getSynthesizedAuditLogs(params: {
       vatAmount: 0,
       vatAdjustmentType: 'none',
       vatImpact: 0,
+      beforeValue: `${sm.previousStock} pcs`,
+      afterValue: `${sm.newStock} pcs`,
       details: `${sm.productName}: ${sm.quantity > 0 ? `+${sm.quantity}` : sm.quantity} pcs (${sm.notes || sm.movementType})`,
       metadata: { productId: sm.productId, sku: sm.sku },
     });
@@ -335,6 +355,8 @@ export function getSynthesizedAuditLogs(params: {
       actionCategory: 'sales',
       reference: sal.invoiceNumber,
       referenceId: sal.saleId,
+      beforeValue: sal.previousStaffName,
+      afterValue: sal.newStaffName,
       details: `Staff / Salesman changed on ${sal.invoiceNumber}: "${sal.previousStaffName}" -> "${sal.newStaffName}"${sal.reason ? ` (Reason: ${sal.reason})` : ''}`,
       metadata: {
         previousStaffId: sal.previousStaffId,
@@ -346,15 +368,131 @@ export function getSynthesizedAuditLogs(params: {
     });
   });
 
-  // Combine all, avoid duplicates by id or reference + action
-  const combined = [...explicitLogs, ...salesLogs, ...purchasesLogs, ...paymentLogs, ...stockLogs, ...staffReassignLogs];
+  // 7. Synthesized logs from Expenses
+  const expenseLogs: AuditLogEntry[] = [];
+  expenses.filter((exp) => matchesShop(exp.shopId)).forEach((exp) => {
+    const eDate = exp.date || exp.createdAt || new Date().toISOString();
+    const expVat = Number(exp.vatAmount || 0);
+    expenseLogs.push({
+      id: `syn_exp_${exp.id}`,
+      timestamp: eDate.includes('T') ? eDate : `${eDate}T12:00:00Z`,
+      dateTime: formatDateTime12h(eDate),
+      userName: exp.recordedBy || 'Accounts Staff',
+      userRole: 'manager',
+      shopId: exp.shopId || 'branch_1',
+      shopName: getShopName(exp.shopId),
+      action: 'expense_created',
+      actionLabel: 'Expense Recorded',
+      actionCategory: 'payments',
+      reference: exp.referenceNo || exp.receiptNumber || `EXP-${exp.id.slice(-5)}`,
+      referenceId: exp.id,
+      amount: exp.amount,
+      vatAmount: expVat,
+      vatAdjustmentType: expVat > 0 ? 'input_vat' : 'none',
+      vatImpact: exp.vatApplicable && exp.isRecoverableVat !== false ? -expVat : 0,
+      beforeValue: 'New Expense',
+      afterValue: `${exp.category}: ${fmtBHD(exp.amount)}${expVat > 0 ? ` (VAT ${fmtBHD(expVat)})` : ''}`,
+      details: `${exp.title} (${exp.category}) paid via ${exp.paymentMethod}${exp.paidTo ? ` to ${exp.paidTo}` : ''}`,
+    });
+  });
+
+  // 8. Synthesized logs from Bank Accounts & Inter-Bank Transfers
+  const bankLogs: AuditLogEntry[] = [];
+  bankAccounts.filter((ba) => matchesShop(ba.shopId)).forEach((ba) => {
+    const bDate = ba.createdAt || new Date().toISOString();
+    bankLogs.push({
+      id: `syn_ba_${ba.id}`,
+      timestamp: bDate,
+      dateTime: formatDateTime12h(bDate),
+      userName: 'Admin / Accounts',
+      userRole: 'admin',
+      shopId: ba.shopId || 'branch_1',
+      shopName: getShopName(ba.shopId),
+      action: 'bank_account_created',
+      actionLabel: 'Bank Account Added',
+      actionCategory: 'bank_accounts',
+      reference: ba.accountNumber,
+      referenceId: ba.id,
+      amount: ba.openingBalance || 0,
+      beforeValue: 'New Account',
+      afterValue: `${ba.bankName} — ${ba.accountName} (Opening ${fmtBHD(ba.openingBalance)})`,
+      details: `Bank account "${ba.bankName} — ${ba.accountName}" (${ba.accountNumber}) configured`,
+    });
+  });
+
+  const seenTransfers = new Set<string>();
+  businessPayments
+    .filter((bp) => bp.isInterBankTransfer && matchesShop(bp.shopId))
+    .forEach((bp) => {
+      const pairKey = bp.transferPairId || bp.id;
+      if (seenTransfers.has(pairKey)) return;
+      seenTransfers.add(pairKey);
+      const tDate = bp.date || bp.createdAt || new Date().toISOString();
+      bankLogs.push({
+        id: `syn_trf_${pairKey}`,
+        timestamp: tDate.includes('T') ? tDate : `${tDate}T12:00:00Z`,
+        dateTime: formatDateTime12h(tDate),
+        userId: bp.createdById,
+        userName: bp.createdByName || 'Accounts Staff',
+        userRole: 'admin',
+        shopId: bp.shopId || 'branch_1',
+        shopName: getShopName(bp.shopId),
+        action: 'bank_transfer',
+        actionLabel: 'Inter-Bank Transfer',
+        actionCategory: 'bank_accounts',
+        reference: bp.paymentNumber,
+        referenceId: bp.id,
+        amount: bp.amount,
+        beforeValue: bp.direction === 'out' ? bp.bankAccountName : bp.transferAccountName,
+        afterValue: bp.direction === 'out' ? bp.transferAccountName : bp.bankAccountName,
+        details: bp.notes || `Inter-bank transfer of ${fmtBHD(bp.amount)}`,
+      });
+    });
+
+  // 9. Synthesized logs from Cheques / PDC
+  const chequeLogs: AuditLogEntry[] = [];
+  cheques.filter((c) => !c.isDeleted && matchesShop(c.shopId)).forEach((c) => {
+    const cDate = c.updatedAt || c.clearedDate || c.bouncedDate || c.createdAt || new Date().toISOString();
+    chequeLogs.push({
+      id: `syn_chq_${c.id}_${c.status}`,
+      timestamp: cDate.includes('T') ? cDate : `${cDate}T12:00:00Z`,
+      dateTime: formatDateTime12h(cDate),
+      userId: c.createdById,
+      userName: c.createdByName || 'Accounts Staff',
+      userRole: 'admin',
+      shopId: c.shopId || 'branch_1',
+      shopName: getShopName(c.shopId),
+      action: c.status === 'pending' ? 'cheque_created' : 'cheque_status_changed',
+      actionLabel: `Cheque ${c.status.toUpperCase()}`,
+      actionCategory: 'cheques_pdc',
+      reference: `CHQ-${c.chequeNumber}`,
+      referenceId: c.id,
+      amount: c.amount,
+      beforeValue: c.status === 'pending' ? 'Issued / Received' : 'pending / deposited',
+      afterValue: `${c.status.toUpperCase()} (${c.direction}) • ${fmtBHD(c.amount)}`,
+      details: `${c.direction === 'incoming' ? 'Incoming' : 'Outgoing'} Cheque #${c.chequeNumber} (${c.partyName}) • Due: ${c.dueDate} • Status: ${c.status.toUpperCase()}`,
+    });
+  });
+
+  const combined = [
+    ...explicitLogs,
+    ...salesLogs,
+    ...purchasesLogs,
+    ...paymentLogs,
+    ...stockLogs,
+    ...staffReassignLogs,
+    ...expenseLogs,
+    ...bankLogs,
+    ...chequeLogs,
+  ];
   const seen = new Set<string>();
   const deduplicated: AuditLogEntry[] = [];
 
   for (const item of combined) {
-    const key = item.id.startsWith('syn_salog_')
-      ? item.id
-      : `${item.action}_${item.reference}_${item.timestamp.slice(0, 16)}`;
+    const key =
+      item.id.startsWith('syn_salog_') || item.id.startsWith('audit_')
+        ? item.id
+        : `${item.action}_${item.reference}_${(item.timestamp || '').slice(0, 16)}`;
     if (!seen.has(key) && !seen.has(item.id)) {
       seen.add(key);
       seen.add(item.id);
@@ -362,7 +500,6 @@ export function getSynthesizedAuditLogs(params: {
     }
   }
 
-  // Sort newest first
   return deduplicated.sort((a, b) => {
     const tA = new Date(a.timestamp).getTime() || 0;
     const tB = new Date(b.timestamp).getTime() || 0;
@@ -371,7 +508,7 @@ export function getSynthesizedAuditLogs(params: {
 }
 
 /**
- * Exports Audit Log table to CSV / Excel compatible format.
+ * Exports Audit Log table to CSV.
  */
 export function exportAuditLogsToCsv(logs: AuditLogEntry[], filename = 'audit_log_report.csv'): void {
   if (!logs || logs.length === 0) return;
@@ -387,7 +524,8 @@ export function exportAuditLogsToCsv(logs: AuditLogEntry[], filename = 'audit_lo
     'Transaction Amount (BHD)',
     'VAT Amount (BHD)',
     'VAT Net Impact (BHD)',
-    'VAT Adjustment Type',
+    'Before Value',
+    'After Value',
     'Details & Remarks',
   ];
 
@@ -402,7 +540,8 @@ export function exportAuditLogsToCsv(logs: AuditLogEntry[], filename = 'audit_lo
     typeof log.amount === 'number' ? Number(log.amount).toFixed(3) : '0.000',
     typeof log.vatAmount === 'number' ? Number(log.vatAmount).toFixed(3) : '0.000',
     typeof log.vatImpact === 'number' ? Number(log.vatImpact).toFixed(3) : '0.000',
-    `"${(log.vatAdjustmentType || 'none').replace(/"/g, '""')}"`,
+    `"${(log.beforeValue || '').replace(/"/g, '""')}"`,
+    `"${(log.afterValue || '').replace(/"/g, '""')}"`,
     `"${log.details.replace(/"/g, '""')}"`,
   ]);
 
@@ -419,7 +558,76 @@ export function exportAuditLogsToCsv(logs: AuditLogEntry[], filename = 'audit_lo
 }
 
 /**
- * Generates an official A4 Audit Trail PDF Report.
+ * Exports ALL filtered Audit Log entries to a real multi-sheet .xlsx workbook.
+ */
+export function exportAuditLogsToExcel(params: {
+  logs: AuditLogEntry[];
+  periodLabel: string;
+  shopName: string;
+  settings?: Partial<StoreSettings>;
+  fileName?: string;
+}): void {
+  const { logs, periodLabel, shopName, settings, fileName } = params;
+  exportReportToExcel({
+    fileName: fileName || `Audit_Trail_${shopName.replace(/\s+/g, '_')}.xlsx`,
+    reportTitle: 'SYSTEM AUDIT & TRANSACTION COMPLIANCE TRAIL',
+    shopName,
+    shopAddress: settings?.address || settings?.location,
+    shopPhone: settings?.phone,
+    shopCr: settings?.crNumber,
+    shopVat: settings?.vatNumber,
+    periodLabel,
+    summaryRows: [
+      { label: 'Total Verified Events', value: logs.length },
+      {
+        label: 'Positive Output VAT Events',
+        value: logs.filter((l) => (l.vatImpact || 0) > 0).length,
+      },
+      {
+        label: 'Refund / Input VAT Events',
+        value: logs.filter((l) => (l.vatImpact || 0) < 0).length,
+      },
+      { label: 'Trail Integrity', value: 'Immutable Append-Only Compliance Log' },
+    ],
+    sheets: [
+      {
+        sheetName: 'Audit Trail',
+        title: 'System Audit & Compliance Log (All Filtered Events)',
+        headers: [
+          'Date & Time',
+          'User',
+          'Role',
+          'Shop Branch',
+          'Action',
+          'Category',
+          'Reference No.',
+          'Amount (BHD)',
+          'VAT Impact (BHD)',
+          'Before Value',
+          'After Value',
+          'Details & Remarks',
+        ],
+        rows: logs.map((l) => [
+          l.dateTime,
+          l.userName,
+          (l.userRole || 'staff').toUpperCase(),
+          l.shopName,
+          l.actionLabel,
+          l.actionCategory,
+          l.reference,
+          typeof l.amount === 'number' ? l.amount : 0,
+          typeof l.vatImpact === 'number' ? l.vatImpact : 0,
+          l.beforeValue || '',
+          l.afterValue || '',
+          l.details,
+        ]),
+      },
+    ],
+  });
+}
+
+/**
+ * Generates an official A4 Landscape Audit Trail PDF Report with shop logo & repeating headers.
  */
 export async function generateAuditLogsPdfBlob(params: {
   logs: AuditLogEntry[];
@@ -428,143 +636,67 @@ export async function generateAuditLogsPdfBlob(params: {
   shopCr?: string;
   categoryFilter?: string;
   searchFilter?: string;
+  settings?: Partial<StoreSettings>;
 }): Promise<Blob> {
-  const { logs, periodLabel, shopName, shopCr = '', categoryFilter = 'all', searchFilter = '' } = params;
+  const { logs, periodLabel, shopName, shopCr = '', categoryFilter = 'all', searchFilter = '', settings } = params;
 
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4',
-  });
-
-  const pageW = 297;
-  const pageH = 210;
-  const marginX = 10;
-  const contentW = pageW - marginX * 2;
-  const bottomLimit = pageH - 12;
-
-  let y = 10;
-
-  const drawHeader = (pageNum: number, totalPages: number) => {
-    doc.setFillColor(15, 23, 42); // slate-900
-    doc.rect(marginX, y, contentW, 16, 'F');
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(12);
-    doc.setTextColor(255, 255, 255);
-    doc.text(`${shopName.toUpperCase()} — SYSTEM AUDIT & TRANSACTION COMPLIANCE TRAIL`, marginX + 4, y + 6.5);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8);
-    doc.setTextColor(203, 213, 225);
-    doc.text(
-      `Period: ${periodLabel}   |   Filter: ${categoryFilter.toUpperCase()}${searchFilter ? ` (${searchFilter})` : ''}${shopCr ? `   |   CR: ${shopCr}` : ''}   |   Records: ${logs.length}`,
-      marginX + 4,
-      y + 12
-    );
-
-    doc.text(`Page ${pageNum} of ${totalPages}`, marginX + contentW - 4, y + 12, { align: 'right' });
-    y += 19;
-
-    // Table Header
-    doc.setFillColor(241, 245, 249);
-    doc.setDrawColor(203, 213, 225);
-    doc.rect(marginX, y, contentW, 7, 'FD');
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.5);
-    doc.setTextColor(30, 41, 59);
-
-    doc.text('Date & Time', marginX + 2, y + 4.8);
-    doc.text('User & Role', marginX + 38, y + 4.8);
-    doc.text('Shop Branch', marginX + 80, y + 4.8);
-    doc.text('Action Type', marginX + 116, y + 4.8);
-    doc.text('Reference No.', marginX + 158, y + 4.8);
-    doc.text('Amount (BHD)', marginX + 196, y + 4.8, { align: 'right' });
-    doc.text('VAT Impact', marginX + 224, y + 4.8, { align: 'right' });
-    doc.text('Details & Audit Remarks', marginX + 230, y + 4.8);
-
-    y += 7;
+  const mergedSettings: Partial<StoreSettings> = {
+    ...(settings || {}),
+    shopName,
+    storeName: shopName,
+    crNumber: shopCr || settings?.crNumber,
   };
 
-  drawHeader(1, 1);
-
-  logs.forEach((log, idx) => {
-    const rowH = 6.2;
-    if (y + rowH > bottomLimit) {
-      doc.addPage();
-      y = 10;
-      drawHeader(doc.getNumberOfPages(), doc.getNumberOfPages());
-    }
-
-    if (idx % 2 === 1) {
-      doc.setFillColor(248, 250, 252);
-      doc.rect(marginX, y, contentW, rowH, 'F');
-    }
-    doc.setDrawColor(226, 232, 240);
-    doc.setLineWidth(0.15);
-    doc.line(marginX, y + rowH, marginX + contentW, y + rowH);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.setTextColor(51, 65, 85);
-    doc.text(log.dateTime, marginX + 2, y + 4.2);
-
-    doc.setFont('helvetica', 'bold');
-    doc.text(log.userName.slice(0, 18), marginX + 38, y + 4.2);
-
-    doc.setFont('helvetica', 'normal');
-    doc.text(log.shopName.slice(0, 18), marginX + 80, y + 4.2);
-
-    doc.setFont('helvetica', 'bold');
-    if (log.actionCategory === 'returns_refunds') {
-      doc.setTextColor(225, 29, 72);
-    } else if (log.actionCategory === 'sales') {
-      doc.setTextColor(4, 120, 87);
-    } else if (log.actionCategory === 'vat_adjustments') {
-      doc.setTextColor(146, 64, 14);
-    } else {
-      doc.setTextColor(30, 41, 59);
-    }
-    doc.text(log.actionLabel.slice(0, 22), marginX + 116, y + 4.2);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setTextColor(71, 85, 105);
-    doc.text(log.reference.slice(0, 18), marginX + 158, y + 4.2);
-
-    const amtStr = typeof log.amount === 'number' ? Number(log.amount).toFixed(3) : '-';
-    doc.text(amtStr, marginX + 196, y + 4.2, { align: 'right' });
-
-    const vatStr = typeof log.vatImpact === 'number' && log.vatImpact !== 0
-      ? `${log.vatImpact > 0 ? '+' : ''}${Number(log.vatImpact).toFixed(3)}`
-      : '-';
-    if (typeof log.vatImpact === 'number' && log.vatImpact > 0) {
-      doc.setTextColor(4, 120, 87);
-    } else if (typeof log.vatImpact === 'number' && log.vatImpact < 0) {
-      doc.setTextColor(225, 29, 72);
-    }
-    doc.text(vatStr, marginX + 224, y + 4.2, { align: 'right' });
-
-    doc.setTextColor(71, 85, 105);
-    doc.text(log.details.slice(0, 42), marginX + 230, y + 4.2);
-
-    y += rowH;
+  return generateReportPdfBlob({
+    title: 'SYSTEM AUDIT & TRANSACTION COMPLIANCE TRAIL',
+    subtitle: `Category Filter: ${categoryFilter.toUpperCase()}${searchFilter ? `  •  Search: ${searchFilter}` : ''}  •  Read-Only Immutable Audit Record`,
+    periodLabel,
+    settings: mergedSettings,
+    shopName,
+    orientation: 'landscape',
+    summaryCards: [
+      { label: 'Audit Events Shown', value: `${logs.length} Events`, tone: 'slate' },
+      { label: 'Sales & Invoice Edits', value: `${logs.filter((l) => l.actionCategory === 'sales' || l.actionCategory === 'invoice_edits').length}`, tone: 'emerald' },
+      { label: 'Bank & Cheque Events', value: `${logs.filter((l) => l.actionCategory === 'bank_accounts' || l.actionCategory === 'cheques_pdc').length}`, tone: 'blue' },
+      { label: 'VAT & Refund Events', value: `${logs.filter((l) => l.actionCategory === 'vat_adjustments' || l.actionCategory === 'returns_refunds').length}`, tone: 'amber' },
+    ],
+    sections: [
+      {
+        title: `Verified Compliance Audit Log (${logs.length} Records)`,
+        columns: [
+          { key: 'dateTime', label: 'Date & Time', widthRatio: 1.35 },
+          { key: 'user', label: 'User & Role', widthRatio: 1.2 },
+          { key: 'shop', label: 'Branch', widthRatio: 1.0 },
+          { key: 'action', label: 'Action Type', widthRatio: 1.15, bold: true },
+          { key: 'ref', label: 'Reference No.', widthRatio: 1.1 },
+          { key: 'amount', label: 'Amount (BHD)', align: 'right', widthRatio: 0.9 },
+          { key: 'vat', label: 'VAT Impact', align: 'right', widthRatio: 0.85 },
+          { key: 'change', label: 'Before -> After / Remarks', widthRatio: 2.65 },
+        ],
+        rows: logs.map((log) => ({
+          dateTime: log.dateTime,
+          user: `${log.userName} (${(log.userRole || 'staff').toUpperCase()})`,
+          shop: log.shopName,
+          action: log.actionLabel,
+          ref: log.reference,
+          amount: typeof log.amount === 'number' ? Number(log.amount).toFixed(3) : '-',
+          vat:
+            typeof log.vatImpact === 'number' && log.vatImpact !== 0
+              ? `${log.vatImpact > 0 ? '+' : ''}${Number(log.vatImpact).toFixed(3)}`
+              : '-',
+          change:
+            log.beforeValue || log.afterValue
+              ? `[${log.beforeValue || '-'} -> ${log.afterValue || '-'}] ${log.details}`
+              : log.details,
+          _highlight:
+            log.actionCategory === 'returns_refunds'
+              ? 'rose'
+              : log.actionCategory === 'vat_adjustments'
+              ? 'amber'
+              : undefined,
+        })),
+      },
+    ],
+    footerNote: 'Official Compliance Audit Log • Read-Only Immutable Ledger',
   });
-
-  // Stamp total pages
-  const totalPages = doc.getNumberOfPages();
-  for (let p = 1; p <= totalPages; p++) {
-    doc.setPage(p);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(6.5);
-    doc.setTextColor(148, 163, 184);
-    doc.text(
-      `QUICK BILL ERP Compliance Trail  •  Generated on ${new Date().toLocaleString()}  •  Page ${p} of ${totalPages}`,
-      pageW / 2,
-      pageH - 4,
-      { align: 'center' }
-    );
-  }
-
-  return doc.output('blob');
 }

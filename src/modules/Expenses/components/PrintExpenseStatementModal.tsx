@@ -15,6 +15,7 @@ import { ExpenseItem, ExpenseCategory } from '../../../types';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
 import { formatDateTime12h } from '../../../utils/dateUtils';
+import { downloadReportPdf, exportReportToExcel } from '../../../utils/universalReportExporter';
 import { categoryDisplayNames } from './PrintExpenseVoucherModal';
 
 interface PrintExpenseStatementModalProps {
@@ -32,9 +33,11 @@ export const PrintExpenseStatementModal: React.FC<PrintExpenseStatementModalProp
   searchQuery,
   onClose,
 }) => {
-  const { state } = useStorage();
+  const { state, storage } = useStorage();
   const [paperFormat, setPaperFormat] = useState<'a4' | 'compact'>('a4');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
+  const shopSettings = storage.getShopSettings();
   const shopName = state.settings.storeName || state.settings.shopName || 'Phone POS & Repair';
   const statementFormattedDate = new Date().toLocaleDateString('en-GB', {
     day: '2-digit',
@@ -73,6 +76,86 @@ export const PrintExpenseStatementModal: React.FC<PrintExpenseStatementModalProp
 
   const handlePrint = () => {
     window.print();
+  };
+
+  const handleDownloadPdf = async () => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      await downloadReportPdf({
+        fileName: `Expense_Statement_${new Date().toISOString().slice(0, 10)}.pdf`,
+        title: 'SHOP EXPENSE STATEMENT',
+        subtitle: `${expenses.length} Record(s) • Category: ${categoryFilterLabel}`,
+        periodLabel,
+        settings: shopSettings,
+        shopName,
+        orientation: 'landscape',
+        summaryCards: [
+          { label: 'Total Expenses', value: formatBHD(totalExpenseSum), tone: 'rose' },
+          { label: 'BenefitPay', value: formatBHD(benefitPaySum), tone: 'slate' },
+          { label: 'Cash & Other', value: formatBHD(cashSum + cardOrTransferSum), tone: 'emerald' },
+        ],
+        sections: [
+          {
+            title: `Expense Records (${expenses.length})`,
+            columns: [
+              { key: 'date', label: 'Date', widthRatio: 0.9 },
+              { key: 'title', label: 'Title', widthRatio: 1.8, bold: true },
+              { key: 'cat', label: 'Category', widthRatio: 1.0 },
+              { key: 'vendor', label: 'Vendor', widthRatio: 1.2 },
+              { key: 'pm', label: 'Method', widthRatio: 0.85 },
+              { key: 'ref', label: 'Receipt #', widthRatio: 0.9 },
+              { key: 'amt', label: 'Amount (BHD)', align: 'right', widthRatio: 0.95, bold: true },
+            ],
+            rows: expenses.map((e) => ({
+              date: (e.date || '').slice(0, 10),
+              title: e.title,
+              cat: categoryDisplayNames[e.category] || e.category.replace(/_/g, ' '),
+              vendor: e.paidTo || e.supplierName || '-',
+              pm: e.paymentMethod.replace('_', ' '),
+              ref: e.receiptNumber || e.referenceNo || '-',
+              amt: e.amount.toFixed(3),
+            })),
+          },
+        ],
+      });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const handleDownloadExcel = () => {
+    exportReportToExcel({
+      fileName: `Expense_Statement_${new Date().toISOString().slice(0, 10)}.xlsx`,
+      reportTitle: 'SHOP EXPENSE STATEMENT',
+      shopName,
+      shopAddress: shopSettings?.address || shopSettings?.location,
+      shopPhone: shopSettings?.phone,
+      shopCr: shopSettings?.crNumber,
+      shopVat: shopSettings?.vatNumber,
+      periodLabel,
+      summaryRows: [
+        { label: 'Total Expenses (BHD)', value: totalExpenseSum },
+        { label: 'Records Count', value: expenses.length },
+      ],
+      sheets: [
+        {
+          sheetName: 'Expense Statement',
+          headers: ['Date', 'Title', 'Category', 'Paid To / Vendor', 'Payment Method', 'Receipt #', 'VAT Amount', 'Amount (BHD)', 'Notes'],
+          rows: expenses.map((e) => [
+            e.date,
+            e.title,
+            categoryDisplayNames[e.category] || e.category.replace(/_/g, ' '),
+            e.paidTo || e.supplierName || '',
+            e.paymentMethod,
+            e.receiptNumber || e.referenceNo || '',
+            e.vatApplicable ? e.vatAmount || 0 : 0,
+            e.amount,
+            e.notes || '',
+          ]),
+        },
+      ],
+    });
   };
 
   return (
@@ -120,12 +203,21 @@ export const PrintExpenseStatementModal: React.FC<PrintExpenseStatementModalProp
 
             <button
               type="button"
-              onClick={handlePrint}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs transition-colors shadow-xs"
-              title="Save or export statement as PDF via browser print dialog"
+              onClick={handleDownloadPdf}
+              disabled={isExportingPdf}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              <span>Save as PDF</span>
+              <span>{isExportingPdf ? 'Exporting...' : 'Download PDF (A4)'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadExcel}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Download Excel (.xlsx)</span>
             </button>
 
             <button

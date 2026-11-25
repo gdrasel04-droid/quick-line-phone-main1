@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
-import { X, History, Barcode, Paperclip, FileText, Download, Search, ExternalLink } from 'lucide-react';
+import { X, History, Barcode, Paperclip, FileText, Download, Search, ExternalLink, FileSpreadsheet } from 'lucide-react';
 import type { PurchaseOrder } from '../../../types';
 import { formatBHD } from '../../../services/storage';
+import { useStorage } from '../../../hooks/useStorage';
 import { idbStorage } from '../../../services/idbStorage';
+import { downloadReportPdf, exportReportToExcel } from '../../../utils/universalReportExporter';
 import type { BarcodePrintItem } from '../../Purchases/components/BarcodePrintModal';
 
 interface QuickPurchaseHistoryModalProps {
@@ -18,7 +20,9 @@ export const QuickPurchaseHistoryModal: React.FC<QuickPurchaseHistoryModalProps>
   purchases,
   onPrintBarcodes,
 }) => {
+  const { storage } = useStorage();
   const [searchQuery, setSearchQuery] = useState('');
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [viewingAttachment, setViewingAttachment] = useState<{
     fileName: string;
     mimeType: string;
@@ -95,8 +99,8 @@ export const QuickPurchaseHistoryModal: React.FC<QuickPurchaseHistoryModalProps>
           </button>
         </div>
 
-        <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
-          <div className="relative flex-1 max-w-md">
+        <div className="p-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="relative flex-1 min-w-[200px] max-w-md">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -106,7 +110,110 @@ export const QuickPurchaseHistoryModal: React.FC<QuickPurchaseHistoryModalProps>
               className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs focus:outline-hidden focus:border-blue-500"
             />
           </div>
-          <span className="text-xs font-bold text-slate-500">{filtered.length} Purchases</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-slate-500 mr-1">{filtered.length} Purchases</span>
+            <button
+              type="button"
+              disabled={isExportingPdf || filtered.length === 0}
+              onClick={async () => {
+                if (isExportingPdf) return;
+                setIsExportingPdf(true);
+                try {
+                  const shopSettings = storage.getShopSettings();
+                  const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+                  await downloadReportPdf({
+                    fileName: `Quick_Purchase_History_${new Date().toISOString().slice(0, 10)}.pdf`,
+                    title: 'QUICK PURCHASE HISTORY REGISTER',
+                    subtitle: `${filtered.length} Matching Purchase(s)`,
+                    periodLabel: searchQuery.trim() ? `Search: ${searchQuery.trim()}` : 'All Recorded Purchases',
+                    settings: shopSettings,
+                    shopName,
+                    orientation: 'landscape',
+                    summaryCards: [
+                      {
+                        label: 'Total Value',
+                        value: formatBHD(filtered.reduce((s, p) => s + (p.grandTotal || 0), 0)),
+                        tone: 'blue',
+                      },
+                      {
+                        label: 'Outstanding Due',
+                        value: formatBHD(filtered.reduce((s, p) => s + (p.dueAmount || 0), 0)),
+                        tone: 'rose',
+                      },
+                    ],
+                    sections: [
+                      {
+                        title: `Purchases (${filtered.length})`,
+                        columns: [
+                          { key: 'po', label: 'PO Number', widthRatio: 1.0, bold: true },
+                          { key: 'bill', label: 'Bill #', widthRatio: 1.0 },
+                          { key: 'date', label: 'Date', widthRatio: 0.9 },
+                          { key: 'supp', label: 'Supplier', widthRatio: 1.6 },
+                          { key: 'pcs', label: 'Qty', align: 'right', widthRatio: 0.6 },
+                          { key: 'status', label: 'Status', widthRatio: 0.8 },
+                          { key: 'total', label: 'Total (BHD)', align: 'right', widthRatio: 0.9, bold: true },
+                        ],
+                        rows: filtered.map((po) => ({
+                          po: po.purchaseNumber,
+                          bill: po.supplierInvoiceNo || '-',
+                          date: (po.date || '').slice(0, 10),
+                          supp: po.supplierName || '-',
+                          pcs: String((po.items || []).reduce((sum, i) => sum + (i.quantity || 0), 0)),
+                          status: po.paymentStatus.toUpperCase(),
+                          total: (po.grandTotal || 0).toFixed(3),
+                        })),
+                      },
+                    ],
+                  });
+                } finally {
+                  setIsExportingPdf(false);
+                }
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{isExportingPdf ? 'Exporting...' : 'PDF (A4)'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={filtered.length === 0}
+              onClick={() => {
+                const shopSettings = storage.getShopSettings();
+                const shopName = shopSettings?.storeName || shopSettings?.shopName || 'Phone POS & Repair';
+                exportReportToExcel({
+                  fileName: `Quick_Purchase_History_${new Date().toISOString().slice(0, 10)}.xlsx`,
+                  reportTitle: 'QUICK PURCHASE HISTORY REGISTER',
+                  shopName,
+                  shopAddress: shopSettings?.address || shopSettings?.location,
+                  shopPhone: shopSettings?.phone,
+                  shopCr: shopSettings?.crNumber,
+                  shopVat: shopSettings?.vatNumber,
+                  periodLabel: `${filtered.length} Purchase(s)`,
+                  sheets: [
+                    {
+                      sheetName: 'Quick Purchases',
+                      headers: ['PO Number', 'Supplier Bill #', 'Date', 'Supplier', 'Items Qty', 'Grand Total', 'Paid', 'Due', 'Status'],
+                      rows: filtered.map((po) => [
+                        po.purchaseNumber,
+                        po.supplierInvoiceNo || '',
+                        po.date,
+                        po.supplierName,
+                        (po.items || []).reduce((sum, i) => sum + (i.quantity || 0), 0),
+                        po.grandTotal || 0,
+                        po.paidAmount || 0,
+                        po.dueAmount || 0,
+                        po.paymentStatus,
+                      ]),
+                    },
+                  ],
+                });
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Excel (.xlsx)</span>
+            </button>
+          </div>
         </div>
 
         {attachmentNotice && (
