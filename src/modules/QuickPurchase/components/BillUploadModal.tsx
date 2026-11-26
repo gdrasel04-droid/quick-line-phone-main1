@@ -14,8 +14,11 @@ import {
   PackagePlus,
   Plus,
   ShieldCheck,
+  RefreshCw,
+  Paperclip,
+  SlidersHorizontal,
 } from 'lucide-react';
-import type { Product } from '../../../types';
+import type { AiExtractionSettings, Product } from '../../../types';
 import { formatBHD } from '../../../services/storage';
 import {
   QuickPurchaseRow,
@@ -25,10 +28,28 @@ import {
   calculateQuickPurchaseTotals,
   createEmptyQuickPurchaseRow,
 } from '../utils/quickPurchaseHelpers';
+import {
+  createDefaultAiExtractionSettings,
+  getOrderedActiveModels,
+  type AiExtractionAttemptRecord,
+} from '../../../utils/aiExtractionModels';
+import { AiModelSettingsPanel } from './AiModelSettingsPanel';
+
+export interface PendingAttachedBillData {
+  fileName: string;
+  mimeType: string;
+  fileSize: number;
+  dataUrl: string;
+  extractedSupplierName?: string | null;
+  extractedBillNumber?: string | null;
+  extractedBillDate?: string | null;
+}
 
 export interface UploadedBillPayload {
   sourceFileNames: string[];
   supplierName: string | null;
+  supplierTrn: string | null;
+  supplierPhone: string | null;
   billNumber: string | null;
   billDate: string | null;
   vatRateDetected: number | null;
@@ -37,6 +58,8 @@ export interface UploadedBillPayload {
   shippingFreight: number | null;
   rows: QuickPurchaseRow[];
   replaceExistingRows: boolean;
+  modelUsed?: string | null;
+  attachBillForPoSave?: PendingAttachedBillData | null;
 }
 
 interface BillUploadModalProps {
@@ -45,6 +68,10 @@ interface BillUploadModalProps {
   catalogProducts: Product[];
   shopId: string;
   defaultVatRate: '10' | '0';
+  aiSettings?: AiExtractionSettings;
+  canEditModels?: boolean;
+  onUpdateAiSettings?: (next: AiExtractionSettings) => void;
+  onRecordAttempts?: (attempts: AiExtractionAttemptRecord[]) => void;
   onApplyBill: (payload: UploadedBillPayload) => void;
 }
 
@@ -72,6 +99,46 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+async function prepareFileDataUrlForApi(
+  file: File,
+  mimeType: string
+): Promise<{ fileData: string; mimeType: string; fileName: string }> {
+  const rawUrl = await readFileAsDataUrl(file);
+  // Optimize oversized mobile camera photos (> 4.2 MB) down to crisp max 2400px JPEG so API latency & limits are clean
+  if (
+    mimeType.startsWith('image/') &&
+    file.size > 4.2 * 1024 * 1024 &&
+    typeof document !== 'undefined' &&
+    typeof Image !== 'undefined'
+  ) {
+    const resized = await new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 2400;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve(null);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const out = canvas.toDataURL('image/jpeg', 0.86);
+          resolve(out.length < rawUrl.length ? out : null);
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = rawUrl;
+    });
+    if (resized) {
+      return { fileData: resized, mimeType: 'image/jpeg', fileName: file.name };
+    }
+  }
+  return { fileData: rawUrl, mimeType, fileName: file.name };
+}
+
 function normalizeBillMime(file: File): string {
   const rawMime = (file.type || '').toLowerCase();
   const ext = (file.name.split('.').pop() || '').toLowerCase();
@@ -91,23 +158,49 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
   catalogProducts,
   shopId,
   defaultVatRate,
+  aiSettings,
+  canEditModels = false,
+  onUpdateAiSettings,
+  onRecordAttempts,
   onApplyBill,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cameraInputRef = useRef<HTMLInputElement>(null);
 
-  // Only lightweight file metadata is retained briefly in UI state for display;
-  // raw base64 file bytes exist strictly inside extractFilesFromMemory() and are cleared immediately once extraction finishes.
+  // Ephemeral in-memory references ONLY (purged completely on Close / Cancel / Reset / Unmount)
+  const selectedFilesRef = useRef<Array<{ file: File; mimeType: string }>>([]);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef<boolean>(false);
+
   const [tempFileSummaries, setTempFileSummaries] = useState<TempFileSummary[]>([]);
-  const [tempPreviewUrls, setTempPreviewUrls] = useState<Array<{ name: string; mimeType: string; objectUrl: string }>>([]);
+  const [tempPreviewUrls, setTempPreviewUrls] = useState<
+    Array<{ name: string; mimeType: string; objectUrl: string }>
+  >([]);
   const [activePreviewIdx, setActivePreviewIdx] = useState<number>(0);
 
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [extractErrorCategory, setExtractErrorCategory] = useState<string | null>(null);
   const [hasExtracted, setHasExtracted] = useState(false);
+  const [showModelSettingsDrawer, setShowModelSettingsDrawer] = useState(false);
+
+  // Extraction model telemetry & warnings
+  const [modelUsedInfo, setModelUsedInfo] = useState<{
+    modelId: string;
+    displayName: string;
+    fallbackUsed: boolean;
+  } | null>(null);
+  const [attemptHistory, setAttemptHistory] = useState<AiExtractionAttemptRecord[]>([]);
+  const [triedModelsThisFile, setTriedModelsThisFile] = useState<string[]>([]);
+  const [mathWarnings, setMathWarnings] = useState<string[]>([]);
+
+  // Optional keep original attached when PO is saved
+  const [keepAttachmentOnPoSave, setKeepAttachmentOnPoSave] = useState<boolean>(false);
 
   // Editable extracted header fields
   const [supplierName, setSupplierName] = useState<string>('');
+  const [supplierPhone, setSupplierPhone] = useState<string>('');
+  const [supplierTrn, setSupplierTrn] = useState<string>('');
   const [billNumber, setBillNumber] = useState<string>('');
   const [billDate, setBillDate] = useState<string>('');
   const [currencyDetected, setCurrencyDetected] = useState<string>('');
@@ -124,6 +217,15 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
   const [extractedRows, setExtractedRows] = useState<QuickPurchaseRow[]>([]);
   const [replaceExistingRows, setReplaceExistingRows] = useState<boolean>(true);
 
+  const activeAiSettings = useMemo(
+    () => aiSettings || createDefaultAiExtractionSettings(),
+    [aiSettings]
+  );
+  const activeOrderedModels = useMemo(
+    () => getOrderedActiveModels(activeAiSettings),
+    [activeAiSettings]
+  );
+
   const revokePreviewUrls = (urls: Array<{ objectUrl: string }>) => {
     for (const u of urls) {
       try {
@@ -134,15 +236,37 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
     }
   };
 
+  const abortActiveExtraction = () => {
+    if (abortControllerRef.current) {
+      try {
+        abortControllerRef.current.abort();
+      } catch {
+        // ignore abort error
+      }
+      abortControllerRef.current = null;
+    }
+    inFlightRef.current = false;
+  };
+
   const resetModalState = () => {
+    abortActiveExtraction();
+    selectedFilesRef.current = [];
     revokePreviewUrls(tempPreviewUrls);
     setTempPreviewUrls([]);
     setTempFileSummaries([]);
     setActivePreviewIdx(0);
     setIsExtracting(false);
     setExtractError(null);
+    setExtractErrorCategory(null);
     setHasExtracted(false);
+    setModelUsedInfo(null);
+    setAttemptHistory([]);
+    setTriedModelsThisFile([]);
+    setMathWarnings([]);
+    setKeepAttachmentOnPoSave(false);
     setSupplierName('');
+    setSupplierPhone('');
+    setSupplierTrn('');
     setBillNumber('');
     setBillDate('');
     setCurrencyDetected('');
@@ -154,9 +278,11 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
     setExtractedRows([]);
   };
 
-  // Ensure temporary object URLs and in-memory state are purged on close or unmount
+  // Ensure temporary object URLs and in-memory file references are purged on close or unmount
   useEffect(() => {
     if (!isOpen) {
+      abortActiveExtraction();
+      selectedFilesRef.current = [];
       revokePreviewUrls(tempPreviewUrls);
       if (tempPreviewUrls.length > 0 || tempFileSummaries.length > 0) {
         setTempPreviewUrls([]);
@@ -164,6 +290,8 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       }
     }
     return () => {
+      abortActiveExtraction();
+      selectedFilesRef.current = [];
       revokePreviewUrls(tempPreviewUrls);
     };
   }, [isOpen]);
@@ -193,6 +321,156 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
     onClose();
   };
 
+  const runExtractionOnFiles = async (
+    filesToRead: Array<{ file: File; mimeType: string }>,
+    excludeModelIds: string[] = []
+  ) => {
+    if (filesToRead.length === 0) return;
+    if (inFlightRef.current) return;
+
+    const orderedCandidates = getOrderedActiveModels(activeAiSettings, excludeModelIds);
+    if (orderedCandidates.length === 0) {
+      setExtractError(
+        'No enabled Gemini models remaining to try. Open Model Settings to enable a model, Retry from Primary, or use Attach File Only (Manual Entry).'
+      );
+      return;
+    }
+
+    inFlightRef.current = true;
+    setIsExtracting(true);
+    setExtractError(null);
+    setExtractErrorCategory(null);
+    setMathWarnings([]);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const timeoutHandle = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }, 140000);
+
+    let encodedPayloads: Array<{ fileData: string; mimeType: string; fileName: string }> = [];
+    try {
+      encodedPayloads = await Promise.all(
+        filesToRead.map(({ file, mimeType }) => prepareFileDataUrlForApi(file, mimeType))
+      );
+
+      const resp = await fetch('/api/quick-purchase/extract-bill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          files: encodedPayloads,
+          modelPreferences: {
+            orderedModelIds: orderedCandidates.map((m) => m.modelId),
+            excludeModelIds,
+            autoFallbackEnabled: activeAiSettings.autoFallbackEnabled !== false,
+          },
+        }),
+      });
+
+      // Clear raw base64 payloads from local closure array immediately after dispatch
+      encodedPayloads.length = 0;
+
+      const payload = await resp.json().catch(() => ({}));
+      const attempts: AiExtractionAttemptRecord[] = Array.isArray(payload?.attempts)
+        ? payload.attempts
+        : [];
+      setAttemptHistory(attempts);
+
+      if (attempts.length > 0 && onRecordAttempts) {
+        onRecordAttempts(attempts);
+      }
+
+      if (!resp.ok) {
+        const failedIds = attempts.map((a) => a.modelId).filter(Boolean);
+        setTriedModelsThisFile((prev) => Array.from(new Set([...prev, ...failedIds])));
+        setExtractErrorCategory(payload?.errorCategory || null);
+        setExtractError(
+          payload?.error ||
+            'Automatic bill reading failed. You can Retry with Backup Model or use Attach File Only (Manual Entry).'
+        );
+        return;
+      }
+
+      if (payload.modelUsed) {
+        setModelUsedInfo({
+          modelId: payload.modelUsed,
+          displayName: payload.modelDisplayName || payload.modelUsed,
+          fallbackUsed: Boolean(payload.fallbackUsed),
+        });
+        setTriedModelsThisFile((prev) =>
+          Array.from(new Set([...prev, payload.modelUsed]))
+        );
+      }
+      if (Array.isArray(payload.mathWarnings)) {
+        setMathWarnings(payload.mathWarnings);
+      }
+
+      setSupplierName(payload.supplierName || '');
+      setSupplierPhone(payload.supplierPhone || '');
+      setSupplierTrn(payload.supplierTrn || '');
+      setBillNumber(payload.billNumber || '');
+      setBillDate(payload.billDate || '');
+      setCurrencyDetected(payload.currency || '');
+      setVatRateDetected(
+        typeof payload.vatRateDetected === 'number' ? payload.vatRateDetected : null
+      );
+      setIsVatInclusive(Boolean(payload.isVatInclusive));
+      setOverallDiscount(
+        typeof payload.overallDiscount === 'number' && payload.overallDiscount > 0
+          ? payload.overallDiscount.toFixed(3)
+          : ''
+      );
+      setShippingFreight(
+        typeof payload.shippingFreight === 'number' && payload.shippingFreight > 0
+          ? payload.shippingFreight.toFixed(3)
+          : ''
+      );
+      setBillDetectedSummary({
+        subtotal: typeof payload.subtotalDetected === 'number' ? payload.subtotalDetected : null,
+        vat: typeof payload.vatAmountDetected === 'number' ? payload.vatAmountDetected : null,
+        grandTotal: typeof payload.grandTotalDetected === 'number' ? payload.grandTotalDetected : null,
+        pageCount: typeof payload.pageCount === 'number' ? payload.pageCount : filesToRead.length,
+      });
+
+      const itemsList: ExtractedBillItemInput[] = Array.isArray(payload.items) ? payload.items : [];
+      const rowDefaultVat: '10' | '0' =
+        payload.vatRateDetected === 0 ? '0' : payload.vatRateDetected === 10 ? '10' : defaultVatRate;
+
+      // Strict 'ai_bill' mode: leaves Sale Price & Warranty EMPTY and never guesses unclear qty/cost
+      const matched = matchExtractedItemsToCatalog({
+        extractedItems: itemsList,
+        catalogProducts,
+        shopId,
+        defaultVatRate: rowDefaultVat,
+        mode: 'ai_bill',
+      });
+
+      setExtractedRows(matched);
+      setHasExtracted(true);
+    } catch (err: any) {
+      encodedPayloads.length = 0;
+      const isAbort = err?.name === 'AbortError';
+      setExtractErrorCategory(isAbort ? 'timeout' : 'network');
+      setExtractError(
+        isAbort
+          ? 'Bill extraction timed out waiting for AI response. Click Retry / Re-Read or use Attach File Only (Manual Entry).'
+          : err?.message ||
+              'Network error while reading supplier bill. Click Retry or use Attach File Only (Manual Entry).'
+      );
+    } finally {
+      clearTimeout(timeoutHandle);
+      encodedPayloads.length = 0;
+      abortControllerRef.current = null;
+      inFlightRef.current = false;
+      setIsExtracting(false);
+    }
+  };
+
   const handleFilesPicked = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
 
@@ -217,8 +495,13 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       return;
     }
 
-    // Revoke any previous preview URLs before creating temporary in-memory previews for review
+    abortActiveExtraction();
     revokePreviewUrls(tempPreviewUrls);
+    selectedFilesRef.current = validFiles;
+    setTriedModelsThisFile([]);
+    setModelUsedInfo(null);
+    setAttemptHistory([]);
+    setHasExtracted(false);
 
     const summaries: TempFileSummary[] = validFiles.map(({ file, mimeType }, idx) => ({
       id: `tmp_${Date.now()}_${idx}`,
@@ -236,103 +519,64 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
     setTempFileSummaries(summaries);
     setTempPreviewUrls(previews);
     setActivePreviewIdx(0);
-    setExtractError(null);
-    setHasExtracted(false);
-    setIsExtracting(true);
 
-    // Read into ephemeral local variables only, send to server API, then immediately drop references
-    let encodedPayloads: Array<{ fileData: string; mimeType: string; fileName: string }> = [];
+    await runExtractionOnFiles(validFiles, []);
+  };
+
+  const handleRetrySameOrder = async () => {
+    if (selectedFilesRef.current.length === 0) return;
+    setTriedModelsThisFile([]);
+    await runExtractionOnFiles(selectedFilesRef.current, []);
+  };
+
+  const handleRetryNextBackupModel = async () => {
+    if (selectedFilesRef.current.length === 0) return;
+    const excludeIds = modelUsedInfo?.modelId
+      ? Array.from(new Set([...triedModelsThisFile, modelUsedInfo.modelId]))
+      : triedModelsThisFile;
+    const remaining = getOrderedActiveModels(activeAiSettings, excludeIds);
+    const effectiveExcludes = remaining.length > 0 ? excludeIds : [];
+    if (remaining.length === 0) {
+      setTriedModelsThisFile([]);
+    }
+    await runExtractionOnFiles(selectedFilesRef.current, effectiveExcludes);
+  };
+
+  const buildPendingAttachmentForPo = async (): Promise<PendingAttachedBillData | null> => {
+    const first = selectedFilesRef.current[0];
+    if (!first) return null;
     try {
-      encodedPayloads = await Promise.all(
-        validFiles.map(async ({ file, mimeType }) => ({
-          fileData: await readFileAsDataUrl(file),
-          mimeType,
-          fileName: file.name,
-        }))
-      );
-
-      const resp = await fetch('/api/quick-purchase/extract-bill', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: encodedPayloads }),
-      });
-
-      // Clear raw base64 payloads from local array immediately after request dispatch/response
-      encodedPayloads.length = 0;
-
-      const payload = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        setExtractError(
-          payload?.error ||
-            'Automatic bill reading failed. No files were saved — please try clearer images or use Manual Purchase.'
-        );
-        setIsExtracting(false);
-        return;
-      }
-
-      setSupplierName(payload.supplierName || '');
-      setBillNumber(payload.billNumber || '');
-      setBillDate(payload.billDate || '');
-      setCurrencyDetected(payload.currency || '');
-      setVatRateDetected(
-        typeof payload.vatRateDetected === 'number' ? payload.vatRateDetected : null
-      );
-      setIsVatInclusive(Boolean(payload.isVatInclusive));
-      setOverallDiscount(
-        typeof payload.overallDiscount === 'number' && payload.overallDiscount > 0
-          ? payload.overallDiscount.toFixed(3)
-          : ''
-      );
-      setShippingFreight(
-        typeof payload.shippingFreight === 'number' && payload.shippingFreight > 0
-          ? payload.shippingFreight.toFixed(3)
-          : ''
-      );
-      setBillDetectedSummary({
-        subtotal: typeof payload.subtotalDetected === 'number' ? payload.subtotalDetected : null,
-        vat: typeof payload.vatAmountDetected === 'number' ? payload.vatAmountDetected : null,
-        grandTotal: typeof payload.grandTotalDetected === 'number' ? payload.grandTotalDetected : null,
-        pageCount: typeof payload.pageCount === 'number' ? payload.pageCount : validFiles.length,
-      });
-
-      const itemsList: ExtractedBillItemInput[] = Array.isArray(payload.items) ? payload.items : [];
-      const rowDefaultVat: '10' | '0' =
-        payload.vatRateDetected === 0 ? '0' : payload.vatRateDetected === 10 ? '10' : defaultVatRate;
-
-      // Strict 'ai_bill' mode: leaves Sale Price & Warranty EMPTY and never guesses unclear qty/cost
-      const matched = matchExtractedItemsToCatalog({
-        extractedItems: itemsList,
-        catalogProducts,
-        shopId,
-        defaultVatRate: rowDefaultVat,
-        mode: 'ai_bill',
-      });
-
-      setExtractedRows(matched);
-      setHasExtracted(true);
-    } catch (err: any) {
-      encodedPayloads.length = 0;
-      setExtractError(
-        err?.message ||
-          'Network error while reading supplier bill. Temporary file data has been discarded.'
-      );
-    } finally {
-      encodedPayloads.length = 0;
-      setIsExtracting(false);
+      const prepared = await prepareFileDataUrlForApi(first.file, first.mimeType);
+      return {
+        fileName: first.file.name || 'supplier-bill',
+        mimeType: prepared.mimeType,
+        fileSize: first.file.size,
+        dataUrl: prepared.fileData,
+        extractedSupplierName: supplierName.trim() || null,
+        extractedBillNumber: billNumber.trim() || null,
+        extractedBillDate: billDate.trim() || null,
+      };
+    } catch {
+      return null;
     }
   };
 
-  const handleApplyExtracted = () => {
+  const handleApplyExtracted = async () => {
     const fileNames = tempFileSummaries.map((f) => f.name);
+    const attachPayload = keepAttachmentOnPoSave ? await buildPendingAttachmentForPo() : null;
     onApplyBill({
       sourceFileNames: fileNames,
       supplierName: supplierName.trim() || null,
+      supplierTrn: supplierTrn.trim() || null,
+      supplierPhone: supplierPhone.trim() || null,
       billNumber: billNumber.trim() || null,
       billDate: billDate.trim() || null,
       vatRateDetected,
       isVatInclusive,
       overallDiscount: overallDiscount ? parseFloat(overallDiscount) || null : null,
       shippingFreight: shippingFreight ? parseFloat(shippingFreight) || null : null,
+      modelUsed: modelUsedInfo?.displayName || modelUsedInfo?.modelId || null,
+      attachBillForPoSave: attachPayload,
       // Guarantee Sale Price and Warranty are empty strings on applied AI rows
       rows: extractedRows.map((r) => ({
         ...r,
@@ -341,7 +585,28 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       })),
       replaceExistingRows,
     });
-    // Purge all temporary file previews & state immediately after applying
+    resetModalState();
+    onClose();
+  };
+
+  const handleAttachFileOnlyManualEntry = async () => {
+    const fileNames = tempFileSummaries.map((f) => f.name);
+    const attachPayload = await buildPendingAttachmentForPo();
+    onApplyBill({
+      sourceFileNames: fileNames,
+      supplierName: supplierName.trim() || null,
+      supplierTrn: supplierTrn.trim() || null,
+      supplierPhone: supplierPhone.trim() || null,
+      billNumber: billNumber.trim() || null,
+      billDate: billDate.trim() || null,
+      vatRateDetected,
+      isVatInclusive,
+      overallDiscount: null,
+      shippingFreight: null,
+      rows: [],
+      replaceExistingRows: false,
+      attachBillForPoSave: attachPayload,
+    });
     resetModalState();
     onClose();
   };
@@ -364,6 +629,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       parseFloat(r.purchaseCostInput) < 0
   ).length;
   const activePreview = tempPreviewUrls[activePreviewIdx] || null;
+  const primaryModelLabel = activeOrderedModels[0]?.displayName || 'Gemini AI';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-950/75 backdrop-blur-xs">
@@ -379,18 +645,28 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                 AI Supplier Bill Extraction (PDF, PNG, JPG &amp; Multi-Page)
               </h2>
               <p className="text-xs text-slate-300 truncate">
-                Extracts items, quantities, purchase costs &amp; VAT for review. Sale price &amp; warranty remain blank for manual entry.
+                4-model sequential Gemini backup ({primaryModelLabel} primary + auto-failover). Sale price &amp; warranty remain blank for manual entry.
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleClose}
-            className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer shrink-0"
-            aria-label="Close bill upload"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowModelSettingsDrawer((v) => !v)}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 border border-slate-700 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>AI Models ({activeOrderedModels.length}/4)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleClose}
+              className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer shrink-0"
+              aria-label="Close bill upload"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Privacy & Temporary Processing Guarantee Strip */}
@@ -398,7 +674,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
           <div className="flex items-center gap-2 font-semibold">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>
-              Temporary in-memory processing only — bill images/PDFs are never uploaded to Firebase Storage or saved in browser/device storage and are cleared when closed or cancelled.
+              In-memory scan — temporary uploads are NEVER saved to Firebase Storage, Firestore, IndexedDB, or localStorage unless you explicitly attach a file to a saved Purchase Order.
             </span>
           </div>
           {tempFileSummaries.length > 0 && (
@@ -408,13 +684,24 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
               className="text-xs font-bold text-rose-700 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Clear Temporary File(s)</span>
+              <span>Clear File(s)</span>
             </button>
           )}
         </div>
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-slate-50">
+          {showModelSettingsDrawer && (
+            <AiModelSettingsPanel
+              settings={activeAiSettings}
+              canEdit={canEditModels}
+              compact={true}
+              onChange={(next) => {
+                if (onUpdateAiSettings) onUpdateAiSettings(next);
+              }}
+            />
+          )}
+
           {tempFileSummaries.length === 0 ? (
             <div className="bg-white border-2 border-dashed border-indigo-300 rounded-2xl p-10 text-center space-y-4">
               <div className="w-16 h-16 mx-auto rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
@@ -425,7 +712,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                   Upload Supplier Bill (PDF, PNG, JPG, or Multiple Page Photos)
                 </h3>
                 <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                  Select a single or multi-page PDF, or select multiple bill photos at once. Unclear amounts stay blank and flagged so nothing is guessed.
+                  Select a single or multi-page PDF, PNG, JPG, or take a camera photo. Unclear amounts stay blank and flagged so nothing is guessed.
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -459,10 +746,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                         : `${tempFileSummaries.length} Pages / Files Selected`}
                     </div>
                     <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                      {(
-                        tempFileSummaries.reduce((s, f) => s + f.size, 0) / 1024
-                      ).toFixed(0)}{' '}
-                      KB · Temporary Preview Only
+                      {(tempFileSummaries.reduce((s, f) => s + f.size, 0) / 1024).toFixed(0)} KB · In-Memory Preview
                     </div>
                   </div>
                   <button
@@ -495,29 +779,51 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                 )}
 
                 {activePreview && activePreview.mimeType.startsWith('image/') ? (
-                  <div className="min-h-[300px] max-h-[480px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex items-center justify-center">
+                  <div className="min-h-[280px] max-h-[440px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex items-center justify-center">
                     <img
                       src={activePreview.objectUrl}
                       alt={activePreview.name}
-                      className="max-w-full max-h-[460px] object-contain"
+                      className="max-w-full max-h-[420px] object-contain"
                     />
                   </div>
                 ) : activePreview && activePreview.mimeType === 'application/pdf' ? (
-                  <div className="min-h-[300px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex flex-col">
+                  <div className="min-h-[280px] bg-slate-100 rounded-lg border border-slate-200 overflow-hidden flex flex-col">
                     <iframe
                       src={activePreview.objectUrl}
                       title={activePreview.name}
-                      className="w-full h-[380px] border-0 bg-white"
+                      className="w-full h-[360px] border-0 bg-white"
                     />
                   </div>
                 ) : (
-                  <div className="min-h-[260px] bg-slate-100 rounded-lg border border-slate-200 flex flex-col items-center justify-center p-4 text-center">
+                  <div className="min-h-[240px] bg-slate-100 rounded-lg border border-slate-200 flex flex-col items-center justify-center p-4 text-center">
                     <FileText className="w-12 h-12 text-indigo-500 mb-2" />
                     <div className="text-xs font-bold text-slate-800">
                       {tempFileSummaries[0]?.name}
                     </div>
                   </div>
                 )}
+
+                {/* Attachment actions for manual entry or PO save */}
+                <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs">
+                  <label className="flex items-start gap-2 cursor-pointer text-slate-700 font-semibold">
+                    <input
+                      type="checkbox"
+                      checked={keepAttachmentOnPoSave}
+                      onChange={(e) => setKeepAttachmentOnPoSave(e.target.checked)}
+                      className="mt-0.5 rounded border-slate-300 text-indigo-600"
+                    />
+                    <span>Attach original bill file when Purchase Order is saved</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isExtracting}
+                    onClick={() => void handleAttachFileOnlyManualEntry()}
+                    className="w-full py-2 px-3 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Paperclip className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Attach File Only (Manual Entry)</span>
+                  </button>
+                </div>
               </div>
 
               {/* Right: Extracted Bill Data Review & Correction */}
@@ -526,26 +832,115 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                   <div className="p-4 bg-indigo-50 border border-indigo-200 rounded-xl flex items-center gap-3 text-indigo-950">
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-600 shrink-0" />
                     <div>
-                      <div className="text-sm font-bold">Reading supplier bill pages with AI...</div>
+                      <div className="text-sm font-bold">
+                        Reading supplier bill with {primaryModelLabel} (sequential backup enabled)...
+                      </div>
                       <div className="text-xs text-indigo-700">
-                        Extracting item names, quantities, unit cost prices, line amounts &amp; VAT. Nothing is stored permanently.
+                        Extracting supplier, TRN, invoice details, item names, descriptions, quantities, costs &amp; VAT.
                       </div>
                     </div>
                   </div>
                 )}
 
                 {extractError && (
-                  <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl flex items-start gap-2.5 text-amber-950">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <div className="text-xs space-y-1">
-                      <div className="font-bold">Extraction Notice</div>
-                      <div>{extractError}</div>
+                  <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl space-y-3 text-amber-950">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="text-xs space-y-1 flex-1">
+                        <div className="font-bold text-sm">
+                          Automatic Extraction Failed
+                          {extractErrorCategory ? ` (${extractErrorCategory.replace(/_/g, ' ')})` : ''}
+                        </div>
+                        <div className="leading-relaxed">{extractError}</div>
+                      </div>
+                    </div>
+
+                    {attemptHistory.length > 0 && (
+                      <div className="bg-white/80 border border-amber-200 rounded-lg p-2.5 space-y-1 text-[11px]">
+                        <div className="font-bold text-slate-700">Models Attempted:</div>
+                        {attemptHistory.map((att, idx) => (
+                          <div key={`${att.modelId}-${idx}`} className="flex items-center justify-between gap-2 text-slate-600">
+                            <span>
+                              <strong>{att.displayName}</strong> (<code className="font-mono">{att.modelId}</code>)
+                            </span>
+                            <span className="font-mono">
+                              {att.status.toUpperCase()}
+                              {att.errorStatus ? ` (${att.errorStatus})` : ''} · {att.durationMs}ms
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isExtracting}
+                        onClick={() => void handleRetrySameOrder()}
+                        className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry / Re-Read</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isExtracting}
+                        onClick={() => void handleAttachFileOnlyManualEntry()}
+                        className="px-3.5 py-2 rounded-lg bg-white hover:bg-slate-100 border border-amber-400 text-amber-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Paperclip className="w-3.5 h-3.5" />
+                        <span>Attach File Only (Manual Entry)</span>
+                      </button>
                     </div>
                   </div>
                 )}
 
                 {hasExtracted && (
                   <>
+                    {/* Model Success Telemetry & Math Warning Strip */}
+                    {modelUsedInfo && (
+                      <div className="px-3.5 py-2.5 bg-white border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>
+                              Extracted with {modelUsedInfo.displayName} ({modelUsedInfo.modelId})
+                            </span>
+                          </span>
+                          {modelUsedInfo.fallbackUsed && (
+                            <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 font-bold text-[11px]">
+                              Automatic Backup Fallback Used
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isExtracting}
+                            onClick={() => void handleRetryNextBackupModel()}
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Re-Read with Next Backup Model</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {mathWarnings.length > 0 && (
+                      <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 space-y-1">
+                        <div className="font-bold flex items-center gap-1.5">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>Verification Check Notices ({mathWarnings.length})</span>
+                        </div>
+                        <ul className="list-disc list-inside text-[11px] space-y-0.5 pl-1">
+                          {mathWarnings.map((w, i) => (
+                            <li key={i}>{w}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
                     {/* Header verification */}
                     <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -567,14 +962,14 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-bold text-amber-700">
-                                {needsReviewCount} row(s) flagged for manual verification
+                                {needsReviewCount} row(s) flagged
                               </span>
                             </>
                           )}
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
                         <div>
                           <label className="block text-[11px] font-bold text-slate-600 mb-1">
                             Supplier Name
@@ -585,6 +980,18 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                             onChange={(e) => setSupplierName(e.target.value)}
                             placeholder="Not detected"
                             className="w-full px-2.5 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-semibold text-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                            Supplier TRN / VAT No.
+                          </label>
+                          <input
+                            type="text"
+                            value={supplierTrn}
+                            onChange={(e) => setSupplierTrn(e.target.value)}
+                            placeholder="Optional"
+                            className="w-full px-2.5 py-2 bg-slate-50 focus:bg-white border border-slate-200 rounded-lg font-mono text-slate-900"
                           />
                         </div>
                         <div>
@@ -679,15 +1086,15 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
 
                       {extractedRows.length === 0 ? (
                         <div className="p-8 text-center text-xs text-slate-500">
-                          No line items were clearly detected. Use Add Row above or close to enter items manually.
+                          No line items were clearly detected. Use Add Row above or click Attach File Only (Manual Entry).
                         </div>
                       ) : (
                         <div className="max-h-[340px] overflow-auto">
-                          <table className="w-full text-left border-collapse text-xs min-w-[740px]">
+                          <table className="w-full text-left border-collapse text-xs min-w-[760px]">
                             <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 font-bold border-b border-slate-200 sticky top-0 z-10">
                               <tr>
                                 <th className="py-2.5 px-2.5 w-10 text-center">#</th>
-                                <th className="py-2.5 px-2.5">Item / Product Name</th>
+                                <th className="py-2.5 px-2.5">Item Name &amp; Description</th>
                                 <th className="py-2.5 px-2 w-28">Barcode/SKU</th>
                                 <th className="py-2.5 px-2 w-20 text-center">Qty</th>
                                 <th className="py-2.5 px-2 w-28 text-right">Unit Cost</th>
@@ -730,7 +1137,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                                         <div className="text-[10px] text-slate-400">p.{row.pageNumber}</div>
                                       )}
                                     </td>
-                                    <td className="py-2 px-2.5">
+                                    <td className="py-2 px-2.5 space-y-1">
                                       <input
                                         type="text"
                                         value={row.name}
@@ -739,7 +1146,16 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
                                         }
                                         className="w-full px-2.5 py-1.5 bg-white border border-slate-200 focus:border-indigo-500 rounded-lg font-semibold text-slate-900"
                                       />
-                                      <div className="flex items-center gap-2 mt-1 flex-wrap text-[11px]">
+                                      <input
+                                        type="text"
+                                        value={row.description || ''}
+                                        onChange={(e) =>
+                                          updateExtractedRow(idx, { description: e.target.value })
+                                        }
+                                        placeholder="Optional spec / description"
+                                        className="w-full px-2 py-1 bg-slate-50 border border-slate-200 rounded text-[11px] text-slate-700"
+                                      />
+                                      <div className="flex items-center gap-2 flex-wrap text-[11px]">
                                         {row.productId ? (
                                           <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
                                             <PackageCheck className="w-3.5 h-3.5" />
@@ -935,7 +1351,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
             {tempFileSummaries.length > 0 && extractedRows.length > 0 && (
               <button
                 type="button"
-                onClick={handleApplyExtracted}
+                onClick={() => void handleApplyExtracted()}
                 disabled={isExtracting}
                 className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               >

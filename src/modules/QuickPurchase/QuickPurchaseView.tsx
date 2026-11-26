@@ -14,13 +14,21 @@ import {
   UserPlus,
   CheckCircle2,
   Building2,
+  Paperclip,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { Product, Supplier } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
+import { idbStorage } from '../../services/idbStorage';
 import { PurchaseAddItemModal, PurchaseFormItem } from '../Purchases/components/PurchaseAddItemModal';
 import { BarcodePrintModal, BarcodePrintItem } from '../Purchases/components/BarcodePrintModal';
-import { BillUploadModal, UploadedBillPayload } from './components/BillUploadModal';
+import {
+  BillUploadModal,
+  UploadedBillPayload,
+  PendingAttachedBillData,
+} from './components/BillUploadModal';
+import { AiModelSettingsPanel } from './components/AiModelSettingsPanel';
 import { QuickPasteBillModal } from './components/QuickPasteBillModal';
 import { QuickPurchaseHistoryModal } from './components/QuickPurchaseHistoryModal';
 import {
@@ -31,6 +39,8 @@ import {
   calculateQuickPurchaseTotals,
   buildPurchaseItemsForSave,
   generateBatchCode,
+  createCompactBillPreviewDataUrl,
+  buildAttachedBillMeta,
 } from './utils/quickPurchaseHelpers';
 
 function getTodayIso(): string {
@@ -143,8 +153,13 @@ export const QuickPurchaseView: React.FC = () => {
 
   // Modals state
   const [billUploadModalOpen, setBillUploadModalOpen] = useState<boolean>(false);
+  const [aiModelSettingsOpen, setAiModelSettingsOpen] = useState<boolean>(false);
   const [quickPasteModalOpen, setQuickPasteModalOpen] = useState<boolean>(false);
   const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false);
+  // Kept strictly in React memory until user explicitly clicks Save Purchase (cleared on reset/unmount)
+  const [pendingAttachedBill, setPendingAttachedBill] = useState<PendingAttachedBillData | null>(null);
+  const [detectedSupplierTrn, setDetectedSupplierTrn] = useState<string>('');
+  const [detectedSupplierPhone, setDetectedSupplierPhone] = useState<string>('');
   const [fullDetailsModalState, setFullDetailsModalState] = useState<{
     isOpen: boolean;
     targetRowIndex?: number;
@@ -156,6 +171,12 @@ export const QuickPurchaseView: React.FC = () => {
     supplierName?: string;
     items: BarcodePrintItem[];
   }>({ isOpen: false, items: [] });
+
+  const canModifyAiModels =
+    storage.isSuperAdmin() ||
+    storage.isAdmin() ||
+    storage.hasSpecialPermission('modifyShopSettings');
+  const aiExtractionSettings = storage.getAiExtractionSettings(activeShopId);
 
   // Inline searchable dropdown anchoring (rendered at fixed coords so never clipped by table scroll)
   const [activeDropdownRow, setActiveDropdownRow] = useState<number | null>(null);
@@ -563,7 +584,7 @@ export const QuickPurchaseView: React.FC = () => {
     });
   };
 
-  // Apply extracted bill data from temporary BillUploadModal (no bill file persisted)
+  // Apply extracted bill data from BillUploadModal (temp scan bytes purged; optional PO attachment kept in React memory only until Save Purchase)
   const handleApplyUploadedBill = (payload: UploadedBillPayload) => {
     if (payload.billNumber) setBillNumber(payload.billNumber);
     if (payload.billDate) {
@@ -583,6 +604,15 @@ export const QuickPurchaseView: React.FC = () => {
     }
     if (payload.shippingFreight && payload.shippingFreight > 0) {
       setShippingFreightInput(payload.shippingFreight.toFixed(3));
+    }
+    if (payload.supplierTrn) {
+      setDetectedSupplierTrn(payload.supplierTrn);
+    }
+    if (payload.supplierPhone) {
+      setDetectedSupplierPhone(payload.supplierPhone);
+    }
+    if (payload.attachBillForPoSave) {
+      setPendingAttachedBill(payload.attachBillForPoSave);
     }
 
     // Try matching supplier name safely to an existing supplier without duplicating
@@ -633,12 +663,20 @@ export const QuickPurchaseView: React.FC = () => {
       ).length;
       const sourceLabel =
         payload.sourceFileNames.length > 0
-          ? ` from ${payload.sourceFileNames.length} temporary file(s)`
+          ? ` from ${payload.sourceFileNames.length} file(s)`
           : '';
+      const modelNote = payload.modelUsed ? ` via ${payload.modelUsed}` : '';
+      const attachNote = payload.attachBillForPoSave
+        ? ' Original bill queued for attachment on Save.'
+        : ' Temporary scan cleared.';
       setStatusNotice(
-        `Applied ${payload.rows.length} extracted item(s)${sourceLabel} (temporary bill cleared). Sale Price & Warranty remain empty for manual entry.${
+        `Applied ${payload.rows.length} extracted item(s)${sourceLabel}${modelNote}.${attachNote} Sale Price & Warranty remain empty for manual entry.${
           flaggedCount > 0 ? ` ${flaggedCount} row(s) flagged for review.` : ''
         }`
+      );
+    } else if (payload.attachBillForPoSave) {
+      setStatusNotice(
+        `Bill file "${payload.attachBillForPoSave.fileName}" queued for attachment on Save. Enter items manually below.`
       );
     } else {
       setStatusNotice('No line items were extracted. Enter items manually below.');
@@ -703,6 +741,9 @@ export const QuickPurchaseView: React.FC = () => {
     setVehicleNumber('');
     setTransportNotes('');
     setPoNumber('');
+    setPendingAttachedBill(null);
+    setDetectedSupplierTrn('');
+    setDetectedSupplierPhone('');
     const nextIdx = shopPurchases.length + 2;
     setBillNumber(`BILL-${new Date().getFullYear()}-${String(nextIdx).padStart(4, '0')}`);
     setValidationError(null);
@@ -735,7 +776,8 @@ export const QuickPurchaseView: React.FC = () => {
           name: typedSupName,
           contactPerson: typedSupName,
           address: '',
-          phone: 'N/A',
+          phone: detectedSupplierPhone.trim() || 'N/A',
+          vatNumber: detectedSupplierTrn.trim() || undefined,
           shopId: activeShopId,
           status: 'active',
         });
@@ -811,6 +853,35 @@ export const QuickPurchaseView: React.FC = () => {
       const timePart = new Date().toTimeString().slice(0, 5);
       const poDateStr = `${datePart} ${timePart}`;
 
+      let attachedBillMeta: ReturnType<typeof buildAttachedBillMeta> | undefined;
+      if (pendingAttachedBill) {
+        const attachmentId = `qp_bill_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const uploadedAt = new Date().toISOString();
+        await idbStorage.savePurchaseAttachment({
+          id: attachmentId,
+          fileName: pendingAttachedBill.fileName,
+          mimeType: pendingAttachedBill.mimeType,
+          fileSize: pendingAttachedBill.fileSize,
+          dataUrl: pendingAttachedBill.dataUrl,
+          uploadedAt,
+        });
+        const previewDataUrl = await createCompactBillPreviewDataUrl(
+          pendingAttachedBill.dataUrl,
+          pendingAttachedBill.mimeType
+        );
+        attachedBillMeta = buildAttachedBillMeta({
+          id: attachmentId,
+          fileName: pendingAttachedBill.fileName,
+          mimeType: pendingAttachedBill.mimeType,
+          fileSize: pendingAttachedBill.fileSize,
+          uploadedAt,
+          previewDataUrl,
+          extractedSupplierName: pendingAttachedBill.extractedSupplierName ?? (supplierObj.companyName || supplierObj.name),
+          extractedBillNumber: pendingAttachedBill.extractedBillNumber ?? (billNumber.trim() || null),
+          extractedBillDate: pendingAttachedBill.extractedBillDate ?? (datePart || null),
+        });
+      }
+
       const savedPO = storage.addPurchase({
         shopId: activeShopId,
         supplierId: supplierObj.id,
@@ -830,6 +901,7 @@ export const QuickPurchaseView: React.FC = () => {
         vehicleNumber: vehicleNumber.trim() || undefined,
         deliveryDate: deliveryDate || undefined,
         createdVia: 'quick_purchase',
+        attachedBill: attachedBillMeta ?? null,
         items: finalItems as any,
         subtotal: finalTotals.netSubtotalAfterOrderDiscount,
         taxAmount: finalTotals.finalVatTotal,
@@ -915,10 +987,38 @@ export const QuickPurchaseView: React.FC = () => {
             <History className="w-3.5 h-3.5 text-slate-600 shrink-0" />
             <span>Purchase History</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setAiModelSettingsOpen(true)}
+            className="h-9 px-3 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 text-xs font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer transition-all whitespace-nowrap shrink-0"
+            title="View or configure the 4-model Gemini backup order"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span>AI Models</span>
+          </button>
         </div>
       </div>
 
       {/* Notices */}
+      {pendingAttachedBill && (
+        <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-950 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Paperclip className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span className="truncate">
+              Bill file queued in memory to attach on Save Purchase: <strong>{pendingAttachedBill.fileName}</strong>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPendingAttachedBill(null)}
+            className="px-2 py-0.5 rounded bg-white border border-indigo-200 text-rose-700 text-[11px] font-bold cursor-pointer shrink-0"
+          >
+            Remove
+          </button>
+        </div>
+      )}
+
       {validationError && (
         <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -2075,8 +2175,36 @@ export const QuickPurchaseView: React.FC = () => {
         catalogProducts={shopProducts}
         shopId={activeShopId}
         defaultVatRate={supplierVatOn ? '10' : '0'}
+        aiSettings={aiExtractionSettings}
+        canEditModels={canModifyAiModels}
+        onUpdateAiSettings={(next) => storage.updateAiExtractionSettings(next, activeShopId)}
+        onRecordAttempts={(attempts) => storage.recordAiExtractionTelemetry(attempts, activeShopId)}
         onApplyBill={handleApplyUploadedBill}
       />
+
+      {aiModelSettingsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-xs">
+          <div className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-2xl shadow-2xl bg-slate-50 border border-slate-200">
+            <div className="px-5 py-3 bg-slate-900 text-white flex items-center justify-between">
+              <span className="text-sm font-bold">Quick Purchase AI Bill Extraction Model Settings</span>
+              <button
+                type="button"
+                onClick={() => setAiModelSettingsOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4">
+              <AiModelSettingsPanel
+                settings={aiExtractionSettings}
+                canEdit={canModifyAiModels}
+                onChange={(next) => storage.updateAiExtractionSettings(next, activeShopId)}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <QuickPasteBillModal
         isOpen={quickPasteModalOpen}

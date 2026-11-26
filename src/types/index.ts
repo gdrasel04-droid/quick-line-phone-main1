@@ -1436,6 +1436,45 @@ export interface StoreSettings {
   appPasscodeSalt?: string; // Cryptographic salt
   appPasscodeUpdatedAt?: string;
   balanceSheetConfig?: BalanceSheetConfig;
+  aiExtractionConfig?: AiExtractionSettings;
+  updatedAt?: string;
+}
+
+export type AiModelAvailabilityStatus =
+  | 'available'
+  | 'rate_limited'
+  | 'quota_exhausted'
+  | 'unavailable'
+  | 'disabled'
+  | 'unknown';
+
+export type AiExtractionModelId =
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-flash-latest'
+  | 'gemini-3.8-flash'
+  | 'gemini-4-hydrogen';
+
+export interface AiExtractionModelSlot {
+  slotId: 'model_1' | 'model_2' | 'model_3' | 'model_4';
+  slotLabel: string;
+  displayName: string;
+  modelId: AiExtractionModelId;
+  roleDescription: string;
+  enabled: boolean;
+  isPrimary: boolean;
+  priority: number; // 1 = Primary, 2 = Backup #1, 3 = Backup #2, 4 = Backup #3
+  availabilityStatus: AiModelAvailabilityStatus;
+  lastCheckedAt?: string | null;
+  lastSuccessfulAt?: string | null;
+  lastErrorAt?: string | null;
+  lastErrorCode?: string | null;
+  lastErrorStatus?: number | null;
+  lastErrorMessage?: string | null;
+}
+
+export interface AiExtractionSettings {
+  slots: AiExtractionModelSlot[];
+  autoFallbackEnabled: boolean;
   updatedAt?: string;
 }
 

@@ -91,7 +91,13 @@ import {
   ChequePartyType,
   ChequeRecord,
   ChequeSummaryStats,
+  AiExtractionSettings,
 } from '../types';
+import {
+  normalizeAiExtractionSettings,
+  recordAiExtractionAttemptsInSettings,
+  type AiExtractionAttemptRecord,
+} from '../utils/aiExtractionModels';
 import {
   calculateOriginalWarrantySchedule,
   formatDisplayDateDMY,
@@ -16568,6 +16574,9 @@ export class StorageRepository {
         logo: logoUrl,
         qrCodeUrl,
         qrCode: qrCodeUrl,
+        aiExtractionConfig: normalizeAiExtractionSettings(
+          bSettings.aiExtractionConfig || this.state.settings?.aiExtractionConfig
+        ),
       };
     }
 
@@ -16690,6 +16699,7 @@ export class StorageRepository {
       appPasscodeHash: bSettings.appPasscodeHash || '',
       appPasscodeSalt: bSettings.appPasscodeSalt || '',
       appPasscodeUpdatedAt: bSettings.appPasscodeUpdatedAt || '',
+      aiExtractionConfig: normalizeAiExtractionSettings(bSettings.aiExtractionConfig),
     };
   }
 
@@ -16978,6 +16988,57 @@ export class StorageRepository {
         details: `Updated Balance Sheet opening capital / equity / manual asset & liability items for ${cleanShopName}`,
       });
     }
+  }
+
+  public getAiExtractionSettings(targetShopId?: string): AiExtractionSettings {
+    const resolved = targetShopId === 'all' || !targetShopId ? this.resolveNewItemShopId() : targetShopId;
+    const cfg = this.getShopSettings(resolved);
+    return normalizeAiExtractionSettings(cfg.aiExtractionConfig);
+  }
+
+  public updateAiExtractionSettings(config: Partial<AiExtractionSettings>, targetShopId?: string): boolean {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canManageSettings) {
+        return false;
+      }
+    }
+    const resolved = targetShopId === 'all' || !targetShopId ? this.resolveNewItemShopId() : targetShopId;
+    const normalized = normalizeAiExtractionSettings({
+      ...this.getAiExtractionSettings(resolved),
+      ...config,
+      updatedAt: new Date().toISOString(),
+    });
+    const res = this.updateSettings({ aiExtractionConfig: normalized }, resolved);
+    return res !== false;
+  }
+
+  public recordAiExtractionTelemetry(attempts: AiExtractionAttemptRecord[], targetShopId?: string): void {
+    if (!Array.isArray(attempts) || attempts.length === 0) return;
+    const resolved = targetShopId === 'all' || !targetShopId ? this.resolveNewItemShopId() : targetShopId;
+    const current = this.getAiExtractionSettings(resolved);
+    const updated = recordAiExtractionAttemptsInSettings(current, attempts);
+    const shops = this.getAllShopsRaw();
+    const targetShop = shops.find((s) => s.id === resolved);
+    const existingSettings = this.getShopSettings(resolved);
+    const mergedSettings: StoreSettings = {
+      ...existingSettings,
+      aiExtractionConfig: updated,
+      updatedAt: new Date().toISOString(),
+    };
+    if (targetShop) {
+      targetShop.settings = mergedSettings;
+      this.state.branches = shops.map((s) => (s.id === targetShop.id ? targetShop : s));
+    }
+    try {
+      safeLocalStorageSet(`quickline_shop_settings_${resolved}_v1`, JSON.stringify(mergedSettings));
+      if (resolved === 'branch_1') {
+        this.state.settings = { ...this.state.settings, aiExtractionConfig: updated };
+        safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
+      }
+    } catch {}
+    this.persist();
   }
 
   // ==========================================

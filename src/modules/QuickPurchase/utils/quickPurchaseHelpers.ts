@@ -62,6 +62,7 @@ export interface QuickPurchaseTotals {
 
 export interface ExtractedBillItemInput {
   productName: string;
+  description?: string | null;
   barcodeOrSku: string | null;
   quantity: number | null;
   unit: string | null;
@@ -393,6 +394,7 @@ export function matchExtractedItemsToCatalog(params: {
       existingProductBarcode: matched?.barcode || matched?.code || undefined,
       existingProductSellingPrice: matched?.sellingPrice,
       name: matched ? matched.name : cleanName,
+      description: ext.description ? String(ext.description).trim() : matched?.description || '',
       category: (matched?.category as ProductCategory) || 'accessories',
       barcode: matched?.barcode || matched?.code || '',
       sku: matched?.sku || (matchStatus === 'new_item' ? ext.barcodeOrSku || '' : ''),

@@ -34,6 +34,9 @@ import { useStorage } from '../../hooks/useStorage';
 import { setUserPasscode, setShopPasscode } from '../../services/passcodeService';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 import { ReadOnlyShopLicenseCard } from '../../components/common/ReadOnlyShopLicenseCard';
+import { AiModelSettingsPanel } from '../QuickPurchase/components/AiModelSettingsPanel';
+import { normalizeAiExtractionSettings } from '../../utils/aiExtractionModels';
+import type { AiExtractionSettings } from '../../types';
 import {
   getInvoiceThemePalette,
   getThermalLogoDimensions,
@@ -171,6 +174,11 @@ export const SettingsView: React.FC = () => {
   const [cardFeeEnabled, setCardFeeEnabled] = useState<boolean>(initialConfig.cardFeeEnabled ?? false);
   const [cardFeePercentage, setCardFeePercentage] = useState<string>(
     (initialConfig.cardFeePercentage ?? 2.5).toString()
+  );
+
+  // Quick Purchase 4-Model AI Extraction State
+  const [aiExtractionConfig, setAiExtractionConfig] = useState<AiExtractionSettings>(() =>
+    normalizeAiExtractionSettings(initialConfig.aiExtractionConfig)
   );
 
   // Logo & Optional QR Code State
@@ -469,6 +477,7 @@ export const SettingsView: React.FC = () => {
       setWhatsappInstagram(parsed.instaInputValue);
       setWhatsappLocation(parsed.locInputValue);
     }
+    setAiExtractionConfig(normalizeAiExtractionSettings(config.aiExtractionConfig));
   }, [selectedShopId, settingsVersion]);
 
   // Handle Logo File Upload with safe canvas resizing for optimal storage footprint
@@ -804,6 +813,9 @@ export const SettingsView: React.FC = () => {
       whatsappCustomMessage: whatsappCustomMessage.trim(),
       whatsappInstagram: whatsappInstagram.trim(),
       whatsappLocation: whatsappLocation.trim(),
+      aiExtractionConfig: isAdmin
+        ? normalizeAiExtractionSettings(aiExtractionConfig)
+        : (currentConfig.aiExtractionConfig || normalizeAiExtractionSettings(aiExtractionConfig)),
     }, selectedShopId);
 
     setShopName(cleanShopName);
@@ -3385,6 +3397,18 @@ export const SettingsView: React.FC = () => {
             <span>Save Changes</span>
           </button>
         </div>
+
+        {/* AI Bill Extraction Model Backup & Priority */}
+        <AiModelSettingsPanel
+          settings={aiExtractionConfig}
+          canEdit={canModifySettings && isAdmin}
+          onChange={(next) => {
+            setAiExtractionConfig(next);
+            if (canModifySettings && isAdmin) {
+              storage.updateAiExtractionSettings(next, selectedShopId);
+            }
+          }}
+        />
 
         {/* 7. App Passcode & Window Security (Requirements 1, 2, 3, 5, 6) */}
         <div
