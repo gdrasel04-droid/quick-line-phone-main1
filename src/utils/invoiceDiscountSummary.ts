@@ -391,6 +391,7 @@ export interface ComputedSaleInvoiceTotals {
   subtotal: number;
   discount: number;
   discountType: 'fixed' | 'percent';
+  additionalCharges: number;
   taxableAmount: number;
   taxRate: number;
   taxAmount: number;
@@ -406,6 +407,7 @@ export function computeSaleInvoiceTotals(params: {
   items: SaleItem[];
   discountInput?: number;
   discountType?: 'fixed' | 'percent';
+  additionalChargesInput?: number;
   vatEnabled: boolean;
   defaultTaxRatePercent: number;
 }): ComputedSaleInvoiceTotals {
@@ -526,13 +528,15 @@ export function computeSaleInvoiceTotals(params: {
   });
 
   const taxAmount = activeVat ? roundBHD(sumTax) : 0;
-  const grandTotal = roundBHD(taxableAmount + taxAmount);
+  const additionalCharges = roundBHD(Math.max(0, Number(params.additionalChargesInput) || 0));
+  const grandTotal = roundBHD(taxableAmount + taxAmount + additionalCharges);
 
   return {
     items: computedItems,
     subtotal,
     discount,
     discountType: dType,
+    additionalCharges,
     taxableAmount,
     taxRate: activeVat ? shopRate : 0,
     taxAmount,

@@ -1829,7 +1829,10 @@ export async function generateInvoiceImageBlob(params: {
         const wordsLines = wrapCanvasMultilineText(ctx, wordsStr, cardW - 44);
         const wordsBoxH = 26 + wordsLines.length * 15;
         const totalsCardH =
-          (sale.discount > 0 ? 284 : 262) - (isVatEnabled ? 0 : 22) + wordsBoxH;
+          (sale.discount > 0 ? 284 : 262) -
+          (isVatEnabled ? 0 : 22) +
+          ((sale.additionalCharges || 0) > 0 ? 22 : 0) +
+          wordsBoxH;
 
         // Left: VAT Verification QR Card on Canvas
         if (vatQrImg && !dryRun) {
@@ -1942,6 +1945,12 @@ export async function generateInvoiceImageBlob(params: {
             drawRightTotRow(
               `VAT ${configuredTaxRate}%:`,
               formatBHD(sale.taxAmount || 0)
+            );
+          }
+          if ((sale.additionalCharges || 0) > 0) {
+            drawRightTotRow(
+              `${(sale.additionalChargesLabel || '').trim() || 'Additional Charges'}:`,
+              `+${formatBHD(sale.additionalCharges!)}`
             );
           }
 

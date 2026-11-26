@@ -22,6 +22,7 @@ import {
   WifiOff,
   Cloud,
   RefreshCw,
+  Zap,
 } from 'lucide-react';
 import { ModuleId, UserStaff } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -38,6 +39,7 @@ interface HeaderProps {
   onNavigate: (module: ModuleId) => void;
   onOpenMobileMenu: () => void;
   onOpenNewSale?: () => void;
+  onOpenQuickSale?: () => void;
   onOpenNewPurchase?: () => void;
   onRefreshData?: (message: string) => void;
 }
@@ -47,6 +49,7 @@ export const Header: React.FC<HeaderProps> = ({
   onNavigate,
   onOpenMobileMenu,
   onOpenNewSale,
+  onOpenQuickSale,
   onOpenNewPurchase,
   onRefreshData,
 }) => {
@@ -176,16 +179,28 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Center: Quick Shortcuts (Desktop) */}
         <div className="hidden md:flex items-center gap-2">
           {userPermissions.canProcessPOS && (
-            <button
-              type="button"
-              id="btn-header-new-sale"
-              onClick={onOpenNewSale || (() => onNavigate('pos'))}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-all"
-              title="Launch New Sale transaction window"
-            >
-              <ShoppingCart className="w-3.5 h-3.5" />
-              <span>New Sale</span>
-            </button>
+            <>
+              <button
+                type="button"
+                id="btn-header-new-sale"
+                onClick={onOpenNewSale || (() => onNavigate('pos'))}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-all cursor-pointer"
+                title="Launch New Sale transaction window"
+              >
+                <ShoppingCart className="w-3.5 h-3.5" />
+                <span>New Sale</span>
+              </button>
+              <button
+                type="button"
+                id="btn-header-quick-sale"
+                onClick={onOpenQuickSale || onOpenNewSale || (() => onNavigate('pos'))}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all cursor-pointer"
+                title="Launch separate Quick Sale express billing window"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>Quick Sale</span>
+              </button>
+            </>
           )}
 
           {userPermissions.canManageStockAndPurchases && (

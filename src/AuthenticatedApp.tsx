@@ -22,6 +22,7 @@ import { Header } from './components/common/Header';
 import { MobileNav } from './components/common/MobileNav';
 import { PrintInvoiceModal } from './components/common/PrintInvoiceModal';
 import { NewSaleModal } from './modules/POS/components/NewSaleModal';
+import { QuickSaleModal } from './modules/POS/components/QuickSaleModal';
 import { NewPurchaseModal } from './modules/Purchases/components/NewPurchaseModal';
 
 // 16 Business Modules
@@ -69,6 +70,9 @@ export default function AuthenticatedApp() {
   const [globalNewSaleMinimized, setGlobalNewSaleMinimized] = useState(false);
   const [restoredHeldCart, setRestoredHeldCart] = useState<HeldCart | null>(null);
   const [saleSessionKey, setSaleSessionKey] = useState<number>(0);
+  const [globalQuickSaleOpen, setGlobalQuickSaleOpen] = useState(false);
+  const [globalQuickSaleMinimized, setGlobalQuickSaleMinimized] = useState(false);
+  const [quickSaleSessionKey, setQuickSaleSessionKey] = useState<number>(0);
   const [globalNewPurchaseOpen, setGlobalNewPurchaseOpen] = useState(false);
   const [globalNewPurchaseMinimized, setGlobalNewPurchaseMinimized] = useState(false);
   const [purchaseSessionKey, setPurchaseSessionKey] = useState<number>(0);
@@ -167,6 +171,15 @@ export default function AuthenticatedApp() {
     setGlobalNewSaleOpen(true);
   };
 
+  const handleOpenQuickSale = () => {
+    if (!permissions.canProcessPOS) {
+      showToast('Access Restricted: Your role cannot process sales transactions.');
+      return;
+    }
+    setGlobalQuickSaleMinimized(false);
+    setGlobalQuickSaleOpen(true);
+  };
+
   const handleOpenNewPurchase = () => {
     if (!permissions.canManageStockAndPurchases) {
       showToast('Access Restricted: Your role cannot manage purchases.');
@@ -199,11 +212,25 @@ export default function AuthenticatedApp() {
           setGlobalNewSaleMinimized(true);
           return;
         }
+        if (globalQuickSaleOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          setGlobalQuickSaleOpen(false);
+          setGlobalQuickSaleMinimized(true);
+          return;
+        }
         if (globalNewSaleMinimized) {
           e.preventDefault();
           e.stopPropagation();
           setGlobalNewSaleMinimized(false);
           setGlobalNewSaleOpen(true);
+          return;
+        }
+        if (globalQuickSaleMinimized) {
+          e.preventDefault();
+          e.stopPropagation();
+          setGlobalQuickSaleMinimized(false);
+          setGlobalQuickSaleOpen(true);
           return;
         }
       }
@@ -214,6 +241,10 @@ export default function AuthenticatedApp() {
         if (globalNewSaleOpen) {
           setGlobalNewSaleOpen(false);
           setGlobalNewSaleMinimized(true);
+        }
+        if (globalQuickSaleOpen) {
+          setGlobalQuickSaleOpen(false);
+          setGlobalQuickSaleMinimized(true);
         }
         if (globalNewPurchaseOpen) {
           setGlobalNewPurchaseOpen(false);
@@ -227,7 +258,7 @@ export default function AuthenticatedApp() {
         if (printModalData?.sale || printModalData?.repairTicket) {
           return;
         }
-        if (globalNewSaleOpen) {
+        if (globalNewSaleOpen || globalQuickSaleOpen) {
           return;
         }
         const targetShopId = activeUser?.shopId || activeShopId;
@@ -251,7 +282,7 @@ export default function AuthenticatedApp() {
         if (printModalData?.sale || printModalData?.repairTicket) {
           return;
         }
-        if (globalNewSaleOpen) {
+        if (globalNewSaleOpen || globalQuickSaleOpen) {
           return;
         }
         const targetSale = lastCompletedSale || state.sales?.[0] || null;
@@ -273,6 +304,8 @@ export default function AuthenticatedApp() {
     state.sales,
     globalNewSaleOpen,
     globalNewSaleMinimized,
+    globalQuickSaleOpen,
+    globalQuickSaleMinimized,
     globalNewPurchaseOpen,
   ]);
 
@@ -343,6 +376,7 @@ export default function AuthenticatedApp() {
             onViewSaleReceipt={(sale) => setPrintModalData({ sale })}
             onViewRepairTicket={(ticket) => setPrintModalData({ repairTicket: ticket })}
             onOpenNewSale={handleOpenNewSale}
+            onOpenQuickSale={handleOpenQuickSale}
             onOpenNewPurchase={handleOpenNewPurchase}
           />
         );
@@ -351,6 +385,7 @@ export default function AuthenticatedApp() {
           <POSView
             onSaleCompleted={handleSaleCompleted}
             onOpenNewSale={handleOpenNewSale}
+            onOpenQuickSale={handleOpenQuickSale}
             onRestoreHeldCart={(cart) => {
               setRestoredHeldCart(cart);
               setGlobalNewSaleMinimized(false);
@@ -500,6 +535,7 @@ export default function AuthenticatedApp() {
             onViewSaleReceipt={(sale) => setPrintModalData({ sale })}
             onViewRepairTicket={(ticket) => setPrintModalData({ repairTicket: ticket })}
             onOpenNewSale={handleOpenNewSale}
+            onOpenQuickSale={handleOpenQuickSale}
             onOpenNewPurchase={handleOpenNewPurchase}
           />
         );
@@ -577,6 +613,7 @@ export default function AuthenticatedApp() {
             onNavigate={(mod) => navigateToModule(mod)}
             onOpenMobileMenu={() => setMobileMenuOpen(true)}
             onOpenNewSale={handleOpenNewSale}
+            onOpenQuickSale={handleOpenQuickSale}
             onOpenNewPurchase={handleOpenNewPurchase}
             onRefreshData={(msg) => showToast(msg)}
           />
@@ -619,11 +656,53 @@ export default function AuthenticatedApp() {
         onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
       />
 
+      <QuickSaleModal
+        key={`quick-sale-session-${quickSaleSessionKey}`}
+        isOpen={globalQuickSaleOpen}
+        isMinimized={globalQuickSaleMinimized}
+        offsetLevel={globalNewSaleMinimized ? 1 : 0}
+        onMinimize={() => {
+          setGlobalQuickSaleOpen(false);
+          setGlobalQuickSaleMinimized(true);
+        }}
+        onRestore={() => {
+          setGlobalQuickSaleMinimized(false);
+          setGlobalQuickSaleOpen(true);
+        }}
+        onClose={() => {
+          setGlobalQuickSaleOpen(false);
+          setGlobalQuickSaleMinimized(false);
+          setQuickSaleSessionKey((prev) => prev + 1);
+        }}
+        onSaleCompleted={(sale, andPrint, andWhatsApp, openInvoiceModal) => {
+          setLastCompletedSale(sale);
+          if (openInvoiceModal || andPrint || andWhatsApp) {
+            setPrintModalData({
+              sale,
+              autoPrintThermal: Boolean(andPrint),
+              autoSendWhatsApp: Boolean(andWhatsApp),
+            });
+          }
+          if (andWhatsApp) {
+            showToast(`Quick Sale ${sale.invoiceNumber} saved — opening WhatsApp invoice!`);
+          } else if (andPrint) {
+            showToast(`Quick Sale ${sale.invoiceNumber} saved — opening Print Bill!`);
+          } else {
+            showToast(`Quick Sale ${sale.invoiceNumber} saved!`);
+          }
+        }}
+        onShowToast={(msg) => showToast(msg)}
+        onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
+      />
+
       <NewPurchaseModal
         key={`purchase-session-${purchaseSessionKey}`}
         isOpen={globalNewPurchaseOpen}
         isMinimized={globalNewPurchaseMinimized}
-        offsetBottom={globalNewSaleMinimized}
+        offsetBottom={globalNewSaleMinimized || globalQuickSaleMinimized}
+        offsetLevel={
+          (globalNewSaleMinimized ? 1 : 0) + (globalQuickSaleMinimized ? 1 : 0)
+        }
         onMinimize={() => {
           setGlobalNewPurchaseOpen(false);
           setGlobalNewPurchaseMinimized(true);

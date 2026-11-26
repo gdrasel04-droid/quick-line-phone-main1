@@ -35,6 +35,7 @@ import {
   ShieldCheck,
   Layers,
   Sparkles,
+  Zap,
 } from 'lucide-react';
 import {
   ModuleId,
@@ -59,6 +60,7 @@ interface DashboardViewProps {
   onViewSaleReceipt: (sale: Sale) => void;
   onViewRepairTicket: (ticket: RepairTicket) => void;
   onOpenNewSale?: () => void;
+  onOpenQuickSale?: () => void;
   onOpenNewPurchase?: () => void;
 }
 
@@ -67,6 +69,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onViewSaleReceipt,
   onViewRepairTicket,
   onOpenNewSale,
+  onOpenQuickSale,
   onOpenNewPurchase,
 }) => {
   const { state, storage, activeUser } = useStorage();
@@ -1180,27 +1183,45 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <div className="text-[10px] text-violet-200 truncate">5 Suite Workflows</div>
             </div>
           </button>
-          {/* 1. New Sale */}
+          {/* 1. New Sale & Quick Sale */}
           {permissions.canProcessPOS && (
-            <button
-              type="button"
-              onClick={() => {
-                if (onOpenNewSale) {
-                  onOpenNewSale();
-                } else {
-                  onNavigate('pos');
-                }
-              }}
-              className="flex items-center gap-2.5 p-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all active:scale-95 text-left group"
-            >
-              <div className="p-2 rounded-lg bg-blue-700/60 group-hover:bg-blue-700 transition-colors shrink-0">
-                <ShoppingBag className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="font-extrabold text-sm">New Sale</div>
-                <div className="text-[10px] text-blue-200 truncate">POS Checkout</div>
-              </div>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  if (onOpenNewSale) {
+                    onOpenNewSale();
+                  } else {
+                    onNavigate('pos');
+                  }
+                }}
+                className="flex items-center gap-2.5 p-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs shadow-xs transition-all active:scale-95 text-left group cursor-pointer"
+              >
+                <div className="p-2 rounded-lg bg-blue-700/60 group-hover:bg-blue-700 transition-colors shrink-0">
+                  <ShoppingBag className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-extrabold text-sm">New Sale</div>
+                  <div className="text-[10px] text-blue-200 truncate">POS Checkout</div>
+                </div>
+              </button>
+
+              {onOpenQuickSale && (
+                <button
+                  type="button"
+                  onClick={() => onOpenQuickSale()}
+                  className="flex items-center gap-2.5 p-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-xs transition-all active:scale-95 text-left group cursor-pointer"
+                >
+                  <div className="p-2 rounded-lg bg-emerald-700/60 group-hover:bg-emerald-700 transition-colors shrink-0">
+                    <Zap className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-sm">Quick Sale</div>
+                    <div className="text-[10px] text-emerald-100 truncate">Express Bill</div>
+                  </div>
+                </button>
+              )}
+            </>
           )}
 
           {/* 2. New Purchase */}

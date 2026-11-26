@@ -117,6 +117,11 @@ import {
   computeSaleInvoiceTotals,
   resolveSaleVatPresentation,
 } from '../utils/invoiceDiscountSummary';
+import {
+  generateShopInvoicePrefix,
+  formatShopInvoiceNumber,
+  parseInvoiceSequenceNumber,
+} from '../utils/invoicePrefix';
 import { recordAuditEvent } from '../utils/auditLogger';
 import {
   initialProducts,
@@ -2305,6 +2310,7 @@ export class StorageRepository {
   private idbPersistTimer: any = null;
   private idbHydrated: boolean = false;
   private internalHydrationActive: boolean = false;
+  private invoiceAcquireLocks: Map<string, Promise<void>> = new Map();
 
   constructor() {
     this.state = this.loadFromStorage();
@@ -7896,24 +7902,97 @@ export class StorageRepository {
   }
 
   /**
-   * Helper to parse integer sequence number from existing invoice numbers.
-   * Supports formats like "1001", "1002", "QLP-INV-2026-0044" -> 44, "INV-1005" -> 1005, etc.
+   * Resolves the 3-letter invoice prefix strictly from the target shop's own registered name.
+   * Never hardcodes a global prefix across shops and never falls back to Super Admin's shop name
+   * when resolving a different branch.
    */
-  public parseInvoiceSequence(invStr?: string): number {
-    if (!invStr) return 0;
-    const trimmed = String(invStr).trim();
-    if (/^\d+$/.test(trimmed)) {
-      return parseInt(trimmed, 10) || 0;
+  public getShopInvoicePrefix(targetShopId?: string): string {
+    const rawId = (targetShopId || this.getActiveShopId() || 'branch_1').trim();
+    const resolvedShopId =
+      !rawId || rawId === 'all'
+        ? (this.isSuperAdmin() ? this.resolveNewItemShopId() : this.getActiveShopId()) || 'branch_1'
+        : rawId;
+
+    const shops = this.getAllShopsRaw();
+    const targetShop = shops.find((b) => b.id === resolvedShopId);
+
+    let bSettings: Partial<StoreSettings> = targetShop?.settings ? { ...targetShop.settings } : {};
+    try {
+      const localShopSaved = localStorage.getItem(`quickline_shop_settings_${resolvedShopId}_v1`);
+      if (localShopSaved) {
+        bSettings = { ...bSettings, ...JSON.parse(localShopSaved) };
+      }
+    } catch {}
+
+    let resolvedName = (
+      bSettings.shopName ??
+      bSettings.storeName ??
+      targetShop?.name ??
+      ''
+    )
+      .toString()
+      .trim();
+
+    // Only main branch ('branch_1') may inspect root state.settings if branch record lacks a name
+    if (!resolvedName && resolvedShopId === 'branch_1') {
+      resolvedName = (this.state.settings?.shopName ?? this.state.settings?.storeName ?? '')
+        .toString()
+        .trim();
     }
-    const m = trimmed.match(/(?:QLP-INV-\d{4}-|INV-|\D+)(\d+)/i) || trimmed.match(/(\d+)/);
-    if (m && m[1]) {
-      return parseInt(m[1], 10) || 0;
+
+    if (resolvedName) {
+      return generateShopInvoicePrefix(resolvedName);
     }
-    return 0;
+
+    const storedPrefix = (bSettings.invoicePrefix || '').trim().toUpperCase();
+    if (/^[A-Z0-9]{2,6}$/.test(storedPrefix)) {
+      return storedPrefix;
+    }
+
+    return 'INV';
   }
 
   /**
-   * Scans existing sales and invoices strictly belonging to the specified shop
+   * Helper to parse integer sequence number from existing invoice numbers.
+   * Supports formats like "1001", "2043", "QLI-1001", "RAH-1001", "ALA-1001",
+   * "QLP-INV-2026-0044" -> 44, "INV-1005" -> 1005, etc.
+   */
+  public parseInvoiceSequence(invStr?: string): number {
+    return parseInvoiceSequenceNumber(invStr);
+  }
+
+  private isNormalSalesInvoiceRecord(invNumber?: string, invoiceType?: string): boolean {
+    if (invoiceType === 'repair') return false;
+    if (invNumber && /^(?:REP-|QLP-RINV-|SO-)/i.test(invNumber.trim())) return false;
+    return true;
+  }
+
+  private hasShopInvoiceSequenceCollision(
+    cleanShopId: string,
+    prefix: string,
+    candidateSeq: number
+  ): boolean {
+    const formatted = formatShopInvoiceNumber(prefix, candidateSeq);
+    const bare = String(candidateSeq);
+
+    const salesConflict = (this.state.sales || []).some((s) => {
+      if ((s.shopId || 'branch_1').trim() !== cleanShopId) return false;
+      if (s.invoiceNumber === formatted || s.invoiceNumber === bare) return true;
+      if (!this.isNormalSalesInvoiceRecord(s.invoiceNumber, s.invoiceType)) return false;
+      return this.parseInvoiceSequence(s.invoiceNumber) === candidateSeq;
+    });
+    if (salesConflict) return true;
+
+    return (this.state.invoices || []).some((inv) => {
+      if ((inv.shopId || 'branch_1').trim() !== cleanShopId) return false;
+      if (inv.invoiceNumber === formatted || inv.invoiceNumber === bare) return true;
+      if (!this.isNormalSalesInvoiceRecord(inv.invoiceNumber, inv.invoiceType)) return false;
+      return this.parseInvoiceSequence(inv.invoiceNumber) === candidateSeq;
+    });
+  }
+
+  /**
+   * Scans existing normal sales and invoices strictly belonging to the specified shop
    * and returns the highest numeric sequence number found.
    */
   public getHighestInvoiceNumberForShop(targetShopId?: string): number {
@@ -7921,10 +8000,14 @@ export class StorageRepository {
     const cleanShopId = activeShopId.trim();
 
     const shopSales = (this.state.sales || []).filter(
-      (s) => (s.shopId || 'branch_1').trim() === cleanShopId
+      (s) =>
+        (s.shopId || 'branch_1').trim() === cleanShopId &&
+        this.isNormalSalesInvoiceRecord(s.invoiceNumber, s.invoiceType)
     );
     const shopInvoices = (this.state.invoices || []).filter(
-      (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId
+      (inv) =>
+        (inv.shopId || 'branch_1').trim() === cleanShopId &&
+        this.isNormalSalesInvoiceRecord(inv.invoiceNumber, inv.invoiceType)
     );
 
     let maxNum = 0;
@@ -7943,13 +8026,13 @@ export class StorageRepository {
   /**
    * Pure, read-only preview of what the next invoice number will be for a shop.
    * Strictly NO state mutation, NO localStorage writes, NO Firestore reservation.
-   * Calling this multiple times will return the exact same value without consuming sequence.
-   * Newly created shops start at 1001. Existing shops continue from max(1000, highestExisting) + 1.
+   * Newly created shops start at <PREFIX>-1001. Existing shops continue from max(1000, highestExisting) + 1.
    */
   public peekNextInvoiceNumber(targetShopId?: string): string {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
     const cleanShopId = activeShopId.trim();
     const safeShopDocId = cleanShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+    const prefix = this.getShopInvoicePrefix(cleanShopId);
 
     const maxExisting = this.getHighestInvoiceNumberForShop(cleanShopId);
 
@@ -7962,9 +8045,12 @@ export class StorageRepository {
     } catch {}
 
     const baseSeq = Math.max(1000, maxExisting, savedSeq);
-    const nextSeq = baseSeq + 1;
+    let nextSeq = baseSeq + 1;
+    while (this.hasShopInvoiceSequenceCollision(cleanShopId, prefix, nextSeq)) {
+      nextSeq++;
+    }
 
-    return String(nextSeq);
+    return formatShopInvoiceNumber(prefix, nextSeq);
   }
 
   /**
@@ -7977,88 +8063,102 @@ export class StorageRepository {
   /**
    * Concurrently-safe atomic invoice acquisition.
    * Called ONLY at the final moment of completing and saving a sale.
-   * Uses Firestore atomic runTransaction when online to guarantee no two devices
-   * in the same shop can get the same invoice number simultaneously.
-   * Falls back gracefully to atomic local inspection when offline.
+   * Serializes per-shop calls on this client AND uses Firestore atomic runTransaction when online
+   * to guarantee no two devices or concurrent tabs in the same shop get the same invoice number.
    */
   public async acquireNextInvoiceNumber(targetShopId?: string): Promise<string> {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
     const cleanShopId = activeShopId.trim();
     const safeShopDocId = cleanShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
-    const lastIssuedKey = `quickline_last_invoice_seq_${safeShopDocId}`;
 
-    const highestLocal = this.getHighestInvoiceNumberForShop(cleanShopId);
-    let assignedNumber = 0;
+    const previousLock = this.invoiceAcquireLocks.get(safeShopDocId) || Promise.resolve();
+    let releaseLock: () => void = () => {};
+    const currentLock = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const chained = previousLock.then(() => currentLock);
+    this.invoiceAcquireLocks.set(safeShopDocId, chained);
 
-    // Try Firestore atomic transaction if online and db is initialized (bounded by 3500ms timeout)
-    if (typeof navigator !== 'undefined' && navigator.onLine && db) {
-      try {
-        const seqDocRef = doc(db, 'store_sequences', `invoice_${safeShopDocId}`);
-        const txPromise = runTransaction(db, async (transaction) => {
-          const seqSnap = await transaction.get(seqDocRef);
-          let currentVal = 0;
-          if (seqSnap.exists()) {
-            const data = seqSnap.data();
-            currentVal = Number(data?.lastSeq) || 0;
-          }
-          const base = Math.max(1000, highestLocal, currentVal);
-          const nextVal = base + 1;
+    await previousLock.catch(() => {});
 
-          const ownerId = auth.currentUser?.uid || `staff_${safeShopDocId}`;
-          transaction.set(
-            seqDocRef,
-            sanitizeForFirestore({
-              id: `invoice_${safeShopDocId}`,
-              shopId: cleanShopId,
-              ownerId: ownerId,
-              lastSeq: nextVal,
-              updatedAt: new Date().toISOString(),
-            }),
-            { merge: true }
-          );
-          return nextVal;
-        });
-        const timeoutPromise = new Promise<number>((_, reject) =>
-          setTimeout(() => reject(new Error('sequence transaction timeout (>3500ms)')), 3500)
-        );
-        assignedNumber = await Promise.race([txPromise, timeoutPromise]);
-      } catch (cloudErr) {
-        console.warn('Firestore sequence transaction unavailable, using atomic local sequence fallback:', cloudErr);
-      }
-    }
-
-    // Offline or fallback handling
-    if (!assignedNumber || assignedNumber < 1001) {
-      let savedSeq = 0;
+    try {
+      const lastIssuedKey = `quickline_last_invoice_seq_${safeShopDocId}`;
+      const prefix = this.getShopInvoicePrefix(cleanShopId);
+      const highestLocal = this.getHighestInvoiceNumberForShop(cleanShopId);
+      let savedLocalSeq = 0;
       try {
         const raw = localStorage.getItem(lastIssuedKey);
-        if (raw) savedSeq = parseInt(raw, 10) || 0;
+        if (raw) savedLocalSeq = parseInt(raw, 10) || 0;
       } catch {}
 
-      const base = Math.max(1000, highestLocal, savedSeq);
-      assignedNumber = base + 1;
+      let assignedNumber = 0;
+
+      // Try Firestore atomic transaction if online and db is initialized (bounded by 3500ms timeout)
+      if (typeof navigator !== 'undefined' && navigator.onLine && db) {
+        try {
+          const seqDocRef = doc(db, 'store_sequences', `invoice_${safeShopDocId}`);
+          const txPromise = runTransaction(db, async (transaction) => {
+            const seqSnap = await transaction.get(seqDocRef);
+            let currentVal = 0;
+            if (seqSnap.exists()) {
+              const data = seqSnap.data();
+              currentVal = Number(data?.lastSeq) || 0;
+            }
+            const base = Math.max(1000, highestLocal, savedLocalSeq, currentVal);
+            let nextVal = base + 1;
+            while (this.hasShopInvoiceSequenceCollision(cleanShopId, prefix, nextVal)) {
+              nextVal++;
+            }
+
+            const ownerId = auth.currentUser?.uid || `staff_${safeShopDocId}`;
+            transaction.set(
+              seqDocRef,
+              sanitizeForFirestore({
+                id: `invoice_${safeShopDocId}`,
+                shopId: cleanShopId,
+                ownerId: ownerId,
+                prefix,
+                lastSeq: nextVal,
+                updatedAt: new Date().toISOString(),
+              }),
+              { merge: true }
+            );
+            return nextVal;
+          });
+          const timeoutPromise = new Promise<number>((_, reject) =>
+            setTimeout(() => reject(new Error('sequence transaction timeout (>3500ms)')), 3500)
+          );
+          assignedNumber = await Promise.race([txPromise, timeoutPromise]);
+        } catch (cloudErr) {
+          console.warn('Firestore sequence transaction unavailable, using atomic local sequence fallback:', cloudErr);
+        }
+      }
+
+      // Offline or fallback handling
+      if (!assignedNumber || assignedNumber < 1001) {
+        const base = Math.max(1000, highestLocal, savedLocalSeq);
+        assignedNumber = base + 1;
+      }
+
+      // Verify against existing local sales/invoices in case of collision
+      let candidate = assignedNumber;
+      while (this.hasShopInvoiceSequenceCollision(cleanShopId, prefix, candidate)) {
+        candidate++;
+      }
+      assignedNumber = candidate;
+
+      // Persist to local sequence tracker
+      try {
+        localStorage.setItem(lastIssuedKey, String(assignedNumber));
+      } catch {}
+
+      return formatShopInvoiceNumber(prefix, assignedNumber);
+    } finally {
+      releaseLock();
+      if (this.invoiceAcquireLocks.get(safeShopDocId) === chained) {
+        this.invoiceAcquireLocks.delete(safeShopDocId);
+      }
     }
-
-    // Verify against existing local sales/invoices in case of collision
-    let candidate = assignedNumber;
-    while (
-      (this.state.sales || []).some(
-        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === String(candidate)
-      ) ||
-      (this.state.invoices || []).some(
-        (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId && inv.invoiceNumber === String(candidate)
-      )
-    ) {
-      candidate++;
-    }
-    assignedNumber = candidate;
-
-    // Persist to local sequence tracker
-    try {
-      localStorage.setItem(lastIssuedKey, String(assignedNumber));
-    } catch {}
-
-    return String(assignedNumber);
   }
 
   /**
@@ -8077,34 +8177,28 @@ export class StorageRepository {
       'branch_1'
     ).trim();
     const cleanShopId = resolvedSaleShopId.replace(/[^a-zA-Z0-9_\-]/g, '_') || 'branch_1';
+    const prefix = this.getShopInvoicePrefix(resolvedSaleShopId);
 
     let invoiceNumber = saleData.invoiceNumber;
     if (invoiceNumber) {
       const existing = (this.state.sales || []).find(
-        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === invoiceNumber
+        (s) => (s.shopId || 'branch_1').trim() === resolvedSaleShopId && s.invoiceNumber === invoiceNumber
       );
       if (existing) {
         // Idempotency: Return existing completed sale without duplicate stock deduction
         return existing;
       }
     } else {
-      invoiceNumber = this.peekNextInvoiceNumber(cleanShopId);
+      invoiceNumber = this.peekNextInvoiceNumber(resolvedSaleShopId);
     }
 
-    // Ensure strictly unique invoice number for this specific shop
+    // Ensure strictly unique shop-prefixed invoice number for this specific shop
     let candidate = this.parseInvoiceSequence(invoiceNumber);
     if (candidate < 1001) candidate = 1001;
-    while (
-      (this.state.sales || []).some(
-        (s) => (s.shopId || 'branch_1').trim() === cleanShopId && s.invoiceNumber === String(candidate)
-      ) ||
-      (this.state.invoices || []).some(
-        (inv) => (inv.shopId || 'branch_1').trim() === cleanShopId && inv.invoiceNumber === String(candidate)
-      )
-    ) {
+    while (this.hasShopInvoiceSequenceCollision(resolvedSaleShopId, prefix, candidate)) {
       candidate++;
     }
-    invoiceNumber = String(candidate);
+    invoiceNumber = formatShopInvoiceNumber(prefix, candidate);
 
     // Keep internal document IDs separate from customer-visible invoice numbers (Requirement 10)
     const nowStr = saleData.date || getBahrainNowDateTime();
@@ -8321,17 +8415,19 @@ export class StorageRepository {
       item.warranty = resolvedWarranty;
     });
 
-    // Authoritative invoice calculation across all lines, discounts, and Bahrain VAT
+    // Authoritative invoice calculation across all lines, discounts, additional charges, and Bahrain VAT
     const authoritativeTotals = computeSaleInvoiceTotals({
       items: saleItems,
       discountInput: Math.max(0, Number(saleData.discount) || 0),
       discountType: 'fixed',
+      additionalChargesInput: Math.max(0, Number(saleData.additionalCharges) || 0),
       vatEnabled: !explicitSaleVatOff && defaultSaleTaxRate > 0,
       defaultTaxRatePercent: defaultSaleTaxRate,
     });
 
     const finalSubtotal = authoritativeTotals.subtotal;
     const finalDiscount = authoritativeTotals.discount;
+    const finalAdditionalCharges = authoritativeTotals.additionalCharges;
     const finalTaxRate = authoritativeTotals.taxRate;
     const finalTaxAmount = authoritativeTotals.taxAmount;
     const finalGrandTotal = authoritativeTotals.grandTotal;
@@ -8454,6 +8550,13 @@ export class StorageRepository {
       items: saleItems,
       subtotal: finalSubtotal,
       discount: finalDiscount,
+      ...(finalAdditionalCharges > 0
+        ? {
+            additionalCharges: finalAdditionalCharges,
+            additionalChargesLabel:
+              saleData.additionalChargesLabel?.trim() || 'Additional Charges',
+          }
+        : {}),
       taxRate: finalTaxRate,
       taxAmount: finalTaxAmount,
       grandTotal: finalGrandTotal,
@@ -8641,6 +8744,12 @@ export class StorageRepository {
       issueDate: nowStr,
       subtotal: newSale.subtotal,
       discount: newSale.discount,
+      ...(newSale.additionalCharges && newSale.additionalCharges > 0
+        ? {
+            additionalCharges: newSale.additionalCharges,
+            additionalChargesLabel: newSale.additionalChargesLabel,
+          }
+        : {}),
       taxRate: newSale.taxRate,
       taxAmount: newSale.taxAmount,
       grandTotal: newSale.grandTotal,
@@ -15363,6 +15472,7 @@ export class StorageRepository {
       settings: {
         storeName: shop.name,
         shopName: shop.name,
+        invoicePrefix: shop.settings?.invoicePrefix || generateShopInvoicePrefix(shop.name),
         address: shop.location || '',
         location: shop.location || '',
         phone: shop.phone || '',
@@ -15538,6 +15648,8 @@ export class StorageRepository {
         if (updates.name !== undefined) {
           bSettings.shopName = updates.name.trim();
           bSettings.storeName = updates.name.trim();
+          bSettings.invoicePrefix =
+            updates.settings?.invoicePrefix || generateShopInvoicePrefix(updates.name.trim());
         }
         if (updates.location !== undefined) {
           bSettings.address = updates.location.trim();
@@ -16887,6 +16999,9 @@ export class StorageRepository {
       ...settings,
       storeName: cleanShopName,
       shopName: cleanShopName,
+      invoicePrefix:
+        (settings.invoicePrefix || '').trim().toUpperCase() ||
+        (cleanShopName ? generateShopInvoicePrefix(cleanShopName) : existingSettings.invoicePrefix),
       tagline: cleanTagline,
       address: cleanAddress,
       location: cleanAddress,

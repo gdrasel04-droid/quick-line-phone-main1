@@ -317,6 +317,8 @@ export interface Sale {
   subtotal: number;
   discount: number;
   discountType: 'fixed' | 'percent';
+  additionalCharges?: number;
+  additionalChargesLabel?: string;
   taxAmount: number; // 10% VAT
   taxRate: number;
   grandTotal: number;
@@ -879,6 +881,8 @@ export interface InvoiceRecord {
   itemsCount?: number;
   subtotal: number;
   discount: number;
+  additionalCharges?: number;
+  additionalChargesLabel?: string;
   taxRate?: number;
   taxAmount: number;
   grandTotal: number;
@@ -1354,6 +1358,7 @@ export interface StoreSettings {
   id?: string;
   storeName: string;
   shopName?: string; // alias
+  invoicePrefix?: string; // Shop-specific 3-letter invoice prefix (e.g. QLI, RAH, ALA)
   tagline: string;
   location: string;
   address: string;

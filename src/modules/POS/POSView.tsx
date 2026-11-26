@@ -22,12 +22,14 @@ import {
   Calendar,
   Printer,
   MessageCircle,
+  Zap,
 } from 'lucide-react';
 
 interface POSViewProps {
   onSaleCompleted: (sale: Sale, andPrint?: boolean, andWhatsApp?: boolean) => void;
   onOpenReceipt?: (sale: Sale) => void;
   onOpenNewSale?: () => void;
+  onOpenQuickSale?: () => void;
   onRestoreHeldCart?: (cart: HeldCart) => void;
 }
 
@@ -35,6 +37,7 @@ export const POSView: React.FC<POSViewProps> = ({
   onSaleCompleted,
   onOpenReceipt,
   onOpenNewSale,
+  onOpenQuickSale,
   onRestoreHeldCart,
 }) => {
   const { state, storage, activeUser } = useStorage();
@@ -172,6 +175,16 @@ export const POSView: React.FC<POSViewProps> = ({
 
           <button
             type="button"
+            id="btn-start-quick-sale"
+            onClick={() => onOpenQuickSale && onOpenQuickSale()}
+            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-md shadow-emerald-500/20 transition-all cursor-pointer"
+          >
+            <Zap className="w-4 h-4" />
+            <span>Quick Sale</span>
+          </button>
+
+          <button
+            type="button"
             id="btn-start-new-sale"
             onClick={() => onOpenNewSale && onOpenNewSale()}
             className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-md hover:shadow-lg shadow-blue-500/25 transition-all cursor-pointer"
@@ -249,14 +262,26 @@ export const POSView: React.FC<POSViewProps> = ({
             Launch the high-speed transaction window to search products, scan IMEIs or barcodes, adjust selling rates, apply discounts, and complete payments.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onOpenNewSale && onOpenNewSale()}
-          className="px-6 py-3 bg-white hover:bg-blue-50 active:bg-blue-100 text-blue-900 rounded-xl font-bold text-xs shadow-md transition-all flex items-center gap-2 shrink-0 cursor-pointer"
-        >
-          <ShoppingCart className="w-4 h-4 text-blue-600" />
-          <span>Launch New Sale Window</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {onOpenQuickSale && (
+            <button
+              type="button"
+              onClick={() => onOpenQuickSale()}
+              className="px-5 py-3 bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-white rounded-xl font-bold text-xs shadow-md transition-all flex items-center gap-2 shrink-0 cursor-pointer"
+            >
+              <Zap className="w-4 h-4" />
+              <span>Open Quick Sale</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenNewSale && onOpenNewSale()}
+            className="px-6 py-3 bg-white hover:bg-blue-50 active:bg-blue-100 text-blue-900 rounded-xl font-bold text-xs shadow-md transition-all flex items-center gap-2 shrink-0 cursor-pointer"
+          >
+            <ShoppingCart className="w-4 h-4 text-blue-600" />
+            <span>Launch New Sale Window</span>
+          </button>
+        </div>
       </div>
 
       {/* Recent Completed Sales Ledger */}

@@ -1046,6 +1046,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         `Subtotal: ${formatBHD(sale.subtotal)}\n` +
         (sale.discount > 0 ? `Discount: -${formatBHD(sale.discount)}\n` : '') +
         `${vatText}\n` +
+        ((sale.additionalCharges || 0) > 0
+          ? `${(sale.additionalChargesLabel || '').trim() || 'Additional Charges'}: +${formatBHD(sale.additionalCharges!)}\n`
+          : '') +
         `*Grand Total / المجموع: ${formatBHD(sale.grandTotal)}*\n` +
         `Payment: ${paymentInfo.label}\n` +
         `Paid: ${formatBHD(sale.paidAmount)}\n` +
@@ -2745,6 +2748,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           <span className="font-mono font-black">{formatBHD(sale.taxAmount || 0)}</span>
                         </div>
                       )}
+                      {Boolean(sale.additionalCharges && sale.additionalCharges > 0) && (
+                        <div className="flex justify-between text-black font-black">
+                          <span>{(sale.additionalChargesLabel || '').trim() || 'Additional Charges'}:</span>
+                          <span className="font-mono font-black">+{formatBHD(sale.additionalCharges!)}</span>
+                        </div>
+                      )}
                       <div className="flex justify-between text-[11px] font-black text-black pt-0.5 border-t border-black">
                         <span>Grand Total / الإجمالي:</span>
                         <span className="font-mono font-black text-black">
@@ -3581,6 +3590,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                         <div className="flex justify-between text-slate-600">
                           <span>{`VAT ${displayTaxRate}%:`}</span>
                           <span className="font-mono font-semibold">{formatBHD(sale.taxAmount || 0)}</span>
+                        </div>
+                      )}
+                      {Boolean(sale.additionalCharges && sale.additionalCharges > 0) && (
+                        <div className="flex justify-between text-slate-600">
+                          <span>{(sale.additionalChargesLabel || '').trim() || 'Additional Charges'}:</span>
+                          <span className="font-mono font-semibold">+{formatBHD(sale.additionalCharges!)}</span>
                         </div>
                       )}
                       <div className="flex justify-between items-baseline text-sm sm:text-base font-black text-slate-900 pt-1.5 border-t border-slate-300">

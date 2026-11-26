@@ -44,6 +44,7 @@ interface NewPurchaseModalProps {
   onClose: () => void;
   onPurchaseCreated?: (po?: PurchaseOrder, andPrint?: boolean) => void;
   offsetBottom?: boolean;
+  offsetLevel?: number;
 }
 
 export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
@@ -54,6 +55,7 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
   onClose,
   onPurchaseCreated,
   offsetBottom = false,
+  offsetLevel,
 }) => {
   const { state, storage } = useStorage();
 
@@ -661,7 +663,11 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
             }
           }}
           className={`fixed ${
-            offsetBottom ? 'bottom-32 lg:bottom-20' : 'bottom-16 lg:bottom-4'
+            (offsetLevel ?? (offsetBottom ? 1 : 0)) >= 2
+              ? 'bottom-48 lg:bottom-36'
+              : (offsetLevel ?? (offsetBottom ? 1 : 0)) === 1
+              ? 'bottom-32 lg:bottom-20'
+              : 'bottom-16 lg:bottom-4'
           } left-4 z-50 bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-2.5 rounded-2xl shadow-2xl border border-indigo-500/50 flex items-center gap-3.5 cursor-pointer transition-all animate-in fade-in slide-in-from-bottom-4 max-w-[calc(100vw-2rem)] sm:max-w-md group`}
           title="Click to restore minimized Purchase window"
         >

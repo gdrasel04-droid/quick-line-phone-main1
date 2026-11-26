@@ -1454,6 +1454,12 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
         if (isVatEnabled) {
           drawMetaRow(`VAT ${taxRate}%:`, formatBHD(sale.taxAmount || 0));
         }
+        if ((sale.additionalCharges || 0) > 0) {
+          drawMetaRow(
+            `${safePdfText((sale.additionalChargesLabel || '').trim() || 'Additional Charges')}:`,
+            `+${formatBHD(sale.additionalCharges!)}`
+          );
+        }
 
         y += 0.5;
         if (!dryRun) {
@@ -2559,7 +2565,10 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     const a4WordsLines: string[] = doc.splitTextToSize(a4WordsStr, cardW - 10);
     const wordsBoxH = a4WordsLines.length * 3.2 + 6.2;
     const summaryH =
-      (isVatEnabled ? 57 : 53) + (sale.discount > 0 ? 4.2 : 0) + wordsBoxH;
+      (isVatEnabled ? 57 : 53) +
+      (sale.discount > 0 ? 4.2 : 0) +
+      ((sale.additionalCharges || 0) > 0 ? 4.2 : 0) +
+      wordsBoxH;
     if (y + summaryH > bottomLimit) {
       doc.addPage();
       y = 12;
@@ -2653,6 +2662,12 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
     }
     if (isVatEnabled) {
       drawTotRow(`VAT ${taxRate}%:`, formatBHD(sale.taxAmount || 0));
+    }
+    if ((sale.additionalCharges || 0) > 0) {
+      drawTotRow(
+        `${safePdfText((sale.additionalChargesLabel || '').trim() || 'Additional Charges')}:`,
+        `+${formatBHD(sale.additionalCharges!)}`
+      );
     }
 
     doc.setDrawColor(203, 213, 225);
