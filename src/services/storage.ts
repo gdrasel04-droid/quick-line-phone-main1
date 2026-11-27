@@ -8,6 +8,7 @@ import {
   Customer,
   CustomerAdvanceTransaction,
   Supplier,
+  SupplierAdvanceTransaction,
   RepairTicket,
   RepairStatus,
   RepairPartRecord,
@@ -232,6 +233,8 @@ export interface DatabaseState {
   business_orders?: BusinessOrderDocument[];
   // Table 10: suppliers
   suppliers: Supplier[];
+  // Supplier advance payments & deductions ledger
+  supplier_advances?: SupplierAdvanceTransaction[];
   // Table 11: repairs
   repairs: RepairTicket[];
   // Table 12: repair_parts
@@ -1436,6 +1439,7 @@ export function isModuleAllowedForUser(
               moduleId === 'barcode_generator' ||
               moduleId === 'customers' ||
               moduleId === 'suppliers' ||
+              moduleId === 'customers_parties' ||
               moduleId === 'repairs' ||
               moduleId === 'warranty_lookup' ||
               moduleId === 'price_stock_checker' ||
@@ -1456,6 +1460,7 @@ export function isModuleAllowedForUser(
               moduleId === 'dashboard' ||
               moduleId === 'pos' ||
               moduleId === 'customers' ||
+              moduleId === 'customers_parties' ||
               moduleId === 'warranty_lookup' ||
               moduleId === 'price_stock_checker' ||
               moduleId === 'invoices' ||
@@ -1468,6 +1473,7 @@ export function isModuleAllowedForUser(
               moduleId === 'salesmen' ||
               moduleId === 'pos' ||
               moduleId === 'customers' ||
+              moduleId === 'customers_parties' ||
               moduleId === 'warranty_lookup' ||
               moduleId === 'price_stock_checker' ||
               moduleId === 'invoices' ||
@@ -2714,7 +2720,10 @@ export class StorageRepository {
             .map((s: Supplier) => ({
               ...s,
               shopId: s.shopId || defaultShopId,
+              advanceBalance: typeof s.advanceBalance === 'number' ? Math.max(0, s.advanceBalance) : 0,
+              totalPaid: typeof s.totalPaid === 'number' ? s.totalPaid : Math.max(0, (s.totalPurchases || 0) - (s.dueBalance ?? s.balanceDue ?? 0)),
             })),
+          supplier_advances: Array.isArray(parsed.supplier_advances) ? parsed.supplier_advances : [],
           repairs: repList
             .filter((r: RepairTicket) => !isDeleted(r.id, 'repairs', r.ticketNumber, r.shopId))
             .map((r: RepairTicket) => ({
@@ -3268,6 +3277,7 @@ export class StorageRepository {
       customers: filteredInitialCustomers,
       customer_advances: [],
       suppliers: filteredInitialSuppliers,
+      supplier_advances: [],
       repairs: filteredInitialRepairs,
       repair_parts: filteredInitialRepairParts,
       expenses: filteredInitialExpenses,
@@ -3882,6 +3892,7 @@ export class StorageRepository {
       customers: filterByShop(raw.customers),
       customer_advances: filterByShop(raw.customer_advances || []),
       suppliers: filterByShop(raw.suppliers),
+      supplier_advances: filterByShop(raw.supplier_advances || []),
       invoices: filterByShop(raw.invoices),
       payments: filterByShop(raw.payments),
       expenses: filterByShop(raw.expenses),
@@ -4131,6 +4142,14 @@ export class StorageRepository {
     }
     if (cloudData.suppliers) {
       this.state.suppliers = mergeRecords('suppliers', this.state.suppliers || [], cloudData.suppliers, (s) => (s.phone ? `${shopPrefix(s)}_${s.phone.replace(/\D/g, '')}` : `${shopPrefix(s)}_${(s.companyName || s.name || s.id).trim().toLowerCase()}`));
+    }
+    if (cloudData.supplier_advances) {
+      this.state.supplier_advances = mergeRecords(
+        'supplier_advances',
+        this.state.supplier_advances || [],
+        cloudData.supplier_advances,
+        (sa) => `${shopPrefix(sa)}_${sa.id}`
+      );
     }
     if (cloudData.invoices) {
       this.state.invoices = mergeRecords(
@@ -4916,7 +4935,9 @@ export class StorageRepository {
         (si) => filteredSaleIds.has(si.saleId) && (matchesShop(si.shopId) || !si.shopId)
       ),
       customers: filteredCustomers,
+      customer_advances: (this.state.customer_advances || []).filter((ca) => matchesShop(ca.shopId)),
       suppliers: filteredSuppliers,
+      supplier_advances: (this.state.supplier_advances || []).filter((sa) => matchesShop(sa.shopId)),
       repairs: filteredRepairs,
       repairTickets: filteredRepairs,
       repair_parts: (this.state.repair_parts || []).filter(
@@ -10636,8 +10657,11 @@ export class StorageRepository {
     const hasRepairs = (this.state.repairs || []).some(
       (r) => r.customerId === id || (!isWalkInName && nameLower && (r.customerName || '').trim().toLowerCase() === nameLower)
     );
+    const hasAdvanceHistory =
+      (cust.advanceBalance || 0) > 0.0001 ||
+      (this.state.customer_advances || []).some((ca) => ca.customerId === id);
     const hasFinancialHistory =
-      hasDue || hasSales || hasInvoices || hasPayments || hasRepairs || (cust.totalPurchases || 0) > 0;
+      hasDue || hasAdvanceHistory || hasSales || hasInvoices || hasPayments || hasRepairs || (cust.totalPurchases || 0) > 0;
 
     if (hasFinancialHistory) {
       const today = new Date().toISOString().split('T')[0];
@@ -11009,6 +11033,314 @@ export class StorageRepository {
     return all.filter((tx) => tx.customerId === customerId);
   }
 
+  /**
+   * Non-destructively reverses an active customer advance deposit or refund entry.
+   * Marks the original row as 'reversed' and appends an immutable offsetting reversal row.
+   */
+  public reverseCustomerAdvanceTransaction(params: {
+    transactionId: string;
+    auditReason: string;
+  }): {
+    success: boolean;
+    error?: string;
+    reversalTransaction?: CustomerAdvanceTransaction;
+    customer?: Customer;
+  } {
+    const tx = (this.state.customer_advances || []).find((t) => t.id === params.transactionId);
+    if (!tx) return { success: false, error: 'Advance transaction not found.' };
+    if (tx.status === 'reversed' || tx.status === 'edited' || tx.isReversal) {
+      return { success: false, error: 'This advance transaction has already been reversed or superseded.' };
+    }
+    if (tx.type !== 'deposit' && tx.type !== 'refund') {
+      return { success: false, error: 'Only advance deposit or refund entries can be reversed directly.' };
+    }
+    const reason = (params.auditReason || '').trim();
+    if (!reason) {
+      return { success: false, error: 'Please provide an audit reason for reversing this advance entry.' };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === tx.customerId);
+    if (!cust || !this.isItemAccessible(cust.shopId)) {
+      return { success: false, error: 'Customer not found or outside current shop access.' };
+    }
+
+    const previousBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    const delta = tx.type === 'deposit' ? -tx.amount : tx.amount;
+    const newBalance = Number((previousBalance + delta).toFixed(3));
+    if (newBalance < -0.0001) {
+      return {
+        success: false,
+        error: `Cannot reverse deposit of ${formatBHD(tx.amount)} because part of this advance has already been applied or refunded (Available Advance: ${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    const finalBal = Number(Math.max(0, newBalance).toFixed(3));
+    const cashier = this.getActiveUser();
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const nowIso = new Date().toISOString();
+    const nowStr = nowIso.replace('T', ' ').slice(0, 16);
+    const revId = generateStableUniqueId('cadv', `rev_${tx.id}_${Date.now()}`);
+
+    const reversalTx: CustomerAdvanceTransaction = {
+      id: revId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: tx.type === 'deposit' ? 'refund' : 'deposit',
+      amount: tx.amount,
+      previousBalance,
+      balanceAfter: finalBal,
+      paymentMethod: tx.paymentMethod || 'cash',
+      reference: tx.reference ? `REV-${tx.reference}` : `REV-${tx.id.slice(-6).toUpperCase()}`,
+      notes: `Reversal of ${tx.type} (${formatBHD(tx.amount)}): ${reason}`,
+      cashierName: cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: nowIso,
+      status: 'active',
+      isReversal: true,
+      reversedTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    this.state.customer_advances = [
+      reversalTx,
+      ...(this.state.customer_advances || []).map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              status: 'reversed' as const,
+              reversedByTransactionId: revId,
+              auditReason: reason,
+              updatedAt: nowIso,
+            }
+          : t
+      ),
+    ];
+
+    this.updateCustomer(cust.id, { advanceBalance: finalBal });
+
+    // Record offsetting voucher in Cash/Bank
+    this.addPaymentTransaction({
+      voucherNo: `ADV-REV-${cust.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: tx.type === 'deposit' ? 'refund' : 'customer_receipt',
+      shopId: resolvedShopId,
+      partyId: cust.id,
+      partyName: cust.name,
+      amount: tx.amount,
+      paymentMethod: (tx.paymentMethod || 'cash') as any,
+      referenceType: 'advance_reversal',
+      date: nowStr,
+      previousBalance,
+      newBalance: finalBal,
+      processedBy: cashier.name,
+      notes: `Reversal of Customer Advance ${tx.type} (${formatBHD(tx.amount)}): ${reason}`,
+    });
+
+    recordAuditEvent({
+      shopId: resolvedShopId,
+      shopName: this.getShopSettings(resolvedShopId).shopName || 'QUICK BILL',
+      userId: cashier.id,
+      userName: cashier.name,
+      userRole: cashier.role,
+      action: 'payment_made',
+      actionLabel: 'Customer Advance Reversed',
+      actionCategory: 'payments',
+      reference: reversalTx.reference || revId,
+      referenceId: revId,
+      amount: tx.amount,
+      beforeValue: `Advance ${formatBHD(previousBalance)}`,
+      afterValue: `Advance ${formatBHD(finalBal)}`,
+      details: `Reversed customer advance ${tx.type} for ${cust.name} (${formatBHD(tx.amount)}). Reason: ${reason}`,
+    });
+
+    this.persist();
+    const updatedCust = this.state.customers.find((c) => c.id === cust.id);
+    return { success: true, reversalTransaction: reversalTx, customer: updatedCust };
+  }
+
+  /**
+   * Non-destructively edits an active customer advance entry by creating an immutable reversal + replacement entry.
+   */
+  public editCustomerAdvanceTransaction(params: {
+    transactionId: string;
+    amount: number;
+    paymentMethod?: PaymentMethod | string;
+    date?: string;
+    reference?: string;
+    notes?: string;
+    auditReason: string;
+  }): {
+    success: boolean;
+    error?: string;
+    replacementTransaction?: CustomerAdvanceTransaction;
+    customer?: Customer;
+  } {
+    const tx = (this.state.customer_advances || []).find((t) => t.id === params.transactionId);
+    if (!tx) return { success: false, error: 'Advance transaction not found.' };
+    if (tx.status === 'reversed' || tx.status === 'edited' || tx.isReversal) {
+      return { success: false, error: 'This advance transaction has already been reversed or edited.' };
+    }
+    if (tx.type !== 'deposit' && tx.type !== 'refund') {
+      return { success: false, error: 'Only advance deposit or refund entries can be edited.' };
+    }
+    const reason = (params.auditReason || '').trim();
+    if (!reason) {
+      return { success: false, error: 'Please provide an audit reason for editing this advance entry.' };
+    }
+    const newAmount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(newAmount) || newAmount <= 0) {
+      return { success: false, error: 'Adjusted advance amount must be greater than zero.' };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === tx.customerId);
+    if (!cust || !this.isItemAccessible(cust.shopId)) {
+      return { success: false, error: 'Customer not found or outside current shop access.' };
+    }
+
+    const currentBal = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+    const netDelta = tx.type === 'deposit' ? newAmount - tx.amount : tx.amount - newAmount;
+    const projectedBal = Number((currentBal + netDelta).toFixed(3));
+    if (projectedBal < -0.0001) {
+      return {
+        success: false,
+        error: `Cannot reduce advance to ${formatBHD(newAmount)} because part of this advance has already been applied or refunded (Available Advance: ${formatBHD(currentBal)}).`,
+      };
+    }
+
+    const balAfterReversal = Number(
+      Math.max(0, currentBal + (tx.type === 'deposit' ? -tx.amount : tx.amount)).toFixed(3)
+    );
+    const finalBal = Number(Math.max(0, projectedBal).toFixed(3));
+    const cashier = this.getActiveUser();
+    const resolvedShopId = cust.shopId || this.getActiveShopId();
+    const nowIso = new Date().toISOString();
+    const revDateStr = nowIso.replace('T', ' ').slice(0, 16);
+    const nextDateStr = params.date?.trim() || tx.date;
+    const nextMethod = params.paymentMethod || tx.paymentMethod || 'cash';
+
+    const revId = generateStableUniqueId('cadv', `editrev_${tx.id}_${Date.now()}`);
+    const repId = generateStableUniqueId('cadv', `editrep_${tx.id}_${Date.now() + 1}`);
+
+    const reversalTx: CustomerAdvanceTransaction = {
+      id: revId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: tx.type === 'deposit' ? 'refund' : 'deposit',
+      amount: tx.amount,
+      previousBalance: currentBal,
+      balanceAfter: balAfterReversal,
+      paymentMethod: tx.paymentMethod || 'cash',
+      reference: tx.reference ? `REV-${tx.reference}` : `REV-${tx.id.slice(-6).toUpperCase()}`,
+      notes: `Superseded by edit (${reason})`,
+      cashierName: cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: revDateStr,
+      createdAt: nowIso,
+      status: 'active',
+      isReversal: true,
+      reversedTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    const replacementTx: CustomerAdvanceTransaction = {
+      id: repId,
+      customerId: cust.id,
+      customerName: cust.name,
+      customerPhone: cust.phone,
+      type: tx.type,
+      amount: newAmount,
+      previousBalance: balAfterReversal,
+      balanceAfter: finalBal,
+      paymentMethod: nextMethod,
+      reference: params.reference?.trim() || tx.reference,
+      notes: params.notes?.trim() || tx.notes || `Edited ${tx.type}: ${formatBHD(newAmount)}`,
+      cashierName: cashier.name,
+      cashierId: cashier.id,
+      shopId: resolvedShopId,
+      date: nextDateStr,
+      createdAt: nowIso,
+      status: 'active',
+      editedFromTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    this.state.customer_advances = [
+      replacementTx,
+      reversalTx,
+      ...(this.state.customer_advances || []).map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              status: 'edited' as const,
+              reversedByTransactionId: revId,
+              auditReason: reason,
+              updatedAt: nowIso,
+            }
+          : t
+      ),
+    ];
+
+    this.updateCustomer(cust.id, { advanceBalance: finalBal });
+
+    // Record offsetting + replacement Cash/Bank entries
+    this.addPaymentTransaction({
+      voucherNo: `ADV-REV-${cust.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: tx.type === 'deposit' ? 'refund' : 'customer_receipt',
+      shopId: resolvedShopId,
+      partyId: cust.id,
+      partyName: cust.name,
+      amount: tx.amount,
+      paymentMethod: (tx.paymentMethod || 'cash') as any,
+      referenceType: 'advance_reversal',
+      date: revDateStr,
+      previousBalance: currentBal,
+      newBalance: balAfterReversal,
+      processedBy: cashier.name,
+      notes: `Reversal for edited Customer Advance (${formatBHD(tx.amount)}): ${reason}`,
+    });
+
+    this.addPaymentTransaction({
+      voucherNo: `ADV-${tx.type === 'refund' ? 'REF-' : ''}${cust.id.slice(-4)}-${(Date.now() + 1).toString().slice(-4)}`,
+      type: tx.type === 'refund' ? 'refund' : 'customer_receipt',
+      shopId: resolvedShopId,
+      partyId: cust.id,
+      partyName: cust.name,
+      amount: newAmount,
+      paymentMethod: nextMethod as any,
+      referenceType: tx.type === 'refund' ? 'advance_refund' : 'advance_deposit',
+      date: nextDateStr,
+      previousBalance: balAfterReversal,
+      newBalance: finalBal,
+      processedBy: cashier.name,
+      notes: `Replacement Customer Advance ${tx.type} (${formatBHD(newAmount)}): ${reason}`,
+    });
+
+    recordAuditEvent({
+      shopId: resolvedShopId,
+      shopName: this.getShopSettings(resolvedShopId).shopName || 'QUICK BILL',
+      userId: cashier.id,
+      userName: cashier.name,
+      userRole: cashier.role,
+      action: 'payment_made',
+      actionLabel: 'Customer Advance Edited',
+      actionCategory: 'payments',
+      reference: replacementTx.reference || repId,
+      referenceId: repId,
+      amount: newAmount,
+      beforeValue: `${formatBHD(tx.amount)} (${tx.paymentMethod || 'cash'})`,
+      afterValue: `${formatBHD(newAmount)} (${nextMethod})`,
+      details: `Edited customer advance ${tx.type} for ${cust.name} from ${formatBHD(tx.amount)} to ${formatBHD(newAmount)}. Reason: ${reason}`,
+    });
+
+    this.persist();
+    const updatedCust = this.state.customers.find((c) => c.id === cust.id);
+    return { success: true, replacementTransaction: replacementTx, customer: updatedCust };
+  }
+
   // ==========================================
   // TABLE 10: SUPPLIERS
   // ==========================================
@@ -11202,8 +11534,12 @@ export class StorageRepository {
     const hasImeis = (this.state.product_imei || []).some(
       (im) => im.supplierId === id || (companyLower && (im.supplierName || '').trim().toLowerCase() === companyLower)
     );
+    const hasAdvanceHistory =
+      (sup.advanceBalance || 0) > 0.0001 ||
+      (this.state.supplier_advances || []).some((sa) => sa.supplierId === id);
     const hasFinancialHistory =
       hasDue ||
+      hasAdvanceHistory ||
       hasPurchases ||
       hasPayments ||
       hasProducts ||
@@ -11258,6 +11594,607 @@ export class StorageRepository {
 
   public deleteSupplier(id: string) {
     return this.deleteOrArchiveSupplier(id);
+  }
+
+  // ==========================================
+  // SUPPLIER ADVANCE PAYMENT & LEDGER
+  // ==========================================
+
+  public getSupplierAdvanceBalance(supplierId: string): number {
+    const sup = this.state.suppliers.find((s) => s.id === supplierId);
+    if (!sup) return 0;
+    return Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+  }
+
+  public getSupplierAdvanceHistory(supplierId: string): SupplierAdvanceTransaction[] {
+    const all = this.state.supplier_advances || [];
+    return all.filter((tx) => tx.supplierId === supplierId);
+  }
+
+  public recordSupplierAdvanceDeposit(params: {
+    supplierId: string;
+    amount: number;
+    paymentMethod: PaymentMethod | string;
+    bankAccountId?: string;
+    reference?: string;
+    notes?: string;
+    processedByName?: string;
+    date?: string;
+  }): { success: boolean; error?: string; transaction?: SupplierAdvanceTransaction; supplier?: Supplier } {
+    const sup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    if (!sup) return { success: false, error: 'Supplier not found.' };
+    const amount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Please enter a valid advance amount greater than zero.' };
+    }
+
+    const previousBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    const newBalance = Number((previousBalance + amount).toFixed(3));
+    const nowStr = params.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const user = this.getActiveUser();
+
+    const bankObj = params.bankAccountId
+      ? (this.state.bank_accounts || []).find((b) => b.id === params.bankAccountId)
+      : undefined;
+
+    const txId = generateStableUniqueId('sadv', `${sup.id}_${Date.now()}`);
+    const transaction: SupplierAdvanceTransaction = {
+      id: txId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: 'deposit',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: params.paymentMethod || 'cash',
+      reference: params.reference?.trim() || undefined,
+      notes: params.notes?.trim() || `Advance paid to supplier (${formatBHD(amount)})`,
+      processedByName: params.processedByName || user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+      status: 'active',
+    };
+
+    this.updateSupplier(sup.id, { advanceBalance: newBalance });
+
+    if (!this.state.supplier_advances) {
+      this.state.supplier_advances = [];
+    }
+    this.state.supplier_advances = [transaction, ...this.state.supplier_advances];
+
+    this.addPaymentTransaction({
+      voucherNo: `SADV-${sup.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: 'supplier_payment',
+      shopId: resolvedShopId,
+      partyId: sup.id,
+      partyName: sup.companyName || sup.name || 'Supplier',
+      amount,
+      paymentMethod: (params.paymentMethod || 'cash') as any,
+      bankAccountId: bankObj?.id,
+      bankAccountName: bankObj ? `${bankObj.bankName} — ${bankObj.accountName}` : undefined,
+      bankName: bankObj?.bankName,
+      referenceType: 'supplier_advance_deposit',
+      date: nowStr,
+      previousBalance,
+      newBalance,
+      processedBy: params.processedByName || user.name,
+      notes: `Supplier Advance Paid - ${params.notes || 'Recorded in Supplier Advance Ledger'}`,
+    });
+
+    this.persist();
+    const updatedSup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    return { success: true, transaction, supplier: updatedSup };
+  }
+
+  public deductSupplierAdvance(params: {
+    supplierId: string;
+    amount: number;
+    purchaseNumber: string;
+    purchaseId?: string;
+    notes?: string;
+  }): { success: boolean; error?: string; transaction?: SupplierAdvanceTransaction } {
+    const sup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    if (!sup) return { success: false, error: 'Supplier not found.' };
+    const amount = Number(Number(params.amount).toFixed(3));
+    const previousBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Invalid deduction amount.' };
+    }
+    if (amount > previousBalance) {
+      return {
+        success: false,
+        error: `Deduction amount (${formatBHD(amount)}) exceeds available supplier advance (${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    if (params.purchaseNumber || params.purchaseId) {
+      const alreadyDeducted = (this.state.supplier_advances || []).some(
+        (sa) =>
+          sa.type === 'deduction' &&
+          sa.status !== 'reversed' &&
+          ((params.purchaseId && sa.purchaseId === params.purchaseId) ||
+            (params.purchaseNumber && sa.purchaseNumber === params.purchaseNumber))
+      );
+      if (alreadyDeducted) {
+        return { success: false, error: 'Supplier advance was already applied to this purchase.' };
+      }
+    }
+
+    const newBalance = Number(Math.max(0, previousBalance - amount).toFixed(3));
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const user = this.getActiveUser();
+
+    const txId = generateStableUniqueId('sadv', `${sup.id}_deduct_${Date.now()}`);
+    const transaction: SupplierAdvanceTransaction = {
+      id: txId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: 'deduction',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: 'supplier_advance',
+      purchaseNumber: params.purchaseNumber,
+      purchaseId: params.purchaseId,
+      notes: params.notes?.trim() || `Applied ${formatBHD(amount)} advance to Purchase ${params.purchaseNumber}`,
+      processedByName: user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+      status: 'active',
+    };
+
+    this.updateSupplier(sup.id, { advanceBalance: newBalance });
+
+    if (!this.state.supplier_advances) {
+      this.state.supplier_advances = [];
+    }
+    this.state.supplier_advances = [transaction, ...this.state.supplier_advances];
+    this.persist();
+    return { success: true, transaction };
+  }
+
+  public recordSupplierAdvanceRefund(params: {
+    supplierId: string;
+    amount: number;
+    paymentMethod: PaymentMethod | string;
+    bankAccountId?: string;
+    notes?: string;
+    processedByName?: string;
+    date?: string;
+  }): { success: boolean; error?: string; transaction?: SupplierAdvanceTransaction; supplier?: Supplier } {
+    const sup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    if (!sup) return { success: false, error: 'Supplier not found.' };
+    const amount = Number(Number(params.amount).toFixed(3));
+    const previousBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    if (isNaN(amount) || amount <= 0) {
+      return { success: false, error: 'Please enter a valid refund amount greater than zero.' };
+    }
+    if (amount > previousBalance) {
+      return {
+        success: false,
+        error: `Refund amount (${formatBHD(amount)}) cannot exceed available supplier advance (${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    const newBalance = Number(Math.max(0, previousBalance - amount).toFixed(3));
+    const nowStr = params.date || new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const user = this.getActiveUser();
+
+    const bankObj = params.bankAccountId
+      ? (this.state.bank_accounts || []).find((b) => b.id === params.bankAccountId)
+      : undefined;
+
+    const txId = generateStableUniqueId('sadv', `ref_${sup.id}_${Date.now()}`);
+    const transaction: SupplierAdvanceTransaction = {
+      id: txId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: 'refund',
+      amount,
+      previousBalance,
+      balanceAfter: newBalance,
+      paymentMethod: params.paymentMethod || 'cash',
+      notes: params.notes?.trim() || `Supplier advance refund of ${formatBHD(amount)} received back`,
+      processedByName: params.processedByName || user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+      status: 'active',
+    };
+
+    this.updateSupplier(sup.id, { advanceBalance: newBalance });
+
+    if (!this.state.supplier_advances) {
+      this.state.supplier_advances = [];
+    }
+    this.state.supplier_advances = [transaction, ...this.state.supplier_advances];
+
+    this.addPaymentTransaction({
+      voucherNo: `SADV-REF-${sup.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: 'customer_receipt',
+      shopId: resolvedShopId,
+      partyId: sup.id,
+      partyName: sup.companyName || sup.name || 'Supplier',
+      amount,
+      paymentMethod: (params.paymentMethod || 'cash') as any,
+      bankAccountId: bankObj?.id,
+      bankAccountName: bankObj ? `${bankObj.bankName} — ${bankObj.accountName}` : undefined,
+      bankName: bankObj?.bankName,
+      referenceType: 'supplier_advance_refund',
+      date: nowStr,
+      previousBalance,
+      newBalance,
+      processedBy: params.processedByName || user.name,
+      notes: `Supplier Advance Refund Received - ${params.notes || 'Returned by Supplier'}`,
+    });
+
+    this.persist();
+    const updatedSup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    return { success: true, transaction, supplier: updatedSup };
+  }
+
+  public recordSupplierAdvanceCorrection(params: {
+    supplierId: string;
+    newBalance: number;
+    reason: string;
+    processedByName?: string;
+  }): { success: boolean; error?: string; transaction?: SupplierAdvanceTransaction; supplier?: Supplier } {
+    const sup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    if (!sup) return { success: false, error: 'Supplier not found.' };
+    const newBal = Number(Number(params.newBalance).toFixed(3));
+    if (isNaN(newBal) || newBal < 0) {
+      return { success: false, error: 'Please enter a valid balance of 0 or greater.' };
+    }
+    const previousBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    const delta = Number((newBal - previousBalance).toFixed(3));
+    if (Math.abs(delta) < 0.0001) {
+      return { success: false, error: 'The new balance is identical to the current balance.' };
+    }
+
+    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const user = this.getActiveUser();
+
+    const txId = generateStableUniqueId('sadv', `corr_${sup.id}_${Date.now()}`);
+    const transaction: SupplierAdvanceTransaction = {
+      id: txId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: 'correction',
+      amount: Math.abs(delta),
+      previousBalance,
+      balanceAfter: newBal,
+      paymentMethod: 'correction',
+      notes: params.reason.trim() || `Supplier advance corrected from ${formatBHD(previousBalance)} to ${formatBHD(newBal)}`,
+      processedByName: params.processedByName || user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: new Date().toISOString(),
+      status: 'active',
+      auditReason: params.reason.trim(),
+    };
+
+    this.updateSupplier(sup.id, { advanceBalance: newBal });
+
+    if (!this.state.supplier_advances) {
+      this.state.supplier_advances = [];
+    }
+    this.state.supplier_advances = [transaction, ...this.state.supplier_advances];
+    this.persist();
+    const updatedSup = this.state.suppliers.find((s) => s.id === params.supplierId);
+    return { success: true, transaction, supplier: updatedSup };
+  }
+
+  public reverseSupplierAdvanceTransaction(params: {
+    transactionId: string;
+    auditReason: string;
+  }): {
+    success: boolean;
+    error?: string;
+    reversalTransaction?: SupplierAdvanceTransaction;
+    supplier?: Supplier;
+  } {
+    const tx = (this.state.supplier_advances || []).find((t) => t.id === params.transactionId);
+    if (!tx) return { success: false, error: 'Supplier advance transaction not found.' };
+    if (tx.status === 'reversed' || tx.status === 'edited' || tx.isReversal) {
+      return { success: false, error: 'This supplier advance transaction has already been reversed or edited.' };
+    }
+    if (tx.type !== 'deposit' && tx.type !== 'refund') {
+      return { success: false, error: 'Only supplier advance deposit or refund entries can be reversed directly.' };
+    }
+    const reason = (params.auditReason || '').trim();
+    if (!reason) {
+      return { success: false, error: 'Please provide an audit reason for reversing this advance entry.' };
+    }
+
+    const sup = this.state.suppliers.find((s) => s.id === tx.supplierId);
+    if (!sup || !this.isItemAccessible(sup.shopId)) {
+      return { success: false, error: 'Supplier not found or outside current shop access.' };
+    }
+
+    const previousBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    const delta = tx.type === 'deposit' ? -tx.amount : tx.amount;
+    const newBalance = Number((previousBalance + delta).toFixed(3));
+    if (newBalance < -0.0001) {
+      return {
+        success: false,
+        error: `Cannot reverse supplier advance deposit of ${formatBHD(tx.amount)} because part of this advance has already been applied or refunded (Available Advance: ${formatBHD(previousBalance)}).`,
+      };
+    }
+
+    const finalBal = Number(Math.max(0, newBalance).toFixed(3));
+    const user = this.getActiveUser();
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const nowIso = new Date().toISOString();
+    const nowStr = nowIso.replace('T', ' ').slice(0, 16);
+    const revId = generateStableUniqueId('sadv', `rev_${tx.id}_${Date.now()}`);
+
+    const reversalTx: SupplierAdvanceTransaction = {
+      id: revId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: tx.type === 'deposit' ? 'refund' : 'deposit',
+      amount: tx.amount,
+      previousBalance,
+      balanceAfter: finalBal,
+      paymentMethod: tx.paymentMethod || 'cash',
+      reference: tx.reference ? `REV-${tx.reference}` : `REV-${tx.id.slice(-6).toUpperCase()}`,
+      notes: `Reversal of ${tx.type} (${formatBHD(tx.amount)}): ${reason}`,
+      processedByName: user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nowStr,
+      createdAt: nowIso,
+      status: 'active',
+      isReversal: true,
+      reversedTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    this.state.supplier_advances = [
+      reversalTx,
+      ...(this.state.supplier_advances || []).map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              status: 'reversed' as const,
+              reversedByTransactionId: revId,
+              auditReason: reason,
+              updatedAt: nowIso,
+            }
+          : t
+      ),
+    ];
+
+    this.updateSupplier(sup.id, { advanceBalance: finalBal });
+
+    this.addPaymentTransaction({
+      voucherNo: `SADV-REV-${sup.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: tx.type === 'deposit' ? 'customer_receipt' : 'supplier_payment',
+      shopId: resolvedShopId,
+      partyId: sup.id,
+      partyName: sup.companyName || sup.name || 'Supplier',
+      amount: tx.amount,
+      paymentMethod: (tx.paymentMethod || 'cash') as any,
+      referenceType: 'advance_reversal',
+      date: nowStr,
+      previousBalance,
+      newBalance: finalBal,
+      processedBy: user.name,
+      notes: `Reversal of Supplier Advance ${tx.type} (${formatBHD(tx.amount)}): ${reason}`,
+    });
+
+    recordAuditEvent({
+      shopId: resolvedShopId,
+      shopName: this.getShopSettings(resolvedShopId).shopName || 'QUICK BILL',
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      action: 'payment_made',
+      actionLabel: 'Supplier Advance Reversed',
+      actionCategory: 'payments',
+      reference: reversalTx.reference || revId,
+      referenceId: revId,
+      amount: tx.amount,
+      beforeValue: `Advance ${formatBHD(previousBalance)}`,
+      afterValue: `Advance ${formatBHD(finalBal)}`,
+      details: `Reversed supplier advance ${tx.type} for ${sup.companyName || sup.name} (${formatBHD(tx.amount)}). Reason: ${reason}`,
+    });
+
+    this.persist();
+    const updatedSup = this.state.suppliers.find((s) => s.id === sup.id);
+    return { success: true, reversalTransaction: reversalTx, supplier: updatedSup };
+  }
+
+  public editSupplierAdvanceTransaction(params: {
+    transactionId: string;
+    amount: number;
+    paymentMethod?: PaymentMethod | string;
+    date?: string;
+    reference?: string;
+    notes?: string;
+    auditReason: string;
+  }): {
+    success: boolean;
+    error?: string;
+    replacementTransaction?: SupplierAdvanceTransaction;
+    supplier?: Supplier;
+  } {
+    const tx = (this.state.supplier_advances || []).find((t) => t.id === params.transactionId);
+    if (!tx) return { success: false, error: 'Supplier advance transaction not found.' };
+    if (tx.status === 'reversed' || tx.status === 'edited' || tx.isReversal) {
+      return { success: false, error: 'This supplier advance transaction has already been reversed or edited.' };
+    }
+    if (tx.type !== 'deposit' && tx.type !== 'refund') {
+      return { success: false, error: 'Only supplier advance deposit or refund entries can be edited.' };
+    }
+    const reason = (params.auditReason || '').trim();
+    if (!reason) {
+      return { success: false, error: 'Please provide an audit reason for editing this advance entry.' };
+    }
+    const newAmount = Number(Number(params.amount).toFixed(3));
+    if (isNaN(newAmount) || newAmount <= 0) {
+      return { success: false, error: 'Adjusted advance amount must be greater than zero.' };
+    }
+
+    const sup = this.state.suppliers.find((s) => s.id === tx.supplierId);
+    if (!sup || !this.isItemAccessible(sup.shopId)) {
+      return { success: false, error: 'Supplier not found or outside current shop access.' };
+    }
+
+    const currentBal = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+    const netDelta = tx.type === 'deposit' ? newAmount - tx.amount : tx.amount - newAmount;
+    const projectedBal = Number((currentBal + netDelta).toFixed(3));
+    if (projectedBal < -0.0001) {
+      return {
+        success: false,
+        error: `Cannot reduce supplier advance to ${formatBHD(newAmount)} because part of this advance has already been applied or refunded (Available Advance: ${formatBHD(currentBal)}).`,
+      };
+    }
+
+    const balAfterReversal = Number(
+      Math.max(0, currentBal + (tx.type === 'deposit' ? -tx.amount : tx.amount)).toFixed(3)
+    );
+    const finalBal = Number(Math.max(0, projectedBal).toFixed(3));
+    const user = this.getActiveUser();
+    const resolvedShopId = sup.shopId || this.getActiveShopId();
+    const nowIso = new Date().toISOString();
+    const revDateStr = nowIso.replace('T', ' ').slice(0, 16);
+    const nextDateStr = params.date?.trim() || tx.date;
+    const nextMethod = params.paymentMethod || tx.paymentMethod || 'cash';
+
+    const revId = generateStableUniqueId('sadv', `editrev_${tx.id}_${Date.now()}`);
+    const repId = generateStableUniqueId('sadv', `editrep_${tx.id}_${Date.now() + 1}`);
+
+    const reversalTx: SupplierAdvanceTransaction = {
+      id: revId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: tx.type === 'deposit' ? 'refund' : 'deposit',
+      amount: tx.amount,
+      previousBalance: currentBal,
+      balanceAfter: balAfterReversal,
+      paymentMethod: tx.paymentMethod || 'cash',
+      reference: tx.reference ? `REV-${tx.reference}` : `REV-${tx.id.slice(-6).toUpperCase()}`,
+      notes: `Superseded by edit (${reason})`,
+      processedByName: user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: revDateStr,
+      createdAt: nowIso,
+      status: 'active',
+      isReversal: true,
+      reversedTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    const replacementTx: SupplierAdvanceTransaction = {
+      id: repId,
+      supplierId: sup.id,
+      supplierName: sup.companyName || sup.name || 'Supplier',
+      supplierPhone: sup.phone,
+      type: tx.type,
+      amount: newAmount,
+      previousBalance: balAfterReversal,
+      balanceAfter: finalBal,
+      paymentMethod: nextMethod,
+      reference: params.reference?.trim() || tx.reference,
+      notes: params.notes?.trim() || tx.notes || `Edited ${tx.type}: ${formatBHD(newAmount)}`,
+      processedByName: user.name,
+      processedById: user.id,
+      shopId: resolvedShopId,
+      date: nextDateStr,
+      createdAt: nowIso,
+      status: 'active',
+      editedFromTransactionId: tx.id,
+      auditReason: reason,
+    };
+
+    this.state.supplier_advances = [
+      replacementTx,
+      reversalTx,
+      ...(this.state.supplier_advances || []).map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              status: 'edited' as const,
+              reversedByTransactionId: revId,
+              auditReason: reason,
+              updatedAt: nowIso,
+            }
+          : t
+      ),
+    ];
+
+    this.updateSupplier(sup.id, { advanceBalance: finalBal });
+
+    this.addPaymentTransaction({
+      voucherNo: `SADV-REV-${sup.id.slice(-4)}-${Date.now().toString().slice(-4)}`,
+      type: tx.type === 'deposit' ? 'customer_receipt' : 'supplier_payment',
+      shopId: resolvedShopId,
+      partyId: sup.id,
+      partyName: sup.companyName || sup.name || 'Supplier',
+      amount: tx.amount,
+      paymentMethod: (tx.paymentMethod || 'cash') as any,
+      referenceType: 'advance_reversal',
+      date: revDateStr,
+      previousBalance: currentBal,
+      newBalance: balAfterReversal,
+      processedBy: user.name,
+      notes: `Reversal for edited Supplier Advance (${formatBHD(tx.amount)}): ${reason}`,
+    });
+
+    this.addPaymentTransaction({
+      voucherNo: `SADV-${tx.type === 'refund' ? 'REF-' : ''}${sup.id.slice(-4)}-${(Date.now() + 1).toString().slice(-4)}`,
+      type: tx.type === 'refund' ? 'customer_receipt' : 'supplier_payment',
+      shopId: resolvedShopId,
+      partyId: sup.id,
+      partyName: sup.companyName || sup.name || 'Supplier',
+      amount: newAmount,
+      paymentMethod: nextMethod as any,
+      referenceType: tx.type === 'refund' ? 'supplier_advance_refund' : 'supplier_advance_deposit',
+      date: nextDateStr,
+      previousBalance: balAfterReversal,
+      newBalance: finalBal,
+      processedBy: user.name,
+      notes: `Replacement Supplier Advance ${tx.type} (${formatBHD(newAmount)}): ${reason}`,
+    });
+
+    recordAuditEvent({
+      shopId: resolvedShopId,
+      shopName: this.getShopSettings(resolvedShopId).shopName || 'QUICK BILL',
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      action: 'payment_made',
+      actionLabel: 'Supplier Advance Edited',
+      actionCategory: 'payments',
+      reference: replacementTx.reference || repId,
+      referenceId: repId,
+      amount: newAmount,
+      beforeValue: `${formatBHD(tx.amount)} (${tx.paymentMethod || 'cash'})`,
+      afterValue: `${formatBHD(newAmount)} (${nextMethod})`,
+      details: `Edited supplier advance ${tx.type} for ${sup.companyName || sup.name} from ${formatBHD(tx.amount)} to ${formatBHD(newAmount)}. Reason: ${reason}`,
+    });
+
+    this.persist();
+    const updatedSup = this.state.suppliers.find((s) => s.id === sup.id);
+    return { success: true, replacementTransaction: replacementTx, supplier: updatedSup };
   }
 
   // ==========================================
@@ -21026,6 +21963,70 @@ export class StorageRepository {
           partyName: p.partyName,
           notes: p.notes || `Advance deposit refund returned to ${p.partyName}`,
         });
+      } else if (p.referenceType === 'supplier_advance_deposit') {
+        const isCash = p.paymentMethod === 'cash';
+        txs.push({
+          id: p.id,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp,
+          type: 'supplier_advance_deposit',
+          typeLabel: isCash ? 'Supplier Advance Paid (Cash)' : `Supplier Advance Paid (${p.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Bank'})`,
+          direction: 'out',
+          amount: p.amount,
+          paymentMethod: p.paymentMethod,
+          source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
+          reference: p.voucherNo,
+          sourceModule: 'advance',
+          partyName: p.partyName,
+          notes: p.notes || `Advance paid to supplier ${p.partyName}`,
+        });
+      } else if (p.referenceType === 'supplier_advance_refund') {
+        const isCash = p.paymentMethod === 'cash';
+        txs.push({
+          id: p.id,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp,
+          type: 'supplier_advance_refund',
+          typeLabel: isCash ? 'Supplier Advance Refund Received (Cash)' : `Supplier Advance Refund (${p.paymentMethod === 'benefit_pay' ? 'BenefitPay' : 'Bank'})`,
+          direction: 'in',
+          amount: p.amount,
+          paymentMethod: p.paymentMethod,
+          source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
+          reference: p.voucherNo,
+          sourceModule: 'advance',
+          partyName: p.partyName,
+          notes: p.notes || `Advance refund received from supplier ${p.partyName}`,
+        });
+      } else if (p.referenceType === 'advance_reversal') {
+        const isCash = p.paymentMethod === 'cash';
+        const isIn = p.type === 'customer_receipt';
+        const isSupplier = (p.voucherNo || '').startsWith('SADV-');
+        txs.push({
+          id: p.id,
+          date: dt.date,
+          time: dt.time,
+          dateTime: dt.dateTime,
+          timestamp: dt.timestamp,
+          type: isSupplier ? 'supplier_advance_reversal' : 'customer_advance_reversal',
+          typeLabel: isSupplier
+            ? `Supplier Advance Reversal (${isIn ? 'In' : 'Out'})`
+            : `Customer Advance Reversal (${isIn ? 'In' : 'Out'})`,
+          direction: isIn ? 'in' : 'out',
+          amount: p.amount,
+          paymentMethod: p.paymentMethod,
+          source: isCash ? 'cash' : 'bank',
+          ...(isCash ? {} : pBankMeta),
+          reference: p.voucherNo,
+          sourceModule: 'advance',
+          partyName: p.partyName,
+          notes: p.notes || `Advance reversal voucher for ${p.partyName}`,
+        });
       } else if (p.type === 'customer_receipt' && !isCheckoutPayment) {
         const isCash = p.paymentMethod === 'cash';
         txs.push({
@@ -21106,7 +22107,11 @@ export class StorageRepository {
     );
 
     (scoped.payments || []).forEach((p) => {
-      if (p.type === 'supplier_payment') {
+      if (
+        p.type === 'supplier_payment' &&
+        p.referenceType !== 'supplier_advance_deposit' &&
+        p.referenceType !== 'advance_reversal'
+      ) {
         if (p.referenceInvoice && purchaseNumbersWithPaid.has(p.referenceInvoice)) {
           return;
         }

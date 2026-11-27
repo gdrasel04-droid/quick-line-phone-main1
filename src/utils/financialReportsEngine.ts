@@ -13,6 +13,7 @@ import {
   BankAccount,
   ChequeRecord,
   CustomerAdvanceTransaction,
+  SupplierAdvanceTransaction,
   BusinessPaymentTransaction,
   StaffCommissionPayment,
   ConsignmentBatch,
@@ -190,6 +191,7 @@ export function computeCashFlowReport(params: {
   salesmen: Salesman[];
   cashHandovers?: CashHandover[];
   customerAdvances?: CustomerAdvanceTransaction[];
+  supplierAdvances?: SupplierAdvanceTransaction[];
   businessPayments?: BusinessPaymentTransaction[];
   staffCommissionPayments?: StaffCommissionPayment[];
   settings: Partial<StoreSettings>;
@@ -207,6 +209,7 @@ export function computeCashFlowReport(params: {
     salesmen = [],
     cashHandovers = [],
     customerAdvances = [],
+    supplierAdvances = [],
     businessPayments = [],
     staffCommissionPayments = [],
     settings,
@@ -342,7 +345,7 @@ export function computeCashFlowReport(params: {
       allCashEvents.push({
         id: `cf_adv_in_${ca.id}`,
         date: cDate,
-        category: 'Customer Advance Received',
+        category: ca.isReversal ? 'Customer Advance Reversal (In)' : 'Customer Advance Received',
         direction: 'in',
         amount: roundBHD(ca.amount),
         reference: ca.reference || 'ADV-IN',
@@ -354,13 +357,45 @@ export function computeCashFlowReport(params: {
       allCashEvents.push({
         id: `cf_adv_out_${ca.id}`,
         date: cDate,
-        category: 'Customer Advance Refunded',
+        category: ca.isReversal ? 'Customer Advance Reversal (Out)' : 'Customer Advance Refunded',
         direction: 'out',
         amount: roundBHD(ca.amount),
         reference: ca.reference || 'ADV-REF',
         partyName: ca.customerName,
         notes: ca.notes || 'Customer advance cash refund',
         bucketCategory: 'refundsAndAdvanceOut',
+      });
+    }
+  });
+
+  // Supplier Advance Payments / Refunds (Cash)
+  supplierAdvances.filter((sa) => belongsToShopScope(sa.shopId, shopId)).forEach((sa) => {
+    if (sa.paymentMethod !== 'cash' || (sa.amount || 0) <= 0) return;
+    const sDate = extractDateOnly(sa.date || sa.createdAt);
+    if (!sDate) return;
+    if (sa.type === 'deposit') {
+      allCashEvents.push({
+        id: `cf_sup_adv_out_${sa.id}`,
+        date: sDate,
+        category: sa.isReversal ? 'Supplier Advance Reversal (Out)' : 'Supplier Advance Paid (Cash)',
+        direction: 'out',
+        amount: roundBHD(sa.amount),
+        reference: sa.reference || 'SADV-OUT',
+        partyName: sa.supplierName,
+        notes: sa.notes || 'Supplier advance cash payment',
+        bucketCategory: 'supplierPayments',
+      });
+    } else if (sa.type === 'refund') {
+      allCashEvents.push({
+        id: `cf_sup_adv_in_${sa.id}`,
+        date: sDate,
+        category: sa.isReversal ? 'Supplier Advance Reversal (In)' : 'Supplier Advance Refund (Cash)',
+        direction: 'in',
+        amount: roundBHD(sa.amount),
+        reference: sa.reference || 'SADV-IN',
+        partyName: sa.supplierName,
+        notes: sa.notes || 'Supplier advance cash refund received',
+        bucketCategory: 'otherCashIn',
       });
     }
   });
@@ -655,6 +690,7 @@ export function computeBankAccountReport(params: {
   repairs: RepairTicket[];
   cheques: ChequeRecord[];
   customerAdvances?: CustomerAdvanceTransaction[];
+  supplierAdvances?: SupplierAdvanceTransaction[];
   businessPayments?: BusinessPaymentTransaction[];
   staffCommissionPayments?: StaffCommissionPayment[];
   settings: Partial<StoreSettings>;
@@ -674,6 +710,7 @@ export function computeBankAccountReport(params: {
     repairs = [],
     cheques = [],
     customerAdvances = [],
+    supplierAdvances = [],
     businessPayments = [],
     staffCommissionPayments = [],
     settings,
@@ -923,7 +960,7 @@ export function computeBankAccountReport(params: {
 
   // Customer Advances (Bank)
   customerAdvances.filter((ca) => belongsToShopScope(ca.shopId, shopId)).forEach((ca) => {
-    if (!ca.paymentMethod || ca.paymentMethod === 'cash' || (ca.amount || 0) <= 0) return;
+    if (!ca.paymentMethod || ca.paymentMethod === 'cash' || ca.paymentMethod === 'customer_advance' || ca.paymentMethod === 'correction' || (ca.amount || 0) <= 0) return;
     const d = extractDateOnly(ca.date || ca.createdAt);
     if (!d) return;
     const b = resolveBankBucket(undefined);
@@ -949,7 +986,7 @@ export function computeBankAccountReport(params: {
         date: d,
         bankAccountId: b.id,
         bankAccountLabel: b.label,
-        type: 'Customer Advance Refund (Bank)',
+        type: ca.isReversal ? 'Customer Advance Reversal (Bank Out)' : 'Customer Advance Refund (Bank)',
         direction: 'out',
         amount: roundBHD(ca.amount),
         paymentMethod: ca.paymentMethod,
@@ -958,6 +995,47 @@ export function computeBankAccountReport(params: {
         partyName: ca.customerName,
         notes: ca.notes || '',
         categoryKind: 'other_out',
+      });
+    }
+  });
+
+  // Supplier Advances (Bank)
+  supplierAdvances.filter((sa) => belongsToShopScope(sa.shopId, shopId)).forEach((sa) => {
+    if (!sa.paymentMethod || sa.paymentMethod === 'cash' || sa.paymentMethod === 'correction' || sa.paymentMethod === 'supplier_advance' || (sa.amount || 0) <= 0) return;
+    const d = extractDateOnly(sa.date || sa.createdAt);
+    if (!d) return;
+    const b = resolveBankBucket(undefined);
+    if (sa.type === 'deposit') {
+      events.push({
+        id: `bk_sadv_out_${sa.id}`,
+        date: d,
+        bankAccountId: b.id,
+        bankAccountLabel: b.label,
+        type: sa.isReversal ? 'Supplier Advance Reversal (Bank Out)' : 'Supplier Advance Paid (Bank)',
+        direction: 'out',
+        amount: roundBHD(sa.amount),
+        paymentMethod: sa.paymentMethod,
+        isInterBankTransfer: false,
+        reference: sa.reference || 'SADV-OUT',
+        partyName: sa.supplierName,
+        notes: sa.notes || '',
+        categoryKind: 'po_supplier_out',
+      });
+    } else if (sa.type === 'refund') {
+      events.push({
+        id: `bk_sadv_in_${sa.id}`,
+        date: d,
+        bankAccountId: b.id,
+        bankAccountLabel: b.label,
+        type: sa.isReversal ? 'Supplier Advance Reversal (Bank In)' : 'Supplier Advance Refund (Bank)',
+        direction: 'in',
+        amount: roundBHD(sa.amount),
+        paymentMethod: sa.paymentMethod,
+        isInterBankTransfer: false,
+        reference: sa.reference || 'SADV-IN',
+        partyName: sa.supplierName,
+        notes: sa.notes || '',
+        categoryKind: 'other_in',
       });
     }
   });
@@ -2597,6 +2675,7 @@ export function computeBalanceSheetAsOfDate(params: {
   cheques: ChequeRecord[];
   stockMovements: StockMovement[];
   customerAdvances?: CustomerAdvanceTransaction[];
+  supplierAdvances?: SupplierAdvanceTransaction[];
   businessPayments?: BusinessPaymentTransaction[];
   staffCommissionPayments?: StaffCommissionPayment[];
   consignmentBatches?: ConsignmentBatch[];
@@ -2620,6 +2699,7 @@ export function computeBalanceSheetAsOfDate(params: {
     cheques = [],
     stockMovements = [],
     customerAdvances = [],
+    supplierAdvances = [],
     businessPayments = [],
     staffCommissionPayments = [],
     consignmentBatches = [],
@@ -2643,6 +2723,7 @@ export function computeBalanceSheetAsOfDate(params: {
     salesmen,
     cashHandovers,
     customerAdvances,
+    supplierAdvances,
     businessPayments,
     staffCommissionPayments,
     settings,
@@ -2712,6 +2793,7 @@ export function computeBalanceSheetAsOfDate(params: {
     repairs,
     cheques,
     customerAdvances,
+    supplierAdvances,
     businessPayments,
     staffCommissionPayments,
     settings,

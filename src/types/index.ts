@@ -26,7 +26,8 @@ export type ModuleId =
   | 'vat_report'
   | 'audit_log'
   | 'owner_handover'
-  | 'reminder_hub';
+  | 'reminder_hub'
+  | 'customers_parties';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
@@ -540,6 +541,13 @@ export interface CustomerAdvanceTransaction {
   shopId?: string;
   date: string;
   createdAt: string;
+  updatedAt?: string;
+  status?: 'active' | 'edited' | 'reversed';
+  isReversal?: boolean;
+  reversedTransactionId?: string;
+  reversedByTransactionId?: string;
+  editedFromTransactionId?: string;
+  auditReason?: string;
 }
 
 // Credit Note Models
@@ -672,8 +680,11 @@ export interface Supplier {
   notes?: string;
   totalPurchases: number;
   totalPurchased?: number; // alias
+  totalPaid?: number; // Total settled to supplier
   dueBalance: number; // Shop owes supplier
   balanceDue?: number; // alias
+  advanceBalance?: number; // Advance paid to supplier held against future purchases (Asset, strictly separate from Payable)
+  partyType?: 'wholesale' | 'supplier' | 'distributor';
   status?: 'active' | 'archived' | 'inactive';
   archivedAt?: string;
   suppliedCategories?: string[];
@@ -681,6 +692,36 @@ export interface Supplier {
   shopId?: string;
   createdAt: string;
   updatedAt?: string;
+}
+
+export type SupplierAdvanceTxType = 'deposit' | 'deduction' | 'refund' | 'correction';
+
+export interface SupplierAdvanceTransaction {
+  id: string;
+  supplierId: string;
+  supplierName: string;
+  supplierPhone?: string;
+  type: SupplierAdvanceTxType; // 'deposit' = advance paid to supplier; 'deduction' = applied to PO/bill; 'refund' = returned by supplier; 'correction' = manual balance adjustment
+  amount: number;
+  previousBalance: number;
+  balanceAfter: number;
+  paymentMethod?: PaymentMethod | string;
+  purchaseId?: string;
+  purchaseNumber?: string;
+  reference?: string;
+  notes?: string;
+  processedByName?: string;
+  processedById?: string;
+  shopId?: string;
+  date: string;
+  createdAt: string;
+  updatedAt?: string;
+  status?: 'active' | 'edited' | 'reversed';
+  isReversal?: boolean;
+  reversedTransactionId?: string;
+  reversedByTransactionId?: string;
+  editedFromTransactionId?: string;
+  auditReason?: string;
 }
 
 // 11. repairs table
@@ -840,7 +881,17 @@ export interface PaymentTransaction {
   bankName?: string;
   referenceInvoice?: string;
   invoiceAllocations?: Array<{ invoiceNumber: string; amount: number }>;
-  referenceType?: 'sale' | 'purchase' | 'repair' | 'account_settlement' | 'consignment_settlement' | 'advance_deposit' | 'advance_refund';
+  referenceType?:
+    | 'sale'
+    | 'purchase'
+    | 'repair'
+    | 'account_settlement'
+    | 'consignment_settlement'
+    | 'advance_deposit'
+    | 'advance_refund'
+    | 'advance_reversal'
+    | 'supplier_advance_deposit'
+    | 'supplier_advance_refund';
   date: string;
   notes?: string;
   previousBalance: number;
@@ -1580,6 +1631,10 @@ export type CashBankTransactionType =
   | 'customer_due_collection'
   | 'customer_advance_deposit'
   | 'customer_advance_refund'
+  | 'customer_advance_reversal'
+  | 'supplier_advance_deposit'
+  | 'supplier_advance_refund'
+  | 'supplier_advance_reversal'
   | 'salesman_handover'
   | 'cash_purchase'
   | 'bank_purchase'

@@ -34,6 +34,7 @@ import { AccessoriesView } from './modules/Accessories/AccessoriesView';
 import { PurchasesView } from './modules/Purchases/PurchasesView';
 import { QuickPurchaseView } from './modules/QuickPurchase/QuickPurchaseView';
 import { CustomersView } from './modules/Customers/CustomersView';
+import { CustomersPartiesView } from './modules/CustomersParties/CustomersPartiesView';
 import { SuppliersView } from './modules/Suppliers/SuppliersView';
 import { RepairsView } from './modules/Repairs/RepairsView';
 import { ExpensesView } from './modules/Expenses/ExpensesView';
@@ -419,6 +420,14 @@ export default function AuthenticatedApp() {
         return <ConsignmentView />;
       case 'customers':
         return <CustomersView />;
+      case 'customers_parties':
+        return (
+          <CustomersPartiesView
+            onOpenNewSale={handleOpenNewSale}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod, tabOrId)}
+            onShowToast={showToast}
+          />
+        );
       case 'suppliers':
         return <SuppliersView />;
       case 'repairs':

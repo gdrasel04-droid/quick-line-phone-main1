@@ -355,6 +355,16 @@ export const BUILTIN_FEATURES: FeatureDefinition[] = [
     defaultPlans: { silver: true, gold: true, platinum: true },
   },
   {
+    key: 'module.customers_parties',
+    name: 'Customers & Parties Workspace',
+    description: 'Unified CRM dashboard with strict customer/supplier separation, full running ledgers, advances, exports, and WhatsApp sharing',
+    category: 'customers_suppliers',
+    kind: 'module',
+    moduleId: 'customers_parties',
+    defaultEnabledFallback: true,
+    defaultPlans: { silver: true, gold: true, platinum: true },
+  },
+  {
     key: 'action.customer_supplier_statements',
     name: 'Customer & Supplier Statement Generator',
     description: 'Generate, copy PNG, download, or share formatted ledger statements',
