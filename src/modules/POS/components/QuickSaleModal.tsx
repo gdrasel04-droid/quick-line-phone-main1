@@ -64,6 +64,10 @@ import {
   Phone,
   Check,
   FilePlus2,
+  ChevronRight,
+  Keyboard,
+  Square,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 interface QuickSaleModalProps {
@@ -238,11 +242,25 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   const [editingCartItemIndex, setEditingCartItemIndex] = useState<number | null>(null);
   const [selectedCartIndex, setSelectedCartIndex] = useState<number>(0);
   const qtyInputRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const itemDiscountRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const customerSearchInputRef = useRef<HTMLInputElement>(null);
+  const additionalChargesInputRef = useRef<HTMLInputElement>(null);
+  const billDiscountInputRef = useRef<HTMLInputElement>(null);
+  const remarksInputRef = useRef<HTMLInputElement>(null);
   const [fullCustomerModalOpen, setFullCustomerModalOpen] = useState(false);
   const [quickCustomerModalOpen, setQuickCustomerModalOpen] = useState(false);
   const [holdModalOpen, setHoldModalOpen] = useState(false);
   const [returnsModalOpen, setReturnsModalOpen] = useState(false);
   const [newItemModalOpen, setNewItemModalOpen] = useState(false);
+
+  // Vyapar-style Quick Sale UI panel toggles
+  const [isMaximizedWindow, setIsMaximizedWindow] = useState(true);
+  const [showFullBreakup, setShowFullBreakup] = useState(false);
+  const [showOtherPaymentsPanel, setShowOtherPaymentsPanel] = useState(false);
+  const [showAdditionalChargesBox, setShowAdditionalChargesBox] = useState(false);
+  const [showBillDiscountBox, setShowBillDiscountBox] = useState(false);
+  const [showRemarksBox, setShowRemarksBox] = useState(false);
+  const [showShortcutsPopover, setShowShortcutsPopover] = useState(false);
 
   // Sync mobile input whenever customer selection changes
   const selectCustomerAndSyncPhone = (cust: Customer | null) => {
@@ -567,6 +585,12 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     setIsSearchFocused(false);
     setShowCatalogDrawer(false);
     setSelectedCartIndex(0);
+    setShowFullBreakup(false);
+    setShowOtherPaymentsPanel(false);
+    setShowAdditionalChargesBox(false);
+    setShowBillDiscountBox(false);
+    setShowRemarksBox(false);
+    setShowShortcutsPopover(false);
     const now = getLocalFormattedDateTime();
     setSettlementDate(now.date);
     userModifiedSettlementDateRef.current = false;
@@ -1591,6 +1615,35 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     );
   };
 
+  const handleToggleAllTaxMode = () => {
+    if (!vatEnabled) {
+      notify('error', 'VAT is disabled for this shop in Store Settings.');
+      return;
+    }
+    if (cart.length === 0) {
+      notify('error', 'Add at least one item to toggle Without Tax / With Tax price display.');
+      return;
+    }
+    const targetIdx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
+    const targetItem = cart[targetIdx];
+    const nextMode =
+      targetItem?.sellingVatMode === 'inclusive' ? 'exclusive' : 'inclusive';
+    setCart((prev) =>
+      prev.map((it) => {
+        const isVatItem =
+          it.vatApplicable !== false && normalizeVatRatePercent(it.taxRate ?? taxRatePercent) > 0;
+        if (!isVatItem) return it;
+        return { ...it, sellingVatMode: nextMode };
+      })
+    );
+    notify(
+      'success',
+      nextMode === 'inclusive'
+        ? 'Unit price column switched to With Tax (Inclusive)'
+        : 'Unit price column switched to Without Tax (Exclusive)'
+    );
+  };
+
   // Capture-phase keyboard shortcuts strictly scoped to Quick Sale when open & visible
   useEffect(() => {
     if (!isOpen || isMinimized) return;
@@ -1621,6 +1674,10 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           setPendingCheckoutAction(null);
           return;
         }
+        if (showShortcutsPopover) {
+          setShowShortcutsPopover(false);
+          return;
+        }
         if (customerDropdownOpen) {
           setCustomerDropdownOpen(false);
           return;
@@ -1635,6 +1692,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         return;
       }
 
+      if (subModalOpen) return;
+
       if (e.key === 'F1') {
         e.preventDefault();
         e.stopPropagation();
@@ -1644,9 +1703,9 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
       }
 
       if (e.key === 'F2') {
-        if (!subModalOpen && cart.length > 0) {
-          e.preventDefault();
-          e.stopPropagation();
+        e.preventDefault();
+        e.stopPropagation();
+        if (cart.length > 0) {
           const targetIdx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
           setSelectedCartIndex(targetIdx);
           const inputEl = qtyInputRefs.current[targetIdx];
@@ -1654,6 +1713,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
             inputEl.focus();
             inputEl.select();
           }
+        } else {
+          notify('error', 'Add an item first to change quantity.');
         }
         return;
       }
@@ -1661,14 +1722,24 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
       if (e.key === 'F3') {
         e.preventDefault();
         e.stopPropagation();
-        setFullCustomerModalOpen(true);
+        if (cart.length > 0) {
+          const targetIdx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
+          setSelectedCartIndex(targetIdx);
+          const discEl = itemDiscountRefs.current[targetIdx];
+          if (discEl) {
+            discEl.focus();
+            discEl.select();
+          }
+        } else {
+          notify('error', 'Add an item first to apply an item discount.');
+        }
         return;
       }
 
       if (e.key === 'F4') {
-        if (!subModalOpen && cart.length > 0) {
-          e.preventDefault();
-          e.stopPropagation();
+        e.preventDefault();
+        e.stopPropagation();
+        if (cart.length > 0) {
           const targetIdx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
           const targetItem = cart[targetIdx];
           handleRemoveItem(targetIdx);
@@ -1676,6 +1747,72 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
             notify('success', `Removed "${targetItem.productName}" from bill`);
           }
         }
+        return;
+      }
+
+      if (e.key === 'F6') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleAllTaxMode();
+        return;
+      }
+
+      if (e.key === 'F8') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowAdditionalChargesBox(true);
+        setTimeout(() => {
+          additionalChargesInputRef.current?.focus();
+          additionalChargesInputRef.current?.select();
+        }, 40);
+        return;
+      }
+
+      if (e.key === 'F9') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowBillDiscountBox(true);
+        setTimeout(() => {
+          billDiscountInputRef.current?.focus();
+          billDiscountInputRef.current?.select();
+        }, 40);
+        return;
+      }
+
+      if (e.key === 'F10') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0) {
+          setUseAdvance(true);
+          setAdvanceConfirmed(true);
+          setAdvanceAmountToUse(
+            Math.min(selectedCustomer.advanceBalance || 0, grandTotal).toFixed(3)
+          );
+          setIsPartialPayment(false);
+          notify('success', 'Customer advance deposit applied.');
+        } else {
+          setQuickCustomerModalOpen(true);
+        }
+        return;
+      }
+
+      if (e.key === 'F11') {
+        e.preventDefault();
+        e.stopPropagation();
+        setCustomerDropdownOpen(true);
+        setTimeout(() => {
+          customerSearchInputRef.current?.focus();
+        }, 40);
+        return;
+      }
+
+      if (e.key === 'F12') {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowRemarksBox(true);
+        setTimeout(() => {
+          remarksInputRef.current?.focus();
+        }, 40);
         return;
       }
 
@@ -1691,21 +1828,38 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           return;
         }
 
+        if (keyLower === 'f' || code === 'KeyF') {
+          e.preventDefault();
+          e.stopPropagation();
+          setShowFullBreakup((prev) => !prev);
+          return;
+        }
+
+        if (keyLower === 'm' || code === 'KeyM') {
+          e.preventDefault();
+          e.stopPropagation();
+          setShowOtherPaymentsPanel((prev) => !prev);
+          return;
+        }
+
+        if (keyLower === 'w' || code === 'KeyW') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleClose();
+          return;
+        }
+
         if (keyLower === 'n' || code === 'KeyN') {
-          if (!subModalOpen) {
-            e.preventDefault();
-            e.stopPropagation();
-            void handleSaveAndNew();
-          }
+          e.preventDefault();
+          e.stopPropagation();
+          void handleSaveAndNew();
           return;
         }
 
         if (keyLower === 'p' || code === 'KeyP') {
-          if (!subModalOpen) {
-            e.preventDefault();
-            e.stopPropagation();
-            void handleSaveAndPrint();
-          }
+          e.preventDefault();
+          e.stopPropagation();
+          void handleSaveAndPrint();
           return;
         }
       }
@@ -1725,8 +1879,13 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     bankPickerModalOpen,
     customerDropdownOpen,
     isSearchFocused,
+    showShortcutsPopover,
     cart,
     selectedCartIndex,
+    selectedCustomer,
+    grandTotal,
+    vatEnabled,
+    taxRatePercent,
     lastSavedSale,
     handleSaveAndNew,
     handleSaveAndPrint,
@@ -1755,30 +1914,30 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
               onRestore && onRestore();
             }
           }}
-          className={`fixed ${bottomPositionClass} left-4 z-50 bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-2.5 rounded-2xl shadow-2xl border border-emerald-500/60 flex items-center gap-3.5 cursor-pointer transition-all animate-in fade-in slide-in-from-bottom-4 max-w-[calc(100vw-2rem)] sm:max-w-md group`}
+          className={`fixed ${bottomPositionClass} left-4 z-50 bg-white hover:bg-sky-50/70 text-slate-900 px-3.5 py-2.5 rounded-lg shadow-xl border border-blue-400 flex items-center gap-3.5 cursor-pointer transition-all animate-in fade-in slide-in-from-bottom-4 max-w-[calc(100vw-2rem)] sm:max-w-md group`}
           title="Click to restore minimized Quick Sale window"
         >
-          <div className="w-8 h-8 rounded-xl bg-emerald-600/25 border border-emerald-500/40 flex items-center justify-center text-emerald-400 shrink-0 group-hover:bg-emerald-600 group-hover:text-white transition-colors">
+          <div className="w-8 h-8 rounded-md bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-600 shrink-0 group-hover:bg-blue-600 group-hover:text-white transition-colors">
             <Zap className="w-4 h-4" />
           </div>
 
           <div className="min-w-0 flex-1">
-            <div className="text-xs font-extrabold flex items-center gap-2 flex-wrap">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-              <span className="truncate">New Quick Sale</span>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-600/30 text-emerald-200 border border-emerald-500/40 font-mono text-[10px] shrink-0">
-                {cart.length} {cart.length === 1 ? 'item' : 'items'} ({minTotalQty} pcs) •{' '}
+            <div className="text-xs font-bold flex items-center gap-2 flex-wrap">
+              <span className="truncate text-slate-900">New Quick Sale</span>
+              <span className="text-slate-400">·</span>
+              <span className="font-mono tabular-nums text-[11px] font-bold text-blue-700 shrink-0">
+                {cart.length} {cart.length === 1 ? 'item' : 'items'} ({minTotalQty} pcs) ·{' '}
                 {formatBHD(grandTotal)}
               </span>
             </div>
-            <div className="text-[10px] text-slate-400 truncate mt-0.5">
+            <div className="text-[11px] text-slate-500 truncate mt-0.5">
               {selectedCustomer ? selectedCustomer.name : 'Walk-in Customer'}
-              {customerPhoneInput ? ` • ${customerPhoneInput}` : ''} • Click bar to restore
+              {customerPhoneInput ? ` · ${customerPhoneInput}` : ''} · Click to restore
             </div>
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="px-2.5 py-1 bg-emerald-600 group-hover:bg-emerald-500 text-white rounded-xl text-[11px] font-bold flex items-center gap-1 transition-colors shadow-xs">
+            <span className="px-2.5 py-1 bg-blue-600 group-hover:bg-blue-700 text-white rounded-md text-[11px] font-semibold flex items-center gap-1 transition-colors">
               <Maximize2 className="w-3 h-3" />
               <span>Restore</span>
             </span>
@@ -1789,7 +1948,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                 e.stopPropagation();
                 handleClose();
               }}
-              className="p-1.5 text-slate-400 hover:text-white hover:bg-rose-600 rounded-xl transition-colors cursor-pointer"
+              className="p-1.5 text-slate-400 hover:text-white hover:bg-rose-600 rounded-md transition-colors cursor-pointer"
               title="Close Quick Sale and discard unsaved draft"
             >
               <X className="w-4 h-4" />
@@ -1804,115 +1963,289 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   const totalQuantity = cart.reduce((acc, it) => acc + it.quantity, 0);
   const heldCartsCount = (state.heldCarts || state.held_sales || []).length;
   const whatsappEnabledForShop = storage.hasFeatureAccess('whatsapp.send_invoice', currentShopId);
+  const selectedItemIsInclusive =
+    vatEnabled &&
+    cart.length > 0 &&
+    cart[Math.min(Math.max(0, selectedCartIndex), cart.length - 1)]?.sellingVatMode === 'inclusive';
+
+  // Active tab label: Always "New Quick Sale" for unsaved bill (never temp ID / #6993)
+  const activeTabTitle = 'New Quick Sale';
 
   return (
     <div
       id="quick-sale-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center p-1 sm:p-2 md:p-3 bg-slate-950/75 backdrop-blur-xs animate-in fade-in"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-2xs animate-in fade-in ${
+        isMaximizedWindow ? 'p-0 sm:p-1.5' : 'p-2 sm:p-4'
+      }`}
     >
       <div
         id="vyapar-quick-sale-window"
-        className="bg-white rounded-2xl shadow-2xl border border-slate-300 flex flex-col w-[98vw] max-w-[1540px] h-[95vh] max-h-[980px] overflow-hidden"
+        className={`bg-white border border-slate-300 shadow-2xl flex flex-col overflow-hidden transition-all ${
+          isMaximizedWindow
+            ? 'w-[99.4vw] h-[98vh] rounded-md'
+            : 'w-[96vw] max-w-[1500px] h-[93vh] max-h-[960px] rounded-lg'
+        }`}
       >
-        {/* TOP WINDOW HEADER */}
-        <div className="px-4 sm:px-5 py-2.5 bg-slate-900 text-white flex items-center justify-between shrink-0 border-b border-slate-800 gap-2">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/35 flex items-center justify-center shrink-0">
-              <Zap className="w-5 h-5" />
+        {/* ROW 1: TOP UTILITY MENU STRIP (Matches reference desktop POS chrome) */}
+        <div className="px-3 py-1 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0 text-xs text-slate-700 select-none relative">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="flex items-center gap-1.5 font-bold text-slate-900 whitespace-nowrap shrink-0">
+              <span className="w-5 h-5 rounded bg-blue-600 text-white flex items-center justify-center">
+                <Zap className="w-3.5 h-3.5" />
+              </span>
+              <span>Quick Bill</span>
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-base font-extrabold text-white tracking-tight">
-                  New Quick Sale
-                </h2>
-                {lastSavedSale && cart.length === 0 && (
-                  <span className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-emerald-950 text-emerald-300 border border-emerald-700">
-                    Last Saved: {lastSavedSale.invoiceNumber}
-                  </span>
-                )}
-                {currentShopRecord?.name && (
-                  <span className="hidden sm:inline-flex text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 items-center gap-1">
-                    {currentShopRecord.name}
-                  </span>
-                )}
-              </div>
-              <p className="text-[11px] text-slate-400 hidden sm:block truncate">
-                Express Billing Window • Ctrl+N Save &amp; New • Ctrl+P Save &amp; Print • F1 Search • F2 Qty • Ctrl+D Quick Customer
-              </p>
+
+            <nav className="flex items-center gap-3.5 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                onClick={() => setShowShortcutsPopover((prev) => !prev)}
+                className={`whitespace-nowrap shrink-0 hover:text-blue-600 transition-colors cursor-pointer py-0.5 flex items-center gap-1 ${
+                  showShortcutsPopover ? 'text-blue-600 font-semibold' : ''
+                }`}
+              >
+                <Keyboard className="w-3.5 h-3.5" />
+                <span>Shortcuts</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setHoldModalOpen(true)}
+                className="whitespace-nowrap shrink-0 hover:text-blue-600 transition-colors cursor-pointer py-0.5 flex items-center gap-1"
+              >
+                <span>Held Bills{heldCartsCount > 0 ? ` (${heldCartsCount})` : ''}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setReturnsModalOpen(true)}
+                className="whitespace-nowrap shrink-0 hover:text-blue-600 transition-colors cursor-pointer py-0.5"
+              >
+                Returns
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowCatalogDrawer((prev) => !prev)}
+                className={`whitespace-nowrap shrink-0 hover:text-blue-600 transition-colors cursor-pointer py-0.5 ${
+                  showCatalogDrawer ? 'text-blue-600 font-semibold' : ''
+                }`}
+              >
+                Catalog
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNewItemModalOpen(true)}
+                className="whitespace-nowrap shrink-0 hover:text-blue-600 transition-colors cursor-pointer py-0.5"
+              >
+                + New Item
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  resetQuickSaleSession(false);
+                  searchInputRef.current?.focus();
+                }}
+                title="Reset current bill draft"
+                className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-900 transition-colors cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="hidden md:flex items-center gap-2 text-[11px] text-slate-500 whitespace-nowrap">
+              {currentShopRecord?.name && (
+                <span className="font-semibold text-slate-700">{currentShopRecord.name}</span>
+              )}
+              <span aria-hidden="true">·</span>
+              <span>{vatEnabled ? `VAT ${taxRatePercent}%` : 'VAT Off'}</span>
+            </div>
+
+            <div className="flex items-center gap-0.5 border-l border-slate-200 pl-2">
+              {onMinimize && (
+                <button
+                  type="button"
+                  id="btn-minimize-quick-sale"
+                  onClick={handleMinimize}
+                  className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                  title="Minimize Quick Sale without losing entered bill data"
+                >
+                  <Minus className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsMaximizedWindow((prev) => !prev)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors cursor-pointer hidden sm:inline-flex"
+                title={isMaximizedWindow ? 'Restore window size' : 'Maximize Quick Sale window'}
+              >
+                <Square className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                id="btn-close-quick-sale-x"
+                onClick={handleClose}
+                className="p-1.5 text-slate-500 hover:text-white hover:bg-rose-600 rounded transition-colors cursor-pointer"
+                title="Close Quick Sale [Esc / Ctrl+W]"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="hidden md:flex items-center gap-1.5 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700 text-xs">
-              <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <input
-                type="date"
-                value={saleDate}
-                onChange={(e) => handleDateChange(e.target.value)}
-                className="bg-transparent text-white font-mono text-xs focus:outline-hidden cursor-pointer"
-                title="Invoice Date"
-              />
+          {/* Shortcuts Reference Popover */}
+          {showShortcutsPopover && (
+            <div className="absolute left-3 top-full mt-1 z-40 bg-white border border-slate-300 rounded-lg shadow-xl p-3 w-[340px] text-xs">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 mb-2">
+                <span className="font-bold text-slate-900">Quick Sale Keyboard Shortcuts</span>
+                <button
+                  type="button"
+                  onClick={() => setShowShortcutsPopover(false)}
+                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Item Search</span>
+                  <kbd className="font-mono font-bold text-slate-900">F1</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Change Qty</span>
+                  <kbd className="font-mono font-bold text-slate-900">F2</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Item Discount</span>
+                  <kbd className="font-mono font-bold text-slate-900">F3</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Remove Item</span>
+                  <kbd className="font-mono font-bold text-slate-900">F4</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Tax Mode</span>
+                  <kbd className="font-mono font-bold text-slate-900">F6</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Extra Charges</span>
+                  <kbd className="font-mono font-bold text-slate-900">F8</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Bill Discount</span>
+                  <kbd className="font-mono font-bold text-slate-900">F9</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Customer / Adv</span>
+                  <kbd className="font-mono font-bold text-slate-900">F10</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Find Customer</span>
+                  <kbd className="font-mono font-bold text-slate-900">F11</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Remarks</span>
+                  <kbd className="font-mono font-bold text-slate-900">F12</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Save &amp; New</span>
+                  <kbd className="font-mono font-bold text-blue-700">Ctrl+N</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Save &amp; Print</span>
+                  <kbd className="font-mono font-bold text-emerald-700">Ctrl+P</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Full Breakup</span>
+                  <kbd className="font-mono font-bold text-slate-900">Ctrl+F</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Other Payments</span>
+                  <kbd className="font-mono font-bold text-slate-900">Ctrl+M</kbd>
+                </div>
+              </div>
             </div>
-            <div className="hidden md:flex items-center gap-1.5 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700 text-xs">
-              <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              <input
-                type="time"
-                value={saleTime}
-                onChange={(e) => handleTimeChange(e.target.value)}
-                className="bg-transparent text-white font-mono text-xs focus:outline-hidden cursor-pointer"
-                title="Invoice Time"
-              />
-              <span className="text-[10px] font-mono font-bold text-emerald-400 bg-slate-900/90 px-1.5 py-0.5 rounded border border-slate-700 whitespace-nowrap">
-                {formatTime12h(saleTime)}
-              </span>
-            </div>
+          )}
+        </div>
 
-            <button
-              type="button"
-              onClick={() => setHoldModalOpen(true)}
-              className="relative px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 border border-slate-700 transition-colors cursor-pointer"
-              title="View held transactions"
-            >
-              <Clock3 className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Held</span>
-              {heldCartsCount > 0 && (
-                <span className="px-1.5 py-0.2 bg-amber-500 text-slate-950 rounded-full font-bold text-[10px]">
-                  {heldCartsCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setReturnsModalOpen(true)}
-              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 border border-slate-700 transition-colors cursor-pointer"
-              title="Issue return or refund"
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-blue-400" />
-              <span className="hidden sm:inline">Returns</span>
-            </button>
-
-            {onMinimize && (
+        {/* ROW 2: BILL TAB STRIP (Matches reference "#7012 Ctrl+W x | + New Bill [Ctrl+T]" strip) */}
+        <div className="px-2.5 pt-1.5 bg-[#F1F5F9] border-b border-slate-300 flex items-end justify-between gap-2 shrink-0 select-none">
+          <div className="flex items-end gap-2 min-w-0">
+            {/* Active Tab */}
+            <div className="bg-white border-t border-l border-r border-slate-300 rounded-t-md px-3.5 py-1.5 -mb-px flex items-center gap-3 text-xs shadow-2xs">
+              <span className="font-bold text-slate-900 whitespace-nowrap">{activeTabTitle}</span>
+              <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">Ctrl+W</span>
               <button
                 type="button"
-                id="btn-minimize-quick-sale"
-                onClick={handleMinimize}
-                className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white rounded-lg text-xs font-semibold flex items-center gap-1 border border-slate-700 transition-colors cursor-pointer"
-                title="Minimize Quick Sale without losing entered bill data"
+                onClick={handleClose}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                title="Close Quick Sale [Ctrl+W]"
               >
-                <Minus className="w-4 h-4" />
-                <span>Minimize</span>
+                <X className="w-3.5 h-3.5" />
               </button>
-            )}
+            </div>
 
+            {/* + New Bill [Ctrl+N] button */}
             <button
               type="button"
-              id="btn-close-quick-sale-x"
-              onClick={handleClose}
-              className="p-1 text-slate-400 hover:text-white hover:bg-rose-600 rounded-lg transition-colors ml-0.5 cursor-pointer"
-              title="Close Quick Sale window (Esc)"
+              onClick={() => {
+                if (cart.length > 0) {
+                  void handleSaveAndNew();
+                } else {
+                  resetQuickSaleSession(false);
+                  searchInputRef.current?.focus();
+                }
+              }}
+              disabled={isProcessing}
+              className="mb-1 px-3 py-1 bg-white hover:bg-slate-50 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Save current bill and prepare a fresh bill [Ctrl+N]"
             >
-              <X className="w-5 h-5" />
+              <Plus className="w-3.5 h-3.5 text-slate-600" />
+              <span>New Bill [Ctrl+N]</span>
+            </button>
+
+            {/* Saved Invoice Indicator (displays actual prefixed invoice number once saved) */}
+            {lastSavedSale && (
+              <div className="mb-1 hidden sm:flex items-center gap-2 text-xs text-slate-600 pl-2 border-l border-slate-300 whitespace-nowrap">
+                <span>Saved:</span>
+                <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                  {lastSavedSale.invoiceNumber}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onSaleCompleted(lastSavedSale, false, false, true)}
+                  className="text-blue-600 hover:underline font-semibold cursor-pointer"
+                >
+                  Open
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 mb-1 shrink-0">
+            {storage.hasFeatureAccess('action.pos_hold_cart', currentShopId) && (
+              <button
+                type="button"
+                onClick={handleHoldCart}
+                disabled={cart.length === 0}
+                className="px-2.5 py-1 bg-white hover:bg-amber-50 disabled:opacity-45 border border-slate-300 rounded-md text-[11px] font-semibold text-slate-700 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                title="Hold current Quick Sale"
+              >
+                <Clock3 className="w-3 h-3 text-amber-600" />
+                <span className="hidden sm:inline">Hold</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleToggleAllTaxMode}
+              className="p-1.5 bg-white hover:bg-slate-50 border border-slate-300 rounded-md text-slate-600 hover:text-slate-900 cursor-pointer"
+              title="Toggle Price/Unit Tax Mode (Without Tax / With Tax) [F6]"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -1920,7 +2253,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         {/* STATUS / NOTIFICATION BANNER */}
         {notification && (
           <div
-            className={`px-4 py-2 text-xs font-semibold flex items-center justify-between gap-2 animate-in fade-in shrink-0 ${
+            className={`px-3.5 py-1.5 text-xs font-semibold flex items-center justify-between gap-2 animate-in fade-in shrink-0 ${
               notification.type === 'success'
                 ? 'bg-emerald-600 text-white'
                 : 'bg-rose-600 text-white'
@@ -1954,284 +2287,256 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           </div>
         )}
 
-        {/* MOBILE DATE/TIME BAR */}
-        <div className="md:hidden grid grid-cols-2 gap-2 px-3 py-1.5 bg-slate-100 border-b border-slate-200 text-xs shrink-0">
-          <div className="flex items-center gap-1">
-            <Calendar className="w-3 h-3 text-slate-500" />
-            <input
-              type="date"
-              value={saleDate}
-              onChange={(e) => handleDateChange(e.target.value)}
-              className="w-full bg-white border border-slate-300 rounded px-1.5 py-0.5 text-xs font-mono"
-            />
-          </div>
-          <div className="flex items-center gap-1">
-            <Clock className="w-3 h-3 text-slate-500" />
-            <input
-              type="time"
-              value={saleTime}
-              onChange={(e) => handleTimeChange(e.target.value)}
-              className="w-full bg-white border border-slate-300 rounded px-1.5 py-0.5 text-xs font-mono"
-            />
-          </div>
-        </div>
+        {/* MAIN SPLIT BODY: LEFT SEARCH + GRID TABLE | RIGHT CUSTOMER, SUMMARY, PAYMENT & CHANGE */}
+        <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden bg-white">
+          {/* LEFT WORKSPACE */}
+          <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden lg:border-r border-slate-300 bg-white">
+            {/* Full-Width Item Search Input Bar (matches screenshot Search... [F1] + right magnifier) */}
+            <div className="p-2.5 bg-white border-b border-slate-200 shrink-0">
+              <form onSubmit={handleSearchSubmit} className="relative">
+                <input
+                  ref={searchInputRef}
+                  id="quick-sale-item-search"
+                  type="text"
+                  value={itemSearchQuery}
+                  onChange={(e) => {
+                    setItemSearchQuery(e.target.value);
+                    setIsSearchFocused(true);
+                  }}
+                  onFocus={() => setIsSearchFocused(true)}
+                  placeholder="Search by item name, item code, barcode, IMEI, SKU, or sale price... [F1]"
+                  className="w-full pl-3.5 pr-16 py-2 bg-white border border-slate-300 rounded-md text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
+                />
 
-        {/* MAIN SPLIT BODY: LEFT BILLING TABLE + RIGHT CUSTOMER/PAYMENT PANEL */}
-        <div className="flex-1 flex flex-col lg:flex-row overflow-hidden min-h-0 bg-slate-50">
-          {/* LEFT: ITEM SEARCH & VYAPAR BILLING GRID */}
-          <div className="flex-1 flex flex-col min-w-0 overflow-hidden border-b lg:border-b-0 lg:border-r border-slate-200">
-            {/* Search & Action Toolbar */}
-            <div className="p-3 bg-white border-b border-slate-200 shrink-0">
-              <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-                <div className="relative flex-1">
-                  <div className="absolute left-3 top-1/2 -translate-y-1/2 flex items-center gap-1 text-slate-400">
-                    <Search className="w-4 h-4 text-emerald-600" />
-                    <Barcode className="w-4 h-4 text-slate-400" />
-                  </div>
-                  <input
-                    ref={searchInputRef}
-                    id="quick-sale-item-search"
-                    type="text"
-                    value={itemSearchQuery}
-                    onChange={(e) => {
-                      setItemSearchQuery(e.target.value);
-                      setIsSearchFocused(true);
-                    }}
-                    onFocus={() => setIsSearchFocused(true)}
-                    placeholder="Scan barcode, IMEI or type item name / SKU (F1)..."
-                    className="w-full pl-16 pr-8 py-2 bg-slate-50 border border-slate-300 rounded-xl text-xs sm:text-sm font-medium focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 transition-all shadow-2xs"
-                  />
+                <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
                   {itemSearchQuery && (
                     <button
                       type="button"
                       onClick={() => setItemSearchQuery('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
+                      className="text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                      title="Clear search"
                     >
                       <X className="w-4 h-4" />
                     </button>
                   )}
+                  <button
+                    type="submit"
+                    className="text-slate-500 hover:text-blue-600 p-0.5 cursor-pointer"
+                    title="Search / Add item"
+                  >
+                    <Search className="w-4 h-4" />
+                  </button>
+                </div>
 
-                  {isSearchFocused && itemSearchQuery.trim().length > 0 && (
-                    <div className="absolute left-0 right-0 top-full mt-1.5 bg-white rounded-xl shadow-xl border border-slate-200 z-30 max-h-72 overflow-y-auto divide-y divide-slate-100">
-                      {filteredProducts.length === 0 ? (
-                        <div className="p-4 text-center text-xs text-slate-500">
-                          No products found matching "{itemSearchQuery}". Press Enter to search serialized IMEIs.
-                        </div>
-                      ) : (
-                        filteredProducts.slice(0, 8).map((product) => {
-                          const pNameLower = (product.name || '').toLowerCase();
-                          const activeCartImeis = cart.flatMap((it) => it.imeiNumbers || []);
-                          const linkedImeis = (state.product_imei || []).filter(
-                            (ph) =>
-                              ph.status === 'in_stock' &&
-                              !activeCartImeis.includes(ph.imei1) &&
-                              (ph.productId === product.id ||
-                                (ph.productName && ph.productName.toLowerCase() === pNameLower) ||
-                                (ph.model && pNameLower.includes(ph.model.toLowerCase())))
-                          );
-                          const qLower = itemSearchQuery.trim().toLowerCase();
-                          const searchedImeiUnit = linkedImeis.find(
-                            (ph) =>
-                              ph.imei1.toLowerCase().includes(qLower) ||
-                              (ph.imei2 && ph.imei2.toLowerCase().includes(qLower)) ||
-                              (ph.serialNumber && ph.serialNumber.toLowerCase().includes(qLower))
-                          );
-                          const displayImei = searchedImeiUnit?.imei1 || linkedImeis[0]?.imei1;
-                          const displayTitle =
-                            product.brand && !pNameLower.startsWith(product.brand.toLowerCase())
-                              ? `${product.brand} ${product.name}`
-                              : product.name;
-                          const productConsignments = (state.consignment_stocks || []).filter(
-                            (cs) => cs.productId === product.id && cs.remainingQuantity > 0
-                          );
+                {/* Live Search Results Popover */}
+                {isSearchFocused && itemSearchQuery.trim().length > 0 && (
+                  <div className="absolute left-0 right-0 top-full mt-1 bg-white rounded-md shadow-xl border border-slate-300 z-30 max-h-72 overflow-y-auto divide-y divide-slate-100">
+                    {filteredProducts.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        No products found matching "{itemSearchQuery}". Press Enter to search serialized IMEIs.
+                      </div>
+                    ) : (
+                      filteredProducts.slice(0, 8).map((product) => {
+                        const pNameLower = (product.name || '').toLowerCase();
+                        const activeCartImeis = cart.flatMap((it) => it.imeiNumbers || []);
+                        const linkedImeis = (state.product_imei || []).filter(
+                          (ph) =>
+                            ph.status === 'in_stock' &&
+                            !activeCartImeis.includes(ph.imei1) &&
+                            (ph.productId === product.id ||
+                              (ph.productName && ph.productName.toLowerCase() === pNameLower) ||
+                              (ph.model && pNameLower.includes(ph.model.toLowerCase())))
+                        );
+                        const qLower = itemSearchQuery.trim().toLowerCase();
+                        const searchedImeiUnit = linkedImeis.find(
+                          (ph) =>
+                            ph.imei1.toLowerCase().includes(qLower) ||
+                            (ph.imei2 && ph.imei2.toLowerCase().includes(qLower)) ||
+                            (ph.serialNumber && ph.serialNumber.toLowerCase().includes(qLower))
+                        );
+                        const displayImei = searchedImeiUnit?.imei1 || linkedImeis[0]?.imei1;
+                        const displayTitle =
+                          product.brand && !pNameLower.startsWith(product.brand.toLowerCase())
+                            ? `${product.brand} ${product.name}`
+                            : product.name;
+                        const productConsignments = (state.consignment_stocks || []).filter(
+                          (cs) => cs.productId === product.id && cs.remainingQuantity > 0
+                        );
 
-                          return (
+                        return (
+                          <div
+                            key={product.id}
+                            className="p-2.5 hover:bg-sky-50/60 transition-colors space-y-1.5"
+                          >
                             <div
-                              key={product.id}
-                              className="p-2.5 hover:bg-emerald-50/40 transition-colors space-y-1.5"
+                              onClick={() =>
+                                handleAddToCart(
+                                  product,
+                                  searchedImeiUnit ? searchedImeiUnit.imei1 : undefined
+                                )
+                              }
+                              className="cursor-pointer flex items-center justify-between gap-3"
                             >
-                              <div
-                                onClick={() =>
-                                  handleAddToCart(
-                                    product,
-                                    searchedImeiUnit ? searchedImeiUnit.imei1 : undefined
-                                  )
-                                }
-                                className="cursor-pointer flex items-center justify-between gap-3"
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <span className="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 text-xs">
-                                    {product.category === 'phones'
-                                      ? '📱'
-                                      : product.category === 'spare_parts'
-                                      ? '🔧'
-                                      : '🎧'}
-                                  </span>
-                                  <div className="min-w-0">
-                                    <div className="font-bold text-xs text-slate-900 truncate">
-                                      {displayTitle}
-                                    </div>
-                                    <div className="text-[10px] text-slate-500 flex flex-wrap items-center gap-2">
-                                      <span>SKU: {product.code || product.sku || 'N/A'}</span>
-                                      <span>•</span>
-                                      <span
-                                        className={
-                                          product.stock > 0
-                                            ? 'text-emerald-600 font-semibold'
-                                            : 'text-rose-600 font-semibold'
-                                        }
-                                      >
-                                        Stock: {product.stock} pcs
-                                      </span>
-                                      {product.hasImei && (
-                                        <span className="px-1.5 py-0.2 bg-purple-50 text-purple-700 rounded text-[9px] font-bold border border-purple-200 font-mono">
-                                          {displayImei ? `IMEI: ${displayImei}` : 'IMEI Tracked'}
-                                        </span>
-                                      )}
-                                    </div>
-                                  </div>
+                              <div className="min-w-0">
+                                <div className="font-semibold text-xs text-slate-900 truncate">
+                                  {displayTitle}
                                 </div>
-                                <div className="text-right shrink-0">
-                                  <div className="font-mono font-extrabold text-xs text-emerald-700">
-                                    {formatBHD(searchedImeiUnit?.sellingPrice || product.sellingPrice)}
-                                  </div>
-                                  <span className="text-[10px] text-emerald-700 font-semibold hover:underline">
-                                    + Add Item
+                                <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2 mt-0.5">
+                                  <span>Code: {product.code || product.sku || 'N/A'}</span>
+                                  <span>·</span>
+                                  <span
+                                    className={
+                                      product.stock > 0
+                                        ? 'text-emerald-700 font-semibold'
+                                        : 'text-rose-600 font-semibold'
+                                    }
+                                  >
+                                    Stock: {product.stock}
                                   </span>
+                                  {product.hasImei && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="font-mono text-indigo-700 font-semibold">
+                                        {displayImei ? `IMEI: ${displayImei}` : 'IMEI Required'}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
-
-                              {productConsignments.length > 0 && (
-                                <div className="pl-9 flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-100">
-                                  {productConsignments.map((cs) => (
-                                    <button
-                                      key={cs.id}
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleAddToCart(product, undefined, cs);
-                                      }}
-                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold transition shadow-2xs cursor-pointer"
-                                    >
-                                      <span>
-                                        + Consignment — {cs.supplierName}: {cs.remainingQuantity} pcs
-                                      </span>
-                                      <span className="font-mono text-amber-700">
-                                        ({formatBHD(cs.sellingPrice)})
-                                      </span>
-                                    </button>
-                                  ))}
+                              <div className="text-right shrink-0">
+                                <div className="font-mono tabular-nums font-bold text-xs text-slate-900">
+                                  {formatBHD(searchedImeiUnit?.sellingPrice || product.sellingPrice)}
                                 </div>
-                              )}
+                                <span className="text-[10.5px] text-blue-600 font-semibold">
+                                  + Add to Bill
+                                </span>
+                              </div>
                             </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
-                </div>
 
-                <button
-                  type="submit"
-                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shrink-0 transition-colors shadow-xs flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Add</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowCatalogDrawer(!showCatalogDrawer)}
-                  className={`px-3 py-2 rounded-xl text-xs font-bold shrink-0 transition-colors border flex items-center gap-1.5 cursor-pointer ${
-                    showCatalogDrawer
-                      ? 'bg-slate-800 text-white border-slate-800'
-                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-                  }`}
-                >
-                  <Layers className="w-4 h-4 text-emerald-600" />
-                  <span className="hidden sm:inline">Catalog</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setNewItemModalOpen(true)}
-                  className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 rounded-xl text-xs font-bold shrink-0 transition-colors flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4 text-blue-600" />
-                  <span className="hidden sm:inline">New Item</span>
-                </button>
+                            {productConsignments.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-amber-100">
+                                {productConsignments.map((cs) => (
+                                  <button
+                                    key={cs.id}
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleAddToCart(product, undefined, cs);
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10.5px] font-semibold cursor-pointer"
+                                  >
+                                    <span>
+                                      + Consignment ({cs.supplierName}: {cs.remainingQuantity} pcs)
+                                    </span>
+                                    <span className="font-mono tabular-nums">
+                                      {formatBHD(cs.sellingPrice)}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </form>
 
-              <div className="flex items-center gap-1.5 mt-2 overflow-x-auto pb-0.5 text-xs no-scrollbar">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0 mr-1">
-                  Category:
-                </span>
-                {[
-                  { id: 'all', label: 'All Items' },
-                  { id: 'phones', label: 'Mobile Phones' },
-                  { id: 'accessories', label: 'Accessories' },
-                  { id: 'spare_parts', label: 'Spare Parts' },
-                  { id: 'services', label: 'Services' },
-                ].map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setSelectedCategoryTab(cat.id)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                      selectedCategoryTab === cat.id
-                        ? 'bg-slate-900 text-white shadow-xs'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
+              {/* Optional Collapsible Catalog Drawer (Opened from top menu "Catalog") */}
+              {showCatalogDrawer && (
+                <div className="mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2 max-h-48 overflow-y-auto">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                      {[
+                        { id: 'all', label: 'All Items' },
+                        { id: 'phones', label: 'Mobile Phones' },
+                        { id: 'accessories', label: 'Accessories' },
+                        { id: 'spare_parts', label: 'Spare Parts' },
+                        { id: 'services', label: 'Services' },
+                      ].map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setSelectedCategoryTab(cat.id)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
+                            selectedCategoryTab === cat.id
+                              ? 'bg-blue-600 text-white'
+                              : 'bg-white border border-slate-200 text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCatalogDrawer(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
+                    {filteredProducts.slice(0, 12).map((product) => (
+                      <button
+                        key={product.id}
+                        type="button"
+                        onClick={() => handleAddToCart(product)}
+                        className="p-2 bg-white hover:bg-sky-50 border border-slate-200 rounded text-left transition-colors cursor-pointer"
+                      >
+                        <div className="font-semibold text-xs text-slate-900 truncate">
+                          {product.name}
+                        </div>
+                        <div className="flex items-center justify-between text-[10.5px] text-slate-500 mt-0.5">
+                          <span>Stock: {product.stock}</span>
+                          <span className="font-mono tabular-nums font-bold text-slate-900">
+                            {formatBHD(product.sellingPrice)}
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
-            {showCatalogDrawer && (
-              <div className="p-3 bg-slate-100 border-b border-slate-200 max-h-44 overflow-y-auto shrink-0 animate-in slide-in-from-top duration-150">
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-                  {filteredProducts.slice(0, 12).map((product) => (
-                    <button
-                      key={product.id}
-                      type="button"
-                      onClick={() => handleAddToCart(product)}
-                      className="p-2 bg-white hover:bg-emerald-50/50 border border-slate-200 rounded-xl text-left transition-all shadow-2xs cursor-pointer group"
-                    >
-                      <div className="font-bold text-xs text-slate-900 line-clamp-1 group-hover:text-emerald-700">
-                        {product.name}
-                      </div>
-                      <div className="flex items-center justify-between text-[10px] text-slate-500 mt-0.5">
-                        <span>Stock: {product.stock}</span>
-                        <span className="font-mono font-bold text-xs text-emerald-700">
-                          {formatBHD(product.sellingPrice)}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Billing Table */}
-            <div className="flex-1 overflow-auto bg-white">
-              <table className="w-full text-left border-collapse">
-                <thead className="sticky top-0 z-10 bg-slate-100 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+            {/* FULL-HEIGHT VERTICAL-GRID BILLING TABLE (Matches Vyapar screenshot columns & grid lines) */}
+            <div className="flex-1 overflow-auto bg-white relative flex flex-col">
+              <table className="w-full text-left border-collapse min-w-[820px]">
+                <thead className="sticky top-0 z-10 bg-[#F1F5F9] border-b border-slate-300 text-[11px] font-bold uppercase tracking-wide text-slate-600">
                   <tr>
-                    <th className="py-2.5 px-3 w-8 text-center">#</th>
-                    <th className="py-2.5 px-3 min-w-[200px]">Item / Description</th>
-                    <th className="py-2.5 px-3 min-w-[140px]">IMEI / Serial</th>
-                    <th className="py-2.5 px-2 text-center w-20">Stock</th>
-                    <th className="py-2.5 px-2 text-center w-28">Qty</th>
-                    <th className="py-2.5 px-3 text-right w-32">Price / Unit</th>
-                    <th className="py-2.5 px-2 text-right w-32">Discount</th>
-                    <th className="py-2.5 px-2 text-center w-20">VAT</th>
-                    <th className="py-2.5 px-3 text-right w-28">Amount</th>
-                    <th className="py-2.5 px-2 text-center w-10"></th>
+                    <th className="py-2 px-2 w-10 text-center border-r border-slate-200">#</th>
+                    <th className="py-2 px-2.5 w-28 border-r border-slate-200">ITEM CODE</th>
+                    <th className="py-2 px-3 min-w-[190px] border-r border-slate-200">ITEM NAME</th>
+                    <th className="py-2 px-2 w-24 text-center border-r border-slate-200">QTY</th>
+                    <th className="py-2 px-2 w-16 text-center border-r border-slate-200">UNIT</th>
+                    <th className="p-0 w-32 text-right border-r border-slate-200 align-top">
+                      <div className="px-2.5 py-1 border-b border-slate-200 text-right truncate">
+                        PRICE/UNIT (BHD)
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleToggleAllTaxMode}
+                        className="w-full px-2.5 py-0.5 bg-slate-50 hover:bg-sky-50 text-[10px] font-semibold normal-case text-slate-600 hover:text-blue-700 text-center cursor-pointer transition-colors"
+                        title="Click or press F6 to switch Without Tax / With Tax"
+                      >
+                        {selectedItemIsInclusive ? 'With Tax' : 'Without Tax'}
+                      </button>
+                    </th>
+                    <th className="py-2 px-2 w-28 text-right border-r border-slate-200">
+                      DISCOUNT (BHD)
+                    </th>
+                    <th className="py-2 px-2 w-24 text-center border-r border-slate-200">
+                      TAX APPLIED (BHD)
+                    </th>
+                    <th className="py-2 px-2.5 min-w-[130px] border-r border-slate-200">
+                      IMEI / BATCH
+                    </th>
+                    <th className="py-2 px-3 w-28 text-right">TOTAL (BHD)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
+                <tbody className="divide-y divide-slate-200 text-xs">
                   {cart.map((item, index) => {
                     const prod = state.products.find((p) => p.id === item.productId);
                     const isPhone = item.category === 'phones';
@@ -2239,125 +2544,96 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                     const itemConsignments = (state.consignment_stocks || []).filter(
                       (cs) => cs.productId === item.productId && cs.remainingQuantity > 0
                     );
+                    const isSelectedRow = selectedCartIndex === index;
+
+                    const isVatItem =
+                      vatEnabled &&
+                      item.vatApplicable !== false &&
+                      (item.taxRate ?? taxRatePercent) > 0;
+                    const itemRate = isVatItem ? Number(item.taxRate ?? taxRatePercent) : 0;
+                    const isInclMode = isVatItem && item.sellingVatMode === 'inclusive';
+                    const displayPrice = isInclMode
+                      ? roundBHD(item.unitPrice * (1 + itemRate / 100))
+                      : item.unitPrice;
+                    const computedItem = computedCartItems[index];
+
+                    const discMode: 'fixed' | 'percent' =
+                      item.discountType === 'percent' ? 'percent' : 'fixed';
+                    const grossLine = roundBHD(item.quantity * item.unitPrice);
+                    const discInputVal =
+                      typeof item.discountValue === 'number' && !Number.isNaN(item.discountValue)
+                        ? item.discountValue
+                        : discMode === 'percent'
+                        ? Number(item.discountPercent || 0)
+                        : Number(item.discount || 0);
+                    const actualDisc = Math.max(0, Number(item.discount) || 0);
 
                     return (
                       <tr
                         key={`${item.productId}-${index}`}
                         onClick={() => setSelectedCartIndex(index)}
                         className={`transition-colors ${
-                          selectedCartIndex === index ? 'bg-emerald-50/40' : 'hover:bg-slate-50'
+                          isSelectedRow ? 'bg-sky-50/75' : 'hover:bg-slate-50/70'
                         }`}
                       >
-                        <td className="py-2 px-3 text-center font-mono font-bold text-slate-400">
+                        <td className="py-2 px-2 text-center font-mono tabular-nums text-slate-500 border-r border-slate-200">
                           {index + 1}
                         </td>
 
-                        <td className="py-2 px-3">
-                          <div className="font-bold text-slate-900 leading-snug">
+                        <td className="py-2 px-2.5 font-mono text-[11px] text-slate-600 border-r border-slate-200 truncate">
+                          {item.sku || prod?.code || prod?.barcode || '—'}
+                        </td>
+
+                        <td className="py-2 px-3 border-r border-slate-200">
+                          <div className="font-semibold text-slate-900 leading-snug">
                             {item.productName}
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                            {item.sku && (
-                              <span className="text-[10px] font-mono text-slate-400">
-                                {item.sku}
+                          {(item.warranty || itemConsignments.length > 0 || prod) && (
+                            <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[10.5px] text-slate-500">
+                              <span>
+                                Stock:{' '}
+                                {item.stockType === 'consignment' && item.consignmentStockId
+                                  ? `${
+                                      (state.consignment_stocks || []).find(
+                                        (c) => c.id === item.consignmentStockId
+                                      )?.remainingQuantity ?? 0
+                                    } (Cons)`
+                                  : prod?.stock ?? '—'}
                               </span>
-                            )}
-                            {item.warranty && (
-                              <span className="text-[9.5px] font-semibold px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200">
-                                {item.warranty}
-                              </span>
-                            )}
-                            {itemConsignments.length > 0 && !isPhone && (
-                              <select
-                                value={
-                                  item.stockType === 'consignment' && item.consignmentStockId
-                                    ? item.consignmentStockId
-                                    : 'shop_owned'
-                                }
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) =>
-                                  handleSwitchCartItemStockSource(index, e.target.value)
-                                }
-                                className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 cursor-pointer"
-                              >
-                                <option value="shop_owned">
-                                  Shop Owned ({prod?.stock ?? 0} pcs)
-                                </option>
-                                {itemConsignments.map((cs) => (
-                                  <option key={cs.id} value={cs.id}>
-                                    Consignment — {cs.supplierName} ({cs.remainingQuantity} pcs)
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="py-2 px-3">
-                          {isPhone ? (
-                            hasImeiAssigned ? (
-                              <div className="flex items-center gap-1">
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono text-[11px] font-bold">
-                                  <Smartphone className="w-3 h-3 text-emerald-600" />
-                                  <span>{item.imeiNumbers![0]}</span>
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (prod) {
-                                      setActiveProductForImei(prod);
-                                      setEditingCartItemIndex(index);
-                                      setImeiModalOpen(true);
-                                    }
-                                  }}
-                                  className="text-[10px] text-blue-600 hover:underline ml-1 cursor-pointer"
-                                >
-                                  Edit
-                                </button>
-                              </div>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (prod) {
-                                    setActiveProductForImei(prod);
-                                    setEditingCartItemIndex(index);
-                                    setImeiModalOpen(true);
+                              {item.warranty && (
+                                <>
+                                  <span>·</span>
+                                  <span className="text-blue-700 font-medium">{item.warranty}</span>
+                                </>
+                              )}
+                              {itemConsignments.length > 0 && !isPhone && (
+                                <select
+                                  value={
+                                    item.stockType === 'consignment' && item.consignmentStockId
+                                      ? item.consignmentStockId
+                                      : 'shop_owned'
                                   }
-                                }}
-                                className="px-2 py-0.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold rounded text-[10px] flex items-center gap-1 shadow-xs animate-pulse cursor-pointer"
-                              >
-                                <AlertCircle className="w-3 h-3" />
-                                <span>Assign IMEI</span>
-                              </button>
-                            )
-                          ) : (
-                            <span className="text-slate-300 font-mono text-xs">—</span>
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) =>
+                                    handleSwitchCartItemStockSource(index, e.target.value)
+                                  }
+                                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-900 cursor-pointer"
+                                >
+                                  <option value="shop_owned">
+                                    Shop ({prod?.stock ?? 0})
+                                  </option>
+                                  {itemConsignments.map((cs) => (
+                                    <option key={cs.id} value={cs.id}>
+                                      Cons — {cs.supplierName} ({cs.remainingQuantity})
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </div>
                           )}
                         </td>
 
-                        <td className="py-2 px-2 text-center font-mono text-xs">
-                          {item.stockType === 'consignment' && item.consignmentStockId ? (
-                            <span className="font-bold text-amber-700">
-                              {(state.consignment_stocks || []).find(
-                                (c) => c.id === item.consignmentStockId
-                              )?.remainingQuantity ?? 0}{' '}
-                              (Cons)
-                            </span>
-                          ) : (
-                            <span
-                              className={`font-semibold ${
-                                (prod?.stock || 0) > 0 ? 'text-slate-600' : 'text-rose-600 font-bold'
-                              }`}
-                            >
-                              {prod?.stock ?? '—'}
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-2 px-2">
+                        <td className="py-2 px-2 border-r border-slate-200">
                           <div className="flex items-center justify-center gap-1">
                             <button
                               type="button"
@@ -2365,7 +2641,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                                 e.stopPropagation();
                                 handleUpdateQuantity(index, item.quantity - 1);
                               }}
-                              className="w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center font-bold text-xs cursor-pointer"
+                              className="w-5 h-6 rounded border border-slate-200 bg-slate-50 hover:bg-slate-200 text-slate-700 flex items-center justify-center font-bold cursor-pointer"
                             >
                               -
                             </button>
@@ -2381,7 +2657,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                                 handleUpdateQuantity(index, parseInt(e.target.value, 10) || 1)
                               }
                               disabled={isPhone}
-                              className="w-12 py-0.5 text-center font-mono font-bold text-xs bg-slate-50 border border-slate-200 rounded focus:bg-white focus:outline-hidden focus:border-emerald-500 focus:ring-2 focus:ring-emerald-400"
+                              className="w-11 py-0.5 text-center font-mono tabular-nums font-bold text-xs bg-white border border-slate-300 rounded focus:outline-hidden focus:border-blue-500"
                             />
                             <button
                               type="button"
@@ -2390,10 +2666,10 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                                 handleUpdateQuantity(index, item.quantity + 1);
                               }}
                               disabled={isPhone}
-                              className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-xs ${
+                              className={`w-5 h-6 rounded border border-slate-200 flex items-center justify-center font-bold ${
                                 isPhone
-                                  ? 'bg-slate-100 text-slate-300 cursor-not-allowed'
-                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer'
+                                  ? 'bg-slate-50 text-slate-300 cursor-not-allowed'
+                                  : 'bg-slate-50 hover:bg-slate-200 text-slate-700 cursor-pointer'
                               }`}
                             >
                               +
@@ -2401,280 +2677,247 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                           </div>
                         </td>
 
-                        <td className="py-2 px-3 text-right" onClick={(e) => e.stopPropagation()}>
-                          {(() => {
-                            const isVatItem =
-                              vatEnabled &&
-                              item.vatApplicable !== false &&
-                              (item.taxRate ?? taxRatePercent) > 0;
-                            const itemRate = isVatItem
-                              ? Number(item.taxRate ?? taxRatePercent)
-                              : 0;
-                            const isInclMode = isVatItem && item.sellingVatMode === 'inclusive';
-                            const displayPrice = isInclMode
-                              ? roundBHD(item.unitPrice * (1 + itemRate / 100))
-                              : item.unitPrice;
-                            return (
-                              <div className="inline-flex flex-col items-end gap-0.5">
-                                <div className="inline-flex items-center justify-end gap-1 bg-slate-50 hover:bg-white focus-within:bg-white border border-slate-200 focus-within:border-emerald-500 rounded-md px-1.5 py-0.5">
-                                  <span className="text-[10px] text-slate-400 font-mono">BD</span>
-                                  <input
-                                    type="number"
-                                    step="0.05"
-                                    min="0"
-                                    value={displayPrice}
-                                    onChange={(e) =>
-                                      handleUpdateUnitPrice(
-                                        index,
-                                        parseFloat(e.target.value) || 0,
-                                        isInclMode
-                                      )
-                                    }
-                                    className="w-20 text-right font-mono font-bold text-xs bg-transparent focus:outline-hidden"
-                                  />
-                                </div>
-                                {isVatItem && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleToggleItemPriceMode(index)}
-                                    className="text-[9px] font-mono text-blue-600 hover:underline cursor-pointer"
-                                  >
-                                    {isInclMode
-                                      ? `Incl (Excl: ${formatBHD(item.unitPrice)})`
-                                      : `Excl (Incl: ${formatBHD(roundBHD(item.unitPrice * (1 + itemRate / 100)))})`}
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })()}
+                        <td className="py-2 px-2 text-center text-[11px] font-semibold text-slate-600 border-r border-slate-200">
+                          PCS
                         </td>
 
-                        <td className="py-2 px-2 text-right" onClick={(e) => e.stopPropagation()}>
-                          {(() => {
-                            const discMode: 'fixed' | 'percent' =
-                              item.discountType === 'percent' ? 'percent' : 'fixed';
-                            const grossLine = roundBHD(item.quantity * item.unitPrice);
-                            const inputVal =
-                              typeof item.discountValue === 'number' && !Number.isNaN(item.discountValue)
-                                ? item.discountValue
-                                : discMode === 'percent'
-                                ? Number(item.discountPercent || 0)
-                                : Number(item.discount || 0);
-                            const actualDisc = Math.max(0, Number(item.discount) || 0);
-
-                            return (
-                              <div className="inline-flex flex-col items-end gap-0.5">
-                                <div className="inline-flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-md px-1 py-0.5">
-                                  <div className="inline-flex rounded border border-slate-200 bg-white text-[9px]">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUpdateItemDiscount(index, 0, 'fixed')}
-                                      className={`px-1 cursor-pointer ${
-                                        discMode === 'fixed'
-                                          ? 'bg-emerald-600 text-white font-bold'
-                                          : 'text-slate-500'
-                                      }`}
-                                    >
-                                      BD
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleUpdateItemDiscount(index, 0, 'percent')}
-                                      className={`px-1 cursor-pointer ${
-                                        discMode === 'percent'
-                                          ? 'bg-emerald-600 text-white font-bold'
-                                          : 'text-slate-500'
-                                      }`}
-                                    >
-                                      %
-                                    </button>
-                                  </div>
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    max={discMode === 'percent' ? 100 : grossLine}
-                                    step={discMode === 'percent' ? '1' : '0.050'}
-                                    value={inputVal || ''}
-                                    placeholder="0"
-                                    onChange={(e) =>
-                                      handleUpdateItemDiscount(
-                                        index,
-                                        parseFloat(e.target.value) || 0,
-                                        discMode
-                                      )
-                                    }
-                                    className="w-14 text-right font-mono font-bold text-xs bg-transparent focus:outline-hidden text-rose-700"
-                                  />
-                                </div>
-                                {actualDisc > 0 && (
-                                  <span className="text-[9.5px] font-mono font-bold text-rose-600 leading-none">
-                                    -{formatBHD(actualDisc)}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })()}
-                        </td>
-
-                        <td className="py-2 px-2 text-center" onClick={(e) => e.stopPropagation()}>
-                          {(() => {
-                            const computedItem = computedCartItems[index];
-                            const itemIsVat =
-                              vatEnabled &&
-                              item.vatApplicable !== false &&
-                              (item.taxRate ?? taxRatePercent) > 0;
-                            const itemRate = itemIsVat
-                              ? Number(item.taxRate ?? taxRatePercent)
-                              : 0;
-                            return (
+                        <td
+                          className="py-2 px-2 text-right border-r border-slate-200"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex flex-col items-end gap-0.5">
+                            <input
+                              type="number"
+                              step="0.050"
+                              min="0"
+                              value={displayPrice}
+                              onFocus={() => setSelectedCartIndex(index)}
+                              onChange={(e) =>
+                                handleUpdateUnitPrice(
+                                  index,
+                                  parseFloat(e.target.value) || 0,
+                                  isInclMode
+                                )
+                              }
+                              className="w-24 px-1.5 py-0.5 text-right font-mono tabular-nums font-bold text-xs bg-white border border-slate-300 rounded focus:outline-hidden focus:border-blue-500"
+                            />
+                            {isVatItem && (
                               <button
                                 type="button"
-                                disabled={!vatEnabled}
-                                onClick={() => handleToggleItemVat(index)}
-                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded border transition cursor-pointer disabled:cursor-default ${
-                                  itemIsVat
-                                    ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
-                                }`}
+                                onClick={() => handleToggleItemPriceMode(index)}
+                                className="text-[9.5px] font-mono text-blue-600 hover:underline cursor-pointer"
                               >
-                                <div>{itemIsVat ? `${itemRate}%` : 'Exempt'}</div>
-                                {vatEnabled && computedItem && (
-                                  <div className="text-[8.5px] font-mono font-normal">
-                                    {formatBHD(computedItem.taxAmount || 0)}
-                                  </div>
-                                )}
+                                {isInclMode ? 'Incl. Tax' : 'Excl. Tax'}
                               </button>
-                            );
-                          })()}
+                            )}
+                          </div>
                         </td>
 
-                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 text-xs">
-                          {item.discount && item.discount > 0 ? (
-                            <div className="flex flex-col items-end leading-tight">
-                              <span className="text-[10px] text-slate-400 line-through font-normal">
-                                {formatBHD(item.quantity * item.unitPrice)}
-                              </span>
-                              <span>{formatBHD(item.total)}</span>
+                        <td
+                          className="py-2 px-2 text-right border-r border-slate-200"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex flex-col items-end gap-0.5">
+                            <div className="inline-flex items-center gap-1 border border-slate-300 rounded bg-white px-1 py-0.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateItemDiscount(
+                                    index,
+                                    0,
+                                    discMode === 'fixed' ? 'percent' : 'fixed'
+                                  )
+                                }
+                                className="text-[9.5px] font-bold px-1 rounded bg-slate-100 hover:bg-blue-100 text-slate-700 cursor-pointer"
+                                title="Switch BD / %"
+                              >
+                                {discMode === 'percent' ? '%' : 'BD'}
+                              </button>
+                              <input
+                                ref={(el) => {
+                                  itemDiscountRefs.current[index] = el;
+                                }}
+                                type="number"
+                                min="0"
+                                max={discMode === 'percent' ? 100 : grossLine}
+                                step={discMode === 'percent' ? '1' : '0.050'}
+                                value={discInputVal || ''}
+                                placeholder="0.000"
+                                onFocus={() => setSelectedCartIndex(index)}
+                                onChange={(e) =>
+                                  handleUpdateItemDiscount(
+                                    index,
+                                    parseFloat(e.target.value) || 0,
+                                    discMode
+                                  )
+                                }
+                                className="w-14 text-right font-mono tabular-nums font-semibold text-xs bg-transparent focus:outline-hidden text-rose-700"
+                              />
                             </div>
+                            {actualDisc > 0 && (
+                              <span className="text-[9.5px] font-mono tabular-nums text-rose-600 leading-none">
+                                -{formatBHD(actualDisc)}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+
+                        <td
+                          className="py-2 px-2 text-center border-r border-slate-200"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            disabled={!vatEnabled}
+                            onClick={() => handleToggleItemVat(index)}
+                            className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded border transition cursor-pointer disabled:cursor-default ${
+                              isVatItem
+                                ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            <div>{isVatItem ? `${itemRate}%` : 'Exempt'}</div>
+                            {vatEnabled && computedItem && (
+                              <div className="text-[9px] font-mono tabular-nums font-normal">
+                                {formatBHD(computedItem.taxAmount || 0)}
+                              </div>
+                            )}
+                          </button>
+                        </td>
+
+                        <td className="py-2 px-2.5 border-r border-slate-200">
+                          {isPhone ? (
+                            hasImeiAssigned ? (
+                              <div className="flex items-center gap-1">
+                                <span className="font-mono text-[11px] font-semibold text-emerald-700 truncate">
+                                  {item.imeiNumbers![0]}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (prod) {
+                                      setActiveProductForImei(prod);
+                                      setEditingCartItemIndex(index);
+                                      setImeiModalOpen(true);
+                                    }
+                                  }}
+                                  className="text-[10px] text-blue-600 hover:underline cursor-pointer shrink-0"
+                                >
+                                  Edit
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (prod) {
+                                    setActiveProductForImei(prod);
+                                    setEditingCartItemIndex(index);
+                                    setImeiModalOpen(true);
+                                  }
+                                }}
+                                className="px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-semibold rounded text-[10.5px] cursor-pointer"
+                              >
+                                Assign IMEI
+                              </button>
+                            )
+                          ) : item.stockType === 'consignment' ? (
+                            <span className="text-[11px] text-amber-800 font-medium truncate block">
+                              {item.consignmentSupplierName || 'Consignment'}
+                            </span>
                           ) : (
-                            formatBHD(item.total)
+                            <span className="text-slate-300 font-mono text-xs">—</span>
                           )}
                         </td>
 
-                        <td className="py-2 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleRemoveItem(index);
-                            }}
-                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded transition-colors cursor-pointer"
-                            title="Remove row (F4)"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                        <td className="py-2 px-2.5 text-right font-mono tabular-nums font-bold text-slate-900">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <span>{formatBHD(item.total)}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRemoveItem(index);
+                              }}
+                              className="p-0.5 text-slate-300 hover:text-rose-600 transition-colors cursor-pointer"
+                              title="Remove item [F4]"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
-
-                  {cart.length === 0 && (
-                    <tr>
-                      <td colSpan={10} className="py-16 text-center text-slate-400">
-                        <div className="max-w-xs mx-auto space-y-2">
-                          <div className="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto border border-emerald-200">
-                            <Zap className="w-6 h-6" />
-                          </div>
-                          <h4 className="font-bold text-sm text-slate-700">
-                            {lastSavedSale
-                              ? `Ready for Next Quick Sale (Last: ${lastSavedSale.invoiceNumber})`
-                              : 'Start New Quick Sale'}
-                          </h4>
-                          <p className="text-xs text-slate-500">
-                            Scan a barcode, enter an IMEI, or search items above (F1) to add to the bill.
-                          </p>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
                 </tbody>
               </table>
-            </div>
 
-            {/* Bottom Summary Strip */}
-            <div className="px-4 py-2 bg-slate-100 border-t border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-600 shrink-0">
-              <div className="flex items-center gap-4">
-                <span>
-                  Items: <strong className="text-slate-900">{cart.length}</strong>
-                </span>
-                <span>
-                  Qty: <strong className="text-slate-900">{totalQuantity}</strong> pcs
-                </span>
-                {totalItemDiscounts > 0 && (
-                  <span className="text-emerald-700">
-                    Item Savings: <strong className="font-mono">-{formatBHD(totalItemDiscounts)}</strong>
-                  </span>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <span>Subtotal:</span>
-                <strong className="text-slate-900 font-mono text-sm">{formatBHD(subtotal)}</strong>
-              </div>
+              {/* Empty / Remaining Height Guide Surface (Preserves clean Vyapar blank sheet look) */}
+              {cart.length === 0 && (
+                <div className="flex-1 flex flex-col items-center justify-center text-center px-6 py-10 text-slate-400">
+                  <div className="space-y-1.5 max-w-sm">
+                    <p className="text-sm font-semibold text-slate-600">
+                      {lastSavedSale
+                        ? `Invoice ${lastSavedSale.invoiceNumber} saved — Ready for next bill`
+                        : 'New Quick Sale Ready'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Press <kbd className="font-mono font-semibold text-slate-700">F1</kbd> or scan
+                      a barcode / IMEI above to add items.
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* RIGHT SIDEBAR: CUSTOMER, MOBILE, SALESMAN, PAYMENT & TOTALS */}
-          <div className="w-full lg:w-[440px] xl:w-[470px] bg-white flex flex-col overflow-y-auto shrink-0 divide-y divide-slate-200">
-            {/* 1. Customer & Mobile Number */}
-            <div className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Customer &amp; Mobile</span>
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setQuickCustomerModalOpen(true)}
-                    className="text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 cursor-pointer"
-                    title="Quick Customer (Ctrl+D)"
-                  >
-                    + Quick (Ctrl+D)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFullCustomerModalOpen(true)}
-                    className="text-[11px] font-bold text-blue-700 hover:bg-blue-100 px-2 py-0.5 rounded-lg bg-blue-50 border border-blue-200 cursor-pointer flex items-center gap-1"
-                    title="Full New Customer (F3)"
-                  >
-                    <UserPlus className="w-3 h-3" />
-                    <span>+ New (F3)</span>
-                  </button>
-                </div>
+          {/* RIGHT PANEL: DATE/TIME, CUSTOMER, BLUE TOTAL BREAKUP, SALESMAN, PAYMENT, CHANGE */}
+          <div className="w-full lg:w-[410px] xl:w-[440px] bg-white flex flex-col shrink-0 min-h-0 overflow-hidden">
+            {/* 1. Date & Time Inputs */}
+            <div className="p-2.5 border-b border-slate-200 grid grid-cols-2 gap-2 shrink-0">
+              <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs">
+                <input
+                  type="date"
+                  value={saleDate}
+                  onChange={(e) => handleDateChange(e.target.value)}
+                  className="w-full bg-transparent font-mono tabular-nums text-slate-800 font-medium focus:outline-hidden cursor-pointer"
+                  title="Invoice Date"
+                />
               </div>
+              <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs">
+                <input
+                  type="time"
+                  value={saleTime}
+                  onChange={(e) => handleTimeChange(e.target.value)}
+                  className="bg-transparent font-mono tabular-nums text-slate-800 font-medium focus:outline-hidden cursor-pointer min-w-0 flex-1"
+                  title="Invoice Time"
+                />
+                <span className="text-[10.5px] font-mono tabular-nums text-slate-500 shrink-0">
+                  {formatTime12h(saleTime)}
+                </span>
+              </div>
+            </div>
 
-              {/* Customer Dropdown */}
+            {/* 2. Customer Search & Mobile Input */}
+            <div className="p-2.5 border-b border-slate-200 space-y-2 shrink-0">
               <div className="relative">
                 <div
-                  onClick={() => setCustomerDropdownOpen(!customerDropdownOpen)}
-                  className="p-2 bg-slate-50 hover:bg-white border border-slate-300 hover:border-emerald-500 rounded-xl flex items-center justify-between cursor-pointer transition-colors shadow-2xs"
+                  onClick={() => setCustomerDropdownOpen((prev) => !prev)}
+                  className="px-2.5 py-2 bg-white hover:border-blue-400 border border-slate-300 rounded-md flex items-center justify-between cursor-pointer transition-colors"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-xs text-slate-900 truncate">
-                        {selectedCustomer ? selectedCustomer.name : 'Walk-in Customer'}
-                      </span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.2 rounded font-semibold shrink-0 ${
-                          selectedCustomer
-                            ? 'bg-blue-100 text-blue-700'
-                            : 'bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {selectedCustomer ? 'Saved Client' : 'Walk-in'}
-                      </span>
-                    </div>
-                  </div>
+                  <span
+                    className={`text-xs truncate ${
+                      selectedCustomer ? 'font-semibold text-slate-900' : 'text-slate-500'
+                    }`}
+                  >
+                    {selectedCustomer
+                      ? `${selectedCustomer.name}${
+                          selectedCustomer.phone ? ` (${selectedCustomer.phone})` : ''
+                        }`
+                      : 'Search for a customer by name, phone number [F11]'}
+                  </span>
                   <div className="flex items-center gap-1 ml-2 shrink-0">
                     {selectedCustomer && (
                       <button
@@ -2683,7 +2926,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                           e.stopPropagation();
                           selectCustomerAndSyncPhone(null);
                         }}
-                        className="p-0.5 hover:bg-slate-200 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+                        className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                        title="Reset to Walk-in Customer"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -2693,16 +2937,17 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                 </div>
 
                 {customerDropdownOpen && (
-                  <div className="absolute left-0 right-0 top-full mt-1 bg-white rounded-xl shadow-xl border border-slate-200 z-30 overflow-hidden divide-y divide-slate-100">
+                  <div className="absolute left-0 right-0 top-full mt-1 bg-white rounded-md shadow-xl border border-slate-300 z-30 overflow-hidden divide-y divide-slate-100">
                     <div className="p-2 bg-slate-50">
                       <div className="relative">
                         <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
                         <input
+                          ref={customerSearchInputRef}
                           type="text"
-                          placeholder="Search name, mobile, or CPR..."
+                          placeholder="Search name, phone, or CPR..."
                           value={customerSearch}
                           onChange={(e) => setCustomerSearch(e.target.value)}
-                          className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs focus:outline-hidden focus:border-emerald-500"
+                          className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-slate-300 rounded text-xs focus:outline-hidden focus:border-blue-500"
                           autoFocus
                         />
                       </div>
@@ -2710,30 +2955,30 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                     <div className="max-h-52 overflow-y-auto">
                       <div
                         onClick={() => selectCustomerAndSyncPhone(null)}
-                        className={`p-2.5 hover:bg-slate-50 cursor-pointer text-xs flex items-center justify-between ${
-                          !selectedCustomer ? 'bg-emerald-50/60 font-bold' : ''
+                        className={`p-2 hover:bg-slate-50 cursor-pointer text-xs flex items-center justify-between ${
+                          !selectedCustomer ? 'bg-sky-50 font-semibold' : ''
                         }`}
                       >
                         <span>Walk-in Customer (General)</span>
-                        {!selectedCustomer && <Check className="w-4 h-4 text-emerald-600" />}
+                        {!selectedCustomer && <Check className="w-3.5 h-3.5 text-blue-600" />}
                       </div>
                       {filteredCustomers.map((cust) => (
                         <div
                           key={cust.id}
                           onClick={() => selectCustomerAndSyncPhone(cust)}
-                          className={`p-2.5 hover:bg-emerald-50/40 cursor-pointer text-xs flex items-center justify-between gap-2 ${
-                            selectedCustomer?.id === cust.id ? 'bg-emerald-50 font-bold' : ''
+                          className={`p-2 hover:bg-sky-50 cursor-pointer text-xs flex items-center justify-between gap-2 ${
+                            selectedCustomer?.id === cust.id ? 'bg-sky-50 font-semibold' : ''
                           }`}
                         >
                           <div className="min-w-0">
-                            <div className="font-bold text-slate-900 truncate">{cust.name}</div>
-                            <div className="text-[10px] text-slate-500 font-mono truncate">
-                              {cust.phone || 'No mobile'}{' '}
-                              {cust.cprNumber ? `• CPR: ${cust.cprNumber}` : ''}
+                            <div className="font-semibold text-slate-900 truncate">{cust.name}</div>
+                            <div className="text-[11px] text-slate-500 font-mono truncate">
+                              {cust.phone || 'No mobile'}
+                              {cust.cprNumber ? ` · CPR: ${cust.cprNumber}` : ''}
                             </div>
                           </div>
                           {cust.balanceDue > 0 && (
-                            <span className="text-[10px] font-bold text-rose-600 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200 shrink-0">
+                            <span className="text-[10.5px] font-mono font-bold text-rose-600 shrink-0">
                               Due: {formatBHD(cust.balanceDue)}
                             </span>
                           )}
@@ -2744,28 +2989,9 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                 )}
               </div>
 
-              {/* Inline Mobile / WhatsApp Number Input */}
-              <div>
-                <label className="text-[10.5px] font-bold text-slate-600 mb-1 flex items-center justify-between">
-                  <span className="flex items-center gap-1">
-                    <Phone className="w-3 h-3 text-teal-600" />
-                    <span>Customer Mobile / WhatsApp Number</span>
-                  </span>
-                  {customerPhoneInput.trim() && (
-                    <span
-                      className={`text-[10px] font-mono font-bold ${
-                        normalizeWhatsAppNumber(customerPhoneInput).isValid
-                          ? 'text-emerald-600'
-                          : 'text-rose-600'
-                      }`}
-                    >
-                      {normalizeWhatsAppNumber(customerPhoneInput).isValid
-                        ? normalizeWhatsAppNumber(customerPhoneInput).displayPhone
-                        : 'Invalid number'}
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
+              {/* Inline Mobile Input + Quick / Full Customer Triggers */}
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1 min-w-0">
                   <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
                     ref={phoneInputRef}
@@ -2773,19 +2999,122 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                     type="tel"
                     value={customerPhoneInput}
                     onChange={(e) => setCustomerPhoneInput(e.target.value)}
-                    placeholder="e.g. 33445566 or +973 3344 5566 (for WhatsApp)"
-                    className="w-full pl-8 pr-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-xs font-mono font-semibold focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+                    placeholder="Mobile / WhatsApp number..."
+                    className={`w-full pl-8 pr-2 py-1.5 bg-white border rounded-md text-xs font-mono font-medium focus:outline-hidden focus:ring-2 ${
+                      customerPhoneInput.trim() &&
+                      !normalizeWhatsAppNumber(customerPhoneInput).isValid
+                        ? 'border-rose-400 focus:ring-rose-500/20'
+                        : 'border-slate-300 focus:ring-blue-500/20 focus:border-blue-500'
+                    }`}
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickCustomerModalOpen(true)}
+                  className="px-2 py-1.5 text-[11px] font-semibold text-blue-700 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-md whitespace-nowrap cursor-pointer"
+                  title="Add Quick Customer [Ctrl+D]"
+                >
+                  + Quick [Ctrl+D]
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFullCustomerModalOpen(true)}
+                  className="px-2 py-1.5 text-[11px] font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-md whitespace-nowrap cursor-pointer"
+                  title="Add Full Customer Profile"
+                >
+                  + New
+                </button>
+              </div>
+            </div>
+
+            {/* 3. Blue Invoice Summary Header + Full Breakup [Ctrl+F] (Signature screenshot element) */}
+            <div className="px-3 py-2.5 border-b border-slate-200 bg-white shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-md bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                    <Receipt className="w-4.5 h-4.5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-bold text-slate-900 font-mono tabular-nums truncate">
+                      Total {formatBHD(grandTotal)}
+                    </div>
+                    <div className="text-xs text-slate-500 font-medium">
+                      Items: {cart.length} , Quantity: {totalQuantity}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowFullBreakup((prev) => !prev)}
+                  className="text-xs font-bold text-blue-600 hover:text-blue-700 flex items-center gap-0.5 cursor-pointer text-right shrink-0"
+                  title="Toggle complete tax, discount & charge breakup [Ctrl+F]"
+                >
+                  <span>Full Breakup [Ctrl+F]</span>
+                  <ChevronRight
+                    className={`w-4 h-4 transition-transform ${
+                      showFullBreakup ? 'rotate-90' : ''
+                    }`}
+                  />
+                </button>
               </div>
 
-              {/* Customer Advance Deposit Reminder */}
+              {showFullBreakup && (
+                <div className="mt-2.5 pt-2 border-t border-slate-200 space-y-1 text-xs text-slate-600">
+                  <div className="flex justify-between">
+                    <span>Subtotal (Excl. VAT)</span>
+                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                      {formatBHD(subtotal)}
+                    </span>
+                  </div>
+                  {totalItemDiscounts > 0 && (
+                    <div className="flex justify-between text-rose-600">
+                      <span>Item Discounts</span>
+                      <span className="font-mono tabular-nums">-{formatBHD(totalItemDiscounts)}</span>
+                    </div>
+                  )}
+                  {discountValue > 0 && (
+                    <div className="flex justify-between text-rose-600">
+                      <span>Bill Discount</span>
+                      <span className="font-mono tabular-nums">-{formatBHD(discountValue)}</span>
+                    </div>
+                  )}
+                  {additionalCharges > 0 && (
+                    <div className="flex justify-between">
+                      <span>{additionalChargesLabel.trim() || 'Additional Charges'}</span>
+                      <span className="font-mono tabular-nums text-slate-900">
+                        +{formatBHD(additionalCharges)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span>{vatEnabled ? `VAT (${taxRatePercent}%)` : 'VAT (0%)'}</span>
+                    <span className="font-mono tabular-nums font-semibold text-slate-900">
+                      {formatBHD(taxAmount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between pt-1 border-t border-slate-200 font-bold text-slate-900">
+                    <span>Paid / Due</span>
+                    <span className="font-mono tabular-nums">
+                      {formatBHD(calculatedPaidAmount)} /{' '}
+                      <span className={calculatedDueAmount > 0 ? 'text-rose-600' : 'text-emerald-700'}>
+                        {formatBHD(calculatedDueAmount)}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 4. Scrollable Right Controls: Salesman Name, Payment Mode, Amount Received & Contextual Editors */}
+            <div className="p-3 space-y-3 flex-1 overflow-y-auto">
+              {/* Customer Advance Notice (only if balance > 0) */}
               {selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0 && (
-                <div className="p-2 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-900 flex items-center justify-between">
+                <div className="p-2 bg-emerald-50 border border-emerald-200 rounded-md text-xs text-emerald-950 flex items-center justify-between gap-2">
                   <div>
-                    <span className="font-bold text-emerald-950 block">Customer Advance Deposit</span>
-                    <span className="text-[11px] font-mono font-bold text-emerald-800">
-                      +{formatBHD(selectedCustomer.advanceBalance || 0)}
+                    <span className="font-semibold">Customer Advance: </span>
+                    <span className="font-mono tabular-nums font-bold">
+                      {formatBHD(selectedCustomer.advanceBalance || 0)}
                     </span>
                   </div>
                   {!useAdvance ? (
@@ -2799,42 +3128,40 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                         );
                         setIsPartialPayment(false);
                       }}
-                      className="text-[10px] font-bold text-emerald-900 bg-emerald-200 hover:bg-emerald-300 px-2 py-1 rounded cursor-pointer"
+                      className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold cursor-pointer"
                     >
-                      Use Advance
+                      Apply [F10]
                     </button>
                   ) : (
-                    <span className="text-[10px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded">
-                      Active
-                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUseAdvance(false);
+                        setAdvanceConfirmed(false);
+                        setAdvanceAmountToUse('');
+                      }}
+                      className="text-[11px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                    >
+                      Remove
+                    </button>
                   )}
                 </div>
               )}
 
-              {/* Salesman / Staff Selector */}
-              <div className="pt-1">
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <span className="font-bold text-slate-700 flex items-center gap-1.5">
-                    <Briefcase className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Salesman / Staff:</span>
-                  </span>
-                  {selectedSalesmanId && (
-                    <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.2 rounded-full border border-indigo-200 flex items-center gap-1">
-                      <UserCheck className="w-3 h-3" />
-                      {selectedSalesmanId === '__owner_admin__'
-                        ? 'Owner / Admin'
-                        : selectedSalesmanId.startsWith('staff:')
-                        ? 'Staff'
-                        : 'Field Agent'}
-                    </span>
-                  )}
-                </div>
+              {/* Salesman Name */}
+              <div className="space-y-1">
+                <label
+                  htmlFor="quick-sale-salesman-select"
+                  className="block text-xs font-medium text-slate-600"
+                >
+                  Salesman Name
+                </label>
                 <div className="relative">
                   <select
                     id="quick-sale-salesman-select"
                     value={selectedSalesmanId}
                     onChange={(e) => setSelectedSalesmanId(e.target.value)}
-                    className="w-full text-xs font-semibold rounded-xl px-3 py-1.5 border border-slate-300 bg-white text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-emerald-500 appearance-none pr-8 cursor-pointer"
+                    className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-md text-xs font-medium text-slate-900 focus:outline-hidden focus:border-blue-500 appearance-none pr-8 cursor-pointer"
                   >
                     <option value="">Not Assigned</option>
                     <option value="__owner_admin__">Owner / Admin</option>
@@ -2842,7 +3169,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       <optgroup label="Shop Staff (Main Cash Drawer)">
                         {eligibleShopStaff.map((u) => (
                           <option key={`staff:${u.id}`} value={`staff:${u.id}`}>
-                            {u.name} • {u.customRoleName || u.role}
+                            {u.name} · {u.customRoleName || u.role}
                           </option>
                         ))}
                       </optgroup>
@@ -2851,7 +3178,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       <optgroup label="Field Sales Agents (Hand Cash)">
                         {shopFieldAgents.map((sm) => (
                           <option key={sm.id} value={sm.id}>
-                            {sm.name} {sm.phone ? `• ${sm.phone}` : ''}
+                            {sm.name} {sm.phone ? `· ${sm.phone}` : ''}
                           </option>
                         ))}
                       </optgroup>
@@ -2860,46 +3187,154 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                   <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
                 </div>
               </div>
-            </div>
 
-            {/* 2. Payment Mode, Received Amount & Change */}
-            <div className="p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-slate-900">Payment Mode</span>
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={isPartialPayment}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setIsPartialPayment(next);
-                      if (next) {
-                        setUseAdvance(false);
-                        setAdvanceConfirmed(false);
+              {/* 2-Column Row: Payment Mode | Amount Received (Exact match to screenshot) */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-600">
+                    Payment Mode
+                  </label>
+                  <div className="relative">
+                    <select
+                      id="quick-sale-payment-mode"
+                      value={isPartialPayment ? 'partial' : paymentMethod}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === 'partial') {
+                          setIsPartialPayment(true);
+                          setUseAdvance(false);
+                          setAdvanceConfirmed(false);
+                        } else {
+                          setIsPartialPayment(false);
+                          setPaymentMethod(val as PaymentMethod);
+                        }
+                      }}
+                      className="w-full px-2.5 py-2 bg-white border border-slate-300 rounded-md text-xs font-semibold text-slate-900 focus:outline-hidden focus:border-blue-500 appearance-none pr-7 cursor-pointer"
+                    >
+                      <option value="cash">Cash</option>
+                      <option value="benefit_pay">BenefitPay</option>
+                      <option value="card">Card</option>
+                      <option value="customer_credit">Customer Credit</option>
+                      <option value="split">Split Payment</option>
+                      <option value="partial">Partial Payment</option>
+                    </select>
+                    <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="quick-sale-amount-received"
+                    className="block text-xs font-medium text-slate-600"
+                  >
+                    Amount Received
+                  </label>
+                  <div className="flex items-center border border-slate-300 rounded-md bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 px-2.5 py-1.5">
+                    <span className="text-xs font-medium text-slate-500 mr-1.5 shrink-0">BHD</span>
+                    <input
+                      id="quick-sale-amount-received"
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      disabled={
+                        isPartialPayment ||
+                        paymentMethod === 'customer_credit' ||
+                        paymentMethod === 'split'
                       }
-                    }}
-                    className="rounded border-amber-400 text-amber-600 focus:ring-amber-500"
-                  />
-                  <span>Partial Payment</span>
-                </label>
+                      value={
+                        paymentMethod === 'cash' && !isPartialPayment
+                          ? cashTendered
+                          : calculatedPaidAmount.toFixed(3)
+                      }
+                      onChange={(e) => setCashTendered(e.target.value)}
+                      placeholder={grandTotal.toFixed(3)}
+                      className="w-full text-right font-mono tabular-nums font-bold text-xs text-slate-900 bg-transparent focus:outline-hidden disabled:text-slate-500"
+                    />
+                  </div>
+                </div>
               </div>
 
-              {useAdvance && (selectedCustomer?.advanceBalance || 0) > 0 && (
-                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2 text-xs">
+              {/* Cash Quick Preset Chips */}
+              {paymentMethod === 'cash' && !isPartialPayment && !useAdvance && (
+                <div className="flex items-center justify-end gap-1.5">
+                  {[5, 10, 20, 50].map((amt) => (
+                    <button
+                      key={amt}
+                      type="button"
+                      onClick={() => setCashTendered(amt.toFixed(3))}
+                      className="px-2 py-0.5 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded text-[11px] font-mono tabular-nums font-semibold text-slate-700 cursor-pointer"
+                    >
+                      {amt}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setCashTendered(grandTotal.toFixed(3))}
+                    className="px-2 py-0.5 bg-sky-50 hover:bg-sky-100 text-blue-800 border border-sky-200 rounded text-[11px] font-semibold cursor-pointer"
+                  >
+                    Exact
+                  </button>
+                </div>
+              )}
+
+              {/* Other/Credit Payments [Ctrl+M] Quick Selector */}
+              {showOtherPaymentsPanel && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-md space-y-2 text-xs">
                   <div className="flex items-center justify-between">
-                    <span className="font-bold text-emerald-950">Advance Applied:</span>
+                    <span className="font-semibold text-slate-800">
+                      Other / Credit Payment Options
+                    </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setUseAdvance(false);
-                        setAdvanceConfirmed(false);
-                        setAdvanceAmountToUse('');
-                      }}
-                      className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      onClick={() => setShowOtherPaymentsPanel(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
                     >
-                      Remove
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {[
+                      { id: 'cash', label: 'Cash' },
+                      { id: 'benefit_pay', label: 'BenefitPay' },
+                      { id: 'card', label: 'Card' },
+                      { id: 'customer_credit', label: 'Credit Due' },
+                      { id: 'split', label: 'Split Pay' },
+                      { id: 'partial', label: 'Partial Pay' },
+                    ].map((opt) => {
+                      const active =
+                        opt.id === 'partial'
+                          ? isPartialPayment
+                          : !isPartialPayment && paymentMethod === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            if (opt.id === 'partial') {
+                              setIsPartialPayment(true);
+                              setUseAdvance(false);
+                            } else {
+                              setIsPartialPayment(false);
+                              setPaymentMethod(opt.id as PaymentMethod);
+                            }
+                          }}
+                          className={`px-2 py-1.5 rounded border text-[11px] font-semibold cursor-pointer ${
+                            active
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Contextual Payment Details (Advance / Partial / Split / BenefitPay / Card / Bank) */}
+              {useAdvance && (selectedCustomer?.advanceBalance || 0) > 0 && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-md space-y-2 text-xs">
                   <div className="flex items-center gap-2">
                     <input
                       type="number"
@@ -2908,26 +3343,26 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       max={Math.min(customerAdvanceBalance, grandTotal)}
                       value={advanceAmountToUse}
                       onChange={(e) => setAdvanceAmountToUse(e.target.value)}
-                      className="w-28 px-2 py-1 bg-white border border-emerald-300 rounded font-mono font-bold text-xs"
+                      className="w-28 px-2 py-1 bg-white border border-emerald-300 rounded font-mono tabular-nums font-bold text-xs"
                     />
-                    <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-emerald-900 cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-950 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={advanceConfirmed}
                         onChange={(e) => setAdvanceConfirmed(e.target.checked)}
                       />
-                      <span>Confirm deduction</span>
+                      <span>Confirm advance deduction</span>
                     </label>
                   </div>
                   {grandTotal - effectiveAdvanceAmount > 0 && (
                     <div className="flex items-center justify-between pt-1 border-t border-emerald-200">
-                      <span className="text-[11px] font-semibold">
+                      <span className="text-[11px]">
                         Remainder ({formatBHD(grandTotal - effectiveAdvanceAmount)}):
                       </span>
                       <select
                         value={advanceRemainderMethod}
                         onChange={(e) => setAdvanceRemainderMethod(e.target.value as any)}
-                        className="px-2 py-0.5 bg-white border border-emerald-300 rounded text-[11px] font-bold"
+                        className="px-2 py-0.5 bg-white border border-emerald-300 rounded text-[11px] font-semibold"
                       >
                         <option value="cash">Cash</option>
                         <option value="benefit_pay">BenefitPay</option>
@@ -2939,47 +3374,17 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                 </div>
               )}
 
-              {!useAdvance && !isPartialPayment && (
-                <div className="grid grid-cols-5 gap-1">
-                  {[
-                    { id: 'cash', label: 'Cash', icon: Banknote },
-                    { id: 'benefit_pay', label: 'Benefit', icon: QrCode },
-                    { id: 'card', label: 'Card', icon: CreditCard },
-                    { id: 'customer_credit', label: 'Credit', icon: User },
-                    { id: 'split', label: 'Split', icon: Split },
-                  ].map((pm) => {
-                    const Icon = pm.icon;
-                    const active = paymentMethod === pm.id;
-                    return (
-                      <button
-                        key={pm.id}
-                        type="button"
-                        onClick={() => setPaymentMethod(pm.id as PaymentMethod)}
-                        className={`py-1.5 px-1 rounded-lg border text-[10.5px] font-bold flex flex-col items-center gap-0.5 transition-all cursor-pointer ${
-                          active
-                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                        }`}
-                      >
-                        <Icon className="w-3.5 h-3.5" />
-                        <span>{pm.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
               {!useAdvance && isPartialPayment && (
-                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-xs">
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-md space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-amber-950">Paid via:</span>
+                    <span className="font-semibold text-amber-950">Received via:</span>
                     <div className="flex gap-1">
                       {(['cash', 'benefit_pay', 'card'] as const).map((m) => (
                         <button
                           key={m}
                           type="button"
                           onClick={() => setPartialReceivedMethod(m)}
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-semibold border cursor-pointer ${
                             partialReceivedMethod === m
                               ? 'bg-amber-600 text-white border-amber-600'
                               : 'bg-white text-slate-700 border-amber-300'
@@ -2997,14 +3402,14 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                     step="0.001"
                     value={paidAmountInput}
                     onChange={(e) => setPaidAmountInput(e.target.value)}
-                    placeholder="Amount received now (BHD)"
-                    className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-lg text-xs font-mono font-bold"
+                    placeholder="Paid amount now (BHD)"
+                    className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded text-xs font-mono tabular-nums font-bold"
                   />
                 </div>
               )}
 
               {paymentMethod === 'split' && !isPartialPayment && !useAdvance && (
-                <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl space-y-1.5 text-xs">
+                <div className="p-2.5 bg-sky-50 border border-sky-200 rounded-md space-y-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <select
                       value={splitMethod1}
@@ -3021,10 +3426,10 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       placeholder="0.000"
                       value={splitAmount1}
                       onChange={(e) => setSplitAmount1(e.target.value)}
-                      className="w-24 px-2 py-1 bg-white border border-slate-300 rounded text-right font-mono font-bold text-xs"
+                      className="w-24 px-2 py-1 bg-white border border-slate-300 rounded text-right font-mono tabular-nums font-bold text-xs"
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] pt-1 border-t border-blue-200">
+                  <div className="flex items-center justify-between text-[11px] pt-1 border-t border-sky-200">
                     <select
                       value={splitMethod2}
                       onChange={(e) => setSplitMethod2(e.target.value as any)}
@@ -3034,7 +3439,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       <option value="card">Part 2: Card</option>
                       <option value="cash">Part 2: Cash</option>
                     </select>
-                    <span className="font-mono font-extrabold text-blue-800">
+                    <span className="font-mono tabular-nums font-bold text-blue-800">
                       {formatBHD(splitPart2)}
                     </span>
                   </div>
@@ -3047,19 +3452,19 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                   value={benefitRef}
                   onChange={(e) => setBenefitRef(e.target.value)}
                   placeholder="BenefitPay Reference # (Optional)"
-                  className="w-full px-2.5 py-1.5 bg-rose-50/50 border border-rose-200 rounded-lg text-xs font-mono"
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs font-mono"
                 />
               )}
 
               {paymentMethod === 'card' && !isPartialPayment && !useAdvance && (
-                <div className="p-2 bg-indigo-50/70 border border-indigo-200 rounded-xl space-y-1.5 text-xs">
+                <div className="p-2 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <input
                       type="text"
                       value={cardAuthRef}
                       onChange={(e) => setCardAuthRef(e.target.value)}
                       placeholder="Card Auth # (Optional)"
-                      className="flex-1 px-2 py-1 bg-white border border-indigo-300 rounded text-xs font-mono"
+                      className="flex-1 px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono"
                     />
                     <input
                       type="date"
@@ -3068,94 +3473,43 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                         userModifiedSettlementDateRef.current = true;
                         setSettlementDate(e.target.value);
                       }}
-                      className="px-2 py-1 bg-white border border-indigo-300 rounded text-xs font-mono"
+                      className="px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono"
                       title="Bank Settlement Date"
                     />
                   </div>
                   {isCardFeeEnabled && (
-                    <div className="flex items-center justify-between text-[10.5px] text-indigo-900 font-semibold">
+                    <div className="flex items-center justify-between text-[11px] text-slate-700 font-medium">
                       <span>Card Fee ({cardFeePercentage}%): -{formatBHD(cardFeeAmount)}</span>
-                      <span className="font-mono font-bold">Net: {formatBHD(netSalesAmount)}</span>
+                      <span className="font-mono tabular-nums font-bold">
+                        Net: {formatBHD(netSalesAmount)}
+                      </span>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* Amount Received & Change To Return */}
-              {paymentMethod === 'cash' && !isPartialPayment && !useAdvance && (
-                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-700">
-                    <span>Amount Received (BHD):</span>
-                    <div className="flex items-center gap-1">
-                      {[5, 10, 20, 50].map((amt) => (
-                        <button
-                          key={amt}
-                          type="button"
-                          onClick={() => setCashTendered(amt.toFixed(3))}
-                          className="px-1.5 py-0.5 bg-white hover:bg-slate-200 border border-slate-300 rounded text-[10px] font-mono font-bold cursor-pointer"
-                        >
-                          {amt}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => setCashTendered(grandTotal.toFixed(3))}
-                        className="px-1.5 py-0.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 rounded text-[10px] font-bold cursor-pointer"
-                      >
-                        Exact
-                      </button>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 items-center">
-                    <input
-                      id="quick-sale-amount-received"
-                      type="number"
-                      step="0.001"
-                      min="0"
-                      value={cashTendered}
-                      onChange={(e) => setCashTendered(e.target.value)}
-                      placeholder={grandTotal.toFixed(3)}
-                      className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-mono font-extrabold text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
-                    />
-                    <div
-                      className={`px-2.5 py-1.5 rounded-lg border text-right ${
-                        changeDue > 0
-                          ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                          : 'bg-white border-slate-200 text-slate-600'
-                      }`}
-                    >
-                      <span className="text-[9.5px] font-bold uppercase block leading-none">
-                        Change to Return
-                      </span>
-                      <span className="font-mono font-extrabold text-xs">
-                        {formatBHD(changeDue)}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Destination Bank Account Strip */}
               {doesCheckoutUseBankChannel() && activeShopBankAccounts.length > 0 && (
-                <div className="p-2 bg-blue-50 border border-blue-200 rounded-xl space-y-1">
-                  <div className="flex items-center justify-between text-[11px] font-bold text-blue-950">
+                <div className="p-2 bg-sky-50/70 border border-sky-200 rounded-md space-y-1 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-slate-800">
                     <span className="flex items-center gap-1">
                       <Building2 className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Bank Account</span>
+                      <span>Destination Bank</span>
                     </span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-blue-100 text-blue-800">
-                      {activeShopBankAccounts.length === 1 ? 'Auto' : `${activeShopBankAccounts.length} Accounts`}
+                    <span className="text-[11px] text-blue-700">
+                      {activeShopBankAccounts.length === 1
+                        ? 'Auto'
+                        : `${activeShopBankAccounts.length} Accounts`}
                     </span>
                   </div>
                   {activeShopBankAccounts.length === 1 ? (
-                    <div className="text-[11px] font-semibold text-blue-900 bg-white px-2 py-1 rounded border border-blue-200 truncate">
+                    <div className="text-[11px] font-medium text-slate-800 bg-white px-2 py-1 rounded border border-sky-200 truncate">
                       {activeShopBankAccounts[0].bankName} — {activeShopBankAccounts[0].accountName}
                     </div>
                   ) : (
                     <select
                       value={selectedBankAccountId}
                       onChange={(e) => setSelectedBankAccountId(e.target.value)}
-                      className="w-full px-2 py-1 bg-white border border-blue-300 rounded text-xs font-semibold"
+                      className="w-full px-2 py-1 bg-white border border-sky-300 rounded text-xs font-medium"
                     >
                       <option value="">Select bank on save...</option>
                       {activeShopBankAccounts.map((acc) => (
@@ -3167,225 +3521,326 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                   )}
                 </div>
               )}
-            </div>
 
-            {/* 3. Remarks */}
-            <div className="px-3.5 py-2.5 space-y-1">
-              <label className="text-[11px] font-bold text-slate-600 block">
-                Remarks / Invoice Notes (Optional)
-              </label>
-              <input
-                type="text"
-                value={orderNotes}
-                onChange={(e) => setOrderNotes(e.target.value)}
-                placeholder="e.g. Warranty terms, device note..."
-                className="w-full px-2.5 py-1 bg-slate-50 border border-slate-300 rounded-lg text-xs"
-              />
-            </div>
-
-            {/* 4. Totals, Discount, Additional Charges & VAT */}
-            <div className="p-3.5 bg-slate-50/80 space-y-2 text-xs mt-auto">
-              <div className="flex items-center justify-between text-slate-600">
-                <span>Subtotal (Excl. VAT):</span>
-                <span className="font-mono font-bold text-slate-900">{formatBHD(subtotal)}</span>
-              </div>
-
-              {/* Invoice Discount */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1">
-                  <span className="text-slate-600">Discount:</span>
-                  <div className="inline-flex rounded border border-slate-300 bg-white text-[10px]">
+              {/* Contextual Quick Editors Triggered by F8 / F9 / F12 or Non-Zero Values */}
+              {(showAdditionalChargesBox || additionalCharges > 0) && (
+                <div className="p-2 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-slate-700">
+                    <span>Additional Charges [F8]</span>
                     <button
                       type="button"
-                      onClick={() => setDiscountType('fixed')}
-                      className={`px-1.5 cursor-pointer ${
-                        discountType === 'fixed' ? 'bg-emerald-600 text-white font-bold' : 'text-slate-500'
-                      }`}
+                      onClick={() => setShowAdditionalChargesBox(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
                     >
-                      BD
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDiscountType('percent')}
-                      className={`px-1.5 cursor-pointer ${
-                        discountType === 'percent' ? 'bg-emerald-600 text-white font-bold' : 'text-slate-500'
-                      }`}
-                    >
-                      %
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={additionalChargesLabel}
+                      onChange={(e) => setAdditionalChargesLabel(e.target.value)}
+                      placeholder="Label (e.g. Delivery)"
+                      className="flex-1 min-w-0 px-2 py-1 bg-white border border-slate-300 rounded text-xs"
+                    />
+                    <input
+                      ref={additionalChargesInputRef}
+                      id="quick-sale-additional-charges"
+                      type="number"
+                      min="0"
+                      step="0.100"
+                      value={additionalChargesInput}
+                      onChange={(e) => setAdditionalChargesInput(e.target.value)}
+                      placeholder="0.000"
+                      className="w-24 px-2 py-1 text-right font-mono tabular-nums font-bold bg-white border border-slate-300 rounded text-xs"
+                    />
+                  </div>
                 </div>
-                <div className="flex items-center gap-1">
+              )}
+
+              {(showBillDiscountBox || discountAmount > 0) && (
+                <div className="p-2 bg-slate-50 border border-slate-200 rounded-md space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-slate-700">
+                    <span>Bill Discount [F9]</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowBillDiscountBox(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="inline-flex rounded border border-slate-300 bg-white text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType('fixed')}
+                        className={`px-2 py-0.5 cursor-pointer ${
+                          discountType === 'fixed'
+                            ? 'bg-blue-600 text-white font-semibold'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        BHD
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDiscountType('percent')}
+                        className={`px-2 py-0.5 cursor-pointer ${
+                          discountType === 'percent'
+                            ? 'bg-blue-600 text-white font-semibold'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        %
+                      </button>
+                    </div>
+                    <input
+                      ref={billDiscountInputRef}
+                      type="number"
+                      min="0"
+                      max={discountType === 'percent' ? 100 : subtotal}
+                      step={discountType === 'percent' ? '1' : '0.100'}
+                      value={discountAmount || ''}
+                      onChange={(e) => {
+                        const raw = Math.max(0, parseFloat(e.target.value) || 0);
+                        setDiscountAmount(discountType === 'percent' ? Math.min(100, raw) : raw);
+                      }}
+                      placeholder="0.000"
+                      className="w-28 px-2 py-1 text-right font-mono tabular-nums font-bold bg-white border border-slate-300 rounded text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(showRemarksBox || orderNotes.trim().length > 0) && (
+                <div className="p-2 bg-slate-50 border border-slate-200 rounded-md space-y-1 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-slate-700">
+                    <span>Remarks [F12]</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowRemarksBox(false)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <input
-                    type="number"
-                    min="0"
-                    max={discountType === 'percent' ? 100 : subtotal}
-                    step={discountType === 'percent' ? '1' : '0.100'}
-                    value={discountAmount || ''}
-                    onChange={(e) => {
-                      const raw = Math.max(0, parseFloat(e.target.value) || 0);
-                      setDiscountAmount(discountType === 'percent' ? Math.min(100, raw) : raw);
-                    }}
-                    placeholder="0.000"
-                    className="w-20 px-2 py-0.5 text-right font-mono font-bold bg-white border border-slate-300 rounded text-xs"
-                  />
-                  {discountValue > 0 && (
-                    <span className="text-rose-600 font-mono text-[10.5px] font-bold">
-                      (-{formatBHD(discountValue)})
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Additional Charges */}
-              <div className="flex items-center justify-between gap-2">
-                <input
-                  type="text"
-                  value={additionalChargesLabel}
-                  onChange={(e) => setAdditionalChargesLabel(e.target.value)}
-                  placeholder="Additional Charges"
-                  className="flex-1 min-w-0 px-2 py-0.5 bg-white border border-slate-300 rounded text-[11px] font-medium text-slate-700"
-                  title="Optional label (e.g. Delivery, Setup Fee)"
-                />
-                <div className="flex items-center gap-1 shrink-0">
-                  <span className="text-[10px] font-mono text-slate-400">+BD</span>
-                  <input
-                    id="quick-sale-additional-charges"
-                    type="number"
-                    min="0"
-                    step="0.100"
-                    value={additionalChargesInput}
-                    onChange={(e) => setAdditionalChargesInput(e.target.value)}
-                    placeholder="0.000"
-                    className="w-20 px-2 py-0.5 text-right font-mono font-bold bg-white border border-slate-300 rounded text-xs"
+                    ref={remarksInputRef}
+                    type="text"
+                    value={orderNotes}
+                    onChange={(e) => setOrderNotes(e.target.value)}
+                    placeholder="Invoice remarks or warranty note..."
+                    className="w-full px-2 py-1 bg-white border border-slate-300 rounded text-xs"
                   />
                 </div>
-              </div>
+              )}
+            </div>
 
-              <div className="flex items-center justify-between text-slate-600">
-                <span>
-                  {vatEnabled ? `VAT (${taxRatePercent}%):` : 'VAT (Disabled - 0%):'}
-                </span>
-                <span className="font-mono font-bold text-slate-900">{formatBHD(taxAmount)}</span>
-              </div>
-
-              <div className="pt-2 border-t border-slate-300 flex items-baseline justify-between">
-                <span className="text-sm font-extrabold text-slate-900 uppercase">Grand Total</span>
-                <span className="text-xl font-extrabold text-emerald-700 font-mono">
-                  {formatBHD(grandTotal)}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <div className="p-2 bg-white rounded-lg border border-slate-200 flex items-center justify-between">
-                  <span className="text-[10px] font-bold text-slate-500">Paid</span>
-                  <span className="font-mono font-extrabold text-slate-900 text-xs">
-                    {formatBHD(calculatedPaidAmount)}
-                  </span>
-                </div>
-                <div
-                  className={`p-2 rounded-lg border flex items-center justify-between ${
-                    calculatedDueAmount > 0
-                      ? 'bg-rose-50 border-rose-200 text-rose-900'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  }`}
-                >
-                  <span className="text-[10px] font-bold">Due</span>
-                  <span className="font-mono font-extrabold text-xs">
-                    {formatBHD(calculatedDueAmount)}
-                  </span>
-                </div>
-              </div>
+            {/* 5. Change to Return Bar (Exact match to screenshot) */}
+            <div className="px-3 py-2.5 border-t border-slate-200 bg-white flex items-center justify-between shrink-0 mt-auto">
+              <span className="text-sm font-bold text-slate-900">Change to Return:</span>
+              <span
+                className={`text-sm font-extrabold font-mono tabular-nums ${
+                  changeDue > 0 ? 'text-emerald-700' : 'text-slate-900'
+                }`}
+              >
+                {formatBHD(changeDue)}
+              </span>
             </div>
           </div>
         </div>
 
-        {/* FIXED BOTTOM ACTION FOOTER */}
-        <div className="px-4 sm:px-6 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3 shrink-0 border-t border-slate-800">
-          <div className="flex items-center gap-2">
+        {/* BOTTOM DOCK: LEFT 2x4 SHORTCUT BUTTONS + RIGHT PRIMARY SAVE / WHATSAPP / PRINT / OTHER PAYMENTS */}
+        <div className="bg-[#F8FAFC] border-t border-slate-300 px-3 py-2.5 flex flex-col lg:flex-row items-stretch gap-2.5 shrink-0">
+          {/* Left 2x4 Grid Matching Reference Screenshot */}
+          <div className="flex-1 grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {/* Row 1: Soft Sky-Blue Buttons */}
             <button
               type="button"
-              onClick={() => resetQuickSaleSession(false)}
-              disabled={cart.length === 0}
-              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 hover:text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+              onClick={() => {
+                if (cart.length === 0) {
+                  notify('error', 'Add an item first to change quantity.');
+                  return;
+                }
+                const idx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
+                qtyInputRefs.current[idx]?.focus();
+                qtyInputRefs.current[idx]?.select();
+              }}
+              className="py-2 px-2.5 bg-[#D8ECFF] hover:bg-[#C7E2FF] border border-[#B5D7FA] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap truncate"
             >
-              Clear
+              Change Quantity [F2]
             </button>
-            {storage.hasFeatureAccess('action.pos_hold_cart', currentShopId) && (
-              <button
-                type="button"
-                onClick={handleHoldCart}
-                disabled={cart.length === 0}
-                className="px-3 py-1.5 bg-slate-800 hover:bg-amber-900/40 disabled:opacity-40 text-amber-300 rounded-xl text-xs font-semibold border border-slate-700 transition-colors cursor-pointer"
-              >
-                Hold
-              </button>
-            )}
-            <div className="hidden md:block text-xs text-slate-400 border-l border-slate-700 pl-3">
-              Total: <strong className="text-white font-mono">{formatBHD(grandTotal)}</strong>
-            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (cart.length === 0) {
+                  notify('error', 'Add an item first to apply an item discount.');
+                  return;
+                }
+                const idx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
+                itemDiscountRefs.current[idx]?.focus();
+                itemDiscountRefs.current[idx]?.select();
+              }}
+              className="py-2 px-2.5 bg-[#D8ECFF] hover:bg-[#C7E2FF] border border-[#B5D7FA] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap truncate"
+            >
+              Item Discount [F3]
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (cart.length === 0) return;
+                const idx = Math.min(Math.max(0, selectedCartIndex), cart.length - 1);
+                const removed = cart[idx];
+                handleRemoveItem(idx);
+                if (removed) {
+                  notify('success', `Removed "${removed.productName}" from bill`);
+                }
+              }}
+              className="py-2 px-2.5 bg-[#D8ECFF] hover:bg-[#C7E2FF] border border-[#B5D7FA] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap truncate"
+            >
+              Remove Item [F4]
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleAllTaxMode}
+              className="py-2 px-2.5 bg-[#D8ECFF] hover:bg-[#C7E2FF] border border-[#B5D7FA] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap truncate"
+            >
+              Change Tax Mode [F6]
+            </button>
+
+            {/* Row 2: White Buttons with Soft Blue Border */}
+            <button
+              type="button"
+              onClick={() => {
+                setShowAdditionalChargesBox(true);
+                setTimeout(() => {
+                  additionalChargesInputRef.current?.focus();
+                  additionalChargesInputRef.current?.select();
+                }, 40);
+              }}
+              className="py-2 px-2.5 bg-white hover:bg-sky-50 border border-[#C7DCF5] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors shadow-2xs cursor-pointer whitespace-nowrap truncate"
+            >
+              Additional Charges [F8]
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowBillDiscountBox(true);
+                setTimeout(() => {
+                  billDiscountInputRef.current?.focus();
+                  billDiscountInputRef.current?.select();
+                }, 40);
+              }}
+              className="py-2 px-2.5 bg-white hover:bg-sky-50 border border-[#C7DCF5] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors shadow-2xs cursor-pointer whitespace-nowrap truncate"
+            >
+              Bill Discount [F9]
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0) {
+                  setUseAdvance(true);
+                  setAdvanceConfirmed(true);
+                  setAdvanceAmountToUse(
+                    Math.min(selectedCustomer.advanceBalance || 0, grandTotal).toFixed(3)
+                  );
+                  setIsPartialPayment(false);
+                } else {
+                  setQuickCustomerModalOpen(true);
+                }
+              }}
+              className="py-2 px-2.5 bg-white hover:bg-sky-50 border border-[#C7DCF5] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors shadow-2xs cursor-pointer whitespace-nowrap truncate"
+            >
+              {selectedCustomer && (selectedCustomer.advanceBalance || 0) > 0
+                ? 'Apply Advance [F10]'
+                : 'Quick Customer [F10]'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowRemarksBox(true);
+                setTimeout(() => remarksInputRef.current?.focus(), 40);
+              }}
+              className="py-2 px-2.5 bg-white hover:bg-sky-50 border border-[#C7DCF5] text-[#1E3A8A] rounded-md text-xs font-semibold transition-colors shadow-2xs cursor-pointer whitespace-nowrap truncate"
+            >
+              Remarks [F12]
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {onMinimize && (
+          {/* Right Action Stack Matching Reference Screenshot + Required Quick Sale Actions */}
+          <div className="w-full lg:w-[410px] xl:w-[440px] flex flex-col gap-2 shrink-0">
+            <div className="grid grid-cols-12 gap-2">
               <button
                 type="button"
-                onClick={handleMinimize}
-                className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 border border-slate-700"
-              >
-                <Minus className="w-3.5 h-3.5" />
-                <span>Minimize</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleClose}
-              className="px-3 py-2 bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
-            >
-              Close
-            </button>
-
-            {/* Dedicated WhatsApp Button */}
-            {whatsappEnabledForShop && (
-              <button
-                type="button"
-                id="btn-quick-sale-whatsapp"
-                onClick={() => void handleQuickSaleWhatsApp()}
+                id="btn-quick-sale-print"
+                onClick={() => void handleSaveAndPrint()}
                 disabled={isProcessing || (cart.length === 0 && !lastSavedSale)}
-                className="px-4 py-2 bg-teal-600 hover:bg-teal-500 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
-                title="Validate mobile number, save invoice, and send via existing WhatsApp workflow"
+                className="col-span-8 py-2 px-3 bg-[#A7E9CA] hover:bg-[#8EE0BA] disabled:opacity-50 border border-[#5CC899] text-[#064E3B] rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                title="Save bill and open print receipt [Ctrl+P]"
               >
-                <MessageCircle className="w-4 h-4 fill-current text-white" />
-                <span>WhatsApp</span>
+                <Printer className="w-3.5 h-3.5 shrink-0" />
+                <span>Save &amp; Print Bill [Ctrl+P]</span>
               </button>
-            )}
 
-            {/* Independent Save & Print Bill [Ctrl+P] */}
-            <button
-              type="button"
-              id="btn-quick-sale-print"
-              onClick={() => void handleSaveAndPrint()}
-              disabled={isProcessing || (cart.length === 0 && !lastSavedSale)}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer shadow-xs"
-              title="Save bill and open print receipt [Ctrl+P]"
-            >
-              <Printer className="w-4 h-4 text-white" />
-              <span>Save &amp; Print Bill [Ctrl+P]</span>
-            </button>
+              {whatsappEnabledForShop ? (
+                <button
+                  type="button"
+                  id="btn-quick-sale-whatsapp"
+                  onClick={() => void handleQuickSaleWhatsApp()}
+                  disabled={isProcessing || (cart.length === 0 && !lastSavedSale)}
+                  className="col-span-4 py-2 px-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 border border-emerald-700 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  title="Validate mobile number, save invoice, copy PNG to clipboard & open WhatsApp"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span>WhatsApp</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  id="btn-quick-sale-save-new-top"
+                  onClick={() => void handleSaveAndNew()}
+                  disabled={isProcessing || cart.length === 0}
+                  className="col-span-4 py-2 px-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Save [Ctrl+N]</span>
+                </button>
+              )}
+            </div>
 
-            {/* Save & New [Ctrl+N] */}
-            <button
-              type="button"
-              id="btn-quick-sale-save-new"
-              onClick={() => void handleSaveAndNew()}
-              disabled={isProcessing || cart.length === 0}
-              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition-all cursor-pointer shadow-md"
-              title="Save invoice, clear bill, and start a fresh Quick Sale [Ctrl+N]"
-            >
-              <FilePlus2 className="w-4 h-4" />
-              <span>{isProcessing ? 'Saving...' : 'Save & New [Ctrl+N]'}</span>
-            </button>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                id="btn-quick-sale-save-new"
+                onClick={() => void handleSaveAndNew()}
+                disabled={isProcessing || cart.length === 0}
+                className="py-2 px-3 bg-[#EFF6FF] hover:bg-[#DBEAFE] disabled:opacity-50 border border-[#93C5FD] text-[#1E3A8A] rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap truncate"
+                title="Save current bill and prepare a fresh bill without closing [Ctrl+N]"
+              >
+                <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{isProcessing ? 'Saving...' : 'Save & New [Ctrl+N]'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowOtherPaymentsPanel((prev) => !prev)}
+                className={`py-2 px-3 border rounded-md text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap truncate ${
+                  showOtherPaymentsPanel
+                    ? 'bg-sky-100 border-blue-400 text-[#1E3A8A]'
+                    : 'bg-white hover:bg-sky-50 border-[#C7DCF5] text-[#1E3A8A]'
+                }`}
+                title="Toggle Other / Credit / Split / Partial Payment modes [Ctrl+M]"
+              >
+                <span>Other/Credit Payments [Ctrl+M]</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

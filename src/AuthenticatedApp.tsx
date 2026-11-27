@@ -236,15 +236,14 @@ export default function AuthenticatedApp() {
       }
 
       if (keyLower === 'm' || code === 'KeyM') {
+        if (globalQuickSaleOpen) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         if (globalNewSaleOpen) {
           setGlobalNewSaleOpen(false);
           setGlobalNewSaleMinimized(true);
-        }
-        if (globalQuickSaleOpen) {
-          setGlobalQuickSaleOpen(false);
-          setGlobalQuickSaleMinimized(true);
         }
         if (globalNewPurchaseOpen) {
           setGlobalNewPurchaseOpen(false);
