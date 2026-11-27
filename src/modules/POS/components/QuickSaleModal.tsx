@@ -280,8 +280,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
 
   const currentShopRecord = useMemo(() => {
     return (
-      storage.getShopById(currentShopId) ||
-      (state.branches || []).find((b) => b.id === currentShopId)
+      (state.branches || []).find((b) => b.id === currentShopId) ||
+      storage.getShops().find((b) => b.id === currentShopId)
     );
   }, [currentShopId, state.branches, storage]);
 
