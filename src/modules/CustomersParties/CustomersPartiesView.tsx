@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Customer,
   CustomerAdvanceTransaction,
@@ -35,7 +35,7 @@ import {
   shareSupplierFullHistoryOnWhatsApp,
 } from '../../utils/partyExportAndShare';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
-import { PartyFormModal } from './PartyFormModal';
+import { PartyFormModal, PartyFormSuccessMeta } from './PartyFormModal';
 import { PartyAdvanceModal } from './PartyAdvanceModal';
 import { PartyFullHistoryModal } from './PartyFullHistoryModal';
 import { SupplierPayDueModal } from './SupplierPayDueModal';
@@ -83,7 +83,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
   onShowToast,
 }) => {
   const { state, storage, activeUser } = useStorage();
-  const activeShopId = state.activeShopId || 'branch_1';
+  const activeShopId = state.activeShopId || storage.getActiveShopId() || 'branch_1';
   const activeShopSettings = storage.getShopSettings(activeShopId);
 
   const allowedTabs = useMemo(() => {
@@ -108,9 +108,16 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
   const [advCustomEnd, setAdvCustomEnd] = useState('');
   const [advSearchQuery, setAdvSearchQuery] = useState('');
 
-  // Inline feedback banner
+  // Inline feedback banner & newly created card highlight
   const [bannerMsg, setBannerMsg] = useState<{ tone: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [highlightedPartyId, setHighlightedPartyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!highlightedPartyId) return;
+    const timer = window.setTimeout(() => setHighlightedPartyId(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [highlightedPartyId]);
 
   // Modals
   const [partyFormState, setPartyFormState] = useState<{
@@ -168,9 +175,17 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
       .sort((a, b) => {
         if (a.statusCategory === 'archived' && b.statusCategory !== 'archived') return 1;
         if (a.statusCategory !== 'archived' && b.statusCategory === 'archived') return -1;
-        return (b.dueBalance + b.advanceBalance + b.totalPurchased) - (a.dueBalance + a.advanceBalance + a.totalPurchased);
+        if (highlightedPartyId) {
+          if (a.customer.id === highlightedPartyId && b.customer.id !== highlightedPartyId) return -1;
+          if (b.customer.id === highlightedPartyId && a.customer.id !== highlightedPartyId) return 1;
+        }
+        const scoreDiff =
+          (b.dueBalance + b.advanceBalance + b.totalPurchased) -
+          (a.dueBalance + a.advanceBalance + a.totalPurchased);
+        if (Math.abs(scoreDiff) > 0.0001) return scoreDiff;
+        return (b.customer.createdAt || '').localeCompare(a.customer.createdAt || '');
       });
-  }, [state, activeShopId]);
+  }, [state, activeShopId, highlightedPartyId]);
 
   const supplierSummaries = useMemo<SupplierSummaryMetrics[]>(() => {
     return (state.suppliers || [])
@@ -179,9 +194,17 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
       .sort((a, b) => {
         if (a.statusCategory === 'archived' && b.statusCategory !== 'archived') return 1;
         if (a.statusCategory !== 'archived' && b.statusCategory === 'archived') return -1;
-        return (b.payableBalance + b.advanceBalance + b.totalPurchased) - (a.payableBalance + a.advanceBalance + a.totalPurchased);
+        if (highlightedPartyId) {
+          if (a.supplier.id === highlightedPartyId && b.supplier.id !== highlightedPartyId) return -1;
+          if (b.supplier.id === highlightedPartyId && a.supplier.id !== highlightedPartyId) return 1;
+        }
+        const scoreDiff =
+          (b.payableBalance + b.advanceBalance + b.totalPurchased) -
+          (a.payableBalance + a.advanceBalance + a.totalPurchased);
+        if (Math.abs(scoreDiff) > 0.0001) return scoreDiff;
+        return (b.supplier.createdAt || '').localeCompare(a.supplier.createdAt || '');
       });
-  }, [state, activeShopId]);
+  }, [state, activeShopId, highlightedPartyId]);
 
   const activeCustomerSummaries = useMemo(
     () => customerSummaries.filter((c) => c.statusCategory !== 'archived'),
@@ -857,12 +880,15 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
               {filteredCustomers.map((item) => {
                 const { customer } = item;
                 const isArchived = item.statusCategory === 'archived';
+                const isHighlighted = highlightedPartyId === customer.id;
                 return (
                   <div
                     key={customer.id}
-                    className={`bg-[#0F172A] border rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 shadow-lg transition-colors ${
+                    className={`bg-[#0F172A] border rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 shadow-lg transition-all ${
                       isArchived
                         ? 'border-slate-800/60 opacity-80'
+                        : isHighlighted
+                        ? 'border-cyan-400/80 ring-2 ring-cyan-400/50'
                         : 'border-slate-800 hover:border-slate-700'
                     }`}
                   >
@@ -1100,6 +1126,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                 const { supplier } = item;
                 const partyTitle = supplier.companyName || supplier.name || 'Supplier';
                 const isArchived = item.statusCategory === 'archived';
+                const isHighlighted = highlightedPartyId === supplier.id;
                 const catLabel =
                   supplier.partyType === 'wholesale'
                     ? 'Wholesale'
@@ -1110,9 +1137,11 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                 return (
                   <div
                     key={supplier.id}
-                    className={`bg-[#0F172A] border rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 shadow-lg transition-colors ${
+                    className={`bg-[#0F172A] border rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 shadow-lg transition-all ${
                       isArchived
                         ? 'border-slate-800/60 opacity-80'
+                        : isHighlighted
+                        ? 'border-indigo-400/80 ring-2 ring-indigo-400/50'
                         : 'border-slate-800 hover:border-slate-700'
                     }`}
                   >
@@ -1603,7 +1632,20 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
           editingCustomer={partyFormState.editingCustomer}
           editingSupplier={partyFormState.editingSupplier}
           onClose={() => setPartyFormState(null)}
-          onSuccess={(msg) => notify(msg)}
+          onSuccess={(msg, meta?: PartyFormSuccessMeta) => {
+            if (meta) {
+              setSelectedTab(meta.mode === 'customer' ? 'customers' : 'suppliers');
+              setBalanceFilter('all_active');
+              if (
+                searchQuery.trim() &&
+                !meta.partyName.toLowerCase().includes(searchQuery.trim().toLowerCase())
+              ) {
+                setSearchQuery('');
+              }
+              setHighlightedPartyId(meta.partyId);
+            }
+            notify(msg);
+          }}
         />
       )}
 

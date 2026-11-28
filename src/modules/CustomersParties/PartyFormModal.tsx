@@ -1,14 +1,25 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Customer, PaymentMethod, Supplier } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
-import { X, User, Building2, Wallet, AlertCircle } from 'lucide-react';
+import {
+  findCustomerDuplicates,
+  findSupplierDuplicates,
+} from '../../utils/partyLedgerEngine';
+import { X, User, Building2, Wallet, AlertCircle, AlertTriangle } from 'lucide-react';
+
+export interface PartyFormSuccessMeta {
+  mode: 'customer' | 'supplier';
+  partyId: string;
+  partyName: string;
+  isNew: boolean;
+}
 
 interface PartyFormModalProps {
   mode: 'customer' | 'supplier';
   editingCustomer?: Customer | null;
   editingSupplier?: Supplier | null;
   onClose: () => void;
-  onSuccess: (message: string) => void;
+  onSuccess: (message: string, meta?: PartyFormSuccessMeta) => void;
 }
 
 export const PartyFormModal: React.FC<PartyFormModalProps> = ({
@@ -53,9 +64,56 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
   const [openingAdvMethod, setOpeningAdvMethod] = useState<string>('cash');
   const [openingAdvBankId, setOpeningAdvBankId] = useState<string>('');
   const [openingAdvNotes, setOpeningAdvNotes] = useState('');
+  const [confirmSeparateName, setConfirmSeparateName] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const bankAccounts = (state.bank_accounts || []).filter((b) => b && b.active !== false && !b.isDeleted);
+
+  const targetShopId = useMemo(() => {
+    if (editingCustomer?.shopId) return editingCustomer.shopId;
+    if (editingSupplier?.shopId) return editingSupplier.shopId;
+    return !state.activeShopId || state.activeShopId === 'all'
+      ? storage.resolveNewItemShopId()
+      : state.activeShopId;
+  }, [editingCustomer?.shopId, editingSupplier?.shopId, state.activeShopId, storage]);
+
+  const activeNameInput = mode === 'customer' ? custName : supCompany;
+  const activePhoneInput = mode === 'customer' ? custPhone : supPhone;
+
+  useEffect(() => {
+    setConfirmSeparateName(false);
+    setErrorMsg(null);
+  }, [activeNameInput, activePhoneInput, mode]);
+
+  const duplicateCheck = useMemo(() => {
+    if (mode === 'customer') {
+      return findCustomerDuplicates(state.customers || [], {
+        name: custName,
+        phone: custPhone,
+        shopId: targetShopId,
+        excludeId: editingCustomer?.id,
+      });
+    }
+    return findSupplierDuplicates(state.suppliers || [], {
+      name: supCompany,
+      phone: supPhone,
+      shopId: targetShopId,
+      excludeId: editingSupplier?.id,
+    });
+  }, [
+    mode,
+    state.customers,
+    state.suppliers,
+    custName,
+    custPhone,
+    supCompany,
+    supPhone,
+    targetShopId,
+    editingCustomer?.id,
+    editingSupplier?.id,
+  ]);
+
+  const isHardBlocked = Boolean(duplicateCheck.exactMatch || duplicateCheck.phoneMatch);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,34 +126,64 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
     }
 
     if (mode === 'customer') {
-      if (!custName.trim() || !custPhone.trim()) {
+      const cleanName = custName.trim().replace(/\s+/g, ' ');
+      const cleanPhone = custPhone.trim();
+      if (!cleanName || !cleanPhone) {
         setErrorMsg('Customer name and mobile number are required.');
+        return;
+      }
+
+      if (duplicateCheck.exactMatch) {
+        setErrorMsg(
+          `Duplicate blocked: Customer "${duplicateCheck.exactMatch.name}" with mobile "${duplicateCheck.exactMatch.phone}" already exists in this shop. Edit the name or mobile number before saving.`
+        );
+        return;
+      }
+      if (duplicateCheck.phoneMatch) {
+        setErrorMsg(
+          `Duplicate mobile blocked: Mobile number "${cleanPhone}" is already registered to customer "${duplicateCheck.phoneMatch.name}". Please edit the mobile number before saving.`
+        );
+        return;
+      }
+      if (duplicateCheck.nameMatch && !confirmSeparateName) {
+        setErrorMsg(
+          `A customer named "${duplicateCheck.nameMatch.name}" (${duplicateCheck.nameMatch.phone || 'no mobile'}) already exists. Edit the name or confirm below that this is a separate customer with a different mobile number.`
+        );
         return;
       }
 
       if (editingCustomer) {
         storage.updateCustomer(editingCustomer.id, {
-          name: custName.trim(),
-          phone: custPhone.trim(),
+          name: cleanName,
+          phone: cleanPhone,
           cprNumber: custCpr.trim() || undefined,
           address: custAddress.trim() || undefined,
           email: custEmail.trim() || undefined,
           notes: custNotes.trim() || undefined,
         });
-        onSuccess(`Updated customer "${custName.trim()}".`);
+        onSuccess(`Updated customer "${cleanName}".`, {
+          mode: 'customer',
+          partyId: editingCustomer.id,
+          partyName: cleanName,
+          isNew: false,
+        });
         onClose();
         return;
       }
 
-      const prevCount = state.customers.length;
-      const created = storage.addCustomer({
-        name: custName.trim(),
-        phone: custPhone.trim(),
-        cprNumber: custCpr.trim() || undefined,
-        address: custAddress.trim() || undefined,
-        email: custEmail.trim() || undefined,
-        notes: custNotes.trim() || undefined,
-      });
+      const created = storage.addCustomer(
+        {
+          name: cleanName,
+          phone: cleanPhone,
+          shopId: targetShopId,
+          status: 'active',
+          cprNumber: custCpr.trim() || undefined,
+          address: custAddress.trim() || undefined,
+          email: custEmail.trim() || undefined,
+          notes: custNotes.trim() || undefined,
+        },
+        { allowSameNameDifferentPhone: true }
+      );
 
       if (advNum > 0) {
         const res = storage.recordCustomerAdvanceDeposit({
@@ -112,29 +200,56 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
         }
       }
 
-      const existedBefore = storage.getState().customers.length === prevCount;
       onSuccess(
-        existedBefore
-          ? `Matched existing customer "${created.name}"${advNum > 0 ? ' and recorded advance.' : '.'}`
-          : `Added customer "${created.name}"${advNum > 0 ? ` with ${advNum.toFixed(3)} BHD opening advance.` : '.'}`
+        `Added customer "${created.name}"${advNum > 0 ? ` with ${advNum.toFixed(3)} BHD opening advance.` : '.'}`,
+        {
+          mode: 'customer',
+          partyId: created.id,
+          partyName: created.name,
+          isNew: true,
+        }
       );
       onClose();
       return;
     }
 
     // Supplier mode
-    if (!supCompany.trim() || !supPhone.trim()) {
+    const cleanCompany = supCompany.trim().replace(/\s+/g, ' ');
+    const cleanSupPhone = supPhone.trim();
+    if (!cleanCompany || !cleanSupPhone) {
       setErrorMsg('Company / Party name and mobile number are required.');
+      return;
+    }
+
+    if (duplicateCheck.exactMatch) {
+      const existingSup = duplicateCheck.exactMatch as Supplier;
+      setErrorMsg(
+        `Duplicate blocked: Supplier "${existingSup.companyName || existingSup.name}" with mobile "${existingSup.phone}" already exists in this shop. Edit the name or mobile number before saving.`
+      );
+      return;
+    }
+    if (duplicateCheck.phoneMatch) {
+      const existingSup = duplicateCheck.phoneMatch as Supplier;
+      setErrorMsg(
+        `Duplicate mobile blocked: Mobile number "${cleanSupPhone}" is already registered to supplier "${existingSup.companyName || existingSup.name}". Please edit the mobile number before saving.`
+      );
+      return;
+    }
+    if (duplicateCheck.nameMatch && !confirmSeparateName) {
+      const existingSup = duplicateCheck.nameMatch as Supplier;
+      setErrorMsg(
+        `A supplier/party named "${existingSup.companyName || existingSup.name}" (${existingSup.phone || 'no mobile'}) already exists. Edit the name or confirm below that this is a separate party with a different mobile number.`
+      );
       return;
     }
 
     if (editingSupplier) {
       storage.updateSupplier(editingSupplier.id, {
-        companyName: supCompany.trim(),
-        name: supCompany.trim(),
+        companyName: cleanCompany,
+        name: cleanCompany,
         partyType: supPartyType,
-        contactPerson: supContact.trim() || supCompany.trim(),
-        phone: supPhone.trim(),
+        contactPerson: supContact.trim() || cleanCompany,
+        phone: cleanSupPhone,
         crNumber: supCr.trim() || undefined,
         cprNumber: supCpr.trim() || undefined,
         vatNumber: supVat.trim() || undefined,
@@ -143,26 +258,34 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
         paymentTerms: supTerms.trim() || undefined,
         notes: supNotes.trim() || undefined,
       });
-      onSuccess(`Updated supplier "${supCompany.trim()}".`);
+      onSuccess(`Updated supplier "${cleanCompany}".`, {
+        mode: 'supplier',
+        partyId: editingSupplier.id,
+        partyName: cleanCompany,
+        isNew: false,
+      });
       onClose();
       return;
     }
 
-    const prevSupCount = state.suppliers.length;
-    const createdSup = storage.addSupplier({
-      companyName: supCompany.trim(),
-      name: supCompany.trim(),
-      partyType: supPartyType,
-      contactPerson: supContact.trim() || supCompany.trim(),
-      phone: supPhone.trim(),
-      crNumber: supCr.trim() || undefined,
-      cprNumber: supCpr.trim() || undefined,
-      vatNumber: supVat.trim() || undefined,
-      address: supAddress.trim() || 'Manama, Bahrain',
-      email: supEmail.trim() || undefined,
-      paymentTerms: supTerms.trim() || undefined,
-      notes: supNotes.trim() || undefined,
-    });
+    const createdSup = storage.addSupplier(
+      {
+        companyName: cleanCompany,
+        name: cleanCompany,
+        shopId: targetShopId,
+        partyType: supPartyType,
+        contactPerson: supContact.trim() || cleanCompany,
+        phone: cleanSupPhone,
+        crNumber: supCr.trim() || undefined,
+        cprNumber: supCpr.trim() || undefined,
+        vatNumber: supVat.trim() || undefined,
+        address: supAddress.trim() || 'Manama, Bahrain',
+        email: supEmail.trim() || undefined,
+        paymentTerms: supTerms.trim() || undefined,
+        notes: supNotes.trim() || undefined,
+      },
+      { allowSameNameDifferentPhone: true }
+    );
 
     if (advNum > 0) {
       const res = storage.recordSupplierAdvanceDeposit({
@@ -180,11 +303,14 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
       }
     }
 
-    const existedSupBefore = storage.getState().suppliers.length === prevSupCount;
     onSuccess(
-      existedSupBefore
-        ? `Matched existing supplier "${createdSup.companyName}"${advNum > 0 ? ' and recorded advance.' : '.'}`
-        : `Added ${supPartyType} party "${createdSup.companyName}"${advNum > 0 ? ` with ${advNum.toFixed(3)} BHD opening advance.` : '.'}`
+      `Added ${supPartyType} party "${createdSup.companyName}"${advNum > 0 ? ` with ${advNum.toFixed(3)} BHD opening advance.` : '.'}`,
+      {
+        mode: 'supplier',
+        partyId: createdSup.id,
+        partyName: createdSup.companyName || createdSup.name || cleanCompany,
+        isNew: true,
+      }
     );
     onClose();
   };
@@ -224,6 +350,71 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
+          {duplicateCheck.exactMatch && (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/45 text-rose-200 text-xs font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+              <div>
+                <div className="font-bold text-rose-300">
+                  Duplicate {mode === 'customer' ? 'Customer' : 'Supplier / Party'} Blocked
+                </div>
+                <div>
+                  A record with the same name and mobile number (
+                  <span className="font-semibold">
+                    {mode === 'customer'
+                      ? (duplicateCheck.exactMatch as Customer).name
+                      : (duplicateCheck.exactMatch as Supplier).companyName ||
+                        (duplicateCheck.exactMatch as Supplier).name}
+                  </span>{' '}
+                  • <span className="font-mono">{duplicateCheck.exactMatch.phone}</span>) already exists. Please edit the name or mobile number before saving.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!duplicateCheck.exactMatch && duplicateCheck.phoneMatch && (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/45 text-rose-200 text-xs font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+              <div>
+                <div className="font-bold text-rose-300">Mobile Number Already Registered</div>
+                <div>
+                  Mobile <span className="font-mono font-semibold">{activePhoneInput}</span> already belongs to{' '}
+                  <span className="font-semibold">
+                    {mode === 'customer'
+                      ? (duplicateCheck.phoneMatch as Customer).name
+                      : (duplicateCheck.phoneMatch as Supplier).companyName ||
+                        (duplicateCheck.phoneMatch as Supplier).name}
+                  </span>
+                  . Please change the mobile number before saving.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!duplicateCheck.exactMatch && !duplicateCheck.phoneMatch && duplicateCheck.nameMatch && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-100 text-xs space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
+                <div>
+                  <span className="font-bold text-amber-300">Matching Name Found: </span>
+                  {mode === 'customer'
+                    ? (duplicateCheck.nameMatch as Customer).name
+                    : (duplicateCheck.nameMatch as Supplier).companyName ||
+                      (duplicateCheck.nameMatch as Supplier).name}{' '}
+                  ({duplicateCheck.nameMatch.phone || 'no mobile'}) already exists. Edit the name/mobile or confirm if this is a separate party.
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-[11px] font-semibold text-amber-200 cursor-pointer select-none pl-6">
+                <input
+                  type="checkbox"
+                  checked={confirmSeparateName}
+                  onChange={(e) => setConfirmSeparateName(e.target.checked)}
+                  className="rounded border-amber-500/60 bg-slate-900 text-amber-500 focus:ring-amber-500"
+                />
+                I confirm this is a separate {mode === 'customer' ? 'customer' : 'supplier/party'} with a different mobile number
+              </label>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs font-medium">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
@@ -508,7 +699,8 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
             </button>
             <button
               type="submit"
-              className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-lg transition-colors ${
+              disabled={isHardBlocked || (Boolean(duplicateCheck.nameMatch) && !confirmSeparateName)}
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white shadow-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                 mode === 'customer'
                   ? 'bg-cyan-600 hover:bg-cyan-500 shadow-cyan-900/30'
                   : 'bg-indigo-600 hover:bg-indigo-500 shadow-indigo-900/30'

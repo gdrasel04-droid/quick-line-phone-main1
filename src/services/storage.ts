@@ -7378,8 +7378,11 @@ export class StorageRepository {
     const sup = this.state.suppliers.find((s) => s.id === purchase.supplierId);
     if (sup) {
       this.updateSupplier(sup.id, {
-        totalPurchases: sup.totalPurchases + purchase.grandTotal,
-        dueBalance: sup.dueBalance + purchase.dueAmount,
+        totalPurchases: Number(((sup.totalPurchases || 0) + (purchase.grandTotal || 0)).toFixed(3)),
+        totalPurchased: Number(((sup.totalPurchased ?? sup.totalPurchases ?? 0) + (purchase.grandTotal || 0)).toFixed(3)),
+        totalPaid: Number(((sup.totalPaid || 0) + (purchase.paidAmount || 0)).toFixed(3)),
+        dueBalance: Number(((sup.dueBalance || 0) + (purchase.dueAmount || 0)).toFixed(3)),
+        balanceDue: Number(((sup.balanceDue ?? sup.dueBalance ?? 0) + (purchase.dueAmount || 0)).toFixed(3)),
       });
     }
 
@@ -7633,11 +7636,13 @@ export class StorageRepository {
       this.addPaymentTransaction({
         voucherNo: `SP-${purchaseNumber.replace(/^PO-/, '')}`,
         type: 'supplier_payment',
+        shopId: assignedShopId,
         partyId: purchase.supplierId,
         partyName: purchase.supplierName,
         amount: purchase.paidAmount,
         paymentMethod: purchase.paymentMethod as any,
         referenceInvoice: purchaseNumber,
+        referenceType: 'purchase',
         date: nowStr,
         previousBalance: purchase.grandTotal,
         newBalance: purchase.dueAmount,
@@ -7676,19 +7681,26 @@ export class StorageRepository {
     const sup = this.state.suppliers.find((s) => s.id === po.supplierId);
     if (sup) {
       const prevBal = sup.dueBalance || sup.balanceDue || 0;
-      const updatedBal = Math.max(0, prevBal - payAmount);
-      this.updateSupplier(sup.id, { dueBalance: updatedBal, balanceDue: updatedBal });
+      const updatedBal = Number(Math.max(0, prevBal - payAmount).toFixed(3));
+      const updatedPaid = Number(((sup.totalPaid || 0) + payAmount).toFixed(3));
+      this.updateSupplier(sup.id, {
+        dueBalance: updatedBal,
+        balanceDue: updatedBal,
+        totalPaid: updatedPaid,
+      });
     }
 
     // Record payment transaction
     this.addPaymentTransaction({
       voucherNo: `SP-${Date.now().toString().slice(-5)}`,
       type: 'supplier_payment',
+      shopId: po.shopId || sup?.shopId || this.getActiveShopId(),
       partyId: po.supplierId,
       partyName: po.supplierName,
       amount: payAmount,
       paymentMethod: paymentMethod as any,
       referenceInvoice: po.purchaseNumber,
+      referenceType: 'purchase',
       date: new Date().toISOString().replace('T', ' ').slice(0, 16),
       previousBalance: po.dueAmount + payAmount,
       newBalance: newDueAmount,
@@ -8875,6 +8887,8 @@ export class StorageRepository {
 
     if (directPaidAmount > 0) {
       const invoiceSuffix = invoiceNumber.replace(/^QLP-INV-/, '');
+      const checkoutRefType: PaymentTransaction['referenceType'] =
+        newSale.invoiceType === 'repair' ? 'repair' : 'sale';
       if (newSale.paymentMethod === 'split' && newSale.splitDetails) {
         if ((newSale.splitDetails.cash || 0) > 0) {
           this.addPaymentTransaction({
@@ -8886,6 +8900,7 @@ export class StorageRepository {
             amount: newSale.splitDetails.cash || 0,
             paymentMethod: 'cash',
             referenceInvoice: invoiceNumber,
+            referenceType: checkoutRefType,
             date: nowStr,
             previousBalance: newSale.grandTotal,
             newBalance: newSale.dueAmount,
@@ -8906,6 +8921,7 @@ export class StorageRepository {
             bankAccountName: newSale.bankAccountName,
             bankName: newSale.bankName,
             referenceInvoice: invoiceNumber,
+            referenceType: checkoutRefType,
             date: nowStr,
             previousBalance: newSale.grandTotal,
             newBalance: newSale.dueAmount,
@@ -8926,6 +8942,7 @@ export class StorageRepository {
             bankAccountName: newSale.bankAccountName,
             bankName: newSale.bankName,
             referenceInvoice: invoiceNumber,
+            referenceType: checkoutRefType,
             date: nowStr,
             previousBalance: newSale.grandTotal,
             newBalance: newSale.dueAmount,
@@ -8947,6 +8964,7 @@ export class StorageRepository {
           bankAccountName: isBankPay ? newSale.bankAccountName : undefined,
           bankName: isBankPay ? newSale.bankName : undefined,
           referenceInvoice: invoiceNumber,
+          referenceType: checkoutRefType,
           date: nowStr,
           previousBalance: newSale.grandTotal,
           newBalance: newSale.dueAmount,
@@ -10448,7 +10466,10 @@ export class StorageRepository {
     return Math.max(0, (cust.totalPurchases || 0) - due);
   }
 
-  public addCustomer(cust: Omit<Customer, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>): Customer {
+  public addCustomer(
+    cust: Omit<Customer, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>,
+    options?: { allowSameNameDifferentPhone?: boolean }
+  ): Customer {
     const targetShopId = this.isSuperAdmin()
       ? (cust.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
@@ -10458,11 +10479,14 @@ export class StorageRepository {
     const normalizeLocalPhone = (p?: string) => {
       if (!p) return '';
       const d = p.replace(/\D/g, '');
-      if (d.startsWith('00973')) return d.slice(5);
+      if (d.startsWith('00973') && d.length > 5) return d.slice(5);
       if (d.startsWith('973') && (d.length > 8 || p.trim().startsWith('+973'))) return d.slice(3);
       return d;
     };
-    const inputPhoneDigits = normalizeLocalPhone(cust.phone);
+    const cleanName = (cust.name || '').trim().replace(/\s+/g, ' ');
+    const cleanPhone = (cust.phone || '').trim();
+    const inputPhoneDigits = normalizeLocalPhone(cleanPhone);
+
     if (inputPhoneDigits && inputPhoneDigits.length >= 6) {
       const existingByPhone = this.state.customers.filter(matchesShop).find((c) => {
         const cDigits = normalizeLocalPhone(c.phone);
@@ -10473,26 +10497,38 @@ export class StorageRepository {
         return cDigits === inputPhoneDigits;
       });
       if (existingByPhone) {
-        const newNameClean = (cust.name || '').trim();
         if (
-          newNameClean &&
-          newNameClean.toLowerCase() !== 'walk-in customer' &&
+          cleanName &&
+          cleanName.toLowerCase() !== 'walk-in customer' &&
           (!existingByPhone.name || existingByPhone.name.trim().toLowerCase() === 'walk-in customer')
         ) {
-          return this.updateCustomer(existingByPhone.id, { name: newNameClean }) || existingByPhone;
+          return this.updateCustomer(existingByPhone.id, { name: cleanName }) || existingByPhone;
         }
         return existingByPhone;
       }
     }
 
+    if (!options?.allowSameNameDifferentPhone && !inputPhoneDigits && cleanName && cleanName.toLowerCase() !== 'walk-in customer') {
+      const existingByName = this.state.customers.filter(matchesShop).find(
+        (c) => (c.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === cleanName.toLowerCase()
+      );
+      if (existingByName) {
+        return existingByName;
+      }
+    }
+
     const newCust: Customer = {
       ...cust,
+      name: cleanName || cust.name,
+      phone: cleanPhone,
       id: generateStableUniqueId('cust', inputPhoneDigits ? `${targetShopId}_phone_${inputPhoneDigits}` : undefined),
       shopId: targetShopId,
+      status: cust.status || 'active',
       totalPurchases: 0,
       totalPaid: 0,
       dueBalance: 0,
       balanceDue: 0,
+      advanceBalance: cust.advanceBalance ?? 0,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       lastVisit: new Date().toISOString().split('T')[0],
@@ -10507,8 +10543,10 @@ export class StorageRepository {
     if (!existing || !this.isItemAccessible(existing.shopId)) return undefined;
     if (!this.isSuperAdmin()) delete updates.shopId;
 
-    const oldNameLower = (existing.name || '').trim().toLowerCase();
+    const oldNameLower = (existing.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
     const oldPhoneClean = (existing.phone || '').replace(/\s+/g, '');
+    const custShopId = existing.shopId || 'branch_1';
+    const sameCustShop = (docShopId?: string) => (docShopId || 'branch_1') === custShopId;
 
     const updatedCust: Customer = {
       ...existing,
@@ -10522,17 +10560,27 @@ export class StorageRepository {
     const newName = updatedCust.name;
     const newPhone = updatedCust.phone;
 
-    // Keep all linked historical sales, invoices, payments, and repairs linked to the same customer record
+    // Keep all linked historical sales, invoices, payments, and repairs linked to the same customer record within the same shop
     if (updates.name !== undefined || updates.phone !== undefined) {
+      const hasOtherCustomerId = (docId?: string) => Boolean(docId && docId !== 'cust_walkin' && docId !== id);
+      const oldPhoneDigits = (existing.phone || '').replace(/\D/g, '');
+      const hasConflictingPhone = (docPhone?: string) => {
+        const dDigits = (docPhone || '').replace(/\D/g, '');
+        return oldPhoneDigits.length >= 6 && dDigits.length >= 6 && dDigits.slice(-8) !== oldPhoneDigits.slice(-8);
+      };
+
       this.state.sales = this.state.sales.map((s) => {
         const isLinked =
           s.customerId === id ||
-          (oldNameLower &&
-            oldNameLower !== 'walk-in customer' &&
-            (s.customerName || '').trim().toLowerCase() === oldNameLower) ||
-          (oldPhoneClean &&
-            oldPhoneClean.length >= 6 &&
-            (s.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean);
+          (!hasOtherCustomerId(s.customerId) &&
+            sameCustShop(s.shopId) &&
+            !hasConflictingPhone(s.customerPhone) &&
+            ((oldNameLower &&
+              oldNameLower !== 'walk-in customer' &&
+              (s.customerName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldNameLower) ||
+              (oldPhoneClean &&
+                oldPhoneClean.length >= 6 &&
+                (s.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean)));
         if (isLinked) {
           return {
             ...s,
@@ -10547,12 +10595,15 @@ export class StorageRepository {
       this.state.invoices = (this.state.invoices || []).map((inv) => {
         const isLinked =
           inv.customerId === id ||
-          (oldNameLower &&
-            oldNameLower !== 'walk-in customer' &&
-            (inv.customerName || '').trim().toLowerCase() === oldNameLower) ||
-          (oldPhoneClean &&
-            oldPhoneClean.length >= 6 &&
-            (inv.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean);
+          (!hasOtherCustomerId(inv.customerId) &&
+            sameCustShop(inv.shopId) &&
+            !hasConflictingPhone(inv.customerPhone) &&
+            ((oldNameLower &&
+              oldNameLower !== 'walk-in customer' &&
+              (inv.customerName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldNameLower) ||
+              (oldPhoneClean &&
+                oldPhoneClean.length >= 6 &&
+                (inv.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean)));
         if (isLinked) {
           return {
             ...inv,
@@ -10567,10 +10618,12 @@ export class StorageRepository {
       this.state.payments = (this.state.payments || []).map((p) => {
         const isLinked =
           p.partyId === id ||
-          (p.type !== 'supplier_payment' &&
+          (!hasOtherCustomerId(p.partyId) &&
+            sameCustShop(p.shopId) &&
+            p.type !== 'supplier_payment' &&
             oldNameLower &&
             oldNameLower !== 'walk-in customer' &&
-            (p.partyName || '').trim().toLowerCase() === oldNameLower);
+            (p.partyName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldNameLower);
         if (isLinked) {
           return {
             ...p,
@@ -10584,10 +10637,15 @@ export class StorageRepository {
       this.state.repairs = (this.state.repairs || []).map((r) => {
         const isLinked =
           r.customerId === id ||
-          (oldNameLower && (r.customerName || '').trim().toLowerCase() === oldNameLower) ||
-          (oldPhoneClean &&
-            oldPhoneClean.length >= 6 &&
-            (r.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean);
+          (!hasOtherCustomerId(r.customerId) &&
+            sameCustShop(r.shopId) &&
+            !hasConflictingPhone(r.customerPhone) &&
+            ((oldNameLower &&
+              oldNameLower !== 'walk-in customer' &&
+              (r.customerName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldNameLower) ||
+              (oldPhoneClean &&
+                oldPhoneClean.length >= 6 &&
+                (r.customerPhone || '').replace(/\s+/g, '') === oldPhoneClean)));
         if (isLinked) {
           return {
             ...r,
@@ -10642,20 +10700,31 @@ export class StorageRepository {
       };
     }
 
-    const nameLower = (cust.name || '').trim().toLowerCase();
+    const nameLower = (cust.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
     const isWalkInName = nameLower === 'walk-in customer';
+    const custShop = cust.shopId || 'branch_1';
+    const custPhoneDigits = (cust.phone || '').replace(/\D/g, '');
+    const unlinkedCustMatch = (docShop?: string, docId?: string, docName?: string, docPhone?: string) => {
+      if (docId && docId !== 'cust_walkin' && docId !== id) return false;
+      if ((docShop || 'branch_1') !== custShop) return false;
+      const dDigits = (docPhone || '').replace(/\D/g, '');
+      if (custPhoneDigits.length >= 6 && dDigits.length >= 6) {
+        return dDigits.slice(-8) === custPhoneDigits.slice(-8);
+      }
+      return !isWalkInName && Boolean(nameLower) && (docName || '').trim().replace(/\s+/g, ' ').toLowerCase() === nameLower;
+    };
     const hasDue = (cust.balanceDue || 0) > 0.0001 || (cust.dueBalance || 0) > 0.0001;
     const hasSales = this.state.sales.some(
-      (s) => s.customerId === id || (!isWalkInName && nameLower && (s.customerName || '').trim().toLowerCase() === nameLower)
+      (s) => s.customerId === id || unlinkedCustMatch(s.shopId, s.customerId, s.customerName, s.customerPhone)
     );
     const hasInvoices = (this.state.invoices || []).some(
-      (inv) => inv.customerId === id || (!isWalkInName && nameLower && (inv.customerName || '').trim().toLowerCase() === nameLower)
+      (inv) => inv.customerId === id || unlinkedCustMatch(inv.shopId, inv.customerId, inv.customerName, inv.customerPhone)
     );
     const hasPayments = (this.state.payments || []).some(
-      (p) => p.partyId === id || (!isWalkInName && nameLower && (p.partyName || '').trim().toLowerCase() === nameLower)
+      (p) => p.partyId === id || (p.type !== 'supplier_payment' && unlinkedCustMatch(p.shopId, p.partyId, p.partyName))
     );
     const hasRepairs = (this.state.repairs || []).some(
-      (r) => r.customerId === id || (!isWalkInName && nameLower && (r.customerName || '').trim().toLowerCase() === nameLower)
+      (r) => r.customerId === id || unlinkedCustMatch(r.shopId, r.customerId, r.customerName, r.customerPhone)
     );
     const hasAdvanceHistory =
       (cust.advanceBalance || 0) > 0.0001 ||
@@ -11349,20 +11418,43 @@ export class StorageRepository {
     return this.getState().suppliers;
   }
 
-  public addSupplier(sup: Omit<Supplier, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>): Supplier {
+  public addSupplier(
+    sup: Omit<Supplier, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>,
+    options?: { allowSameNameDifferentPhone?: boolean }
+  ): Supplier {
     const targetShopId = this.isSuperAdmin()
       ? (sup.shopId || this.resolveNewItemShopId())
       : this.getActiveShopId();
     const isMain = targetShopId === 'branch_1';
     const matchesShop = (s: Supplier) => s.shopId === targetShopId || (!s.shopId && isMain);
 
-    const cleanCompany = (sup.companyName || sup.name || '').trim();
-    const cleanPhone = (sup.phone || '').replace(/\D/g, '');
+    const normalizeLocalPhone = (p?: string) => {
+      if (!p) return '';
+      const d = p.replace(/\D/g, '');
+      if (d.startsWith('00973') && d.length > 5) return d.slice(5);
+      if (d.startsWith('973') && (d.length > 8 || p.trim().startsWith('+973'))) return d.slice(3);
+      return d;
+    };
+
+    const cleanCompany = (sup.companyName || sup.name || '').trim().replace(/\s+/g, ' ');
+    const cleanPhone = (sup.phone || '').trim();
+    const inputPhoneDigits = normalizeLocalPhone(cleanPhone);
+
     const existing = this.state.suppliers.filter(matchesShop).find((s) => {
-      const sName = (s.companyName || s.name || '').trim().toLowerCase();
-      const sPhone = (s.phone || '').replace(/\D/g, '');
-      if (cleanCompany && sName === cleanCompany.toLowerCase()) return true;
-      if (cleanPhone && cleanPhone.length >= 6 && sPhone.length >= 6 && sPhone.slice(-8) === cleanPhone.slice(-8)) {
+      const sName = (s.companyName || s.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const sPhoneDigits = normalizeLocalPhone(s.phone);
+      const phoneMatches =
+        Boolean(inputPhoneDigits) &&
+        Boolean(sPhoneDigits) &&
+        (inputPhoneDigits.length >= 8 && sPhoneDigits.length >= 8
+          ? sPhoneDigits.slice(-8) === inputPhoneDigits.slice(-8)
+          : sPhoneDigits === inputPhoneDigits);
+      if (phoneMatches) return true;
+      if (
+        !options?.allowSameNameDifferentPhone &&
+        cleanCompany &&
+        sName === cleanCompany.toLowerCase()
+      ) {
         return true;
       }
       return false;
@@ -11373,15 +11465,23 @@ export class StorageRepository {
 
     const newSup: Supplier = {
       ...sup,
-      id: generateStableUniqueId('sup', cleanCompany ? `${targetShopId}_co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}` : undefined),
+      id: generateStableUniqueId(
+        'sup',
+        cleanCompany
+          ? `${targetShopId}_co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}${inputPhoneDigits ? `_${inputPhoneDigits}` : ''}`
+          : undefined
+      ),
       shopId: targetShopId,
       name: cleanCompany,
       companyName: cleanCompany,
+      phone: cleanPhone,
       totalPurchases: 0,
       totalPurchased: 0,
+      totalPaid: 0,
       dueBalance: 0,
       balanceDue: 0,
-      status: 'active',
+      advanceBalance: sup.advanceBalance ?? 0,
+      status: sup.status || 'active',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
@@ -11395,12 +11495,15 @@ export class StorageRepository {
     if (!existing || !this.isItemAccessible(existing.shopId)) return undefined;
     if (!this.isSuperAdmin()) delete updates.shopId;
 
-    const oldCompanyLower = (existing.companyName || existing.name || '').trim().toLowerCase();
+    const oldCompanyLower = (existing.companyName || existing.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const supShopId = existing.shopId || 'branch_1';
+    const sameSupShop = (docShopId?: string) => (docShopId || 'branch_1') === supShopId;
+
     const nextCompanyName =
       updates.companyName !== undefined
-        ? updates.companyName.trim()
+        ? updates.companyName.trim().replace(/\s+/g, ' ')
         : updates.name !== undefined
-        ? updates.name.trim()
+        ? updates.name.trim().replace(/\s+/g, ' ')
         : existing.companyName;
 
     const updatedSup: Supplier = {
@@ -11414,12 +11517,16 @@ export class StorageRepository {
 
     this.state.suppliers = this.state.suppliers.map((s) => (s.id === id ? updatedSup : s));
 
-    // Keep all historical Purchases, Supplier Payments, Products, and IMEI records linked to the same supplier
+    // Keep all historical Purchases, Supplier Payments, Products, and IMEI records linked to the same supplier within the same shop
     if (nextCompanyName && nextCompanyName.toLowerCase() !== oldCompanyLower) {
+      const hasOtherSupId = (docId?: string) => Boolean(docId && docId !== id);
       this.state.purchases = (this.state.purchases || []).map((p) => {
         const isLinked =
           p.supplierId === id ||
-          (oldCompanyLower && (p.supplierName || p.supplier || '').trim().toLowerCase() === oldCompanyLower);
+          (!hasOtherSupId(p.supplierId) &&
+            sameSupShop(p.shopId) &&
+            oldCompanyLower &&
+            (p.supplierName || p.supplier || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldCompanyLower);
         if (isLinked) {
           return {
             ...p,
@@ -11434,9 +11541,11 @@ export class StorageRepository {
       this.state.payments = (this.state.payments || []).map((pay) => {
         const isLinked =
           pay.partyId === id ||
-          (pay.type === 'supplier_payment' &&
+          (!hasOtherSupId(pay.partyId) &&
+            sameSupShop(pay.shopId) &&
+            pay.type === 'supplier_payment' &&
             oldCompanyLower &&
-            (pay.partyName || '').trim().toLowerCase() === oldCompanyLower);
+            (pay.partyName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldCompanyLower);
         if (isLinked) {
           return {
             ...pay,
@@ -11450,8 +11559,10 @@ export class StorageRepository {
       this.state.products = (this.state.products || []).map((prod) => {
         const isLinked =
           prod.supplierId === id ||
-          (oldCompanyLower &&
-            (prod.supplierName || prod.supplier || '').trim().toLowerCase() === oldCompanyLower);
+          (!hasOtherSupId(prod.supplierId) &&
+            sameSupShop(prod.shopId) &&
+            oldCompanyLower &&
+            (prod.supplierName || prod.supplier || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldCompanyLower);
         if (isLinked) {
           return {
             ...prod,
@@ -11466,7 +11577,10 @@ export class StorageRepository {
       this.state.product_imei = (this.state.product_imei || []).map((im) => {
         const isLinked =
           im.supplierId === id ||
-          (oldCompanyLower && (im.supplierName || '').trim().toLowerCase() === oldCompanyLower);
+          (!hasOtherSupId(im.supplierId) &&
+            sameSupShop(im.shopId) &&
+            oldCompanyLower &&
+            (im.supplierName || '').trim().replace(/\s+/g, ' ').toLowerCase() === oldCompanyLower);
         if (isLinked) {
           return {
             ...im,
@@ -11520,19 +11634,25 @@ export class StorageRepository {
       };
     }
 
-    const companyLower = (sup.companyName || sup.name || '').trim().toLowerCase();
+    const companyLower = (sup.companyName || sup.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const supShop = sup.shopId || 'branch_1';
+    const unlinkedSupMatch = (docShop?: string, docId?: string, docName?: string) => {
+      if (docId && docId !== id) return false;
+      if ((docShop || 'branch_1') !== supShop) return false;
+      return Boolean(companyLower) && (docName || '').trim().replace(/\s+/g, ' ').toLowerCase() === companyLower;
+    };
     const hasDue = (sup.balanceDue || 0) > 0.0001 || (sup.dueBalance || 0) > 0.0001;
     const hasPurchases = (this.state.purchases || []).some(
-      (p) => p.supplierId === id || (companyLower && (p.supplierName || p.supplier || '').trim().toLowerCase() === companyLower)
+      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
     );
     const hasPayments = (this.state.payments || []).some(
-      (p) => p.partyId === id || (companyLower && (p.partyName || '').trim().toLowerCase() === companyLower)
+      (p) => p.partyId === id || (p.type === 'supplier_payment' && unlinkedSupMatch(p.shopId, p.partyId, p.partyName))
     );
     const hasProducts = (this.state.products || []).some(
-      (p) => p.supplierId === id || (companyLower && (p.supplierName || p.supplier || '').trim().toLowerCase() === companyLower)
+      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
     );
     const hasImeis = (this.state.product_imei || []).some(
-      (im) => im.supplierId === id || (companyLower && (im.supplierName || '').trim().toLowerCase() === companyLower)
+      (im) => im.supplierId === id || unlinkedSupMatch(im.shopId, im.supplierId, im.supplierName)
     );
     const hasAdvanceHistory =
       (sup.advanceBalance || 0) > 0.0001 ||
@@ -14857,31 +14977,50 @@ export class StorageRepository {
       }
     });
 
-    // 4. Ensure each active unpaid invoice has a valid customer record
+    // 4. Ensure each active unpaid invoice has a valid customer record (scoped strictly by shopId, ID-first lookup)
     activeUnpaidInvoices.forEach((inv) => {
-      const invNameLower = (inv.customerName || '').trim().toLowerCase();
-      let cust = this.state.customers.find(
-        (c) =>
-          c.id === inv.customerId ||
-          (invNameLower &&
-            invNameLower !== 'walk-in customer' &&
-            c.name.trim().toLowerCase() === invNameLower)
-      );
-      if (!cust && inv.customerName && inv.customerName.trim().length > 0) {
+      const invShop = inv.shopId || 'branch_1';
+      const invNameLower = (inv.customerName || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const invPhoneDigits = (inv.customerPhone || '').replace(/\D/g, '');
+      let cust =
+        inv.customerId && inv.customerId !== 'cust_walkin'
+          ? this.state.customers.find((c) => c.id === inv.customerId)
+          : undefined;
+      if (!cust && invPhoneDigits.length >= 6) {
+        cust = this.state.customers.find((c) => {
+          if ((c.shopId || 'branch_1') !== invShop) return false;
+          const cDigits = (c.phone || '').replace(/\D/g, '');
+          return cDigits.length >= 6 && cDigits.slice(-8) === invPhoneDigits.slice(-8);
+        });
+      }
+      if (!cust && invNameLower && invNameLower !== 'walk-in customer') {
+        cust = this.state.customers.find((c) => {
+          if ((c.shopId || 'branch_1') !== invShop) return false;
+          const cDigits = (c.phone || '').replace(/\D/g, '');
+          if (invPhoneDigits.length >= 6 && cDigits.length >= 6 && cDigits.slice(-8) !== invPhoneDigits.slice(-8)) {
+            return false;
+          }
+          return (c.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === invNameLower;
+        });
+      }
+      if (!cust && inv.customerName && inv.customerName.trim().length > 0 && invNameLower !== 'walk-in customer') {
         const newCust: Customer = {
           id: inv.customerId && inv.customerId !== 'cust_walkin' ? inv.customerId : `cust_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+          shopId: invShop,
+          status: 'active',
           name: inv.customerName,
           phone: inv.customerPhone || '',
           totalPurchases: inv.grandTotal,
           totalPaid: inv.paidAmount,
           dueBalance: inv.dueAmount,
           balanceDue: inv.dueAmount,
+          advanceBalance: 0,
           createdAt: (inv.issueDate || new Date().toISOString()).split('T')[0],
           lastVisit: (inv.issueDate || new Date().toISOString()).split('T')[0],
         };
         this.state.customers.push(newCust);
         inv.customerId = newCust.id;
-      } else if (cust && inv.customerId !== cust.id) {
+      } else if (cust && (!inv.customerId || inv.customerId === 'cust_walkin')) {
         inv.customerId = cust.id;
       }
 
@@ -14898,35 +15037,64 @@ export class StorageRepository {
       }
     });
 
-    // 5. Reconcile Customer Balances strictly from real unpaid sales/invoices
+    // 5. Reconcile Customer Balances strictly from real unpaid sales/invoices & unlinked credit notes (scoped by shopId)
     this.state.customers = this.state.customers.map((c) => {
-      const cNameLower = (c.name || '').trim().toLowerCase();
-      const isWalkInName = cNameLower === 'walk-in customer';
+      const custShop = c.shopId || 'branch_1';
+      const cNameLower = (c.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const isWalkInName = !cNameLower || cNameLower === 'walk-in customer';
+      const cPhoneDigits = (c.phone || '').replace(/\D/g, '');
+
+      const matchesByIdOrShop = (
+        docShopId: string | undefined,
+        docCustomerId: string | undefined,
+        docCustomerName: string | undefined,
+        docCustomerPhone?: string | undefined
+      ) => {
+        if (docCustomerId === c.id) return true;
+        if (docCustomerId && docCustomerId !== 'cust_walkin' && docCustomerId !== c.id) return false;
+        if ((docShopId || 'branch_1') !== custShop) return false;
+        const dPhone = (docCustomerPhone || '').replace(/\D/g, '');
+        if (cPhoneDigits.length >= 6 && dPhone.length >= 6) {
+          return dPhone.slice(-8) === cPhoneDigits.slice(-8);
+        }
+        return (
+          !isWalkInName &&
+          Boolean(docCustomerName) &&
+          docCustomerName!.trim().replace(/\s+/g, ' ').toLowerCase() === cNameLower
+        );
+      };
+
       const unpaidInvs = this.state.invoices.filter(
         (inv) =>
           inv.status !== 'refunded' &&
           (inv.dueAmount || 0) > 0.0001 &&
-          (inv.customerId === c.id ||
-            (!isWalkInName && inv.customerName && inv.customerName.trim().toLowerCase() === cNameLower))
+          matchesByIdOrShop(inv.shopId, inv.customerId, inv.customerName, inv.customerPhone)
       );
 
-      const totalDue = unpaidInvs.reduce((sum, inv) => sum + (inv.dueAmount || 0), 0);
+      const unlinkedCredits = (this.state.credit_notes || [])
+        .filter(
+          (cn) =>
+            !cn.invoiceId &&
+            !cn.invoiceNumber &&
+            matchesByIdOrShop(cn.shopId, cn.customerId, cn.customerName, cn.customerPhone)
+        )
+        .reduce((sum, cn) => sum + (cn.amount || 0), 0);
+
+      const totalDue = Math.max(0, unpaidInvs.reduce((sum, inv) => sum + (inv.dueAmount || 0), 0) - unlinkedCredits);
       const roundedDue = Number(totalDue.toFixed(3));
 
       // Calculate lifetime purchases from all non-refunded sales
       const custSales = this.state.sales.filter(
         (s) =>
           s.status !== 'refunded' &&
-          (s.customerId === c.id ||
-            (!isWalkInName && s.customerName && s.customerName.trim().toLowerCase() === cNameLower))
+          matchesByIdOrShop(s.shopId, s.customerId, s.customerName, s.customerPhone)
       );
       const totalPurchasesCalc = custSales.reduce((sum, s) => sum + (s.grandTotal || 0), 0);
       const custRepairs = (this.state.repairs || []).filter(
         (r) =>
           r.status !== 'cancelled' &&
           r.revenueRecorded &&
-          (r.customerId === c.id ||
-            (!isWalkInName && r.customerName && r.customerName.trim().toLowerCase() === cNameLower))
+          matchesByIdOrShop(r.shopId, r.customerId, r.customerName, r.customerPhone)
       );
       const totalRepairsCalc = custRepairs.reduce((sum, r) => sum + (r.finalCost || 0), 0);
       const totalPurchases =
@@ -14959,9 +15127,17 @@ export class StorageRepository {
       .filter((inv) => inv.status !== 'refunded' && (inv.dueAmount || 0) > 0.0001)
       .forEach((inv) => {
         seenInvoices.add(inv.invoiceNumber);
-        const cust = currentData.customers.find(
-          (c) => c.id === inv.customerId || (inv.customerName && c.name.toLowerCase() === inv.customerName.toLowerCase())
-        );
+        const invShop = inv.shopId || 'branch_1';
+        const cust =
+          (inv.customerId && inv.customerId !== 'cust_walkin'
+            ? currentData.customers.find((c) => c.id === inv.customerId)
+            : undefined) ||
+          currentData.customers.find(
+            (c) =>
+              (c.shopId || 'branch_1') === invShop &&
+              inv.customerName &&
+              c.name.trim().toLowerCase() === inv.customerName.trim().toLowerCase()
+          );
         const customerPhone = inv.customerPhone || cust?.phone || '-';
         const customerName = inv.customerName || cust?.name || 'Customer';
         const rawDate = inv.issueDate || inv.date || inv.createdAt || '';
@@ -14998,9 +15174,17 @@ export class StorageRepository {
       .filter((s) => s.status !== 'refunded' && (s.dueAmount || 0) > 0.0001 && !seenInvoices.has(s.invoiceNumber))
       .forEach((s) => {
         seenInvoices.add(s.invoiceNumber);
-        const cust = currentData.customers.find(
-          (c) => c.id === s.customerId || (s.customerName && c.name.toLowerCase() === s.customerName.toLowerCase())
-        );
+        const sShop = s.shopId || 'branch_1';
+        const cust =
+          (s.customerId && s.customerId !== 'cust_walkin'
+            ? currentData.customers.find((c) => c.id === s.customerId)
+            : undefined) ||
+          currentData.customers.find(
+            (c) =>
+              (c.shopId || 'branch_1') === sShop &&
+              s.customerName &&
+              c.name.trim().toLowerCase() === s.customerName.trim().toLowerCase()
+          );
         const customerPhone = s.customerPhone || cust?.phone || '-';
         const customerName = s.customerName || cust?.name || 'Customer';
         const rawDate = s.date || s.createdAt || '';
@@ -15050,9 +15234,17 @@ export class StorageRepository {
     if (!cust && targetInvoiceNo) {
       const inv = this.state.invoices.find((i) => i.invoiceNumber === targetInvoiceNo);
       if (inv) {
-        cust = this.state.customers.find(
-          (c) => c.id === inv.customerId || (inv.customerName && c.name.toLowerCase() === inv.customerName.toLowerCase())
-        );
+        const invShop = inv.shopId || 'branch_1';
+        cust =
+          (inv.customerId && inv.customerId !== 'cust_walkin'
+            ? this.state.customers.find((c) => c.id === inv.customerId)
+            : undefined) ||
+          this.state.customers.find(
+            (c) =>
+              (c.shopId || 'branch_1') === invShop &&
+              inv.customerName &&
+              c.name.trim().toLowerCase() === inv.customerName.trim().toLowerCase()
+          );
       }
     }
 
@@ -15123,13 +15315,29 @@ export class StorageRepository {
       remainingToAllocate = Math.max(0, Number((remainingToAllocate - allocDone).toFixed(3)));
     }
 
-    // Allocate any remaining collected amount across oldest outstanding sales/invoices for this customer
+    // Allocate any remaining collected amount across oldest outstanding sales/invoices for this customer (ID-first + shop-scoped)
     if (remainingToAllocate > 0) {
+      const custShop = cust.shopId || 'branch_1';
+      const custNameLower = (cust.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+      const custPhoneDigits = (cust.phone || '').replace(/\D/g, '');
+      const matchesCustDoc = (docShop?: string, docCustId?: string, docName?: string, docPhone?: string) => {
+        if (docCustId === cust!.id) return true;
+        if (docCustId && docCustId !== 'cust_walkin' && docCustId !== cust!.id) return false;
+        if ((docShop || 'branch_1') !== custShop) return false;
+        const dDigits = (docPhone || '').replace(/\D/g, '');
+        if (custPhoneDigits.length >= 6 && dDigits.length >= 6) {
+          return dDigits.slice(-8) === custPhoneDigits.slice(-8);
+        }
+        return (
+          custNameLower !== 'walk-in customer' &&
+          Boolean(docName) &&
+          docName!.trim().replace(/\s+/g, ' ').toLowerCase() === custNameLower
+        );
+      };
+
       let remainingForSales = remainingToAllocate;
       this.state.sales = this.state.sales.map((sale) => {
-        const isCustSale =
-          sale.customerId === cust.id ||
-          (sale.customerName && sale.customerName.toLowerCase() === cust.name.toLowerCase());
+        const isCustSale = matchesCustDoc(sale.shopId, sale.customerId, sale.customerName, sale.customerPhone);
         if (isCustSale && sale.dueAmount > 0 && remainingForSales > 0) {
           const alloc = Math.min(remainingForSales, sale.dueAmount);
           remainingForSales = Math.max(0, Number((remainingForSales - alloc).toFixed(3)));
@@ -15155,9 +15363,7 @@ export class StorageRepository {
 
       let remainingForInvoices = remainingToAllocate;
       this.state.invoices = this.state.invoices.map((inv) => {
-        const isCustInv =
-          inv.customerId === cust.id ||
-          (inv.customerName && inv.customerName.toLowerCase() === cust.name.toLowerCase());
+        const isCustInv = matchesCustDoc(inv.shopId, inv.customerId, inv.customerName, inv.customerPhone);
         if (isCustInv && inv.dueAmount > 0 && remainingForInvoices > 0) {
           const alloc = Math.min(remainingForInvoices, inv.dueAmount);
           remainingForInvoices = Math.max(0, Number((remainingForInvoices - alloc).toFixed(3)));
@@ -15220,16 +15426,24 @@ export class StorageRepository {
     if (!sup || !this.isItemAccessible(sup.shopId)) return;
 
     const prevBal = sup.dueBalance || sup.balanceDue || 0;
-    const newBal = Math.max(0, prevBal - amount);
-    this.updateSupplier(sup.id, { dueBalance: newBal, balanceDue: newBal });
+    const payAmt = Number(Math.max(0, amount).toFixed(3));
+    const newBal = Number(Math.max(0, prevBal - payAmt).toFixed(3));
+    const newPaid = Number(((sup.totalPaid || 0) + payAmt).toFixed(3));
+    this.updateSupplier(sup.id, {
+      dueBalance: newBal,
+      balanceDue: newBal,
+      totalPaid: newPaid,
+    });
 
     this.addPaymentTransaction({
       voucherNo: `SP-SETTLE-${sup.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(-8)}-${Date.now().toString(36).toUpperCase()}`,
       type: 'supplier_payment',
+      shopId: sup.shopId || this.getActiveShopId(),
       partyId: sup.id,
       partyName: sup.companyName,
-      amount,
+      amount: payAmt,
       paymentMethod: paymentMethod as any,
+      referenceType: 'account_settlement',
       date: new Date().toISOString().replace('T', ' ').slice(0, 16),
       previousBalance: prevBal,
       newBalance: newBal,
@@ -22794,12 +23008,16 @@ export class StorageRepository {
 
       // If it's a supplier due payment
       if (p.type === 'supplier_payment' && p.referenceType !== 'consignment_settlement') {
-        const sup = this.state.suppliers.find(
-          (s) => s.id === p.partyId || (p.partyName && s.companyName.toLowerCase() === p.partyName.toLowerCase())
-        );
+        const pShop = p.shopId || 'branch_1';
+        const sup =
+          (p.partyId ? this.state.suppliers.find((s) => s.id === p.partyId) : undefined) ||
+          this.state.suppliers.find(
+            (s) => (s.shopId || 'branch_1') === pShop && p.partyName && s.companyName.toLowerCase() === p.partyName.toLowerCase()
+          );
         if (sup) {
           const newDue = Number(((sup.dueBalance || sup.balanceDue || 0) + pAmount).toFixed(3));
-          this.updateSupplier(sup.id, { dueBalance: newDue, balanceDue: newDue });
+          const newPaid = Math.max(0, Number(((sup.totalPaid || 0) - pAmount).toFixed(3)));
+          this.updateSupplier(sup.id, { dueBalance: newDue, balanceDue: newDue, totalPaid: newPaid });
         }
 
         this.state.payments = this.state.payments.filter((_, idx) => idx !== paymentIdx);
@@ -23139,12 +23357,19 @@ export class StorageRepository {
 
       // If supplier payment
       if (payment.type === 'supplier_payment' && payment.referenceType !== 'consignment_settlement') {
-        const sup = this.state.suppliers.find(
-          (s) => s.id === payment.partyId || (payment.partyName && s.companyName.toLowerCase() === payment.partyName.toLowerCase())
-        );
+        const payShop = payment.shopId || 'branch_1';
+        const sup =
+          (payment.partyId ? this.state.suppliers.find((s) => s.id === payment.partyId) : undefined) ||
+          this.state.suppliers.find(
+            (s) =>
+              (s.shopId || 'branch_1') === payShop &&
+              payment.partyName &&
+              s.companyName.toLowerCase() === payment.partyName.toLowerCase()
+          );
         if (sup) {
           const newDue = Math.max(0, Number(((sup.dueBalance || sup.balanceDue || 0) - diff).toFixed(3)));
-          this.updateSupplier(sup.id, { dueBalance: newDue, balanceDue: newDue });
+          const newPaid = Math.max(0, Number(((sup.totalPaid || 0) + diff).toFixed(3)));
+          this.updateSupplier(sup.id, { dueBalance: newDue, balanceDue: newDue, totalPaid: newPaid });
         }
       }
 
@@ -23769,11 +23994,17 @@ export class StorageRepository {
       this.lastConsignmentSubmissionKey = params.submissionKey;
     }
 
-    const supplier = (this.state.suppliers || []).find(
-      (s) =>
-        s.id === params.supplierId ||
-        (params.supplierName && s.companyName.trim().toLowerCase() === params.supplierName.trim().toLowerCase())
-    );
+    const supplier =
+      (params.supplierId
+        ? (this.state.suppliers || []).find((s) => s.id === params.supplierId)
+        : undefined) ||
+      (this.state.suppliers || []).find(
+        (s) =>
+          (this.getActiveShopId() === 'all_shops' ||
+            (s.shopId || 'branch_1') === (this.getActiveShopId() || 'branch_1')) &&
+          params.supplierName &&
+          s.companyName.trim().toLowerCase() === params.supplierName.trim().toLowerCase()
+      );
     if (!supplier) {
       return {
         success: false,

@@ -216,13 +216,118 @@ export function belongsToPartyShop(recordShopId: string | undefined, activeShopI
   return recordShopId === activeShopId;
 }
 
+export function normalizePartyName(v?: string): string {
+  return (v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function normalizePartyPhone(v?: string): string {
+  if (!v) return '';
+  const d = v.replace(/\D/g, '');
+  if (!d) return '';
+  if (d.startsWith('00973') && d.length > 5) return d.slice(5);
+  if (d.startsWith('973') && (d.length > 8 || v.trim().startsWith('+973'))) return d.slice(3);
+  return d;
+}
+
 function normName(v?: string): string {
-  return (v || '').trim().toLowerCase();
+  return normalizePartyName(v);
 }
 
 function normPhoneDigits(v?: string): string {
-  const d = (v || '').replace(/\D/g, '');
+  const d = normalizePartyPhone(v);
   return d.length >= 6 ? d.slice(-8) : d;
+}
+
+export function partyPhonesMatch(a?: string, b?: string): boolean {
+  const na = normalizePartyPhone(a);
+  const nb = normalizePartyPhone(b);
+  if (!na || !nb) return false;
+  if (na.length < 6 || nb.length < 6) return na === nb;
+  if (na.length >= 8 && nb.length >= 8) return na.slice(-8) === nb.slice(-8);
+  return na === nb;
+}
+
+export interface PartyDuplicateCheckResult<T> {
+  exactMatch: T | null;
+  phoneMatch: T | null;
+  nameMatch: T | null;
+}
+
+export function findCustomerDuplicates(
+  customers: Customer[],
+  params: {
+    name: string;
+    phone: string;
+    shopId?: string;
+    excludeId?: string;
+  }
+): PartyDuplicateCheckResult<Customer> {
+  const targetName = normalizePartyName(params.name);
+  const isWalkIn = !targetName || targetName === 'walk-in customer';
+  const targetPhone = normalizePartyPhone(params.phone);
+  const scoped = (customers || []).filter(
+    (c) => c.id !== params.excludeId && belongsToPartyShop(c.shopId, params.shopId)
+  );
+
+  let exactMatch: Customer | null = null;
+  let phoneMatch: Customer | null = null;
+  let nameMatch: Customer | null = null;
+
+  for (const c of scoped) {
+    const cName = normalizePartyName(c.name);
+    const sameName = Boolean(targetName && cName && targetName === cName);
+    const samePhone = Boolean(targetPhone && partyPhonesMatch(params.phone, c.phone));
+
+    if (sameName && samePhone && !exactMatch) {
+      exactMatch = c;
+    }
+    if (samePhone && !phoneMatch) {
+      phoneMatch = c;
+    }
+    if (!isWalkIn && sameName && !samePhone && !nameMatch) {
+      nameMatch = c;
+    }
+  }
+
+  return { exactMatch, phoneMatch, nameMatch };
+}
+
+export function findSupplierDuplicates(
+  suppliers: Supplier[],
+  params: {
+    name: string;
+    phone: string;
+    shopId?: string;
+    excludeId?: string;
+  }
+): PartyDuplicateCheckResult<Supplier> {
+  const targetName = normalizePartyName(params.name);
+  const targetPhone = normalizePartyPhone(params.phone);
+  const scoped = (suppliers || []).filter(
+    (s) => s.id !== params.excludeId && belongsToPartyShop(s.shopId, params.shopId)
+  );
+
+  let exactMatch: Supplier | null = null;
+  let phoneMatch: Supplier | null = null;
+  let nameMatch: Supplier | null = null;
+
+  for (const s of scoped) {
+    const sName = normalizePartyName(s.companyName || s.name);
+    const sameName = Boolean(targetName && sName && targetName === sName);
+    const samePhone = Boolean(targetPhone && partyPhonesMatch(params.phone, s.phone));
+
+    if (sameName && samePhone && !exactMatch) {
+      exactMatch = s;
+    }
+    if (samePhone && !phoneMatch) {
+      phoneMatch = s;
+    }
+    if (sameName && !samePhone && !nameMatch) {
+      nameMatch = s;
+    }
+  }
+
+  return { exactMatch, phoneMatch, nameMatch };
 }
 
 export function matchesCustomerRecord(
@@ -237,16 +342,23 @@ export function matchesCustomerRecord(
 ): boolean {
   const recId = rec.customerId || rec.partyId;
   if (recId && recId === customer.id) return true;
-  if (recId && recId !== customer.id) return false;
+  if (recId && recId !== customer.id && recId !== 'cust_walkin') return false;
 
   const custName = normName(customer.name);
   const isWalkIn = !custName || custName === 'walk-in customer';
   const rName = normName(rec.customerName || rec.partyName);
-  if (!isWalkIn && custName && rName && custName === rName) return true;
-
   const cPhone = normPhoneDigits(customer.phone);
   const rPhone = normPhoneDigits(rec.customerPhone);
-  if (cPhone && rPhone && cPhone === rPhone) return true;
+
+  if (!isWalkIn && custName && rName && custName === rName) {
+    // If both carry a valid mobile number and they conflict, do not mis-link different parties with the same name
+    if (cPhone.length >= 6 && rPhone.length >= 6 && cPhone !== rPhone) {
+      return false;
+    }
+    return true;
+  }
+
+  if (cPhone.length >= 6 && rPhone.length >= 6 && cPhone === rPhone) return true;
 
   return false;
 }
@@ -259,6 +371,7 @@ export function matchesSupplierRecord(
     supplierName?: string;
     supplier?: string;
     partyName?: string;
+    supplierPhone?: string;
   }
 ): boolean {
   const recId = rec.supplierId || rec.partyId;
@@ -267,7 +380,17 @@ export function matchesSupplierRecord(
 
   const supName = normName(supplier.companyName || supplier.name);
   const rName = normName(rec.supplierName || rec.supplier || rec.partyName);
-  if (supName && rName && supName === rName) return true;
+  const sPhone = normPhoneDigits(supplier.phone);
+  const rPhone = normPhoneDigits(rec.supplierPhone);
+
+  if (supName && rName && supName === rName) {
+    if (sPhone.length >= 6 && rPhone.length >= 6 && sPhone !== rPhone) {
+      return false;
+    }
+    return true;
+  }
+
+  if (sPhone.length >= 6 && rPhone.length >= 6 && sPhone === rPhone) return true;
 
   return false;
 }
@@ -325,8 +448,15 @@ export function computeCustomerSummary(
   const totalPurchasedFromSales = roundBHD(activeSales.reduce((sum, s) => sum + (s.grandTotal || 0), 0));
   const totalPaidFromSales = roundBHD(activeSales.reduce((sum, s) => sum + (s.paidAmount || 0), 0));
   const dueFromSales = roundBHD(activeSales.reduce((sum, s) => sum + (s.dueAmount || 0), 0));
+  const unlinkedCreditTotal = roundBHD(
+    custCredits
+      .filter((cn) => !cn.invoiceId && !cn.invoiceNumber)
+      .reduce((sum, cn) => sum + (cn.amount || 0), 0)
+  );
+  const effectiveDueFromSales = roundBHD(Math.max(0, dueFromSales - unlinkedCreditTotal));
+  const storedDue = roundBHD(Math.max(0, customer.dueBalance ?? customer.balanceDue ?? 0));
 
-  const dueBalance = roundBHD(Math.max(customer.dueBalance ?? customer.balanceDue ?? 0, dueFromSales > 0 ? dueFromSales : 0));
+  const dueBalance = roundBHD(Math.max(storedDue, effectiveDueFromSales));
   const advanceBalance = roundBHD(Math.max(0, customer.advanceBalance || 0));
   const totalPurchased = activeSales.length > 0 ? totalPurchasedFromSales : roundBHD(customer.totalPurchases || 0);
   const totalPaid =
@@ -397,18 +527,20 @@ export function computeSupplierSummary(
   const totalPaidFromPOs = roundBHD(supPurchases.reduce((sum, po) => sum + (po.paidAmount || 0), 0));
   const dueFromPOs = roundBHD(supPurchases.reduce((sum, po) => sum + (po.dueAmount || 0), 0));
 
-  const payableBalance = roundBHD(
-    Math.max(supplier.dueBalance ?? supplier.balanceDue ?? 0, dueFromPOs > 0 ? dueFromPOs : 0)
+  const supPayments = (state.payments || []).filter(
+    (p) =>
+      belongsToPartyShop(p.shopId, targetShop) &&
+      p.type === 'supplier_payment' &&
+      p.referenceType !== 'supplier_advance_deposit' &&
+      p.referenceType !== 'supplier_advance_refund' &&
+      p.referenceType !== 'advance_reversal' &&
+      matchesSupplierRecord(supplier, { partyId: p.partyId, partyName: p.partyName })
   );
-  const advanceBalance = roundBHD(Math.max(0, supplier.advanceBalance || 0));
-  const totalPurchased =
-    supPurchases.length > 0
-      ? totalPurchasedFromPOs
-      : roundBHD(supplier.totalPurchases ?? supplier.totalPurchased ?? 0);
-  const totalPaid =
-    supPurchases.length > 0
-      ? totalPaidFromPOs
-      : roundBHD(supplier.totalPaid ?? Math.max(0, totalPurchased - payableBalance));
+  const unlinkedSupPaymentsTotal = roundBHD(
+    supPayments
+      .filter((p) => !p.referenceInvoice)
+      .reduce((sum, p) => sum + (p.amount || 0), 0)
+  );
 
   const purchaseReturns = (state.stock_movements || []).filter(
     (sm) =>
@@ -416,6 +548,27 @@ export function computeSupplierSummary(
       sm.movementType === 'purchase_return' &&
       supPurchases.some((po) => po.id === sm.referenceId || po.purchaseNumber === sm.referenceNumber)
   );
+  const purchaseReturnsTotal = roundBHD(
+    purchaseReturns.reduce(
+      (sum, rm) => sum + roundBHD(rm.totalValue || Math.abs(rm.quantity || 0) * (rm.unitCost || 0)),
+      0
+    )
+  );
+
+  const effectiveDueFromPOs = roundBHD(
+    Math.max(0, dueFromPOs - unlinkedSupPaymentsTotal - purchaseReturnsTotal)
+  );
+  const storedDue = roundBHD(Math.max(0, supplier.dueBalance ?? supplier.balanceDue ?? 0));
+  const payableBalance = roundBHD(Math.max(storedDue, effectiveDueFromPOs));
+  const advanceBalance = roundBHD(Math.max(0, supplier.advanceBalance || 0));
+  const totalPurchased =
+    supPurchases.length > 0
+      ? totalPurchasedFromPOs
+      : roundBHD(supplier.totalPurchases ?? supplier.totalPurchased ?? 0);
+  const totalPaid =
+    supPurchases.length > 0
+      ? roundBHD(totalPaidFromPOs + unlinkedSupPaymentsTotal)
+      : roundBHD(supplier.totalPaid ?? Math.max(0, totalPurchased - payableBalance));
 
   const lastPurchaseDate = supPurchases
     .map((po) => extractDateOnly(po.date || po.createdAt))
@@ -506,11 +659,12 @@ export function buildCustomerFullLedger(
       p.referenceType === 'advance_deposit' ||
       p.referenceType === 'advance_refund' ||
       p.referenceType === 'advance_reversal' ||
+      p.referenceType === 'account_settlement' ||
       p.type === 'refund'
     ) {
       return;
     }
-    if (p.referenceInvoice && (p.referenceType === 'sale' || p.referenceType === 'repair')) {
+    if (p.referenceInvoice) {
       directPaymentsByInvoice.set(
         p.referenceInvoice,
         roundBHD((directPaymentsByInvoice.get(p.referenceInvoice) || 0) + (p.amount || 0))
@@ -1014,11 +1168,40 @@ export function buildSupplierFullLedger(
 
   const rawEvents: Array<Omit<PartyLedgerEntry, 'runningDueBalance' | 'runningAdvanceBalance'>> = [];
 
-  const paidOnPoVouchers = new Set<string>(
-    payments
-      .filter((p) => p.referenceInvoice && p.referenceType !== 'supplier_advance_deposit' && p.referenceType !== 'advance_reversal')
-      .map((p) => p.referenceInvoice!)
-  );
+  const paidVouchersByPo = new Map<string, number>();
+  const advanceVoucherPoRefs = new Set<string>();
+  payments.forEach((p) => {
+    if (
+      p.referenceType === 'supplier_advance_deposit' ||
+      p.referenceType === 'supplier_advance_refund' ||
+      p.referenceType === 'advance_reversal'
+    ) {
+      return;
+    }
+    if (p.referenceInvoice) {
+      paidVouchersByPo.set(
+        p.referenceInvoice,
+        roundBHD((paidVouchersByPo.get(p.referenceInvoice) || 0) + (p.amount || 0))
+      );
+      if ((p.paymentMethod as string) === 'supplier_advance') {
+        advanceVoucherPoRefs.add(p.referenceInvoice);
+      }
+    }
+  });
+  advances.forEach((adv) => {
+    if (
+      adv.type === 'deduction' &&
+      !adv.isReversal &&
+      adv.status !== 'reversed' &&
+      adv.purchaseNumber &&
+      !advanceVoucherPoRefs.has(adv.purchaseNumber)
+    ) {
+      paidVouchersByPo.set(
+        adv.purchaseNumber,
+        roundBHD((paidVouchersByPo.get(adv.purchaseNumber) || 0) + (adv.amount || 0))
+      );
+    }
+  });
 
   purchases.forEach((po, idx) => {
     const pDate = extractDateOnly(po.date || po.createdAt);
@@ -1048,9 +1231,10 @@ export function buildSupplierFullLedger(
       dueAmount: roundBHD(po.dueAmount || 0),
     });
 
-    // If initial paid amount on PO doesn't have an explicit PaymentTransaction row
-    if ((po.paidAmount || 0) > 0 && !paidOnPoVouchers.has(po.purchaseNumber)) {
-      const paidAmt = roundBHD(po.paidAmount || 0);
+    // If initial paid amount on PO exceeds explicit PaymentTransaction vouchers (and advance deductions), synthesize difference
+    const voucherSum = paidVouchersByPo.get(po.purchaseNumber) || 0;
+    const missingPoPay = roundBHD((po.paidAmount || 0) - voucherSum);
+    if (missingPoPay > 0.001) {
       rawEvents.push({
         id: `po_pay_${po.id}`,
         date: pDate,
@@ -1060,8 +1244,8 @@ export function buildSupplierFullLedger(
         typeLabel: 'Payment at Purchase',
         reference: po.purchaseNumber,
         paymentMethod: po.paymentMethod,
-        amount: paidAmt,
-        dueDelta: -paidAmt,
+        amount: missingPoPay,
+        dueDelta: -missingPoPay,
         advanceDelta: 0,
         statusTag: 'Paid',
         notes: `Initial payment for ${po.purchaseNumber}`,
@@ -1069,12 +1253,13 @@ export function buildSupplierFullLedger(
     }
   });
 
-  // Payment vouchers (excluding advance_deposit / reversal)
+  // Payment vouchers (excluding advance deposits/refunds/reversals AND supplier_advance payments which are represented in advances loop)
   payments.forEach((p, idx) => {
     if (
       p.referenceType === 'supplier_advance_deposit' ||
       p.referenceType === 'supplier_advance_refund' ||
-      p.referenceType === 'advance_reversal'
+      p.referenceType === 'advance_reversal' ||
+      (p.paymentMethod as string) === 'supplier_advance'
     ) {
       return;
     }
