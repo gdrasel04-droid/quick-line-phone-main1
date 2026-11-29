@@ -984,8 +984,14 @@ class SyncService {
     const activeShopId = storage.getActiveShopId() || 'branch_1';
     const revision = storage.getLocalRevision();
     const nowIso = new Date().toISOString();
+    const isCoalescedShopMutation = actionType === 'shop_mutation';
+    const opId = isCoalescedShopMutation
+      ? `pending_shop_mutation_${activeShopId}`
+      : `op_${activeShopId}_${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
-    this.pendingQueueCount = Math.max(1, this.pendingQueueCount + 1);
+    this.pendingQueueCount = isCoalescedShopMutation
+      ? Math.max(1, this.pendingQueueCount)
+      : Math.max(1, this.pendingQueueCount + 1);
     try {
       localStorage.setItem('quickline_pending_sync_v1', 'true');
     } catch {}
@@ -994,7 +1000,7 @@ class SyncService {
     // Persist operation durably in IndexedDB sync_queue so it survives full app restart offline
     void idbStorage
       .enqueueSyncOperation({
-        id: `op_${activeShopId}_${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: opId,
         shopId: activeShopId,
         actionType,
         summary,
@@ -1237,6 +1243,8 @@ class SyncService {
         pullSuccessful &&
         (hadPendingChanges || !shopManifestExists || (isSuper && !globalManifestExists));
       const revisionAtPushStart = storage.getLocalRevision();
+      const pushSnapshotAtIso = new Date().toISOString();
+      const pushedCleanScopes = new Set<string>();
 
       if (shouldPush && auth.currentUser) {
         const currentUid = auth.currentUser.uid;
@@ -1251,7 +1259,12 @@ class SyncService {
         for (const qItem of queuedBeforeSync) {
           if (qItem.shopId && qItem.shopId !== 'all') {
             pendingShopIds.add(qItem.shopId);
+          } else if (!qItem.shopId && cleanShopId !== 'all') {
+            pendingShopIds.add(activeShopId);
           }
+        }
+        if (pendingShopIds.size === 0 && cleanShopId === 'all') {
+          pendingShopIds.add(storage.resolveNewItemShopId() || 'branch_1');
         }
 
         for (const pushShopId of pendingShopIds) {
@@ -1264,6 +1277,7 @@ class SyncService {
             userEmail: currentUserEmail,
             nowIso,
           });
+          pushedCleanScopes.add(cleanSyncScopeId(pushShopId));
         }
 
         // Super Admin publishes global consolidated 'all' as sharded manifest_all (never monolithic snapshot_all)
@@ -1276,18 +1290,38 @@ class SyncService {
             userEmail: currentUserEmail,
             nowIso,
           });
+          pushedCleanScopes.add('all');
         }
       }
 
       // Flush any queued offline public QR invoices in the background
       await flushPendingPublicInvoices();
 
-      // Remove ONLY queue entries up to revisionAtPushStart AFTER shard + manifest writes confirmed
-      const idsToClear = queuedBeforeSync
-        .filter((item) => (item.revision || 0) <= revisionAtPushStart)
-        .map((item) => item.id);
-      if (idsToClear.length > 0) {
-        await idbStorage.removeSyncOperations(idsToClear);
+      // Remove queuedBeforeSync items ONLY for scopes whose shard + manifest push succeeded,
+      // while preserving any coalesced entry updated concurrently after pushSnapshotAtIso
+      if (queuedBeforeSync.length > 0 && pushedCleanScopes.size > 0) {
+        const currentLiveQueue = await idbStorage.getPendingSyncQueue();
+        const liveById = new Map(currentLiveQueue.map((item) => [item.id, item]));
+
+        const idsToClear = queuedBeforeSync
+          .filter((item) => {
+            const itemCleanScope = cleanSyncScopeId(item.shopId || activeShopId || 'branch_1');
+            const scopeWasPushed =
+              pushedCleanScopes.has(itemCleanScope) || pushedCleanScopes.has('all');
+            if (!scopeWasPushed) return false;
+
+            const liveItem = liveById.get(item.id);
+            if (liveItem && liveItem.updatedAt && liveItem.updatedAt > pushSnapshotAtIso) {
+              // Concurrent edit arrived while this upload was in flight — keep queued for next sync
+              return false;
+            }
+            return (item.revision || 0) <= revisionAtPushStart || item.queuedAt <= pushSnapshotAtIso;
+          })
+          .map((item) => item.id);
+
+        if (idsToClear.length > 0) {
+          await idbStorage.removeSyncOperations(idsToClear);
+        }
       }
 
       const remainingQueue = await idbStorage.getPendingSyncQueue();

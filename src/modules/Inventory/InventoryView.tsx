@@ -28,6 +28,9 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   Barcode,
+  Warehouse,
+  FileText,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Product, ProductIMEI, PhoneStatus, PhoneCondition } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -36,10 +39,19 @@ import { ProductModal } from './components/ProductModal';
 import { PhoneModal } from './components/PhoneModal';
 import { StockAdjustmentModal } from './components/StockAdjustmentModal';
 import { StockTransferModal } from './components/StockTransferModal';
+import { GodownsSection } from './components/GodownsSection';
 import { SparePartsView, isSparePartProduct } from './components/SparePartsView';
 import { ItemHistoryAdjustmentView } from './components/ItemHistoryAdjustmentView';
 import { ItemHistoryModal } from './components/ItemHistoryModal';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import {
+  getAllLocationsAvailabilityForProduct,
+  getShopLocationOptions,
+} from '../../utils/godownStockHelpers';
+import {
+  downloadReportPdf,
+  exportReportToExcel,
+} from '../../utils/universalReportExporter';
 
 export type InventoryTabType =
   | 'all_products'
@@ -48,6 +60,7 @@ export type InventoryTabType =
   | 'spare_parts'
   | 'low_stock'
   | 'out_of_stock'
+  | 'godowns'
   | 'item_history_adjustment'
   | 'stock_adjustment'
   | 'stock_transfer'
@@ -82,7 +95,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       'out_of_stock',
     ];
     if (canAdvancedInventory) {
-      baseTabs.push('stock_transfer');
+      baseTabs.push('godowns', 'stock_transfer');
     }
     const filtered = baseTabs.filter((t) => storage.isTabAllowed('inventory', t));
     return filtered.length > 0 ? filtered : (['all_products'] as InventoryTabType[]);
@@ -134,6 +147,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [transferProduct, setTransferProduct] = useState<Product | null>(null);
+  const [transferInitialFromLocationId, setTransferInitialFromLocationId] = useState<string | undefined>(undefined);
+  const [transferSearch, setTransferSearch] = useState('');
+  const [transferLocationFilter, setTransferLocationFilter] = useState<string>('all');
 
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
@@ -798,6 +814,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </button>
         )}
 
+        {canAdvancedInventory && allowedInventoryTabs.includes('godowns') && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('godowns')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+              activeTab === 'godowns'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+            }`}
+          >
+            <Warehouse className="w-3.5 h-3.5" />
+            <span>Godowns</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono ${
+                activeTab === 'godowns' ? 'bg-slate-700 text-slate-100' : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              {1 + (state.godowns || []).length}
+            </span>
+          </button>
+        )}
+
         {canAdvancedInventory && allowedInventoryTabs.includes('stock_transfer') && (
           <button
             type="button"
@@ -819,6 +857,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           ========================================================================= */}
       {activeTab !== 'mobile_phones' &&
         activeTab !== 'spare_parts' &&
+        activeTab !== 'godowns' &&
         activeTab !== 'item_history_adjustment' &&
         activeTab !== 'stock_adjustment' &&
         activeTab !== 'stock_transfer' &&
@@ -931,6 +970,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           {p.location && (
                             <div className="text-[10px] text-slate-400">
                               Shelf: {p.location}
+                            </div>
+                          )}
+                          {(state.godowns || []).length > 0 && p.category !== 'services' && (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {getAllLocationsAvailabilityForProduct(p, state.godowns || [])
+                                .filter((loc) => loc.availableQty > 0)
+                                .map((loc) => (
+                                  <span
+                                    key={loc.locationId}
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold ${
+                                      loc.isMainShowroom
+                                        ? 'bg-blue-50 text-blue-700 border border-blue-100'
+                                        : 'bg-teal-50 text-teal-700 border border-teal-100'
+                                    }`}
+                                  >
+                                    {loc.locationName}: {loc.availableQty}
+                                  </span>
+                                ))}
                             </div>
                           )}
                         </td>
@@ -1402,82 +1459,376 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
 
       {/* =========================================================================
-          VIEW 4: STOCK TRANSFER VIEW (Internal relocations)
+          VIEW: GODOWNS & WAREHOUSE LOCATIONS
           ========================================================================= */}
-      {activeTab === 'stock_transfer' && (
-        <div className="space-y-4">
-          <div className="bg-teal-50 border border-teal-200 rounded-2xl p-4 text-teal-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-            <div>
-              <h3 className="font-bold text-sm text-teal-950 flex items-center gap-2">
-                <ArrowRightLeft className="w-4 h-4 text-teal-700" />
-                Internal Stock Relocation &amp; Shelf Transfers
-              </h3>
-              <p className="text-xs text-teal-700 mt-0.5">
-                Relocate stock between front retail display showcases, wall fixtures, and backroom storage cabinets.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setTransferProduct(null);
-                setTransferModalOpen(true);
-              }}
-              className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs shadow-xs transition-colors shrink-0"
-            >
-              New Stock Transfer
-            </button>
-          </div>
-
-          {/* Current Shelf Locations Table */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-3.5 border-b border-slate-100 flex items-center justify-between">
-              <span className="font-bold text-xs text-slate-800">Current Item Locations</span>
-              <span className="text-[11px] text-slate-500">Track where each item is currently stored</span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
-                    <th className="p-3">Product Name</th>
-                    <th className="p-3">Category</th>
-                    <th className="p-3 text-center">Available Stock</th>
-                    <th className="p-3">Current Location</th>
-                    <th className="p-3 text-right">Transfer Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs">
-                  {state.products.map((p) => (
-                    <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="p-3 font-bold text-slate-900">{p.name}</td>
-                      <td className="p-3 capitalize text-slate-600">{p.category.replace('_', ' ')}</td>
-                      <td className="p-3 text-center font-mono font-bold text-slate-900">
-                        {p.quantity ?? p.stock} {p.unit || 'pcs'}
-                      </td>
-                      <td className="p-3">
-                        <span className="px-2.5 py-1 bg-slate-100 text-slate-800 rounded-lg text-xs font-semibold">
-                          {p.location || 'Showcase 1'}
-                        </span>
-                      </td>
-                      <td className="p-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTransferProduct(p);
-                            setTransferModalOpen(true);
-                          }}
-                          className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors"
-                        >
-                          Transfer Location
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+      {activeTab === 'godowns' && (
+        <GodownsSection
+          onOpenTransferForLocation={(locationId) => {
+            setTransferProduct(null);
+            setTransferInitialFromLocationId(locationId);
+            setTransferModalOpen(true);
+          }}
+          onViewGodownReport={
+            onNavigate
+              ? (locationId) =>
+                  onNavigate(
+                    'reports',
+                    locationId ? `godown_reports:${locationId}` : 'godown_reports'
+                  )
+              : undefined
+          }
+        />
       )}
+
+      {/* =========================================================================
+          VIEW 4: STOCK TRANSFER VIEW (Multi-Godown Transfers & Transfer History)
+          ========================================================================= */}
+      {activeTab === 'stock_transfer' && (() => {
+        const allTransfers = storage.getStockTransfers();
+        const locationOptions = getShopLocationOptions(state.godowns || [], { activeOnly: false });
+        const filteredTransfers = allTransfers.filter((t) => {
+          if (
+            transferLocationFilter !== 'all' &&
+            t.fromLocationId !== transferLocationFilter &&
+            t.toLocationId !== transferLocationFilter
+          ) {
+            return false;
+          }
+          if (transferSearch.trim()) {
+            const q = transferSearch.toLowerCase().trim();
+            return (
+              t.transferNumber.toLowerCase().includes(q) ||
+              t.productName.toLowerCase().includes(q) ||
+              (t.sku || '').toLowerCase().includes(q) ||
+              t.fromLocationName.toLowerCase().includes(q) ||
+              t.toLocationName.toLowerCase().includes(q) ||
+              (t.remarks || '').toLowerCase().includes(q)
+            );
+          }
+          return true;
+        });
+
+        const handleExportTransferPdf = async () => {
+          const shopId = storage.getActiveShopId();
+          const shopSettings = storage.getShopSettings(shopId);
+          await downloadReportPdf({
+            title: 'Multi-Godown Stock Transfer History',
+            subtitle: 'Main Showroom & Warehouse Relocation Register',
+            periodLabel: `Total Transfers: ${filteredTransfers.length}`,
+            settings: shopSettings,
+            shopName: shopSettings.shopName || 'QUICK BILL',
+            orientation: 'landscape',
+            fileName: `stock-transfers-${new Date().toISOString().slice(0, 10)}.pdf`,
+            summaryCards: [
+              { label: 'Total Transfers', value: String(filteredTransfers.length), tone: 'blue' },
+              {
+                label: 'Units Moved',
+                value: String(filteredTransfers.reduce((s, t) => s + (t.quantity || 0), 0)),
+                tone: 'emerald',
+              },
+            ],
+            sections: [
+              {
+                title: 'Transfer Log',
+                columns: [
+                  { key: 'transferNumber', label: 'Transfer #', widthRatio: 1.3 },
+                  { key: 'date', label: 'Date', widthRatio: 1 },
+                  { key: 'productName', label: 'Item Name', widthRatio: 2 },
+                  { key: 'fromLocationName', label: 'Source Location', widthRatio: 1.4 },
+                  { key: 'toLocationName', label: 'Destination Location', widthRatio: 1.4 },
+                  { key: 'quantity', label: 'Qty', align: 'right', widthRatio: 0.7 },
+                  { key: 'status', label: 'Status', widthRatio: 0.9 },
+                  { key: 'remarks', label: 'Remarks', widthRatio: 1.5 },
+                ],
+                rows: filteredTransfers.map((t) => ({
+                  transferNumber: t.transferNumber,
+                  date: t.date,
+                  productName: t.productName,
+                  fromLocationName: t.fromLocationName,
+                  toLocationName: t.toLocationName,
+                  quantity: `${t.quantity} ${t.unit || 'pcs'}`,
+                  status: t.status.toUpperCase(),
+                  remarks: t.remarks || '—',
+                })),
+                emptyMessage: 'No stock transfers recorded yet.',
+              },
+            ],
+          });
+        };
+
+        const handleExportTransferExcel = () => {
+          const shopId = storage.getActiveShopId();
+          const shopSettings = storage.getShopSettings(shopId);
+          exportReportToExcel({
+            fileName: `stock-transfers-${new Date().toISOString().slice(0, 10)}.xlsx`,
+            reportTitle: 'Multi-Godown Stock Transfer History',
+            shopName: shopSettings.shopName || 'QUICK BILL',
+            periodLabel: `Total Transfers: ${filteredTransfers.length}`,
+            summaryRows: [
+              { label: 'Total Transfers', value: filteredTransfers.length },
+              {
+                label: 'Total Units Transferred',
+                value: filteredTransfers.reduce((s, t) => s + (t.quantity || 0), 0),
+              },
+            ],
+            sheets: [
+              {
+                sheetName: 'Stock Transfers',
+                title: 'Multi-Godown Stock Transfer Register',
+                headers: [
+                  'Transfer #',
+                  'Date',
+                  'Item Name',
+                  'SKU',
+                  'Source Location',
+                  'Destination Location',
+                  'Quantity',
+                  'Unit',
+                  'Cost Value (BHD)',
+                  'Status',
+                  'Remarks',
+                  'Performed By',
+                ],
+                rows: filteredTransfers.map((t) => [
+                  t.transferNumber,
+                  t.date,
+                  t.productName,
+                  t.sku || '',
+                  t.fromLocationName,
+                  t.toLocationName,
+                  t.quantity,
+                  t.unit || 'pcs',
+                  Number((t.totalValue || 0).toFixed(3)),
+                  t.status.toUpperCase(),
+                  t.remarks || '',
+                  t.performedByName || '',
+                ]),
+              },
+            ],
+          });
+        };
+
+        return (
+          <div className="space-y-4">
+            <div className="bg-teal-50 border border-teal-200 rounded-2xl p-4 text-teal-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-sm text-teal-950 flex items-center gap-2">
+                  <ArrowRightLeft className="w-4 h-4 text-teal-700" />
+                  Godown &amp; Main Showroom Stock Transfers
+                </h3>
+                <p className="text-xs text-teal-700 mt-0.5">
+                  Move inventory between Main Showroom and warehouses with live available quantity checks.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('godowns')}
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-teal-100 text-teal-900 border border-teal-300 font-bold text-xs transition-colors cursor-pointer"
+                >
+                  Manage Godowns ({1 + (state.godowns || []).length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransferProduct(null);
+                    setTransferInitialFromLocationId(undefined);
+                    setTransferModalOpen(true);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-bold text-xs shadow-xs transition-colors shrink-0 cursor-pointer"
+                >
+                  + New Stock Transfer
+                </button>
+              </div>
+            </div>
+
+            {/* Transfer History Table */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              <div className="p-3.5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div>
+                  <span className="font-bold text-xs text-slate-900 block">
+                    Stock Transfer History ({filteredTransfers.length})
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    Complete audit trail of showroom and godown stock movements
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={transferSearch}
+                      onChange={(e) => setTransferSearch(e.target.value)}
+                      placeholder="Search transfer #, item, remarks..."
+                      className="pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg text-xs focus:ring-2 focus:ring-teal-500 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    value={transferLocationFilter}
+                    onChange={(e) => setTransferLocationFilter(e.target.value)}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white text-slate-700"
+                  >
+                    <option value="all">All Locations</option>
+                    {locationOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleExportTransferPdf}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportTransferExcel}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Excel</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                      <th className="p-3">Transfer #</th>
+                      <th className="p-3">Date</th>
+                      <th className="p-3">Item Name</th>
+                      <th className="p-3">Source Location</th>
+                      <th className="p-3">Destination Location</th>
+                      <th className="p-3 text-center">Quantity</th>
+                      <th className="p-3">Remarks</th>
+                      <th className="p-3 text-center">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {filteredTransfers.map((t) => (
+                      <tr key={t.id} className="hover:bg-slate-50/80 transition-colors">
+                        <td className="p-3 font-mono font-bold text-teal-700 whitespace-nowrap">
+                          {t.transferNumber}
+                        </td>
+                        <td className="p-3 font-mono text-slate-600 whitespace-nowrap">{t.date}</td>
+                        <td className="p-3">
+                          <div className="font-bold text-slate-900">{t.productName}</div>
+                          {t.sku && <div className="text-[10px] font-mono text-slate-400">{t.sku}</div>}
+                        </td>
+                        <td className="p-3">
+                          <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 font-semibold text-[11px]">
+                            {t.fromLocationName}
+                          </span>
+                        </td>
+                        <td className="p-3">
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold text-[11px]">
+                            {t.toLocationName}
+                          </span>
+                        </td>
+                        <td className="p-3 text-center font-mono font-bold text-slate-900 whitespace-nowrap">
+                          {t.quantity} {t.unit || 'pcs'}
+                        </td>
+                        <td className="p-3 text-slate-600 text-[11px] max-w-xs truncate">
+                          {t.remarks || '—'}
+                        </td>
+                        <td className="p-3 text-center">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              t.status === 'cancelled'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {t.status}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {filteredTransfers.length === 0 && (
+                  <div className="text-center py-8 text-slate-400 text-xs">
+                    No stock transfers recorded yet. Click &quot;+ New Stock Transfer&quot; to relocate stock.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Current Location Breakdown per Item */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              <div className="p-3.5 border-b border-slate-100 flex items-center justify-between">
+                <span className="font-bold text-xs text-slate-800">Current Item Stock by Location</span>
+                <span className="text-[11px] text-slate-500">Live units across Main Showroom &amp; Godowns</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                      <th className="p-3">Product Name</th>
+                      <th className="p-3">Category</th>
+                      <th className="p-3 text-center">Total Stock</th>
+                      <th className="p-3">Location Breakdown</th>
+                      <th className="p-3 text-right">Transfer Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-xs">
+                    {state.products
+                      .filter((p) => p.category !== 'services')
+                      .map((p) => {
+                        const breakdown = getAllLocationsAvailabilityForProduct(p, state.godowns || []);
+                        return (
+                          <tr key={p.id} className="hover:bg-slate-50/80 transition-colors">
+                            <td className="p-3 font-bold text-slate-900">{p.name}</td>
+                            <td className="p-3 capitalize text-slate-600">{p.category.replace('_', ' ')}</td>
+                            <td className="p-3 text-center font-mono font-bold text-slate-900">
+                              {p.quantity ?? p.stock} {p.unit || 'pcs'}
+                            </td>
+                            <td className="p-3">
+                              <div className="flex flex-wrap gap-1.5">
+                                {breakdown.map((loc) => (
+                                  <span
+                                    key={loc.locationId}
+                                    className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
+                                      loc.availableQty > 0
+                                        ? loc.isMainShowroom
+                                          ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                          : 'bg-teal-50 text-teal-800 border-teal-200'
+                                        : 'bg-slate-50 text-slate-400 border-slate-200'
+                                    }`}
+                                  >
+                                    {loc.locationName}: <span className="font-mono font-bold">{loc.availableQty}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="p-3 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTransferProduct(p);
+                                  setTransferInitialFromLocationId(undefined);
+                                  setTransferModalOpen(true);
+                                }}
+                                className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer"
+                              >
+                                Transfer Stock
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* =========================================================================
           VIEW 5: STOCK MOVEMENT HISTORY (Table 17 audit trail)
@@ -1584,7 +1935,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           <span className="font-bold text-slate-900">{m.newStock}</span>
                         </td>
                         <td className="p-3 font-mono text-xs font-semibold text-blue-600">
-                          {m.referenceNumber || 'N/A'}
+                          <div>{m.referenceNumber || 'N/A'}</div>
+                          {(m.fromLocationName || m.toLocationName || m.locationName) && (
+                            <div className="text-[10px] font-sans font-semibold text-teal-700 mt-0.5">
+                              {m.fromLocationName && m.toLocationName
+                                ? `${m.fromLocationName} → ${m.toLocationName}`
+                                : m.locationName}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3">
                           {m.imeiNumbers && m.imeiNumbers.length > 0 ? (
@@ -1655,7 +2013,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         isOpen={transferModalOpen}
         product={transferProduct}
         allProducts={state.products}
-        onClose={() => setTransferModalOpen(false)}
+        initialFromLocationId={transferInitialFromLocationId}
+        onClose={() => {
+          setTransferModalOpen(false);
+          setTransferInitialFromLocationId(undefined);
+        }}
         onTransfer={handleCommitTransfer}
       />
 

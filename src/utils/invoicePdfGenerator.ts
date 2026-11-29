@@ -1249,6 +1249,13 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
               doc.setFontSize(itemFontSize - 0.6);
               subLines.push(...doc.splitTextToSize(imeiText, colItemW - 1));
             }
+            if (item.sourceLocationName && item.stockType !== 'consignment') {
+              doc.setFont('helvetica', 'normal');
+              doc.setFontSize(itemFontSize - 0.6);
+              subLines.push(
+                ...doc.splitTextToSize(`Stock: ${safePdfText(item.sourceLocationName)}`, colItemW - 1)
+              );
+            }
 
             const discSubBlockH = disp.hasDiscount ? 4.8 : 0;
 
@@ -1365,6 +1372,13 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
               doc.setFont('helvetica', 'normal');
               doc.setFontSize(itemFontSize - 0.8);
               subLines.push(...doc.splitTextToSize(imeiText, colItemW - 1));
+            }
+            if (item.sourceLocationName && item.stockType !== 'consignment') {
+              doc.setFont('helvetica', 'normal');
+              doc.setFontSize(itemFontSize - 0.8);
+              subLines.push(
+                ...doc.splitTextToSize(`Stock: ${safePdfText(item.sourceLocationName)}`, colItemW - 1)
+              );
             }
 
             const discSubBlockH = disp.hasDiscount ? 5.2 : 0;
@@ -2191,6 +2205,13 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.setFontSize(6.8);
           skuLines.push(...doc.splitTextToSize(`SKU: ${safePdfText(item.sku)}`, cDesc - 4));
         }
+        if (item.sourceLocationName && item.stockType !== 'consignment') {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(6.8);
+          skuLines.push(
+            ...doc.splitTextToSize(`Stock Source: ${safePdfText(item.sourceLocationName)}`, cDesc - 4)
+          );
+        }
 
         const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 3.4 + 1.4 : 0;
         const imeiBlockH = imeiLines.length > 0 ? imeiLines.length * 3.2 + 1.4 : 0;
@@ -2396,6 +2417,13 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           doc.setFont('helvetica', 'normal');
           doc.setFontSize(6.8);
           skuLines.push(...doc.splitTextToSize(`SKU: ${safePdfText(item.sku)}`, cDesc - 4));
+        }
+        if (item.sourceLocationName && item.stockType !== 'consignment') {
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(6.8);
+          skuLines.push(
+            ...doc.splitTextToSize(`Stock Source: ${safePdfText(item.sourceLocationName)}`, cDesc - 4)
+          );
         }
 
         const warrantyBlockH = warrantyLines.length > 0 ? warrantyLines.length * 3.4 + 1.4 : 0;
@@ -3891,6 +3919,9 @@ export function resolveDetailedInvoiceItemMetadata(
     }
     if (item.warranty || matchedProduct?.warranty) {
       descParts.push(`Warranty: ${item.warranty || matchedProduct?.warranty}`);
+    }
+    if (item.sourceLocationName && item.stockType !== 'consignment') {
+      descParts.push(`Stock: ${item.sourceLocationName}`);
     }
     if (matchedProduct?.description) {
       descParts.push(matchedProduct.description);

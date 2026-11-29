@@ -18,7 +18,15 @@ import { POSNewCustomerModal } from './POSNewCustomerModal';
 import { POSQuickCustomerModal } from './POSQuickCustomerModal';
 import { POSHoldModal } from './POSHoldModal';
 import { POSReturnsModal } from './POSReturnsModal';
+import { StockLocationPickerModal } from './StockLocationPickerModal';
 import { ProductModal } from '../../Inventory/components/ProductModal';
+import {
+  MAIN_SHOWROOM_ID,
+  MAIN_SHOWROOM_NAME,
+  getAllLocationsAvailabilityForProduct,
+  getLocationAvailableQty,
+  resolveLocationName,
+} from '../../../utils/godownStockHelpers';
 import {
   ShoppingCart,
   Calendar,
@@ -58,6 +66,7 @@ import {
   MessageCircle,
   DollarSign,
   Building2,
+  MapPin,
 } from 'lucide-react';
 
 interface NewSaleModalProps {
@@ -234,6 +243,14 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const [holdModalOpen, setHoldModalOpen] = useState(false);
   const [returnsModalOpen, setReturnsModalOpen] = useState(false);
   const [newItemModalOpen, setNewItemModalOpen] = useState(false);
+  const [locationPickerState, setLocationPickerState] = useState<{
+    isOpen: boolean;
+    mode: 'insufficient_showroom' | 'switch_location';
+    product: Product;
+    requestedQty: number;
+    editingCartIndex?: number;
+    specificImei?: string;
+  } | null>(null);
 
   // Keep selectedCartIndex within bounds when cart changes
   useEffect(() => {
@@ -280,6 +297,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     userModifiedSettlementDateRef.current = false;
     setActiveProductForImei(null);
     setEditingCartItemIndex(null);
+    setLocationPickerState(null);
     setNotification(null);
     userModifiedDateTimeRef.current = false;
     const current = getLocalFormattedDateTime();
@@ -328,7 +346,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         quickCustomerModalOpen ||
         holdModalOpen ||
         returnsModalOpen ||
-        newItemModalOpen;
+        newItemModalOpen ||
+        Boolean(locationPickerState?.isOpen);
 
       if (e.key === 'Escape') {
         // If sub-modals open, let them close first
@@ -339,6 +358,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
           setHoldModalOpen(false);
           setReturnsModalOpen(false);
           setNewItemModalOpen(false);
+          setLocationPickerState(null);
           return;
         }
         e.preventDefault();
@@ -421,6 +441,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     holdModalOpen,
     returnsModalOpen,
     newItemModalOpen,
+    locationPickerState,
     cart,
     selectedCartIndex,
     lastSavedSale,
@@ -430,6 +451,11 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
   const currentShopId = storage.isSuperAdmin()
     ? storage.resolveNewItemShopId()
     : storage.getActiveShopId();
+
+  const shopGodowns = useMemo(
+    () => (state.godowns || []).filter((g) => !g.shopId || g.shopId === currentShopId),
+    [state.godowns, currentShopId]
+  );
 
   const eligibleShopStaff = useMemo(() => {
     return storage.getEligibleShopStaff(currentShopId);
@@ -732,6 +758,179 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     }, 4500);
   };
 
+  const getCartAllocatedByLocation = (
+    productId: string,
+    excludeCartIndex?: number
+  ): Record<string, number> => {
+    const map: Record<string, number> = {};
+    cart.forEach((it, idx) => {
+      if (excludeCartIndex !== undefined && idx === excludeCartIndex) return;
+      if (it.productId !== productId) return;
+      if (it.stockType === 'consignment' || it.consignmentStockId) return;
+      const locId = it.sourceLocationId || MAIN_SHOWROOM_ID;
+      map[locId] = Number(((map[locId] || 0) + (Number(it.quantity) || 0)).toFixed(3));
+    });
+    return map;
+  };
+
+  const commitProductLocationToCart = (
+    product: Product,
+    locId: string,
+    locName: string,
+    qtyToCommit: number,
+    specificImei?: string,
+    editingCartIndex?: number
+  ) => {
+    const displayName =
+      product.brand && !product.name.toLowerCase().startsWith(product.brand.toLowerCase())
+        ? `${product.brand} ${product.name}`
+        : product.name;
+
+    if (editingCartIndex !== undefined) {
+      setCart((prev) => {
+        const updated = [...prev];
+        const target = updated[editingCartIndex];
+        if (!target) return prev;
+        const safeQty = Math.max(1, qtyToCommit);
+        let nextUnitCost = target.unitCost;
+        let nextTotalCost = target.totalCost;
+        if (!target.imeiNumbers?.length) {
+          const fifo = storage.previewFifoCost(product.id, safeQty);
+          if (fifo.allocations.length > 0) {
+            nextUnitCost = fifo.averageUnitCost;
+            nextTotalCost = fifo.totalCost;
+          }
+        }
+        const nextPricing = recalculateSaleItemWithDiscount(target, safeQty, target.unitPrice);
+        updated[editingCartIndex] = {
+          ...target,
+          quantity: safeQty,
+          sourceLocationId: locId,
+          sourceLocationName: locName,
+          unitCost: nextUnitCost,
+          totalCost: nextTotalCost,
+          ...nextPricing,
+        };
+        return updated;
+      });
+      notify('success', `Updated "${product.name}" stock source to ${locName} (${qtyToCommit})`);
+      return;
+    }
+
+    setCart((prev) => {
+      if (specificImei) {
+        const phoneObj = (state.product_imei || []).find(
+          (ph) =>
+            ph.imei1.trim().toLowerCase() === specificImei.trim().toLowerCase() ||
+            (ph.imei2 && ph.imei2.trim().toLowerCase() === specificImei.trim().toLowerCase())
+        );
+        const rawUnitPrice = phoneObj?.sellingPrice || product.sellingPrice;
+        const pricing = resolveCatalogSellingPricing(rawUnitPrice);
+        const unitCost = (phoneObj?.purchasePrice ?? phoneObj?.purchaseCost) || product.costPrice || 0;
+
+        const newItem: SaleItem = {
+          productId: product.id,
+          productName: displayName,
+          category: product.category,
+          quantity: 1,
+          unitPrice: pricing.unitPrice,
+          unitCost,
+          subtotal: pricing.unitPrice,
+          discount: 0,
+          total: pricing.unitPrice,
+          vatApplicable: pricing.vatApplicable,
+          taxRate: pricing.taxRate,
+          sellingVatMode: pricing.sellingVatMode,
+          imeiNumbers: [phoneObj?.imei1 || specificImei],
+          warranty: phoneObj?.warranty || phoneObj?.warrantyPeriod || product.warranty,
+          stockType: 'shop_owned',
+          sourceLocationId: locId,
+          sourceLocationName: locName,
+        };
+        return [...prev, newItem];
+      }
+
+      // Non-serialized Shop-Owned item — merge ONLY if same product AND same stock location
+      const existingIdx = prev.findIndex(
+        (it) =>
+          it.productId === product.id &&
+          !it.imeiNumbers &&
+          it.stockType !== 'consignment' &&
+          (it.sourceLocationId || MAIN_SHOWROOM_ID) === locId
+      );
+      if (existingIdx >= 0) {
+        const updated = [...prev];
+        const current = updated[existingIdx];
+        const newQty = current.quantity + qtyToCommit;
+        const fifo = storage.previewFifoCost(product.id, newQty);
+        const nextPricing = recalculateSaleItemWithDiscount(current, newQty, current.unitPrice);
+        updated[existingIdx] = {
+          ...current,
+          quantity: newQty,
+          sourceLocationId: locId,
+          sourceLocationName: locName,
+          unitCost: fifo.allocations.length > 0 ? fifo.averageUnitCost : current.unitCost,
+          totalCost: fifo.allocations.length > 0 ? fifo.totalCost : undefined,
+          ...nextPricing,
+        };
+        return updated;
+      }
+
+      const initialFifo = storage.previewFifoCost(product.id, qtyToCommit);
+      const pricing = resolveCatalogSellingPricing(product.sellingPrice);
+      const lineSub = roundBHD(pricing.unitPrice * qtyToCommit);
+      const initialPricing = recalculateSaleItemWithDiscount(
+        {
+          productId: product.id,
+          productName: product.name,
+          category: product.category,
+          quantity: qtyToCommit,
+          unitPrice: pricing.unitPrice,
+          unitCost: product.costPrice || 0,
+          subtotal: lineSub,
+          discount: 0,
+          total: lineSub,
+          vatApplicable: pricing.vatApplicable,
+          taxRate: pricing.taxRate,
+          sellingVatMode: pricing.sellingVatMode,
+        },
+        qtyToCommit,
+        pricing.unitPrice
+      );
+      const newItem: SaleItem = {
+        productId: product.id,
+        productName: product.name,
+        sku: product.sku || product.code,
+        category: product.category,
+        quantity: qtyToCommit,
+        unitPrice: pricing.unitPrice,
+        unitCost: initialFifo.allocations.length > 0 ? initialFifo.averageUnitCost : (product.costPrice || 0),
+        totalCost: initialFifo.allocations.length > 0 ? initialFifo.totalCost : undefined,
+        subtotal: lineSub,
+        discount: 0,
+        total: lineSub,
+        vatApplicable: pricing.vatApplicable,
+        taxRate: pricing.taxRate,
+        sellingVatMode: pricing.sellingVatMode,
+        warranty: product.warranty?.trim() || undefined,
+        stockType: 'shop_owned',
+        sourceLocationId: locId,
+        sourceLocationName: locName,
+        ...initialPricing,
+      };
+      return [...prev, newItem];
+    });
+
+    setItemSearchQuery('');
+    setIsSearchFocused(false);
+    notify(
+      'success',
+      specificImei
+        ? `Added ${displayName} (IMEI: ${specificImei}) from ${locName}`
+        : `Added ${product.name} (${qtyToCommit} × ${locName}) to invoice`
+    );
+  };
+
   // Add regular, IMEI-tracked, or Consignment product to cart
   const handleAddToCart = (
     product: Product,
@@ -819,7 +1018,7 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       return;
     }
 
-    // If product has 0 Shop-Owned stock (or 0 in-stock IMEIs for serialized items), auto-select available Consignment source
+    // If product has 0 Shop-Owned stock, auto-select available Consignment source when present
     const availableConsignments = (state.consignment_stocks || []).filter(
       (cs) => cs.productId === product.id && cs.remainingQuantity > 0
     );
@@ -855,7 +1054,6 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         }
       }
 
-      // If there is exactly 1 available in-stock IMEI unit for this phone, auto-link it immediately
       if (!resolvedImei && availableProductImeis.length === 1) {
         resolvedImei = availableProductImeis[0].imei1;
       }
@@ -868,97 +1066,48 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
       }
     }
 
-    const displayName =
-      product.brand && !product.name.toLowerCase().startsWith(product.brand.toLowerCase())
-        ? `${product.brand} ${product.name}`
-        : product.name;
+    // Services do not track physical warehouse stock
+    if (product.category === 'services') {
+      commitProductLocationToCart(product, MAIN_SHOWROOM_ID, MAIN_SHOWROOM_NAME, 1, resolvedImei);
+      return;
+    }
 
-    setCart((prev) => {
-      if (resolvedImei) {
-        const phoneObj = (state.product_imei || []).find(
-          (ph) =>
-            ph.imei1.trim().toLowerCase() === resolvedImei!.trim().toLowerCase() ||
-            (ph.imei2 && ph.imei2.trim().toLowerCase() === resolvedImei!.trim().toLowerCase())
-        );
-        const rawUnitPrice = phoneObj?.sellingPrice || product.sellingPrice;
-        const pricing = resolveCatalogSellingPricing(rawUnitPrice);
-        const unitCost = (phoneObj?.purchasePrice ?? phoneObj?.purchaseCost) || product.costPrice || 0;
+    // Smart Stock Availability Check: Main Showroom first, then Godown fallback picker
+    const allocatedMap = getCartAllocatedByLocation(product.id);
+    const showroomAvail = getLocationAvailableQty(product, MAIN_SHOWROOM_ID);
+    const showroomRemaining = Math.max(
+      0,
+      Number((showroomAvail - (allocatedMap[MAIN_SHOWROOM_ID] || 0)).toFixed(3))
+    );
 
-        // Serialized unit - single line item with attached IMEI
-        const newItem: SaleItem = {
-          productId: product.id,
-          productName: displayName,
-          category: product.category,
-          quantity: 1,
-          unitPrice: pricing.unitPrice,
-          unitCost,
-          subtotal: pricing.unitPrice,
-          discount: 0,
-          total: pricing.unitPrice,
-          vatApplicable: pricing.vatApplicable,
-          taxRate: pricing.taxRate,
-          sellingVatMode: pricing.sellingVatMode,
-          imeiNumbers: [phoneObj?.imei1 || resolvedImei],
-          warranty: phoneObj?.warranty || phoneObj?.warrantyPeriod || product.warranty,
-          stockType: 'shop_owned',
-        };
-        return [...prev, newItem];
-      }
+    if (showroomRemaining >= 1) {
+      commitProductLocationToCart(product, MAIN_SHOWROOM_ID, MAIN_SHOWROOM_NAME, 1, resolvedImei);
+      return;
+    }
 
-      // Non-serialized Shop-Owned accessory / spare part (never merge with Consignment line)
-      const existingIdx = prev.findIndex(
-        (it) =>
-          it.productId === product.id &&
-          !it.imeiNumbers &&
-          it.stockType !== 'consignment'
+    const locationRows = getAllLocationsAvailabilityForProduct(product, shopGodowns);
+    const totalRemainingAll = locationRows.reduce(
+      (sum, row) => sum + Math.max(0, row.availableQty - (allocatedMap[row.locationId] || 0)),
+      0
+    );
+
+    if (totalRemainingAll <= 0) {
+      notify(
+        'error',
+        `Out of stock for "${product.name}". 0 units remaining in Main Showroom or any godown.`
       );
-      if (existingIdx >= 0) {
-        const updated = [...prev];
-        const current = updated[existingIdx];
-        const newQty = current.quantity + 1;
-        const fifo = storage.previewFifoCost(product.id, newQty);
-        const nextPricing = recalculateSaleItemWithDiscount(current, newQty, current.unitPrice);
-        updated[existingIdx] = {
-          ...current,
-          quantity: newQty,
-          unitCost: fifo.allocations.length > 0 ? fifo.averageUnitCost : current.unitCost,
-          totalCost: fifo.allocations.length > 0 ? fifo.totalCost : undefined,
-          ...nextPricing,
-        };
-        return updated;
-      }
-
-      const initialFifo = storage.previewFifoCost(product.id, 1);
-      const pricing = resolveCatalogSellingPricing(product.sellingPrice);
-      const newItem: SaleItem = {
-        productId: product.id,
-        productName: product.name,
-        sku: product.sku || product.code,
-        category: product.category,
-        quantity: 1,
-        unitPrice: pricing.unitPrice,
-        unitCost: initialFifo.allocations.length > 0 ? initialFifo.averageUnitCost : (product.costPrice || 0),
-        totalCost: initialFifo.allocations.length > 0 ? initialFifo.totalCost : undefined,
-        subtotal: pricing.unitPrice,
-        discount: 0,
-        total: pricing.unitPrice,
-        vatApplicable: pricing.vatApplicable,
-        taxRate: pricing.taxRate,
-        sellingVatMode: pricing.sellingVatMode,
-        warranty: product.warranty?.trim() || undefined,
-        stockType: 'shop_owned',
-      };
-      return [...prev, newItem];
-    });
+      return;
+    }
 
     setItemSearchQuery('');
     setIsSearchFocused(false);
-    notify(
-      'success',
-      resolvedImei
-        ? `Added ${displayName} (IMEI: ${resolvedImei})`
-        : `Added ${product.name} (Shop Owned) to invoice`
-    );
+    setLocationPickerState({
+      isOpen: true,
+      mode: 'insufficient_showroom',
+      product,
+      requestedQty: 1,
+      specificImei: resolvedImei,
+    });
   };
 
   // Select IMEI from modal
@@ -984,39 +1133,43 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     }
 
     if (!activeProductForImei) return;
-
-    const rawUnitPrice = phoneObj?.sellingPrice || activeProductForImei.sellingPrice;
-    const pricing = resolveCatalogSellingPricing(rawUnitPrice);
-    const unitCost = (phoneObj?.purchasePrice ?? phoneObj?.purchaseCost) || activeProductForImei.costPrice || 0;
-    const displayName =
-      activeProductForImei.brand &&
-      !activeProductForImei.name.toLowerCase().startsWith(activeProductForImei.brand.toLowerCase())
-        ? `${activeProductForImei.brand} ${activeProductForImei.name}`
-        : activeProductForImei.name;
-
-    const newItem: SaleItem = {
-      productId: activeProductForImei.id,
-      productName: displayName,
-      category: activeProductForImei.category,
-      quantity: 1,
-      unitPrice: pricing.unitPrice,
-      unitCost,
-      subtotal: pricing.unitPrice,
-      discount: 0,
-      total: pricing.unitPrice,
-      vatApplicable: pricing.vatApplicable,
-      taxRate: pricing.taxRate,
-      sellingVatMode: pricing.sellingVatMode,
-      imeiNumbers: [imei],
-      warranty: phoneObj?.warranty || phoneObj?.warrantyPeriod || activeProductForImei.warranty,
-      stockType: 'shop_owned',
-    };
-
-    setCart((prev) => [...prev, newItem]);
+    const prod = activeProductForImei;
     setActiveProductForImei(null);
     setItemSearchQuery('');
     setIsSearchFocused(false);
-    notify('success', `Added device with IMEI ${imei}`);
+
+    if (prod.category === 'services') {
+      commitProductLocationToCart(prod, MAIN_SHOWROOM_ID, MAIN_SHOWROOM_NAME, 1, imei);
+      return;
+    }
+
+    const allocatedMap = getCartAllocatedByLocation(prod.id);
+    const showroomRemaining = Math.max(
+      0,
+      Number((getLocationAvailableQty(prod, MAIN_SHOWROOM_ID) - (allocatedMap[MAIN_SHOWROOM_ID] || 0)).toFixed(3))
+    );
+    if (showroomRemaining >= 1) {
+      commitProductLocationToCart(prod, MAIN_SHOWROOM_ID, MAIN_SHOWROOM_NAME, 1, imei);
+      return;
+    }
+
+    const locationRows = getAllLocationsAvailabilityForProduct(prod, shopGodowns);
+    const totalRemainingAll = locationRows.reduce(
+      (sum, row) => sum + Math.max(0, row.availableQty - (allocatedMap[row.locationId] || 0)),
+      0
+    );
+    if (totalRemainingAll <= 0) {
+      notify('error', `Out of stock for "${prod.name}" across all stock locations.`);
+      return;
+    }
+
+    setLocationPickerState({
+      isOpen: true,
+      mode: 'insufficient_showroom',
+      product: prod,
+      requestedQty: 1,
+      specificImei: imei,
+    });
   };
 
   // Fast Barcode / Direct IMEI scan enter handler
@@ -1069,36 +1222,72 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
     notify('error', `No matching product or IMEI found for "${query}"`);
   };
 
-  // Update quantity for non-serialized items (validates against selected Stock Source: Shop-Owned vs Consignment)
+  // Update quantity for non-serialized items (validates against selected Stock Source & Warehouse Location)
   const handleUpdateQuantity = (index: number, newQty: number) => {
     if (newQty <= 0) {
       handleRemoveItem(index);
       return;
     }
 
+    const targetItem = cart[index];
+    if (!targetItem) return;
+
+    if (targetItem.stockType === 'consignment' && targetItem.consignmentStockId) {
+      const consStock = (state.consignment_stocks || []).find(
+        (cs) => cs.id === targetItem.consignmentStockId
+      );
+      if (consStock && consStock.remainingQuantity < newQty) {
+        notify(
+          'error',
+          `Only ${consStock.remainingQuantity} consignment units available from ${consStock.supplierName}!`
+        );
+        return;
+      }
+    } else if (targetItem.category !== 'services') {
+      const prod = state.products.find((p) => p.id === targetItem.productId);
+      if (prod) {
+        const locId = targetItem.sourceLocationId || MAIN_SHOWROOM_ID;
+        const locName = resolveLocationName(locId, shopGodowns, targetItem.sourceLocationName);
+        const allocatedOther = getCartAllocatedByLocation(prod.id, index);
+        const availAtLoc = Math.max(
+          0,
+          Number((getLocationAvailableQty(prod, locId) - (allocatedOther[locId] || 0)).toFixed(3))
+        );
+
+        if (newQty > availAtLoc) {
+          const allRows = getAllLocationsAvailabilityForProduct(prod, shopGodowns);
+          const otherWithStock = allRows.some(
+            (r) =>
+              r.locationId !== locId &&
+              r.availableQty - (allocatedOther[r.locationId] || 0) > 0
+          );
+          if (otherWithStock) {
+            notify(
+              'error',
+              `Only ${availAtLoc} ${prod.unit || 'pcs'} available in ${locName}. Choose another godown or reduce quantity.`
+            );
+            setLocationPickerState({
+              isOpen: true,
+              mode: locId === MAIN_SHOWROOM_ID ? 'insufficient_showroom' : 'switch_location',
+              product: prod,
+              requestedQty: newQty,
+              editingCartIndex: index,
+            });
+          } else {
+            notify(
+              'error',
+              `Insufficient stock in ${locName}: only ${availAtLoc} ${prod.unit || 'pcs'} available!`
+            );
+          }
+          return;
+        }
+      }
+    }
+
     setCart((prev) => {
       const updated = [...prev];
       const item = updated[index];
       if (!item) return prev;
-
-      if (item.stockType === 'consignment' && item.consignmentStockId) {
-        const consStock = (state.consignment_stocks || []).find(
-          (cs) => cs.id === item.consignmentStockId
-        );
-        if (consStock && consStock.remainingQuantity < newQty) {
-          notify(
-            'error',
-            `Only ${consStock.remainingQuantity} consignment units available from ${consStock.supplierName}!`
-          );
-          return prev;
-        }
-      } else {
-        const prod = state.products.find((p) => p.id === item.productId);
-        if (prod && prod.stock < newQty) {
-          notify('error', `Only ${prod.stock} units available in Shop-Owned stock!`);
-          return prev;
-        }
-      }
 
       let nextUnitCost = item.unitCost;
       let nextTotalCost = item.totalCost;
@@ -1135,10 +1324,25 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         const pricing = resolveCatalogSellingPricing(prod.sellingPrice);
         const fifo = storage.previewFifoCost(prod.id, item.quantity);
         const unitCost = fifo.allocations.length > 0 ? fifo.averageUnitCost : (prod.costPrice || 0);
-        const nextPricing = recalculateSaleItemWithDiscount(item, item.quantity, pricing.unitPrice);
+        const availRows = getAllLocationsAvailabilityForProduct(prod, shopGodowns);
+        const showroomRow = availRows.find((r) => r.locationId === MAIN_SHOWROOM_ID);
+        const bestLoc =
+          showroomRow && showroomRow.availableQty > 0
+            ? showroomRow
+            : availRows.find((r) => r.availableQty > 0) || showroomRow;
+        const chosenLocId = bestLoc?.locationId || MAIN_SHOWROOM_ID;
+        const chosenLocName = bestLoc?.locationName || MAIN_SHOWROOM_NAME;
+        const clampedQty =
+          prod.category === 'services' || !bestLoc
+            ? item.quantity
+            : Math.max(1, Math.min(item.quantity, bestLoc.availableQty || 1));
+        const nextPricing = recalculateSaleItemWithDiscount(item, clampedQty, pricing.unitPrice);
         updated[index] = {
           ...item,
+          quantity: clampedQty,
           stockType: 'shop_owned',
+          sourceLocationId: chosenLocId,
+          sourceLocationName: chosenLocName,
           consignmentStockId: undefined,
           consignmentSupplierId: undefined,
           consignmentSupplierName: undefined,
@@ -1907,7 +2111,9 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                                       <span>SKU: {product.code || product.sku || 'N/A'}</span>
                                       <span>•</span>
                                       <span className={product.stock > 0 ? 'text-emerald-600 font-semibold' : 'text-rose-600 font-semibold'}>
-                                        Shop Owned: {product.stock} pcs
+                                        {shopGodowns.length > 0
+                                          ? `Showroom: ${getLocationAvailableQty(product, MAIN_SHOWROOM_ID)} · Total: ${product.stock}`
+                                          : `Shop Owned: ${product.stock} pcs`}
                                       </span>
                                       {product.hasImei && (
                                         <span className="px-1.5 py-0.2 bg-purple-50 text-purple-700 rounded text-[9px] font-bold border border-purple-200 font-mono">
@@ -2123,9 +2329,37 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                                 Consignment — {item.consignmentSupplierName || 'Supplier'}
                               </span>
                             ) : (
-                              <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase rounded bg-blue-50 text-blue-700 border border-blue-200">
-                                Shop Owned
-                              </span>
+                              <>
+                                <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase rounded bg-blue-50 text-blue-700 border border-blue-200">
+                                  Shop Owned
+                                </span>
+                                {prod && item.category !== 'services' && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setLocationPickerState({
+                                        isOpen: true,
+                                        mode: 'switch_location',
+                                        product: prod,
+                                        requestedQty: item.quantity,
+                                        editingCartIndex: index,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9.5px] font-semibold rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                                    title="Click to select or switch fulfillment godown"
+                                  >
+                                    <MapPin className="w-2.5 h-2.5" />
+                                    <span>
+                                      {resolveLocationName(
+                                        item.sourceLocationId,
+                                        shopGodowns,
+                                        item.sourceLocationName
+                                      )}
+                                    </span>
+                                  </button>
+                                )}
+                              </>
                             )}
                           </div>
                           {item.warranty && (
@@ -2262,14 +2496,22 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
                                 </span>
                               );
                             }
+                            const locId = item.sourceLocationId || MAIN_SHOWROOM_ID;
+                            const locAvail = prod
+                              ? getLocationAvailableQty(prod, locId)
+                              : null;
                             return (
                               <span
                                 className={`font-mono text-xs font-semibold ${
-                                  (prod?.stock || 0) > 0 ? 'text-slate-600' : 'text-rose-600 font-bold'
+                                  (locAvail || 0) > 0 ? 'text-slate-600' : 'text-rose-600 font-bold'
                                 }`}
-                                title="Shop-Owned Stock"
+                                title={`Available in ${resolveLocationName(
+                                  locId,
+                                  shopGodowns,
+                                  item.sourceLocationName
+                                )}`}
                               >
-                                {prod?.stock ?? '—'}
+                                {locAvail ?? '—'}
                               </span>
                             );
                           })()}
@@ -3887,6 +4129,38 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {locationPickerState?.isOpen && (
+        <StockLocationPickerModal
+          isOpen={locationPickerState.isOpen}
+          mode={locationPickerState.mode}
+          product={locationPickerState.product}
+          godowns={shopGodowns}
+          requestedQty={locationPickerState.requestedQty}
+          currentLocationId={
+            locationPickerState.editingCartIndex !== undefined
+              ? cart[locationPickerState.editingCartIndex]?.sourceLocationId || MAIN_SHOWROOM_ID
+              : MAIN_SHOWROOM_ID
+          }
+          alreadyAllocatedByLocation={getCartAllocatedByLocation(
+            locationPickerState.product.id,
+            locationPickerState.editingCartIndex
+          )}
+          onConfirm={(locId, locName, confirmedQty) => {
+            const { product, editingCartIndex, specificImei } = locationPickerState;
+            setLocationPickerState(null);
+            commitProductLocationToCart(
+              product,
+              locId,
+              locName,
+              confirmedQty,
+              specificImei,
+              editingCartIndex
+            );
+          }}
+          onClose={() => setLocationPickerState(null)}
+        />
       )}
     </div>
   );

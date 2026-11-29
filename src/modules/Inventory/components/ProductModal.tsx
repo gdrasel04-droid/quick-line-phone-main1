@@ -1,7 +1,12 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { Product, ProductCategory } from '../../../types';
-import { Plus, Edit2, X, Barcode, Sparkles, AlertCircle } from 'lucide-react';
+import { Plus, Edit2, X, Barcode, Sparkles, AlertCircle, Warehouse } from 'lucide-react';
 import { useStorage } from '../../../hooks/useStorage';
+import {
+  MAIN_SHOWROOM_ID,
+  getAllLocationsAvailabilityForProduct,
+  getShopLocationOptions,
+} from '../../../utils/godownStockHelpers';
 
 interface ProductModalProps {
   isOpen: boolean;
@@ -48,8 +53,14 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   );
   const [warranty, setWarranty] = useState(product?.warranty || '');
   const [location, setLocation] = useState(product?.location || '');
+  const [initialGodownId, setInitialGodownId] = useState<string>(MAIN_SHOWROOM_ID);
   const [hasImei, setHasImei] = useState(product?.hasImei || false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const activeLocationOptions = useMemo(
+    () => getShopLocationOptions(state.godowns || [], { activeOnly: true }),
+    [state.godowns]
+  );
 
   // Synchronize when product changes
   React.useEffect(() => {
@@ -90,6 +101,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       setSupplier('');
       setWarranty('');
       setLocation('');
+      setInitialGodownId(MAIN_SHOWROOM_ID);
       setHasImei(false);
     }
   }, [product, defaultCategory, isOpen]);
@@ -169,6 +181,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
           sellingPrice: priceNum,
           quantity: stockNum,
           stock: stockNum,
+          ...(!product ? { locationStocks: { [initialGodownId || MAIN_SHOWROOM_ID]: stockNum } } : {}),
           minimumStock: minStockNum,
           reorderLevel: minStockNum,
           supplier: supplier.trim() || undefined,
@@ -496,6 +509,49 @@ export const ProductModal: React.FC<ProductModalProps> = ({
               </label>
             </div>
           </div>
+
+          {!product && activeLocationOptions.length > 1 && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
+                <Warehouse className="w-3.5 h-3.5 text-teal-600" />
+                <span>Initial Stock Godown / Location</span>
+              </label>
+              <select
+                value={initialGodownId}
+                onChange={(e) => setInitialGodownId(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-white focus:ring-2 focus:ring-teal-500 focus:outline-none"
+              >
+                {activeLocationOptions.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {product && (state.godowns || []).length > 0 && product.category !== 'services' && (
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+              <div className="text-[11px] font-semibold text-slate-600 flex items-center gap-1.5">
+                <Warehouse className="w-3.5 h-3.5 text-teal-600" />
+                <span>Stock Distribution Across Locations</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {getAllLocationsAvailabilityForProduct(product, state.godowns || []).map((loc) => (
+                  <span
+                    key={loc.locationId}
+                    className={`px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
+                      loc.availableQty > 0
+                        ? 'bg-white text-slate-800 border-slate-200'
+                        : 'bg-slate-100 text-slate-400 border-slate-200'
+                    }`}
+                  >
+                    {loc.locationName}: <span className="font-mono font-bold">{loc.availableQty}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Actions */}
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 flex-wrap">

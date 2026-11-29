@@ -61,6 +61,8 @@ export default function AuthenticatedApp() {
   const [currentModule, setCurrentModule] = useState<ModuleId>('dashboard');
   const [previousModule, setPreviousModule] = useState<ModuleId>('dashboard');
   const [inventoryInitialTab, setInventoryInitialTab] = useState<any>(undefined);
+  const [reportsInitialTab, setReportsInitialTab] = useState<any>(undefined);
+  const [reportsInitialLocationId, setReportsInitialLocationId] = useState<string | undefined>(undefined);
   const [barcodeInitialProductId, setBarcodeInitialProductId] = useState<string | undefined>(undefined);
   const [barcodeSessionKey, setBarcodeSessionKey] = useState<number>(0);
   const [itemHistoryInitialProductId, setItemHistoryInitialProductId] = useState<string | undefined>(undefined);
@@ -156,6 +158,16 @@ export default function AuthenticatedApp() {
     }
     if (mod === 'inventory' && tabOrId) {
       setInventoryInitialTab(tabOrId);
+    }
+    if (mod === 'reports') {
+      if (tabOrId && tabOrId.includes(':')) {
+        const [tabPart, locPart] = tabOrId.split(':');
+        setReportsInitialTab(tabPart || undefined);
+        setReportsInitialLocationId(locPart || undefined);
+      } else {
+        setReportsInitialTab(tabOrId || undefined);
+        setReportsInitialLocationId(undefined);
+      }
     }
     if (mod === 'item_history_adjustment' && tabOrId) {
       setItemHistoryInitialProductId(tabOrId);
@@ -468,7 +480,12 @@ export default function AuthenticatedApp() {
           />
         );
       case 'reports':
-        return <ReportsView />;
+        return (
+          <ReportsView
+            initialTab={reportsInitialTab}
+            initialLocationId={reportsInitialLocationId}
+          />
+        );
       case 'vat_report':
         return (
           <VATReportView

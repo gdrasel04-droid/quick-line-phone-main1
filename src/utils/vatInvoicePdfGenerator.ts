@@ -266,6 +266,9 @@ export function resolveSaleVatInvoiceData(params: {
     if (barcode) specParts.push(`BC: ${barcode}`);
     if (imei) specParts.push(`IMEI/SN: ${imei}`);
     if (warranty) specParts.push(`Warranty: ${warranty}`);
+    if (item.sourceLocationName && item.stockType !== 'consignment') {
+      specParts.push(`Stock: ${item.sourceLocationName}`);
+    }
 
     return {
       index: idx + 1,

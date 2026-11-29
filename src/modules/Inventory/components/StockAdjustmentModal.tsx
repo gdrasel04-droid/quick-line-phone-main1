@@ -14,7 +14,13 @@ import {
   Building2,
   DollarSign,
   TrendingUp,
+  Warehouse,
 } from 'lucide-react';
+import {
+  MAIN_SHOWROOM_ID,
+  getLocationAvailableQty,
+  getShopLocationOptions,
+} from '../../../utils/godownStockHelpers';
 
 interface StockAdjustmentModalProps {
   isOpen: boolean;
@@ -34,6 +40,7 @@ interface StockAdjustmentModalProps {
           performedByName?: string;
           referenceNumber?: string;
           shopId?: string;
+          locationId?: string;
         }
   ) => void;
 }
@@ -44,11 +51,12 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   onClose,
   onAdjust,
 }) => {
-  const { storage } = useStorage();
+  const { state, storage } = useStorage();
   const activeUser = storage.getActiveUser();
   const activeShopId = storage.getActiveShopId();
 
   // Form State
+  const [selectedLocationId, setSelectedLocationId] = useState<string>(MAIN_SHOWROOM_ID);
   const [newStock, setNewStock] = useState<number>(0);
   const [adjustmentMode, setAdjustmentMode] = useState<'new_count' | 'delta'>('new_count');
   const [deltaQty, setDeltaQty] = useState<number>(0);
@@ -62,6 +70,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   // Initialize form when product opens
   useEffect(() => {
     if (product) {
+      setSelectedLocationId(MAIN_SHOWROOM_ID);
       setNewStock(product.stock);
       setDeltaQty(0);
       setAdjustmentMode('new_count');
@@ -83,6 +92,9 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
   }, [product, isOpen]);
 
   if (!isOpen || !product) return null;
+
+  const locationOptions = getShopLocationOptions(state.godowns || [], { activeOnly: false });
+  const selectedLocAvail = getLocationAvailableQty(product, selectedLocationId);
 
   const prevStock = product.stock;
   const isOutOfStock = prevStock === 0;
@@ -115,6 +127,13 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
     if (newStock < 0) {
       setErrorMessage(
         `Cannot reduce stock below 0. Only ${prevStock} ${product.unit || 'pcs'} available in stock (negative stock is not supported).`
+      );
+      return;
+    }
+
+    if (currentDiff < 0 && Math.abs(currentDiff) > selectedLocAvail + 0.0001) {
+      setErrorMessage(
+        `Cannot reduce ${Math.abs(currentDiff)} ${product.unit || 'pcs'} from selected location. Only ${selectedLocAvail} ${product.unit || 'pcs'} available there.`
       );
       return;
     }
@@ -157,6 +176,7 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
       performedById: activeUser.id,
       performedByName: activeUser.name,
       shopId: product.shopId || activeShopId,
+      locationId: selectedLocationId,
     });
 
     onClose();
@@ -235,6 +255,29 @@ export const StockAdjustmentModal: React.FC<StockAdjustmentModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
+          {locationOptions.length > 1 && (
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1 flex items-center gap-1.5">
+                <Warehouse className="w-3.5 h-3.5 text-teal-600" />
+                <span>Target Godown / Showroom Location</span>
+              </label>
+              <select
+                value={selectedLocationId}
+                onChange={(e) => {
+                  setSelectedLocationId(e.target.value);
+                  setErrorMessage(null);
+                }}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-semibold bg-white focus:ring-2 focus:ring-purple-500 focus:outline-none"
+              >
+                {locationOptions.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.name} ({getLocationAvailableQty(product, loc.id)} {product.unit || 'pcs'})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           {/* Adjustment Mode Selector */}
           <div className="flex rounded-xl bg-slate-100 p-1 border border-slate-200">
             <button

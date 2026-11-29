@@ -2150,6 +2150,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               Warranty: {item.warranty}
                             </div>
                           )}
+                          {item.sourceLocationName && item.stockType !== 'consignment' && (
+                            <div className="text-[10px] text-indigo-700 font-medium break-words mt-0.5">
+                              Stock Source: {item.sourceLocationName}
+                            </div>
+                          )}
                         </td>
                         <td className="p-2 text-center font-mono align-top">
                           {canEditInvoice && liveSelectedInvoice.status !== 'refunded' ? (
@@ -2852,6 +2857,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         <div className="font-bold text-slate-800 truncate">{item.productName}</div>
                         <div className="text-[10px] text-slate-400 font-mono">
                           Invoiced: {item.quantity} pcs
+                          {item.sourceLocationName && item.stockType !== 'consignment' && ` • Stock: ${item.sourceLocationName}`}
                           {item.imeiNumbers && item.imeiNumbers.length > 0 && ` • IMEI: ${item.imeiNumbers[0]}`}
                         </div>
                       </div>

@@ -83,7 +83,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
   onShowToast,
 }) => {
   const { state, storage, activeUser } = useStorage();
-  const activeShopId = state.activeShopId || storage.getActiveShopId() || 'branch_1';
+  const activeShopId = storage.getActiveShopId() || state.activeShopId || 'branch_1';
   const activeShopSettings = storage.getShopSettings(activeShopId);
 
   const allowedTabs = useMemo(() => {
@@ -436,12 +436,23 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
     }
   };
 
+  const cardDeleteEligibility = useMemo(() => {
+    if (!deleteConfirmTarget) return null;
+    return deleteConfirmTarget.partyKind === 'customer'
+      ? storage.getCustomerDeletionEligibility(deleteConfirmTarget.id)
+      : storage.getSupplierDeletionEligibility(deleteConfirmTarget.id);
+  }, [deleteConfirmTarget, storage]);
+
   const handleConfirmDeleteOrArchive = () => {
-    if (!deleteConfirmTarget) return;
+    if (!deleteConfirmTarget || !cardDeleteEligibility) return;
     const res =
       deleteConfirmTarget.partyKind === 'customer'
-        ? storage.deleteOrArchiveCustomer(deleteConfirmTarget.id)
-        : storage.deleteOrArchiveSupplier(deleteConfirmTarget.id);
+        ? cardDeleteEligibility.canDeletePermanently
+          ? storage.deleteCustomerPermanently(deleteConfirmTarget.id)
+          : storage.archiveCustomer(deleteConfirmTarget.id)
+        : cardDeleteEligibility.canDeletePermanently
+        ? storage.deleteSupplierPermanently(deleteConfirmTarget.id)
+        : storage.archiveSupplier(deleteConfirmTarget.id);
     setDeleteConfirmTarget(null);
     notify(res.message, res.success ? 'info' : 'error');
   };
@@ -924,9 +935,9 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                               <Phone className="w-3 h-3 text-slate-500" />
                               {customer.phone || 'No mobile'}
                             </span>
-                            {customer.cprNumber && (
-                              <span className="font-mono text-[11px] text-slate-400">CPR: {customer.cprNumber}</span>
-                            )}
+                            <span className="font-mono text-[11px] text-slate-300">
+                              CPR: {customer.cprNumber || '—'}
+                            </span>
                             {customer.address && (
                               <span className="text-[11px] text-slate-400 truncate max-w-[180px]">{customer.address}</span>
                             )}
@@ -969,24 +980,48 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                       </div>
                     </div>
 
-                    {/* 3 Inset Stat Boxes */}
-                    <div className="grid grid-cols-3 gap-2">
-                      <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2.5 px-2 text-center">
-                        <div className="text-[10px] text-slate-400">Invoices</div>
-                        <div className="text-sm font-extrabold text-white mt-0.5 font-mono">
-                          {item.salesCount}
+                    {/* Customer Financial Metrics Grid */}
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-3 gap-2">
+                        <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2 px-2 text-center">
+                          <div className="text-[10px] text-slate-400">Total Sales</div>
+                          <div className="text-xs sm:text-sm font-extrabold text-white mt-0.5 font-mono truncate">
+                            {formatBHD(item.totalPurchased)}
+                          </div>
+                          <div className="text-[9px] text-slate-500 font-mono">
+                            {item.salesCount} inv • {item.totalPiecesBought} pcs
+                          </div>
+                        </div>
+                        <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2 px-2 text-center">
+                          <div className="text-[10px] text-slate-400">Total Returns</div>
+                          <div className={`text-xs sm:text-sm font-extrabold mt-0.5 font-mono truncate ${item.totalReturned > 0.0001 ? 'text-amber-300' : 'text-slate-300'}`}>
+                            {formatBHD(item.totalReturned)}
+                          </div>
+                          <div className="text-[9px] text-slate-500 font-mono">
+                            {item.returnsCount} ret
+                          </div>
+                        </div>
+                        <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2 px-2 text-center">
+                          <div className="text-[10px] text-slate-400">Total Paid</div>
+                          <div className="text-xs sm:text-sm font-extrabold text-cyan-300 mt-0.5 font-mono truncate">
+                            {formatBHD(item.totalPaid)}
+                          </div>
+                          <div className="text-[9px] text-slate-500 font-mono">Received</div>
                         </div>
                       </div>
-                      <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2.5 px-2 text-center">
-                        <div className="text-[10px] text-slate-400">Pcs Bought</div>
-                        <div className="text-sm font-extrabold text-cyan-300 mt-0.5 font-mono">
-                          {item.totalPiecesBought} pcs
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className={`bg-[#090F1D] border rounded-xl py-2 px-2.5 flex items-center justify-between gap-2 ${item.dueBalance > 0.0001 ? 'border-rose-500/40' : 'border-slate-800/90'}`}>
+                          <span className="text-[10px] text-slate-400 font-medium">Current Due</span>
+                          <span className={`text-xs font-extrabold font-mono ${item.dueBalance > 0.0001 ? 'text-rose-400' : 'text-slate-300'}`}>
+                            {formatBHD(item.dueBalance)}
+                          </span>
                         </div>
-                      </div>
-                      <div className="bg-[#090F1D] border border-slate-800/90 rounded-xl py-2.5 px-2 text-center">
-                        <div className="text-[10px] text-slate-400">Total Spent</div>
-                        <div className="text-xs sm:text-sm font-extrabold text-emerald-400 mt-0.5 font-mono truncate">
-                          {formatBHD(item.totalPurchased)}
+                        <div className={`bg-[#090F1D] border rounded-xl py-2 px-2.5 flex items-center justify-between gap-2 ${item.advanceBalance > 0.0001 ? 'border-emerald-500/40' : 'border-slate-800/90'}`}>
+                          <span className="text-[10px] text-slate-400 font-medium">Available Advance</span>
+                          <span className={`text-xs font-extrabold font-mono ${item.advanceBalance > 0.0001 ? 'text-emerald-400' : 'text-slate-300'}`}>
+                            {formatBHD(item.advanceBalance)}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -1689,6 +1724,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
               },
             })
           }
+          onPartyActionComplete={(result) => notify(result.message, result.tone || 'info')}
         />
       )}
 
@@ -1729,20 +1765,44 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
         />
       )}
 
-      {deleteConfirmTarget && (
+      {deleteConfirmTarget && cardDeleteEligibility && (
         <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-100 p-5 space-y-4">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center shrink-0">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  cardDeleteEligibility.canDeletePermanently
+                    ? 'bg-rose-500/20 text-rose-400'
+                    : 'bg-amber-500/20 text-amber-400'
+                }`}
+              >
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
                 <h3 className="text-sm font-bold text-white">
-                  Delete or Archive {deleteConfirmTarget.partyKind === 'customer' ? 'Customer' : 'Supplier'}?
+                  {cardDeleteEligibility.canDeletePermanently
+                    ? `Permanently Delete ${deleteConfirmTarget.partyKind === 'customer' ? 'Customer' : 'Supplier'}?`
+                    : `Permanent Delete Blocked — Safe Archive`}
                 </h3>
-                <p className="text-xs text-slate-300 mt-1">
-                  If <strong>{deleteConfirmTarget.name}</strong> has any linked invoices, purchases, payments, or advance history, the record will be safely archived instead of deleted so financial ledgers remain intact.
-                </p>
+                {cardDeleteEligibility.canDeletePermanently ? (
+                  <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                    <strong>{deleteConfirmTarget.name}</strong> has no transaction history (no invoices, purchases, payments, returns, or advances). It will be permanently deleted.
+                  </p>
+                ) : (
+                  <div className="text-xs text-slate-300 mt-1 space-y-1.5 leading-relaxed">
+                    <p>
+                      <strong>{deleteConfirmTarget.name}</strong> has linked history and cannot be permanently deleted:
+                    </p>
+                    <ul className="list-disc pl-4 text-amber-300 space-y-0.5">
+                      {cardDeleteEligibility.reasons.map((r) => (
+                        <li key={r}>{r}</li>
+                      ))}
+                    </ul>
+                    <p className="text-slate-400">
+                      Safely archiving keeps all old invoices, reports, and ledger entries intact.
+                    </p>
+                  </div>
+                )}
               </div>
             </div>
             <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -1756,9 +1816,13 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
               <button
                 type="button"
                 onClick={handleConfirmDeleteOrArchive}
-                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-500"
+                className={`px-4 py-2 rounded-xl text-xs font-bold ${
+                  cardDeleteEligibility.canDeletePermanently
+                    ? 'text-white bg-rose-600 hover:bg-rose-500'
+                    : 'text-slate-950 bg-amber-400 hover:bg-amber-300'
+                }`}
               >
-                Confirm Delete / Archive
+                {cardDeleteEligibility.canDeletePermanently ? 'Delete Permanently' : 'Archive / Deactivate'}
               </button>
             </div>
           </div>

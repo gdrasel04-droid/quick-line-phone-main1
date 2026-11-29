@@ -1,13 +1,31 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Product } from '../../../types';
-import { ArrowRightLeft, X, ArrowRight, MapPin } from 'lucide-react';
+import {
+  ArrowRightLeft,
+  X,
+  ArrowRight,
+  Warehouse,
+  AlertTriangle,
+  Search,
+} from 'lucide-react';
+import { useStorage } from '../../../hooks/useStorage';
+import { getBahrainNowDate } from '../../../utils/dateUtils';
+import {
+  MAIN_SHOWROOM_ID,
+  generateNextTransferNumber,
+  getAllLocationsAvailabilityForProduct,
+  getLocationAvailableQty,
+  getShopLocationOptions,
+} from '../../../utils/godownStockHelpers';
 
 interface StockTransferModalProps {
   isOpen: boolean;
   product: Product | null;
   allProducts: Product[];
+  initialFromLocationId?: string;
   onClose: () => void;
-  onTransfer: (
+  onTransferComplete?: (transferNumber: string) => void;
+  onTransfer?: (
     productId: string,
     quantity: number,
     fromLocation: string,
@@ -16,209 +34,390 @@ interface StockTransferModalProps {
   ) => void;
 }
 
-const LOCATION_PRESETS = [
-  'Main Showcase 1',
-  'Main Showcase 2',
-  'Mobile Wall A',
-  'Mobile Wall B',
-  'Accessories Wall Hook A',
-  'Accessories Wall Hook B',
-  'Backroom Warehouse Shelf 1',
-  'Backroom Warehouse Shelf 2',
-  'Workshop Bench (Repairs)',
-  'Safe Vault (High-Value Phones)',
-];
-
 export const StockTransferModal: React.FC<StockTransferModalProps> = ({
   isOpen,
   product: initialProduct,
   allProducts,
+  initialFromLocationId,
   onClose,
-  onTransfer,
+  onTransferComplete,
 }) => {
-  const [selectedProductId, setSelectedProductId] = useState<string>(
-    initialProduct?.id || (allProducts[0]?.id ?? '')
+  const { state, storage } = useStorage();
+  const transferableProducts = useMemo(
+    () => (allProducts || []).filter((p) => p.category !== 'services'),
+    [allProducts]
   );
-  const [quantity, setQuantity] = useState<number>(1);
-  const [fromLocation, setFromLocation] = useState<string>(
-    initialProduct?.location || 'Backroom Warehouse Shelf 1'
-  );
-  const [toLocation, setToLocation] = useState<string>('Main Showcase 1');
-  const [notes, setNotes] = useState<string>('');
 
-  // Synchronize when initialProduct prop changes
-  React.useEffect(() => {
-    if (initialProduct) {
-      setSelectedProductId(initialProduct.id);
-      setFromLocation(initialProduct.location || 'Backroom Warehouse Shelf 1');
-      setQuantity(1);
-    } else if (allProducts.length > 0 && !selectedProductId) {
-      setSelectedProductId(allProducts[0].id);
+  const [productSearch, setProductSearch] = useState('');
+  const [selectedProductId, setSelectedProductId] = useState<string>(
+    initialProduct?.id || (transferableProducts[0]?.id ?? '')
+  );
+  const [fromLocationId, setFromLocationId] = useState<string>(
+    initialFromLocationId || MAIN_SHOWROOM_ID
+  );
+  const [toLocationId, setToLocationId] = useState<string>('');
+  const [quantity, setQuantity] = useState<string>('1');
+  const [transferDate, setTransferDate] = useState<string>(getBahrainNowDate());
+  const [remarks, setRemarks] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const godowns = state.godowns || [];
+  const nextTransferNumber = useMemo(
+    () => generateNextTransferNumber(state.stock_transfers || []),
+    [state.stock_transfers]
+  );
+
+  const filteredProductOptions = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return transferableProducts;
+    return transferableProducts.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.sku || '').toLowerCase().includes(q) ||
+        (p.barcode || '').toLowerCase().includes(q) ||
+        (p.brand || '').toLowerCase().includes(q)
+    );
+  }, [transferableProducts, productSearch]);
+
+  const currentProduct =
+    transferableProducts.find((p) => p.id === selectedProductId) ||
+    initialProduct ||
+    transferableProducts[0] ||
+    null;
+
+  const shopGodowns = useMemo(
+    () =>
+      godowns.filter(
+        (g) => !currentProduct?.shopId || !g.shopId || g.shopId === currentProduct.shopId
+      ),
+    [godowns, currentProduct?.shopId]
+  );
+
+  const allSourceOptions = useMemo(
+    () => getShopLocationOptions(shopGodowns, { activeOnly: false }),
+    [shopGodowns]
+  );
+  const activeDestinationOptions = useMemo(
+    () => getShopLocationOptions(shopGodowns, { activeOnly: true }),
+    [shopGodowns]
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setErrorMessage(null);
+    setProductSearch('');
+    setTransferDate(getBahrainNowDate());
+    setRemarks('');
+    setQuantity('1');
+
+    const targetProd = initialProduct || transferableProducts[0] || null;
+    if (targetProd) {
+      setSelectedProductId(targetProd.id);
+      const availList = getAllLocationsAvailabilityForProduct(targetProd, godowns);
+      const preferredFrom =
+        initialFromLocationId ||
+        availList.find((l) => l.availableQty > 0)?.locationId ||
+        MAIN_SHOWROOM_ID;
+      setFromLocationId(preferredFrom);
+
+      const destOptions = getShopLocationOptions(
+        godowns.filter((g) => !targetProd.shopId || !g.shopId || g.shopId === targetProd.shopId),
+        { activeOnly: true }
+      );
+      const defaultDest =
+        destOptions.find((d) => d.id !== preferredFrom)?.id || '';
+      setToLocationId(defaultDest);
     }
-  }, [initialProduct, allProducts]);
+  }, [isOpen, initialProduct, initialFromLocationId, godowns]);
 
   if (!isOpen) return null;
 
-  const currentProduct =
-    allProducts.find((p) => p.id === selectedProductId) || initialProduct;
+  const locationBreakdown = currentProduct
+    ? getAllLocationsAvailabilityForProduct(currentProduct, shopGodowns)
+    : [];
+
+  const sourceAvailableQty = currentProduct
+    ? getLocationAvailableQty(currentProduct, fromLocationId)
+    : 0;
+
+  const parsedQty = Number(quantity) || 0;
+
+  const handleProductChange = (newProdId: string) => {
+    setSelectedProductId(newProdId);
+    setErrorMessage(null);
+    const prod = transferableProducts.find((p) => p.id === newProdId);
+    if (prod) {
+      const breakdown = getAllLocationsAvailabilityForProduct(prod, godowns);
+      const bestFrom =
+        (initialFromLocationId &&
+          breakdown.find((b) => b.locationId === initialFromLocationId)?.availableQty)
+          ? initialFromLocationId
+          : breakdown.find((b) => b.availableQty > 0)?.locationId || MAIN_SHOWROOM_ID;
+      setFromLocationId(bestFrom);
+      if (toLocationId === bestFrom) {
+        const altDest = activeDestinationOptions.find((d) => d.id !== bestFrom)?.id || '';
+        setToLocationId(altDest);
+      }
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentProduct) return;
-    if (fromLocation.trim().toLowerCase() === toLocation.trim().toLowerCase()) {
-      alert('Destination location must be different from origin location.');
+    setErrorMessage(null);
+
+    if (!currentProduct) {
+      setErrorMessage('Please select a product to transfer.');
       return;
     }
-    if (quantity <= 0) {
-      alert('Transfer quantity must be at least 1.');
+    if (!fromLocationId) {
+      setErrorMessage('Please select a source location.');
+      return;
+    }
+    if (!toLocationId) {
+      setErrorMessage(
+        shopGodowns.filter((g) => g.status === 'active').length === 0
+          ? 'Please create at least one Active Godown first in the Godowns tab before transferring stock.'
+          : 'Please select a destination location.'
+      );
+      return;
+    }
+    if (fromLocationId === toLocationId) {
+      setErrorMessage('Source location and destination location must be different.');
+      return;
+    }
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      setErrorMessage('Transfer quantity must be greater than 0.');
+      return;
+    }
+    if (parsedQty > sourceAvailableQty + 0.0001) {
+      setErrorMessage(
+        `Cannot transfer ${parsedQty} ${currentProduct.unit || 'pcs'}. Only ${sourceAvailableQty} ${currentProduct.unit || 'pcs'} available in the selected source location.`
+      );
       return;
     }
 
-    onTransfer(
-      currentProduct.id,
-      quantity,
-      fromLocation.trim(),
-      toLocation.trim(),
-      notes.trim() || undefined
-    );
+    const result = storage.executeGodownStockTransfer({
+      productId: currentProduct.id,
+      fromLocationId,
+      toLocationId,
+      quantity: parsedQty,
+      date: transferDate || getBahrainNowDate(),
+      remarks: remarks.trim() || undefined,
+    });
+
+    if (!result.success) {
+      setErrorMessage(result.error || 'Stock transfer failed.');
+      return;
+    }
+
+    if (onTransferComplete && result.transfer) {
+      onTransferComplete(result.transfer.transferNumber);
+    }
     onClose();
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
+      <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 my-8">
         <div className="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-teal-100 text-teal-700 flex items-center justify-center">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center">
               <ArrowRightLeft className="w-4 h-4" />
             </div>
             <div>
-              <h3 className="font-bold text-sm text-slate-900">Internal Stock Transfer</h3>
-              <p className="text-[11px] text-slate-500">Relocate stock between store displays &amp; warehouse</p>
+              <div className="flex items-center gap-2">
+                <h3 className="font-bold text-sm text-slate-900">Godown Stock Transfer</h3>
+                <span className="px-2 py-0.5 rounded-md bg-teal-50 border border-teal-200 text-teal-800 font-mono text-[10px] font-bold">
+                  {nextTransferNumber}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Main Showroom &harr; Godown &amp; Godown &harr; Godown inventory relocation
+              </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100"
+            className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Select Product */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Select Product Item *
-            </label>
+        {errorMessage && (
+          <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+          {/* Product Selector + Search */}
+          <div className="space-y-1.5">
+            <label className="block font-semibold text-slate-700">Select Item *</label>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={productSearch}
+                onChange={(e) => setProductSearch(e.target.value)}
+                placeholder="Filter items by name, SKU or barcode..."
+                className="w-full pl-8 pr-3 py-1.5 border border-slate-200 rounded-lg text-[11px] bg-slate-50 focus:bg-white focus:ring-2 focus:ring-teal-500 focus:outline-none"
+              />
+            </div>
             <select
-              value={selectedProductId}
-              onChange={(e) => {
-                setSelectedProductId(e.target.value);
-                const selected = allProducts.find((p) => p.id === e.target.value);
-                if (selected?.location) {
-                  setFromLocation(selected.location);
-                }
-              }}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              value={currentProduct?.id || ''}
+              onChange={(e) => handleProductChange(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:ring-2 focus:ring-teal-500 focus:outline-none"
             >
-              {allProducts.map((p) => (
+              {filteredProductOptions.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.brand}) - Stock: {p.stock} {p.unit || 'pcs'}
+                  {p.name} ({p.sku || p.code}) — Total: {p.stock} {p.unit || 'pcs'}
                 </option>
               ))}
             </select>
           </div>
 
+          {/* Live Stock Breakdown across locations */}
           {currentProduct && (
-            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs flex items-center justify-between">
-              <div>
-                <span className="text-slate-500 block text-[11px]">Available In Stock</span>
-                <span className="font-bold font-mono text-slate-900 text-sm">
-                  {currentProduct.stock} {currentProduct.unit || 'pcs'}
+            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                <span className="flex items-center gap-1">
+                  <Warehouse className="w-3.5 h-3.5 text-teal-600" />
+                  <span>Current Location Balances</span>
+                </span>
+                <span className="font-mono text-slate-800">
+                  Total: {currentProduct.stock} {currentProduct.unit || 'pcs'}
                 </span>
               </div>
-              <div className="text-right">
-                <span className="text-slate-500 block text-[11px]">Current Location</span>
-                <span className="font-semibold text-blue-700 flex items-center gap-1 justify-end">
-                  <MapPin className="w-3 h-3" />
-                  {currentProduct.location || 'Showcase'}
-                </span>
+              <div className="flex flex-wrap gap-1.5">
+                {locationBreakdown.map((loc) => (
+                  <span
+                    key={loc.locationId}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-semibold border ${
+                      loc.locationId === fromLocationId
+                        ? 'bg-teal-600 text-white border-teal-700'
+                        : loc.availableQty > 0
+                        ? 'bg-white text-slate-800 border-slate-200'
+                        : 'bg-slate-100 text-slate-400 border-slate-200'
+                    }`}
+                  >
+                    {loc.locationName}: <span className="font-mono font-bold">{loc.availableQty}</span>
+                  </span>
+                ))}
               </div>
             </div>
           )}
 
-          {/* Transfer Quantity */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Quantity to Transfer *
-            </label>
-            <input
-              type="number"
-              min="1"
-              max={currentProduct?.stock || 999}
-              required
-              value={quantity}
-              onChange={(e) => setQuantity(parseInt(e.target.value, 10) || 1)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono font-bold focus:ring-2 focus:ring-blue-500 focus:outline-none"
-            />
+          {/* Source & Destination Locations */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Source Location *
+              </label>
+              <select
+                required
+                value={fromLocationId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFromLocationId(val);
+                  setErrorMessage(null);
+                  if (val === toLocationId) {
+                    const alt = activeDestinationOptions.find((d) => d.id !== val)?.id || '';
+                    setToLocationId(alt);
+                  }
+                }}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:ring-2 focus:ring-teal-500 focus:outline-none"
+              >
+                {allSourceOptions.map((opt) => {
+                  const qty = currentProduct ? getLocationAvailableQty(currentProduct, opt.id) : 0;
+                  return (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.name} ({qty} {currentProduct?.unit || 'pcs'} avail)
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Destination Location *
+              </label>
+              <select
+                required
+                value={toLocationId}
+                onChange={(e) => {
+                  setToLocationId(e.target.value);
+                  setErrorMessage(null);
+                }}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:ring-2 focus:ring-teal-500 focus:outline-none"
+              >
+                <option value="">Select destination...</option>
+                {activeDestinationOptions
+                  .filter((opt) => opt.id !== fromLocationId)
+                  .map((opt) => {
+                    const qty = currentProduct ? getLocationAvailableQty(currentProduct, opt.id) : 0;
+                    return (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.name} ({qty} in stock)
+                      </option>
+                    );
+                  })}
+              </select>
+            </div>
           </div>
 
-          {/* From & To Locations */}
+          {/* Quantity & Date */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                From Location *
+              <label className="block font-semibold text-slate-700 mb-1">
+                Transfer Quantity *{' '}
+                <span className="text-[10px] font-mono text-teal-700">
+                  (Max: {sourceAvailableQty})
+                </span>
               </label>
               <input
-                type="text"
-                list="fromLocationsList"
+                type="number"
+                step="any"
+                min="0.001"
+                max={sourceAvailableQty > 0 ? sourceAvailableQty : undefined}
                 required
-                value={fromLocation}
-                onChange={(e) => setFromLocation(e.target.value)}
-                placeholder="Origin location"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-medium"
+                value={quantity}
+                onChange={(e) => {
+                  setQuantity(e.target.value);
+                  setErrorMessage(null);
+                }}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold text-sm focus:ring-2 focus:ring-teal-500 focus:outline-none"
               />
-              <datalist id="fromLocationsList">
-                {LOCATION_PRESETS.map((loc) => (
-                  <option key={loc} value={loc} />
-                ))}
-              </datalist>
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                To Location *
+              <label className="block font-semibold text-slate-700 mb-1">
+                Transfer Date *
               </label>
               <input
-                type="text"
-                list="toLocationsList"
+                type="date"
                 required
-                value={toLocation}
-                onChange={(e) => setToLocation(e.target.value)}
-                placeholder="Destination shelf/rack"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-medium"
+                value={transferDate}
+                onChange={(e) => setTransferDate(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:ring-2 focus:ring-teal-500 focus:outline-none"
               />
-              <datalist id="toLocationsList">
-                {LOCATION_PRESETS.map((loc) => (
-                  <option key={loc} value={loc} />
-                ))}
-              </datalist>
             </div>
           </div>
 
-          {/* Transfer Notes */}
+          {/* Remarks */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Transfer Notes / Reason (Optional)
+            <label className="block font-semibold text-slate-700 mb-1">
+              Remarks / Notes (Optional)
             </label>
             <input
               type="text"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="e.g. Restocked front display cabinet for morning shift"
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+              value={remarks}
+              onChange={(e) => setRemarks(e.target.value)}
+              placeholder="e.g. Moving reserve stock to Showroom for weekend demand"
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-teal-500 focus:outline-none"
             />
           </div>
 
@@ -226,15 +425,16 @@ export const StockTransferModal: React.FC<StockTransferModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100"
+              className="px-4 py-2 rounded-xl font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold shadow-xs transition-colors"
+              disabled={sourceAvailableQty <= 0 || !toLocationId}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:bg-slate-300 text-white font-bold shadow-xs transition-colors cursor-pointer"
             >
-              <span>Confirm Relocation</span>
+              <span>Complete Transfer</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>

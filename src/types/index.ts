@@ -102,6 +102,7 @@ export interface Product {
   description?: string;
   imageUrl?: string;
   location?: string; // Shelf / Cabinet location
+  locationStocks?: Record<string, number>; // Location-wise stock quantities keyed by 'main_showroom' or godown ID
   shopId?: string; // Multi-shop tenant ID
   createdAt: string;
   updatedAt: string;
@@ -258,6 +259,8 @@ export interface PurchaseOrder {
   bankAccountId?: string;
   bankAccountName?: string;
   bankName?: string;
+  targetLocationId?: string;
+  targetLocationName?: string;
   notes?: string;
   shopId?: string;
   createdAt: string;
@@ -293,6 +296,8 @@ export interface PurchaseItem {
   imeis?: string[];
   warranty?: string;
   taxTreatment?: TaxTreatment;
+  targetLocationId?: string;
+  targetLocationName?: string;
   shopId?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -455,6 +460,8 @@ export interface SaleItem {
   description?: string;
   warranty?: string;
   stockType?: StockSourceType; // 'shop_owned' | 'consignment'
+  sourceLocationId?: string; // 'main_showroom' or Godown.id
+  sourceLocationName?: string; // 'Main Showroom' or Godown.name
   consignmentStockId?: string;
   consignmentSupplierId?: string;
   consignmentSupplierName?: string;
@@ -1390,12 +1397,19 @@ export interface StockMovement {
     | 'manual'
     | 'manual_adjustment'
     | 'refund'
-    | 'warranty_replacement';
+    | 'warranty_replacement'
+    | 'godown_transfer';
   referenceId?: string; // e.g. PO-2026-0012, QLP-INV-2026-0045, REP-2026-1042
   referenceNumber?: string;
   imeiNumbers?: string[]; // Serial/IMEI numbers moved if phone
   imeis?: string[];
   batchAllocations?: StockBatchAllocation[];
+  locationId?: string;
+  locationName?: string;
+  fromLocationId?: string;
+  fromLocationName?: string;
+  toLocationId?: string;
+  toLocationName?: string;
   notes?: string;
   performedBy?: string;
   performedById?: string;
@@ -1998,7 +2012,8 @@ export type AuditActionCategory =
   | 'stock_adjustments'
   | 'vat_adjustments'
   | 'bank_accounts'
-  | 'cheques_pdc';
+  | 'cheques_pdc'
+  | 'inventory';
 
 export type AuditActionType =
   | 'sale_created'
@@ -2016,6 +2031,8 @@ export type AuditActionType =
   | 'expense_updated'
   | 'expense_deleted'
   | 'stock_adjusted'
+  | 'godown_created'
+  | 'stock_transferred'
   | 'vat_adjustment'
   | 'vat_return_filed'
   | 'bank_account_created'
@@ -2278,5 +2295,45 @@ export interface StaffAssignmentHistoryEntry {
   clientRequestId?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+// --- MULTIPLE GODOWN / WAREHOUSE MANAGEMENT SYSTEM ---
+
+export interface Godown {
+  id: string;
+  shopId: string;
+  name: string;
+  code?: string;
+  address?: string;
+  contactDetails?: string;
+  status: 'active' | 'inactive';
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}
+
+export interface StockTransferRecord {
+  id: string;
+  transferNumber: string; // e.g. TRF-2026-0001
+  shopId: string;
+  date: string; // YYYY-MM-DD HH:mm or YYYY-MM-DD
+  productId: string;
+  productName: string;
+  sku?: string;
+  unit?: string;
+  quantity: number;
+  fromLocationId: string; // 'main_showroom' or Godown.id
+  fromLocationName: string; // 'Main Showroom' or Godown.name
+  toLocationId: string; // 'main_showroom' or Godown.id
+  toLocationName: string; // 'Main Showroom' or Godown.name
+  remarks?: string;
+  status: 'completed' | 'cancelled';
+  unitCost?: number;
+  totalValue?: number;
+  performedById?: string;
+  performedByName?: string;
+  createdAt: string;
+  updatedAt?: string;
 }
 

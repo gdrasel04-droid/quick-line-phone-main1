@@ -33,6 +33,11 @@ import {
 } from 'lucide-react';
 import { BarcodePrintModal, BarcodePrintItem } from './BarcodePrintModal';
 import { PurchaseAddItemModal, PurchaseFormItem } from './PurchaseAddItemModal';
+import {
+  MAIN_SHOWROOM_ID,
+  getShopLocationOptions,
+  resolveLocationName,
+} from '../../../utils/godownStockHelpers';
 
 export type { PurchaseFormItem };
 
@@ -112,6 +117,17 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
     state.suppliers[0]?.id || ''
   );
   const [supplierInvoiceNo, setSupplierInvoiceNo] = useState<string>('');
+  const [targetLocationId, setTargetLocationId] = useState<string>(MAIN_SHOWROOM_ID);
+
+  const locationOptions = useMemo(() => {
+    const activeShopId = storage.isSuperAdmin()
+      ? storage.resolveNewItemShopId()
+      : storage.getActiveShopId();
+    return getShopLocationOptions(state.godowns || [], {
+      activeOnly: true,
+      shopId: activeShopId,
+    });
+  }, [state.godowns, storage]);
 
   // Line items state (starts with empty item table - Requirement 3 & 4)
   const [items, setItems] = useState<PurchaseFormItem[]>([]);
@@ -430,6 +446,7 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
     setItems([]);
     setSupplierId(state.suppliers[0]?.id || '');
     setSupplierInvoiceNo('');
+    setTargetLocationId(MAIN_SHOWROOM_ID);
     setVatRateType('10');
     setDiscountAmount(0);
     setDiscountType('fixed');
@@ -572,11 +589,15 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
         notes += ` [Discount: -${formatBHD(discountValue)}]`;
       }
 
+      const selectedLocationName = resolveLocationName(targetLocationId, state.godowns || []);
+
       const savedPO = storage.addPurchase({
         supplierInvoiceNo: supplierInvoiceNo.trim(),
         supplierId: sup.id,
         supplierName: sup.companyName,
         date: transactionDateTime,
+        targetLocationId,
+        targetLocationName: selectedLocationName,
         items: formattedItems,
         subtotal,
         taxAmount,
@@ -619,11 +640,12 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
         // Reset form to blank ready for next purchase (Requirement 3 & 4: empty item table)
         setItems([]);
         setSupplierInvoiceNo('');
+        setTargetLocationId(MAIN_SHOWROOM_ID);
         setDiscountAmount(0);
         setPaidAmountInput('');
         setPoNotes('');
         setSaveSuccessNotice(
-          `Purchase Order ${savedPO.purchaseNumber} saved & stock received! Ready for next purchase.`
+          `Purchase Order ${savedPO.purchaseNumber} saved & stock received into ${selectedLocationName}! Ready for next purchase.`
         );
       } else if (mode === 'save_and_print') {
         if (onPurchaseCreated) {
@@ -1503,6 +1525,24 @@ export const NewPurchaseModal: React.FC<NewPurchaseModalProps> = ({
                   placeholder="e.g. ALG-INV-9921 / BILL-8842"
                   className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
                 />
+              </div>
+
+              {/* Receive Stock Into (Showroom / Godown) */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  Receive Stock Into (Location)
+                </label>
+                <select
+                  value={targetLocationId}
+                  onChange={(e) => setTargetLocationId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
+                >
+                  {locationOptions.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.name}{loc.isMainShowroom ? ' (Default)' : ''}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 

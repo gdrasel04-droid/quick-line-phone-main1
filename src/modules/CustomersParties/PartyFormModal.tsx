@@ -72,10 +72,10 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
   const targetShopId = useMemo(() => {
     if (editingCustomer?.shopId) return editingCustomer.shopId;
     if (editingSupplier?.shopId) return editingSupplier.shopId;
-    return !state.activeShopId || state.activeShopId === 'all'
-      ? storage.resolveNewItemShopId()
-      : state.activeShopId;
-  }, [editingCustomer?.shopId, editingSupplier?.shopId, state.activeShopId, storage]);
+    const activeResolved = storage.getActiveShopId();
+    if (activeResolved && activeResolved !== 'all') return activeResolved;
+    return storage.resolveNewItemShopId();
+  }, [editingCustomer?.shopId, editingSupplier?.shopId, storage]);
 
   const activeNameInput = mode === 'customer' ? custName : supCompany;
   const activePhoneInput = mode === 'customer' ? custPhone : supPhone;
@@ -134,14 +134,16 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
       }
 
       if (duplicateCheck.exactMatch) {
+        const isArch = duplicateCheck.exactMatch.status === 'archived' || duplicateCheck.exactMatch.status === 'inactive';
         setErrorMsg(
-          `Duplicate blocked: Customer "${duplicateCheck.exactMatch.name}" with mobile "${duplicateCheck.exactMatch.phone}" already exists in this shop. Edit the name or mobile number before saving.`
+          `Duplicate blocked: Customer "${duplicateCheck.exactMatch.name}" with mobile "${duplicateCheck.exactMatch.phone}" already exists in this shop${isArch ? ' (currently Archived — switch filter to Archived and Restore it)' : ''}. Edit the name or mobile number before saving.`
         );
         return;
       }
       if (duplicateCheck.phoneMatch) {
+        const isArch = duplicateCheck.phoneMatch.status === 'archived' || duplicateCheck.phoneMatch.status === 'inactive';
         setErrorMsg(
-          `Duplicate mobile blocked: Mobile number "${cleanPhone}" is already registered to customer "${duplicateCheck.phoneMatch.name}". Please edit the mobile number before saving.`
+          `Duplicate mobile blocked: Mobile number "${cleanPhone}" is already registered to customer "${duplicateCheck.phoneMatch.name}"${isArch ? ' (currently Archived)' : ''}. Please edit the mobile number before saving.`
         );
         return;
       }
@@ -171,19 +173,30 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
         return;
       }
 
-      const created = storage.addCustomer(
-        {
-          name: cleanName,
-          phone: cleanPhone,
-          shopId: targetShopId,
-          status: 'active',
-          cprNumber: custCpr.trim() || undefined,
-          address: custAddress.trim() || undefined,
-          email: custEmail.trim() || undefined,
-          notes: custNotes.trim() || undefined,
-        },
-        { allowSameNameDifferentPhone: true }
-      );
+      let created: Customer;
+      try {
+        created = storage.addCustomer(
+          {
+            name: cleanName,
+            phone: cleanPhone,
+            shopId: targetShopId,
+            status: 'active',
+            cprNumber: custCpr.trim() || undefined,
+            address: custAddress.trim() || undefined,
+            email: custEmail.trim() || undefined,
+            notes: custNotes.trim() || undefined,
+          },
+          { allowSameNameDifferentPhone: true, failOnDuplicate: true }
+        );
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'Unable to save customer record. Please check the details and try again.');
+        return;
+      }
+
+      if (!created || !created.id) {
+        setErrorMsg('Failed to save customer record into local database.');
+        return;
+      }
 
       if (advNum > 0) {
         const res = storage.recordCustomerAdvanceDeposit({
@@ -223,15 +236,17 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
 
     if (duplicateCheck.exactMatch) {
       const existingSup = duplicateCheck.exactMatch as Supplier;
+      const isArch = existingSup.status === 'archived' || existingSup.status === 'inactive';
       setErrorMsg(
-        `Duplicate blocked: Supplier "${existingSup.companyName || existingSup.name}" with mobile "${existingSup.phone}" already exists in this shop. Edit the name or mobile number before saving.`
+        `Duplicate blocked: Supplier "${existingSup.companyName || existingSup.name}" with mobile "${existingSup.phone}" already exists in this shop${isArch ? ' (currently Archived)' : ''}. Edit the name or mobile number before saving.`
       );
       return;
     }
     if (duplicateCheck.phoneMatch) {
       const existingSup = duplicateCheck.phoneMatch as Supplier;
+      const isArch = existingSup.status === 'archived' || existingSup.status === 'inactive';
       setErrorMsg(
-        `Duplicate mobile blocked: Mobile number "${cleanSupPhone}" is already registered to supplier "${existingSup.companyName || existingSup.name}". Please edit the mobile number before saving.`
+        `Duplicate mobile blocked: Mobile number "${cleanSupPhone}" is already registered to supplier "${existingSup.companyName || existingSup.name}"${isArch ? ' (currently Archived)' : ''}. Please edit the mobile number before saving.`
       );
       return;
     }
@@ -268,24 +283,35 @@ export const PartyFormModal: React.FC<PartyFormModalProps> = ({
       return;
     }
 
-    const createdSup = storage.addSupplier(
-      {
-        companyName: cleanCompany,
-        name: cleanCompany,
-        shopId: targetShopId,
-        partyType: supPartyType,
-        contactPerson: supContact.trim() || cleanCompany,
-        phone: cleanSupPhone,
-        crNumber: supCr.trim() || undefined,
-        cprNumber: supCpr.trim() || undefined,
-        vatNumber: supVat.trim() || undefined,
-        address: supAddress.trim() || 'Manama, Bahrain',
-        email: supEmail.trim() || undefined,
-        paymentTerms: supTerms.trim() || undefined,
-        notes: supNotes.trim() || undefined,
-      },
-      { allowSameNameDifferentPhone: true }
-    );
+    let createdSup: Supplier;
+    try {
+      createdSup = storage.addSupplier(
+        {
+          companyName: cleanCompany,
+          name: cleanCompany,
+          shopId: targetShopId,
+          partyType: supPartyType,
+          contactPerson: supContact.trim() || cleanCompany,
+          phone: cleanSupPhone,
+          crNumber: supCr.trim() || undefined,
+          cprNumber: supCpr.trim() || undefined,
+          vatNumber: supVat.trim() || undefined,
+          address: supAddress.trim() || 'Manama, Bahrain',
+          email: supEmail.trim() || undefined,
+          paymentTerms: supTerms.trim() || undefined,
+          notes: supNotes.trim() || undefined,
+        },
+        { allowSameNameDifferentPhone: true, failOnDuplicate: true }
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to save supplier record. Please check the details and try again.');
+      return;
+    }
+
+    if (!createdSup || !createdSup.id) {
+      setErrorMsg('Failed to save supplier record into local database.');
+      return;
+    }
 
     if (advNum > 0) {
       const res = storage.recordSupplierAdvanceDeposit({

@@ -42,6 +42,11 @@ import {
   createCompactBillPreviewDataUrl,
   buildAttachedBillMeta,
 } from './utils/quickPurchaseHelpers';
+import {
+  MAIN_SHOWROOM_ID,
+  getShopLocationOptions,
+  resolveLocationName,
+} from '../../utils/godownStockHelpers';
 
 function getTodayIso(): string {
   const d = new Date();
@@ -116,6 +121,16 @@ export const QuickPurchaseView: React.FC = () => {
   const [paymentTerms, setPaymentTerms] = useState<string>('Due On Receipt');
   const [dueDate, setDueDate] = useState<string>(getTodayIso);
   const [currency, setCurrency] = useState<string>('BHD');
+  const [targetLocationId, setTargetLocationId] = useState<string>(MAIN_SHOWROOM_ID);
+
+  const locationOptions = useMemo(
+    () =>
+      getShopLocationOptions(state.godowns || [], {
+        activeOnly: true,
+        shopId: activeShopId || 'branch_1',
+      }),
+    [state.godowns, activeShopId]
+  );
 
   // VAT & Barcode toolbar state
   const defaultShopVatOn =
@@ -741,6 +756,7 @@ export const QuickPurchaseView: React.FC = () => {
     setVehicleNumber('');
     setTransportNotes('');
     setPoNumber('');
+    setTargetLocationId(MAIN_SHOWROOM_ID);
     setPendingAttachedBill(null);
     setDetectedSupplierTrn('');
     setDetectedSupplierPhone('');
@@ -882,6 +898,8 @@ export const QuickPurchaseView: React.FC = () => {
         });
       }
 
+      const selectedLocationName = resolveLocationName(targetLocationId, state.godowns || []);
+
       const savedPO = storage.addPurchase({
         shopId: activeShopId,
         supplierId: supplierObj.id,
@@ -892,6 +910,8 @@ export const QuickPurchaseView: React.FC = () => {
         dueDate: dueDate || datePart,
         paymentTerms,
         currency,
+        targetLocationId,
+        targetLocationName: selectedLocationName,
         vatPricingMode,
         discountAmount: finalTotals.orderDiscount,
         shippingCost: finalTotals.shippingFreight,
@@ -1218,6 +1238,22 @@ export const QuickPurchaseView: React.FC = () => {
                 onChange={(e) => setEntryDate(e.target.value)}
                 className="w-full h-10 px-3 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl text-sm font-mono font-semibold text-slate-800 focus:outline-hidden focus:border-blue-500"
               />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-600 mb-1">
+                Receive Into Location
+              </label>
+              <select
+                value={targetLocationId}
+                onChange={(e) => setTargetLocationId(e.target.value)}
+                className="w-full h-9 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-hidden focus:border-blue-500"
+              >
+                {locationOptions.map((loc) => (
+                  <option key={loc.id} value={loc.id}>
+                    {loc.name}{loc.isMainShowroom ? ' (Default)' : ''}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 

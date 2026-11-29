@@ -93,7 +93,20 @@ import {
   ChequeRecord,
   ChequeSummaryStats,
   AiExtractionSettings,
+  Godown,
+  StockTransferRecord,
 } from '../types';
+import {
+  MAIN_SHOWROOM_ID,
+  MAIN_SHOWROOM_NAME,
+  applyLocationStockDelta,
+  generateNextTransferNumber,
+  getAllLocationsAvailabilityForProduct,
+  getLocationAvailableQty,
+  getProductLocationStocks,
+  isMainShowroomId,
+  resolveLocationName,
+} from '../utils/godownStockHelpers';
 import {
   normalizeAiExtractionSettings,
   recordAiExtractionAttemptsInSettings,
@@ -304,6 +317,10 @@ export interface DatabaseState {
   bank_accounts?: BankAccount[];
   cheques?: ChequeRecord[];
 
+  // Multiple Godown / Warehouse Management
+  godowns?: Godown[];
+  stock_transfers?: StockTransferRecord[];
+
   // Permanent Deletion Tombstone Tracking
   deleted_markers?: DeletionMarker[];
 }
@@ -355,10 +372,16 @@ export function sanitizeReminderTemplate(raw: any): ReminderCustomTemplate | nul
  * garbage collection of obsolete logs, and graceful quota recovery.
  */
 export function safeLocalStorageSet(key: string, value: string): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
+  const storageObj =
+    typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage
+      : typeof localStorage !== 'undefined'
+      ? localStorage
+      : null;
+  if (!storageObj) return false;
 
   try {
-    localStorage.setItem(key, value);
+    storageObj.setItem(key, value);
     return true;
   } catch (err: any) {
     const isQuotaError =
@@ -2319,6 +2342,15 @@ export class StorageRepository {
   private invoiceAcquireLocks: Map<string, Promise<void>> = new Map();
 
   constructor() {
+    try {
+      const savedRev = localStorage.getItem('quickline_local_revision_v1');
+      if (savedRev) {
+        const parsedRev = parseInt(savedRev, 10);
+        if (!isNaN(parsedRev) && parsedRev >= 0) {
+          this.localRevision = parsedRev;
+        }
+      }
+    } catch {}
     this.state = this.loadFromStorage();
     this.reconcileIMEIInventory();
     this.reconcileRepairsData();
@@ -2623,20 +2655,27 @@ export class StorageRepository {
         const initialShopId = branchesList.find((b) => b.isMain)?.id || branchesList[0]?.id || 'branch_1';
         const savedActiveShopId = localStorage.getItem('quickline_active_shop_id_v1') || parsed.activeShopId || initialShopId;
 
-        const isDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string): boolean => {
+        const isDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string, itemTimestamp?: string): boolean => {
           if (!id && !secKey) return false;
           const cleanId = (id || '').trim();
           const cleanSec = (secKey || '').trim();
+          const resolvedItemShop = (itemShopId || 'branch_1').trim();
+          const itemTsMs = itemTimestamp ? Date.parse(itemTimestamp) : NaN;
           return deletedMarkers.some((m) => {
             if (collection && m.collection !== collection) return false;
+            const resolvedMarkerShop = (m.shopId || 'branch_1').trim();
             if (
-              itemShopId &&
-              itemShopId !== 'all' &&
-              m.shopId &&
-              m.shopId !== 'all' &&
-              m.shopId !== itemShopId
+              resolvedItemShop !== 'all' &&
+              resolvedMarkerShop !== 'all' &&
+              resolvedMarkerShop !== resolvedItemShop
             ) {
               return false;
+            }
+            if (!isNaN(itemTsMs) && m.deletedAt) {
+              const deletedTsMs = Date.parse(m.deletedAt);
+              if (!isNaN(deletedTsMs) && itemTsMs > deletedTsMs + 1000) {
+                return false;
+              }
             }
             if (cleanId && (m.id === cleanId || m.secondaryKey === cleanId)) return true;
             if (cleanSec) {
@@ -2707,7 +2746,7 @@ export class StorageRepository {
               shopId: si.shopId || defaultShopId,
             })),
           customers: (parsed.customers || [])
-            .filter((c: any) => !isDeleted(c.id, 'customers', c.phone ? c.phone.replace(/\D/g, '') : undefined, c.shopId))
+            .filter((c: any) => !isDeleted(c.id, 'customers', c.phone ? c.phone.replace(/\D/g, '') : undefined, c.shopId, c.updatedAt || c.createdAt))
             .map((c: any) => ({
               ...c,
               shopId: c.shopId || defaultShopId,
@@ -2716,7 +2755,7 @@ export class StorageRepository {
             })),
           customer_advances: Array.isArray(parsed.customer_advances) ? parsed.customer_advances : [],
           suppliers: (parsed.suppliers || [])
-            .filter((s: Supplier) => !isDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId))
+            .filter((s: Supplier) => !isDeleted(s.id, 'suppliers', s.phone ? s.phone.replace(/\D/g, '') : (s.companyName || s.name || '').trim().toLowerCase(), s.shopId, (s as any).updatedAt || (s as any).createdAt))
             .map((s: Supplier) => ({
               ...s,
               shopId: s.shopId || defaultShopId,
@@ -3200,6 +3239,12 @@ export class StorageRepository {
           )
             .filter((ch: any) => ch && ch.id && !ch.isDeleted && !isDeleted(ch.id, 'cheques', ch.chequeNumber, ch.shopId))
             .map((ch: any) => ({ ...ch, shopId: ch.shopId || defaultShopId })),
+          godowns: (Array.isArray(parsed.godowns) ? parsed.godowns : [])
+            .filter((g: any) => g && g.id && !isDeleted(g.id, 'godowns', g.name ? g.name.trim().toLowerCase() : undefined, g.shopId))
+            .map((g: any) => ({ ...g, shopId: g.shopId || defaultShopId })),
+          stock_transfers: (Array.isArray(parsed.stock_transfers) ? parsed.stock_transfers : [])
+            .filter((t: any) => t && t.id && !isDeleted(t.id, 'stock_transfers', t.transferNumber, t.shopId))
+            .map((t: any) => ({ ...t, shopId: t.shopId || defaultShopId })),
 
           deleted_markers: deletedMarkers,
         };
@@ -3488,6 +3533,8 @@ export class StorageRepository {
       business_orders: [],
       bank_accounts: [],
       cheques: [],
+      godowns: [],
+      stock_transfers: [],
       deleted_markers: fallbackMarkers,
       branches: [
         {
@@ -3596,8 +3643,12 @@ export class StorageRepository {
     this.state.held_sales = this.state.heldCarts || [];
     this.localRevision += 1;
 
+    let primarySaved = false;
     try {
-      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+      try {
+        localStorage.setItem('quickline_local_revision_v1', String(this.localRevision));
+      } catch {}
+      primarySaved = safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
       if (this.state.settings) {
         safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
       }
@@ -3652,7 +3703,7 @@ export class StorageRepository {
     }
 
     // Mirror complete full-fidelity state & isolated shop_partitions into IndexedDB
-    this.scheduleIdbPersist();
+    this.scheduleIdbPersist(!primarySaved);
     this.notify();
   }
 
@@ -3693,26 +3744,36 @@ export class StorageRepository {
     id?: string,
     collection?: string,
     secondaryKey?: string,
-    itemShopId?: string
+    itemShopId?: string,
+    itemTimestamp?: string
   ): boolean {
     if (!id && !secondaryKey) return false;
     const cleanId = (id || '').trim();
     const cleanSec = (secondaryKey || '').trim();
     const markers = this.getDeletedMarkers();
+    const resolvedItemShop = (itemShopId || 'branch_1').trim();
+    const itemTsMs = itemTimestamp ? Date.parse(itemTimestamp) : NaN;
 
     return markers.some((m) => {
       // 1. Collection check
       if (collection && m.collection !== collection) return false;
 
-      // 2. Shop isolation check
+      // 2. Shop isolation check (always normalize missing shopId to branch_1 unless 'all')
+      const resolvedMarkerShop = (m.shopId || 'branch_1').trim();
       if (
-        itemShopId &&
-        itemShopId !== 'all' &&
-        m.shopId &&
-        m.shopId !== 'all' &&
-        m.shopId !== itemShopId
+        resolvedItemShop !== 'all' &&
+        resolvedMarkerShop !== 'all' &&
+        resolvedMarkerShop !== resolvedItemShop
       ) {
         return false;
+      }
+
+      // 2b. If the record was created/re-added strictly AFTER this tombstone was recorded, do not wipe the new record
+      if (!isNaN(itemTsMs) && m.deletedAt) {
+        const deletedTsMs = Date.parse(m.deletedAt);
+        if (!isNaN(deletedTsMs) && itemTsMs > deletedTsMs + 1000) {
+          return false;
+        }
       }
 
       // 3. ID match or secondary key match
@@ -3752,6 +3813,8 @@ export class StorageRepository {
       collection: string;
       shopId?: string;
       secondaryKey?: string;
+      deletedAt?: string;
+      deletedBy?: string;
     }>
   ): void {
     if (!items || items.length === 0) return;
@@ -3775,11 +3838,15 @@ export class StorageRepository {
         id: item.id,
         collection: item.collection,
         shopId: sId,
-        deletedAt: nowIso,
-        deletedBy: activeUser?.email || activeUser?.name || 'admin',
+        deletedAt: item.deletedAt || nowIso,
+        deletedBy: item.deletedBy || activeUser?.email || activeUser?.name || 'admin',
         secondaryKey: item.secondaryKey,
       };
       const k = `${marker.collection}_${marker.shopId}_${marker.id}`;
+      const prev = map.get(k);
+      if (prev && prev.deletedAt && marker.deletedAt && prev.deletedAt > marker.deletedAt) {
+        continue;
+      }
       map.set(k, marker);
     }
 
@@ -3792,20 +3859,48 @@ export class StorageRepository {
     } catch {}
   }
 
-  public removeDeletion(id: string, collection?: string): void {
-    if (!id) return;
+  public removeDeletion(
+    id: string,
+    collection?: string,
+    secondaryKeys?: string[],
+    shopId?: string
+  ): void {
+    if (!id && (!secondaryKeys || secondaryKeys.length === 0)) return;
     const existing = this.getDeletedMarkers();
+    const targets = new Set<string>(
+      [id, ...(secondaryKeys || [])]
+        .map((v) => (v || '').trim())
+        .filter(Boolean)
+    );
+    const resolvedTargetShop = (shopId || '').trim();
     const filtered = existing.filter((m) => {
       if (collection && m.collection !== collection) return true;
-      if (m.id === id || m.secondaryKey === id) return false;
+      if (
+        resolvedTargetShop &&
+        resolvedTargetShop !== 'all' &&
+        m.shopId &&
+        m.shopId !== 'all' &&
+        m.shopId !== resolvedTargetShop
+      ) {
+        return true;
+      }
+      if (m.id && targets.has(m.id)) return false;
+      if (m.secondaryKey && targets.has(m.secondaryKey)) return false;
+      if (m.secondaryKey && m.secondaryKey.includes('_')) {
+        const markerBare = m.secondaryKey.split('_').slice(1).join('_');
+        if (markerBare && targets.has(markerBare)) return false;
+      }
       return true;
     });
-    if (this.state) {
-      this.state.deleted_markers = filtered;
+    if (filtered.length !== existing.length) {
+      if (this.state) {
+        this.state.deleted_markers = filtered;
+      }
+      try {
+        localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(filtered.slice(-200)));
+      } catch {}
+      this.scheduleIdbPersist();
     }
-    try {
-      localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(filtered));
-    } catch {}
   }
 
   public subscribe(callback: () => void): () => void {
@@ -3924,6 +4019,8 @@ export class StorageRepository {
         : filterByShop(raw.staff_assignment_logs || []),
       bank_accounts: filterByShop(raw.bank_accounts || []),
       cheques: filterByShop(raw.cheques || []),
+      godowns: filterByShop(raw.godowns || []),
+      stock_transfers: filterByShop(raw.stock_transfers || []),
       settings: this.sanitizeSettingsForSync(this.getShopSettings(targetShopId)),
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
@@ -3991,7 +4088,8 @@ export class StorageRepository {
       const sanitizedLocal = (localList || []).filter((item) => {
         if (!item || !item.id) return false;
         const sk = secondaryKeyFn ? secondaryKeyFn(item) : undefined;
-        return !this.isRecordDeleted(item.id, collectionName, sk, (item as any).shopId);
+        const itemTs = item.updatedAt || item.createdAt || item.date;
+        return !this.isRecordDeleted(item.id, collectionName, sk, (item as any).shopId, itemTs);
       });
       if (sanitizedLocal.length < (localList || []).length) {
         updatedCount += ((localList || []).length - sanitizedLocal.length);
@@ -4019,11 +4117,12 @@ export class StorageRepository {
 
         let existingId = cItem.id;
         const sk = secondaryKeyFn ? secondaryKeyFn(cItem) : undefined;
+        const cItemTs = cItem.updatedAt || cItem.createdAt || cItem.date;
 
         // Skip if this record was permanently deleted
         if (
-          (existingId && this.isRecordDeleted(existingId, collectionName, sk, cItem.shopId)) ||
-          (sk && this.isRecordDeleted(sk, collectionName, undefined, cItem.shopId))
+          (existingId && this.isRecordDeleted(existingId, collectionName, sk, cItem.shopId, cItemTs)) ||
+          (sk && this.isRecordDeleted(sk, collectionName, undefined, cItem.shopId, cItemTs))
         ) {
           continue;
         }
@@ -4664,6 +4763,22 @@ export class StorageRepository {
         (ch) => `${shopPrefix(ch)}_${ch.chequeNumber || ch.id}`
       );
     }
+    if (cloudData.godowns) {
+      this.state.godowns = mergeRecords(
+        'godowns',
+        this.state.godowns || [],
+        cloudData.godowns,
+        (g) => `${shopPrefix(g)}_${(g.name || g.id).trim().toLowerCase()}`
+      );
+    }
+    if (cloudData.stock_transfers) {
+      this.state.stock_transfers = mergeRecords(
+        'stock_transfers',
+        this.state.stock_transfers || [],
+        cloudData.stock_transfers,
+        (t) => `${shopPrefix(t)}_${t.transferNumber || t.id}`
+      );
+    }
 
     if (updatedCount > 0) {
       this.persist();
@@ -4920,6 +5035,7 @@ export class StorageRepository {
 
     return {
       ...this.state,
+      activeShopId,
       products: filteredProducts,
       product_categories: filteredCategories,
       product_brands: filteredBrands,
@@ -4983,6 +5099,8 @@ export class StorageRepository {
       cheques: (this.state.cheques || []).filter(
         (ch) => matchesShop(ch.shopId) && !ch.isDeleted
       ),
+      godowns: (this.state.godowns || []).filter((g) => matchesShop(g.shopId)),
+      stock_transfers: (this.state.stock_transfers || []).filter((t) => matchesShop(t.shopId)),
       branches: isSuper ? shops : shops.filter((b) => b.id === activeShopId),
       settings: scopedSettings,
     };
@@ -5735,6 +5853,16 @@ export class StorageRepository {
         ]
       : [];
 
+    const initialLocationStocks = getProductLocationStocks({
+      stock: initialQty,
+      quantity: initialQty,
+      locationStocks: product.locationStocks,
+    });
+    const firstNonZeroLoc =
+      Object.entries(initialLocationStocks).find(([, q]) => (Number(q) || 0) > 0)?.[0] ||
+      MAIN_SHOWROOM_ID;
+    const initLocName = resolveLocationName(firstNonZeroLoc, this.state.godowns || []);
+
     const newProduct: Product = {
       ...product,
       id: prodId,
@@ -5743,6 +5871,7 @@ export class StorageRepository {
       code: product.code || product.sku || `SKU-${Date.now().toString().slice(-6)}`,
       quantity: initialQty,
       stock: initialQty,
+      locationStocks: initialLocationStocks,
       stockBatches: initialBatches,
       purchasePrice: resolvedCost,
       costPrice: resolvedCost,
@@ -5767,6 +5896,8 @@ export class StorageRepository {
         quantity: initialQty,
         previousStock: 0,
         newStock: initialQty,
+        locationId: firstNonZeroLoc,
+        locationName: initLocName,
         referenceType: 'manual_adjustment',
         referenceNumber: 'INITIAL-STOCK',
         unitCost: newProduct.costPrice,
@@ -5782,7 +5913,7 @@ export class StorageRepository {
         })),
         performedById: this.getActiveUser().id,
         performedByName: this.getActiveUser().name,
-        notes: 'Initial catalog creation stock entry',
+        notes: `Initial catalog creation stock entry (${initLocName})`,
         createdAt: nowStr,
       });
     }
@@ -5823,6 +5954,16 @@ export class StorageRepository {
         updated.stock = updates.quantity;
       } else if (updates.stock !== undefined && updates.quantity === undefined) {
         updated.quantity = updates.stock;
+      }
+      if (
+        updates.locationStocks === undefined &&
+        (updates.stock !== undefined || updates.quantity !== undefined)
+      ) {
+        updated.locationStocks = getProductLocationStocks({
+          stock: updated.stock,
+          quantity: updated.quantity,
+          locationStocks: p.locationStocks,
+        });
       }
       return updated;
     });
@@ -6039,6 +6180,7 @@ export class StorageRepository {
           referenceNumber?: string;
           shopId?: string;
           batchId?: string;
+          locationId?: string;
         }
   ): {
     success: boolean;
@@ -6082,6 +6224,27 @@ export class StorageRepository {
 
     const safeNewStock = this.roundQty(newStock);
     const isObj = typeof reasonOrOptions === 'object' && reasonOrOptions !== null;
+    const explicitLocRaw = isObj ? reasonOrOptions.locationId : undefined;
+    const targetLocationId = explicitLocRaw
+      ? (isMainShowroomId(explicitLocRaw) ? MAIN_SHOWROOM_ID : explicitLocRaw)
+      : MAIN_SHOWROOM_ID;
+    const targetLocationName = resolveLocationName(targetLocationId, this.state.godowns || []);
+
+    let updatedLocationStocks: Record<string, number>;
+    if (explicitLocRaw || diff > 0) {
+      const locDeltaRes = applyLocationStockDelta(prod, targetLocationId, diff);
+      if (!locDeltaRes.success) {
+        return { success: false, error: locDeltaRes.error };
+      }
+      updatedLocationStocks = locDeltaRes.locationStocks;
+    } else {
+      updatedLocationStocks = getProductLocationStocks({
+        stock: safeNewStock,
+        quantity: safeNewStock,
+        locationStocks: prod.locationStocks,
+      });
+    }
+
     const reason = isObj ? reasonOrOptions.reason : (reasonOrOptions as string | undefined);
     const customDateTime = isObj ? reasonOrOptions.dateTime : undefined;
     const nowIso = new Date().toISOString();
@@ -6129,7 +6292,7 @@ export class StorageRepository {
         initialQuantity: addedQty,
         remainingQuantity: addedQty,
         receivedAt: resolvedDateTime,
-        notes: reason || `Stock Increase (+${addedQty})`,
+        notes: reason || `Stock Increase (+${addedQty}) at ${targetLocationName}`,
         createdAt: monotonicCreatedIso,
       };
       const updatedBatches = this.sortBatchesFifo([...existingBatches, newBatch]);
@@ -6151,6 +6314,7 @@ export class StorageRepository {
               ...p,
               stock: safeNewStock,
               quantity: safeNewStock,
+              locationStocks: updatedLocationStocks,
               stockBatches: updatedBatches,
               costPrice: newCostPrice,
               purchasePrice: newCostPrice,
@@ -6169,6 +6333,8 @@ export class StorageRepository {
         quantity: addedQty,
         previousStock: prevStock,
         newStock: safeNewStock,
+        locationId: targetLocationId,
+        locationName: targetLocationName,
         referenceType: 'manual_adjustment',
         referenceNumber: customRefNumber,
         unitCost: newCostPrice,
@@ -6177,7 +6343,7 @@ export class StorageRepository {
         batchAllocations: batchAlloc,
         performedById: (isObj && reasonOrOptions.performedById) || this.getActiveUser().id,
         performedByName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser().name,
-        notes: reason || `Stock Added (+${addedQty})`,
+        notes: reason || `Stock Added (+${addedQty}) in ${targetLocationName}`,
         createdAt: resolvedDateTime,
       });
 
@@ -6196,7 +6362,7 @@ export class StorageRepository {
         amount: Number((addedQty * newCostPrice).toFixed(3)),
         beforeValue: `${prevStock} pcs`,
         afterValue: `${safeNewStock} pcs`,
-        details: `${prod.name}: +${addedQty} pcs (${reason || 'Manual addition'})`,
+        details: `${prod.name}: +${addedQty} pcs in ${targetLocationName} (${reason || 'Manual addition'})`,
       });
       return {
         success: true,
@@ -6217,6 +6383,7 @@ export class StorageRepository {
             ...p,
             stock: safeNewStock,
             quantity: safeNewStock,
+            locationStocks: updatedLocationStocks,
             stockBatches: fifoResult.updatedBatches,
             // Preserve product's existing costPrice / purchasePrice / sellingPrice on decrease
             updatedAt: nowIso,
@@ -6233,6 +6400,8 @@ export class StorageRepository {
       quantity: -reduceQty,
       previousStock: prevStock,
       newStock: safeNewStock,
+      locationId: targetLocationId,
+      locationName: targetLocationName,
       referenceType: 'manual_adjustment',
       referenceNumber: customRefNumber,
       unitCost: fifoResult.averageUnitCost,
@@ -6241,7 +6410,7 @@ export class StorageRepository {
       batchAllocations: fifoResult.allocations,
       performedById: (isObj && reasonOrOptions.performedById) || this.getActiveUser().id,
       performedByName: (isObj && reasonOrOptions.performedByName) || this.getActiveUser().name,
-      notes: reason || `Stock Reduction (-${reduceQty})`,
+      notes: reason || `Stock Reduction (-${reduceQty}) from ${targetLocationName}`,
       createdAt: resolvedDateTime,
     });
 
@@ -6260,7 +6429,7 @@ export class StorageRepository {
       amount: fifoResult.totalCost,
       beforeValue: `${prevStock} pcs`,
       afterValue: `${safeNewStock} pcs`,
-      details: `${prod.name}: -${reduceQty} pcs (${reason || 'Manual reduction'})`,
+      details: `${prod.name}: -${reduceQty} pcs from ${targetLocationName} (${reason || 'Manual reduction'})`,
     });
     return {
       success: true,
@@ -6280,7 +6449,34 @@ export class StorageRepository {
     const prod = this.state.products.find((p) => p.id === id);
     if (!prod || !this.isItemAccessible(prod.shopId)) return;
 
-    // Update product location
+    const shopGodowns = (this.state.godowns || []).filter(
+      (g) => !prod.shopId || !g.shopId || g.shopId === prod.shopId
+    );
+    const resolveLocId = (val: string): string => {
+      if (isMainShowroomId(val)) return MAIN_SHOWROOM_ID;
+      const byId = shopGodowns.find((g) => g.id === val);
+      if (byId) return byId.id;
+      const byName = shopGodowns.find((g) => g.name.trim().toLowerCase() === (val || '').trim().toLowerCase());
+      return byName ? byName.id : val;
+    };
+
+    const fromId = resolveLocId(fromLocation);
+    const toId = resolveLocId(toLocation);
+    if (
+      (fromId === MAIN_SHOWROOM_ID || shopGodowns.some((g) => g.id === fromId)) &&
+      (toId === MAIN_SHOWROOM_ID || shopGodowns.some((g) => g.id === toId)) &&
+      fromId !== toId
+    ) {
+      return this.executeGodownStockTransfer({
+        productId: id,
+        fromLocationId: fromId,
+        toLocationId: toId,
+        quantity,
+        remarks: notes,
+      });
+    }
+
+    // Legacy fallback for custom shelf-label changes
     this.state.products = this.state.products.map((p) =>
       p.id === id
         ? {
@@ -6291,7 +6487,6 @@ export class StorageRepository {
         : p
     );
 
-    // Record traceable movement for the transfer
     this.recordStockMovement({
       productId: prod.id,
       productName: prod.name,
@@ -6301,16 +6496,351 @@ export class StorageRepository {
       quantity: quantity,
       previousStock: prod.stock,
       newStock: prod.stock,
-      referenceType: 'manual_adjustment',
-      referenceNumber: `TRF-${Date.now().toString().slice(-6)}`,
+      fromLocationId: fromId,
+      fromLocationName: fromLocation,
+      toLocationId: toId,
+      toLocationName: toLocation,
+      locationId: toId,
+      locationName: toLocation,
+      referenceType: 'godown_transfer',
+      referenceNumber: generateNextTransferNumber(this.state.stock_transfers || [], prod.shopId),
       unitCost: prod.costPrice,
       totalValue: quantity * prod.costPrice,
       performedById: this.getActiveUser().id,
       performedByName: this.getActiveUser().name,
       notes: `Transferred ${quantity} ${prod.unit || 'pcs'} from "${fromLocation}" to "${toLocation}". ${notes || ''}`.trim(),
+      allowMultiple: true,
     });
 
     this.persist();
+  }
+
+  // ==========================================
+  // MULTI-GODOWN / WAREHOUSE MANAGEMENT
+  // ==========================================
+
+  public getGodowns(shopId?: string): Godown[] {
+    const raw = this.state.godowns || [];
+    if (shopId && shopId !== 'all') {
+      const isMain = shopId === 'branch_1';
+      return raw.filter((g) => g.shopId === shopId || (!g.shopId && isMain));
+    }
+    return this.getState().godowns || [];
+  }
+
+  public addGodown(data: {
+    name: string;
+    code?: string;
+    address?: string;
+    contactDetails?: string;
+    status?: 'active' | 'inactive';
+    shopId?: string;
+  }): Godown {
+    if (!this.isAdmin() && !this.isSuperAdmin()) {
+      throw new Error('Access Denied: Only authorized Shop Admin users can create godowns.');
+    }
+    const cleanName = (data.name || '').trim();
+    if (!cleanName) {
+      throw new Error('Godown name is required.');
+    }
+    if (isMainShowroomId(cleanName)) {
+      throw new Error('"Main Showroom" is reserved as the primary store location.');
+    }
+
+    const assignedShopId = this.isSuperAdmin()
+      ? (data.shopId && data.shopId !== 'all' ? data.shopId : this.resolveNewItemShopId())
+      : this.getActiveShopId();
+
+    const duplicate = (this.state.godowns || []).find(
+      (g) =>
+        (g.shopId || 'branch_1') === assignedShopId &&
+        g.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (duplicate) {
+      throw new Error(`Godown "${cleanName}" already exists for this shop.`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const newGodown: Godown = {
+      id: generateStableUniqueId('gdw', `${assignedShopId}_${cleanName.toLowerCase()}`),
+      shopId: assignedShopId,
+      name: cleanName,
+      code: data.code?.trim() || undefined,
+      address: data.address?.trim() || undefined,
+      contactDetails: data.contactDetails?.trim() || undefined,
+      status: data.status === 'inactive' ? 'inactive' : 'active',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.state.godowns = [...(this.state.godowns || []), newGodown];
+    this.persist();
+    recordAuditEvent({
+      userId: this.getActiveUser()?.id,
+      userName: this.getActiveUser()?.name || 'Admin',
+      userRole: this.getActiveUser()?.role || 'admin',
+      shopId: assignedShopId,
+      shopName: this.getAllShopsRaw().find((s) => s.id === assignedShopId)?.name || 'Main Shop',
+      action: 'godown_created',
+      actionLabel: 'Godown Created',
+      actionCategory: 'inventory',
+      reference: newGodown.id,
+      details: `Created godown "${newGodown.name}" (${newGodown.status})`,
+    });
+    return newGodown;
+  }
+
+  public updateGodown(id: string, updates: Partial<Godown>): Godown | undefined {
+    if (!this.isAdmin() && !this.isSuperAdmin()) {
+      throw new Error('Access Denied: Only authorized Shop Admin users can update godowns.');
+    }
+    const target = (this.state.godowns || []).find((g) => g.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) {
+      throw new Error('Godown not found or access denied.');
+    }
+    const cleanName = updates.name !== undefined ? updates.name.trim() : target.name;
+    if (!cleanName) {
+      throw new Error('Godown name cannot be empty.');
+    }
+    if (isMainShowroomId(cleanName)) {
+      throw new Error('"Main Showroom" is reserved as the primary store location.');
+    }
+    const targetShopId = target.shopId || 'branch_1';
+    const duplicate = (this.state.godowns || []).find(
+      (g) =>
+        g.id !== id &&
+        (g.shopId || 'branch_1') === targetShopId &&
+        g.name.trim().toLowerCase() === cleanName.toLowerCase()
+    );
+    if (duplicate) {
+      throw new Error(`Another godown named "${cleanName}" already exists in this shop.`);
+    }
+
+    let updatedRecord: Godown | undefined;
+    const nowIso = new Date().toISOString();
+    this.state.godowns = (this.state.godowns || []).map((g) => {
+      if (g.id !== id) return g;
+      updatedRecord = {
+        ...g,
+        ...updates,
+        id: g.id,
+        shopId: g.shopId,
+        name: cleanName,
+        code: updates.code !== undefined ? (updates.code.trim() || undefined) : g.code,
+        address: updates.address !== undefined ? (updates.address.trim() || undefined) : g.address,
+        contactDetails:
+          updates.contactDetails !== undefined
+            ? (updates.contactDetails.trim() || undefined)
+            : g.contactDetails,
+        status: updates.status === 'inactive' ? 'inactive' : updates.status === 'active' ? 'active' : g.status,
+        updatedAt: nowIso,
+      };
+      return updatedRecord;
+    });
+    this.persist();
+    return updatedRecord;
+  }
+
+  public toggleGodownStatus(id: string): Godown | undefined {
+    const target = (this.state.godowns || []).find((g) => g.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) return undefined;
+    const nextStatus = target.status === 'inactive' ? 'active' : 'inactive';
+    return this.updateGodown(id, { status: nextStatus });
+  }
+
+  public deleteGodown(id: string): { success: boolean; error?: string } {
+    if (!this.isAdmin() && !this.isSuperAdmin()) {
+      return { success: false, error: 'Access Denied: Only authorized Shop Admin users can delete godowns.' };
+    }
+    const target = (this.state.godowns || []).find((g) => g.id === id);
+    if (!target || !this.isItemAccessible(target.shopId)) {
+      return { success: false, error: 'Godown not found or access denied.' };
+    }
+    const shopId = target.shopId || 'branch_1';
+    const heldUnits = (this.state.products || [])
+      .filter((p) => (p.shopId || 'branch_1') === shopId)
+      .reduce((sum, p) => sum + getLocationAvailableQty(p, id), 0);
+
+    if (heldUnits > 0.0001) {
+      return {
+        success: false,
+        error: `Cannot delete "${target.name}" while it holds ${heldUnits} units of stock. Transfer all stock to Main Showroom or another godown first.`,
+      };
+    }
+
+    this.recordDeletion({
+      id: target.id,
+      collection: 'godowns',
+      shopId,
+      secondaryKey: target.name.trim().toLowerCase(),
+    });
+    this.state.godowns = (this.state.godowns || []).filter((g) => g.id !== id);
+    this.persist();
+    return { success: true };
+  }
+
+  public getStockTransfers(shopId?: string): StockTransferRecord[] {
+    const raw =
+      shopId && shopId !== 'all'
+        ? (this.state.stock_transfers || []).filter(
+            (t) => t.shopId === shopId || (!t.shopId && shopId === 'branch_1')
+          )
+        : this.getState().stock_transfers || [];
+    return [...raw].sort(
+      (a, b) => new Date(b.createdAt || b.date).getTime() - new Date(a.createdAt || a.date).getTime()
+    );
+  }
+
+  public executeGodownStockTransfer(params: {
+    productId: string;
+    fromLocationId: string;
+    toLocationId: string;
+    quantity: number;
+    date?: string;
+    remarks?: string;
+    shopId?: string;
+  }): { success: boolean; error?: string; transfer?: StockTransferRecord } {
+    const prod = (this.state.products || []).find((p) => p.id === params.productId);
+    if (!prod || !this.isItemAccessible(prod.shopId)) {
+      return { success: false, error: 'Product not found or access denied.' };
+    }
+
+    const fromId = isMainShowroomId(params.fromLocationId)
+      ? MAIN_SHOWROOM_ID
+      : String(params.fromLocationId || '').trim();
+    const toId = isMainShowroomId(params.toLocationId)
+      ? MAIN_SHOWROOM_ID
+      : String(params.toLocationId || '').trim();
+
+    if (!fromId || !toId) {
+      return { success: false, error: 'Both source and destination locations are required.' };
+    }
+    if (fromId === toId) {
+      return { success: false, error: 'Source and destination locations must be different.' };
+    }
+
+    const qty = Number(Number(params.quantity || 0).toFixed(3));
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return { success: false, error: 'Transfer quantity must be greater than 0.' };
+    }
+
+    const prodShopId = prod.shopId || this.getActiveShopId() || 'branch_1';
+    const shopGodowns = (this.state.godowns || []).filter(
+      (g) => !g.shopId || g.shopId === prodShopId
+    );
+    const toGodown = toId === MAIN_SHOWROOM_ID ? undefined : shopGodowns.find((g) => g.id === toId);
+    if (toId !== MAIN_SHOWROOM_ID && (!toGodown || toGodown.status === 'inactive')) {
+      return {
+        success: false,
+        error: 'Destination godown must be an active godown.',
+      };
+    }
+
+    const fromName = resolveLocationName(fromId, shopGodowns);
+    const toName = resolveLocationName(toId, shopGodowns);
+    const availableAtSource = getLocationAvailableQty(prod, fromId);
+    if (qty > availableAtSource + 0.0001) {
+      return {
+        success: false,
+        error: `Insufficient stock in ${fromName}. Available: ${availableAtSource} ${prod.unit || 'pcs'}, requested: ${qty} ${prod.unit || 'pcs'}.`,
+      };
+    }
+
+    const deductRes = applyLocationStockDelta(prod, fromId, -qty);
+    if (!deductRes.success) {
+      return { success: false, error: deductRes.error };
+    }
+
+    const addRes = applyLocationStockDelta(
+      { ...prod, stock: deductRes.newTotalStock, quantity: deductRes.newTotalStock, locationStocks: deductRes.locationStocks },
+      toId,
+      qty
+    );
+    if (!addRes.success) {
+      return { success: false, error: addRes.error };
+    }
+
+    const transferNumber = generateNextTransferNumber(this.state.stock_transfers || [], prodShopId);
+    const nowStr = getBahrainNowDateTime();
+    const transferDate = params.date || nowStr.split(' ')[0];
+    const nowIso = new Date().toISOString();
+    const user = this.getActiveUser();
+
+    const transferRecord: StockTransferRecord = {
+      id: generateStableUniqueId('trf', `${prodShopId}_${transferNumber}`),
+      transferNumber,
+      date: transferDate,
+      shopId: prodShopId,
+      productId: prod.id,
+      productName: prod.name,
+      sku: prod.sku || prod.code,
+      unit: prod.unit || 'pcs',
+      fromLocationId: fromId,
+      fromLocationName: fromName,
+      toLocationId: toId,
+      toLocationName: toName,
+      quantity: qty,
+      unitCost: prod.costPrice || prod.purchasePrice || 0,
+      totalValue: Number(((prod.costPrice || prod.purchasePrice || 0) * qty).toFixed(3)),
+      remarks: params.remarks?.trim() || undefined,
+      status: 'completed',
+      performedById: user?.id,
+      performedByName: user?.name || 'Admin',
+      createdAt: nowStr,
+      updatedAt: nowIso,
+    };
+
+    this.state.stock_transfers = [transferRecord, ...(this.state.stock_transfers || [])];
+    this.updateProduct(prod.id, {
+      locationStocks: addRes.locationStocks,
+    });
+
+    this.recordStockMovement({
+      productId: prod.id,
+      productName: prod.name,
+      sku: prod.sku || prod.code,
+      shopId: prodShopId,
+      movementType: 'transfer',
+      quantity: qty,
+      previousStock: prod.stock,
+      newStock: prod.stock,
+      locationId: toId,
+      locationName: toName,
+      fromLocationId: fromId,
+      fromLocationName: fromName,
+      toLocationId: toId,
+      toLocationName: toName,
+      referenceType: 'godown_transfer',
+      referenceId: transferRecord.id,
+      referenceNumber: transferNumber,
+      unitCost: prod.costPrice || prod.purchasePrice || 0,
+      totalValue: transferRecord.totalValue,
+      performedById: user?.id || 'usr_1',
+      performedByName: user?.name || 'Admin',
+      notes: `Stock Transfer ${transferNumber}: ${qty} ${prod.unit || 'pcs'} from "${fromName}" to "${toName}"${params.remarks?.trim() ? ` — ${params.remarks.trim()}` : ''}`,
+      createdAt: nowStr,
+      allowMultiple: true,
+    });
+
+    this.persist();
+    recordAuditEvent({
+      userId: user?.id,
+      userName: user?.name || 'Admin',
+      userRole: user?.role || 'admin',
+      shopId: prodShopId,
+      shopName: this.getAllShopsRaw().find((s) => s.id === prodShopId)?.name || 'Main Shop',
+      action: 'stock_transferred',
+      actionLabel: 'Stock Transferred',
+      actionCategory: 'inventory',
+      reference: transferNumber,
+      referenceId: transferRecord.id,
+      amount: transferRecord.totalValue,
+      beforeValue: `${fromName}: ${deductRes.previousLocationStock}`,
+      afterValue: `${toName}: ${addRes.newLocationStock}`,
+      details: `${prod.name}: ${qty} ${prod.unit || 'pcs'} (${fromName} → ${toName})`,
+    });
+
+    return { success: true, transfer: transferRecord };
   }
 
   // ==========================================
@@ -7363,12 +7893,23 @@ export class StorageRepository {
       }
     }
 
+    const resolvedPurchaseLocationId = isMainShowroomId((purchase as any).targetLocationId)
+      ? MAIN_SHOWROOM_ID
+      : String((purchase as any).targetLocationId);
+    const resolvedPurchaseLocationName = resolveLocationName(
+      resolvedPurchaseLocationId,
+      this.state.godowns || [],
+      (purchase as any).targetLocationName
+    );
+
     const nowIso = new Date().toISOString();
     const newPO: PurchaseOrder = {
       ...purchase,
       id: generateStableUniqueId('po', purchaseNumber),
       shopId: assignedShopId,
       purchaseNumber,
+      targetLocationId: resolvedPurchaseLocationId,
+      targetLocationName: resolvedPurchaseLocationName,
       date: nowStr,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -7394,12 +7935,13 @@ export class StorageRepository {
 
       // 1. Find product (strictly scoped by shop) or create if missing
       const itemBarcodeClean = ((item as any).barcode || '').trim().toLowerCase();
+      const itemTitle = ((item as any).name || (item as any).productName || '').trim();
       let prod = this.state.products.find(
         (p) =>
           (p.shopId || 'branch_1') === assignedShopId &&
           (p.id === (item as any).productId ||
             (itemBarcodeClean && p.barcode && p.barcode.trim().toLowerCase() === itemBarcodeClean) ||
-            p.name.toLowerCase() === item.name.toLowerCase() ||
+            (itemTitle && p.name.toLowerCase() === itemTitle.toLowerCase()) ||
             (p.sku && (item as any).sku && p.sku.toLowerCase() === (item as any).sku.toLowerCase()))
       );
 
@@ -7438,12 +7980,23 @@ export class StorageRepository {
         createdAt: monotonicPoCreatedIso,
       };
 
+      const itemLocId = (item as any).targetLocationId
+        ? (isMainShowroomId((item as any).targetLocationId) ? MAIN_SHOWROOM_ID : String((item as any).targetLocationId))
+        : resolvedPurchaseLocationId;
+      const itemLocName = resolveLocationName(
+        itemLocId,
+        this.state.godowns || [],
+        (item as any).targetLocationName || resolvedPurchaseLocationName
+      );
+
       if (prod) {
         newBatch.productId = prod.id;
         const updatedBatches = this.sortBatchesFifo([...existingProdBatches, newBatch]);
+        const locDeltaRes = applyLocationStockDelta(prod, itemLocId, addedQty);
         const updates: Partial<Product> = {
           stock: newStock,
           quantity: newStock,
+          locationStocks: locDeltaRes.locationStocks,
           stockBatches: updatedBatches,
           costPrice: item.costPrice || prod.costPrice,
           purchasePrice: item.costPrice || prod.purchasePrice,
@@ -7479,7 +8032,7 @@ export class StorageRepository {
           sku: (item as any).sku || `SKU-${Date.now().toString().slice(-6)}`,
           code: itemBarcode,
           barcode: itemBarcode,
-          name: item.name,
+          name: itemTitle || 'Purchased Item',
           category: item.category || 'accessories',
           brand: 'General',
           purchasePrice: item.costPrice,
@@ -7488,6 +8041,7 @@ export class StorageRepository {
           wholesalePrice: Number((item.costPrice * 1.15).toFixed(3)),
           quantity: addedQty,
           stock: addedQty,
+          locationStocks: { [itemLocId]: addedQty },
           stockBatches: [newBatch],
           minimumStock: 2,
           reorderLevel: 2,
@@ -7530,6 +8084,8 @@ export class StorageRepository {
         total: item.total,
         imeis: item.imeis || [],
         warranty: itemWarrantyResolved,
+        targetLocationId: itemLocId,
+        targetLocationName: itemLocName,
         shopId: newPO.shopId,
         createdAt: nowStr,
       };
@@ -7603,6 +8159,8 @@ export class StorageRepository {
         quantity: addedQty,
         previousStock,
         newStock,
+        locationId: itemLocId,
+        locationName: itemLocName,
         referenceType: 'purchase_order',
         referenceId: newPO.id,
         referenceNumber: newPO.purchaseNumber,
@@ -7626,7 +8184,7 @@ export class StorageRepository {
         ],
         performedById: this.getActiveUser().id,
         performedByName: this.getActiveUser().name,
-        notes: `Purchase order ${newPO.purchaseNumber} from ${purchase.supplierName}`,
+        notes: `Purchase order ${newPO.purchaseNumber} from ${purchase.supplierName} (${itemLocName})`,
         createdAt: nowStr,
       });
     });
@@ -8290,6 +8848,49 @@ export class StorageRepository {
       }
     }
 
+    // Pre-validate shop-owned location stock (Main Showroom / Godown) across all lines to prevent negative stock anywhere
+    const requestedLocQtyMap = new Map<
+      string,
+      { prod: Product; locId: string; locName: string; requested: number }
+    >();
+    const shopGodownsList = (this.state.godowns || []).filter(
+      (g) => !g.shopId || g.shopId === resolvedSaleShopId
+    );
+    for (const rawItem of saleData.items || []) {
+      const isCons = rawItem.stockType === 'consignment' || Boolean(rawItem.consignmentStockId);
+      if (isCons) continue;
+      const matchedImeiPhone =
+        rawItem.imeiNumbers && rawItem.imeiNumbers.length > 0
+          ? this.findIMEI(rawItem.imeiNumbers[0])
+          : undefined;
+      const prod =
+        this.state.products.find(
+          (p) =>
+            p.id === rawItem.productId ||
+            (matchedImeiPhone?.productId && p.id === matchedImeiPhone.productId) ||
+            p.name.toLowerCase() === rawItem.productName.toLowerCase()
+        ) || (matchedImeiPhone ? this.findMatchingInventoryProductForPhone(matchedImeiPhone) : undefined);
+      if (!prod || prod.category === 'services') continue;
+      const locId = isMainShowroomId(rawItem.sourceLocationId)
+        ? MAIN_SHOWROOM_ID
+        : String(rawItem.sourceLocationId);
+      const locName = resolveLocationName(locId, shopGodownsList, rawItem.sourceLocationName);
+      const mapKey = `${prod.id}::${locId}`;
+      const qty = Math.max(0, Number(rawItem.quantity) || 0);
+      const prev = requestedLocQtyMap.get(mapKey) || { prod, locId, locName, requested: 0 };
+      prev.requested = Number((prev.requested + qty).toFixed(3));
+      requestedLocQtyMap.set(mapKey, prev);
+    }
+    for (const entry of requestedLocQtyMap.values()) {
+      if (entry.requested <= 0) continue;
+      const availAtLoc = getLocationAvailableQty(entry.prod, entry.locId);
+      if (entry.requested > availAtLoc + 0.0001) {
+        throw new Error(
+          `Insufficient stock for "${entry.prod.name}" in ${entry.locName}. Requested ${entry.requested} ${entry.prod.unit || 'pcs'}, available ${availAtLoc} ${entry.prod.unit || 'pcs'}.`
+        );
+      }
+    }
+
     // 2. AUTOMATIC PROFIT CALCULATION (Shop COGS uses FIFO Batches & excludes Consignment Supplier Cost; Shop Profit includes Consignment Profit)
     let totalSaleCost = 0;
     let consignmentSupplierCostOnSale = 0;
@@ -8362,21 +8963,41 @@ export class StorageRepository {
         }
       } else {
         item.stockType = 'shop_owned';
+        const resolvedLocId = isMainShowroomId(item.sourceLocationId)
+          ? MAIN_SHOWROOM_ID
+          : String(item.sourceLocationId);
+        const resolvedLocName = resolveLocationName(
+          resolvedLocId,
+          shopGodownsList,
+          item.sourceLocationName
+        );
+        item.sourceLocationId = resolvedLocId;
+        item.sourceLocationName = resolvedLocName;
+
         const explicitImeiCost =
           matchedImeiPhone && (matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost)
             ? Number(matchedImeiPhone.purchasePrice || matchedImeiPhone.purchaseCost)
             : undefined;
 
         if (prod) {
+          const isServiceItem = prod.category === 'services';
           const hasBatchPool =
-            Array.isArray(prod.stockBatches) ? prod.stockBatches.some((b) => b.remainingQuantity > 0) : prod.stock > 0;
+            !isServiceItem &&
+            (Array.isArray(prod.stockBatches) ? prod.stockBatches.some((b) => b.remainingQuantity > 0) : prod.stock > 0);
+          const locDeltaRes =
+            !isServiceItem && qty > 0 ? applyLocationStockDelta(prod, resolvedLocId, -qty) : undefined;
+          if (locDeltaRes && !locDeltaRes.success) {
+            throw new Error(locDeltaRes.error || `Insufficient stock in ${resolvedLocName}`);
+          }
+
           if (explicitImeiCost !== undefined && explicitImeiCost > 0) {
             unitCost = explicitImeiCost;
             lineCost = roundBHD(unitCost * qty);
             const syncFifo = this.consumeBatchesFifoMut(prod, qty, matchedImeiPhone?.purchaseInvoiceNo);
             item.batchAllocations = syncFifo.allocations;
-            prod.stock = Math.max(0, prod.stock - qty);
+            prod.stock = locDeltaRes ? locDeltaRes.newTotalStock : Math.max(0, prod.stock - qty);
             prod.quantity = prod.stock;
+            if (locDeltaRes) prod.locationStocks = locDeltaRes.locationStocks;
             prod.stockBatches = syncFifo.updatedBatches;
             workingProdById.set(prod.id, prod);
           } else if (hasBatchPool && qty > 0) {
@@ -8385,13 +9006,20 @@ export class StorageRepository {
             unitCost = fifoResult.averageUnitCost;
             lineCost = fifoResult.totalCost;
             item.batchAllocations = fifoResult.allocations;
-            prod.stock = Math.max(0, prod.stock - qty);
+            prod.stock = locDeltaRes ? locDeltaRes.newTotalStock : Math.max(0, prod.stock - qty);
             prod.quantity = prod.stock;
+            if (locDeltaRes) prod.locationStocks = locDeltaRes.locationStocks;
             prod.stockBatches = fifoResult.updatedBatches;
             workingProdById.set(prod.id, prod);
           } else {
             unitCost = item.unitCost ?? prod.costPrice ?? 0;
             lineCost = roundBHD(unitCost * qty);
+            if (locDeltaRes) {
+              prod.stock = locDeltaRes.newTotalStock;
+              prod.quantity = prod.stock;
+              prod.locationStocks = locDeltaRes.locationStocks;
+              workingProdById.set(prod.id, prod);
+            }
           }
         } else {
           unitCost = item.unitCost ?? explicitImeiCost ?? 0;
@@ -8510,6 +9138,8 @@ export class StorageRepository {
         consignmentStockId: targetItem.consignmentStockId,
         consignmentSupplierId: targetItem.consignmentSupplierId,
         consignmentSupplierName: targetItem.consignmentSupplierName,
+        sourceLocationId: targetItem.sourceLocationId,
+        sourceLocationName: targetItem.sourceLocationName,
         batchAllocations: targetItem.batchAllocations,
         shopId: resolvedSaleShopId,
         createdAt: nowStr,
@@ -8687,12 +9317,13 @@ export class StorageRepository {
 
       if (prod) {
         const previousStock = prod.stock;
-        const newStock = Math.max(0, prod.stock - item.quantity);
         const workingProd = workingProdById.get(prod.id);
+        const newStock = workingProd ? workingProd.stock : Math.max(0, prod.stock - item.quantity);
 
         this.updateProduct(prod.id, {
           stock: newStock,
           quantity: newStock,
+          ...(workingProd?.locationStocks ? { locationStocks: workingProd.locationStocks } : {}),
           ...(workingProd?.stockBatches ? { stockBatches: workingProd.stockBatches } : {}),
         });
 
@@ -8705,6 +9336,8 @@ export class StorageRepository {
           quantity: -item.quantity,
           previousStock,
           newStock,
+          locationId: item.sourceLocationId || MAIN_SHOWROOM_ID,
+          locationName: item.sourceLocationName || MAIN_SHOWROOM_NAME,
           referenceType: 'sale',
           referenceId: newSale.id,
           referenceNumber: invoiceNumber,
@@ -8715,8 +9348,9 @@ export class StorageRepository {
           batchAllocations: item.batchAllocations,
           performedById: this.getActiveUser().id,
           performedByName: newSale.cashierName || this.getActiveUser().name,
-          notes: `POS Sale to ${newSale.customerName} (${invoiceNumber})`,
+          notes: `POS Sale from ${item.sourceLocationName || MAIN_SHOWROOM_NAME} to ${newSale.customerName} (${invoiceNumber})`,
           createdAt: nowStr,
+          allowMultiple: true,
         });
       }
 
@@ -9019,7 +9653,16 @@ export class StorageRepository {
         ) || (matchedImeiPhone ? this.findMatchingInventoryProductForPhone(matchedImeiPhone) : undefined);
       if (prod) {
         const previousStock = prod.stock;
-        const newStock = prod.stock + item.quantity;
+        const restockLocId = isMainShowroomId(item.sourceLocationId)
+          ? MAIN_SHOWROOM_ID
+          : String(item.sourceLocationId);
+        const restockLocName = resolveLocationName(
+          restockLocId,
+          this.state.godowns || [],
+          item.sourceLocationName
+        );
+        const locDeltaRes = applyLocationStockDelta(prod, restockLocId, item.quantity);
+        const newStock = locDeltaRes.newTotalStock;
         const restoredBatches = this.restoreBatchesMut(
           prod,
           item.quantity,
@@ -9034,6 +9677,7 @@ export class StorageRepository {
         this.updateProduct(prod.id, {
           stock: newStock,
           quantity: newStock,
+          locationStocks: locDeltaRes.locationStocks,
           stockBatches: restoredBatches,
         });
 
@@ -9046,6 +9690,8 @@ export class StorageRepository {
           quantity: item.quantity,
           previousStock,
           newStock,
+          locationId: restockLocId,
+          locationName: restockLocName,
           referenceType: 'refund',
           referenceId: sale.id,
           referenceNumber: sale.invoiceNumber,
@@ -9056,8 +9702,9 @@ export class StorageRepository {
           batchAllocations: item.batchAllocations,
           performedById: this.getActiveUser().id,
           performedByName: this.getActiveUser().name,
-          notes: `Returned items for refunded sale ${sale.invoiceNumber}`,
+          notes: `Returned items to ${restockLocName} for refunded sale ${sale.invoiceNumber}`,
           createdAt: getBahrainNowDateTime(),
+          allowMultiple: true,
         });
       }
 
@@ -9336,7 +9983,16 @@ export class StorageRepository {
           ) || (matchedImeiPhone ? this.findMatchingInventoryProductForPhone(matchedImeiPhone) : undefined);
         if (prod) {
           const previousStock = prod.stock;
-          const newStock = prod.stock + item.quantity;
+          const restockLocId = isMainShowroomId(item.sourceLocationId)
+            ? MAIN_SHOWROOM_ID
+            : String(item.sourceLocationId);
+          const restockLocName = resolveLocationName(
+            restockLocId,
+            this.state.godowns || [],
+            item.sourceLocationName
+          );
+          const locDeltaRes = applyLocationStockDelta(prod, restockLocId, item.quantity);
+          const newStock = locDeltaRes.newTotalStock;
           const restoredBatches = this.restoreBatchesMut(
             prod,
             item.quantity,
@@ -9351,6 +10007,7 @@ export class StorageRepository {
           this.updateProduct(prod.id, {
             stock: newStock,
             quantity: newStock,
+            locationStocks: locDeltaRes.locationStocks,
             stockBatches: restoredBatches,
           });
           restoredItemsCount += item.quantity;
@@ -9363,6 +10020,8 @@ export class StorageRepository {
             quantity: item.quantity,
             previousStock,
             newStock,
+            locationId: restockLocId,
+            locationName: restockLocName,
             referenceType: 'refund',
             referenceId: sale.id,
             referenceNumber: sale.invoiceNumber,
@@ -9373,7 +10032,8 @@ export class StorageRepository {
             batchAllocations: item.batchAllocations,
             performedById: this.getActiveUser().id,
             performedByName: this.getActiveUser().name,
-            notes: `Restocked items upon deleting/voiding sales invoice ${sale.invoiceNumber}`,
+            notes: `Restocked items to ${restockLocName} upon deleting/voiding sales invoice ${sale.invoiceNumber}`,
+            allowMultiple: true,
           });
         }
 
@@ -9601,22 +10261,30 @@ export class StorageRepository {
       );
     };
 
-    const oldQtyByProd = new Map<string, { item: SaleItem; qty: number }>();
+    const oldQtyByProd = new Map<string, { item: SaleItem; qty: number; locId: string; locName: string }>();
     sale.items.forEach((item) => {
       if (item.stockType === 'consignment' || Boolean(item.consignmentStockId)) return;
       const prod = resolveProduct(item);
-      const key = prod?.id || item.productId || item.productName.toLowerCase();
+      const locId = isMainShowroomId(item.sourceLocationId)
+        ? MAIN_SHOWROOM_ID
+        : String(item.sourceLocationId);
+      const locName = resolveLocationName(locId, this.state.godowns || [], item.sourceLocationName);
+      const key = `${prod?.id || item.productId || item.productName.toLowerCase()}::${locId}`;
       const prev = oldQtyByProd.get(key);
-      oldQtyByProd.set(key, { item, qty: (prev?.qty || 0) + (item.quantity || 0) });
+      oldQtyByProd.set(key, { item, qty: (prev?.qty || 0) + (item.quantity || 0), locId, locName });
     });
 
-    const newQtyByProd = new Map<string, { item: SaleItem; qty: number }>();
+    const newQtyByProd = new Map<string, { item: SaleItem; qty: number; locId: string; locName: string }>();
     safeUpdatedItems.forEach((item) => {
       if (item.stockType === 'consignment' || Boolean(item.consignmentStockId)) return;
       const prod = resolveProduct(item);
-      const key = prod?.id || item.productId || item.productName.toLowerCase();
+      const locId = isMainShowroomId(item.sourceLocationId)
+        ? MAIN_SHOWROOM_ID
+        : String(item.sourceLocationId);
+      const locName = resolveLocationName(locId, this.state.godowns || [], item.sourceLocationName);
+      const key = `${prod?.id || item.productId || item.productName.toLowerCase()}::${locId}`;
       const prev = newQtyByProd.get(key);
-      newQtyByProd.set(key, { item, qty: (prev?.qty || 0) + (item.quantity || 0) });
+      newQtyByProd.set(key, { item, qty: (prev?.qty || 0) + (item.quantity || 0), locId, locName });
     });
 
     const reconciledLineCostByProd = new Map<
@@ -9629,21 +10297,50 @@ export class StorageRepository {
     >();
 
     const allKeys = new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
+
+    // Pre-validate additional stock deductions per location before mutating inventory
+    for (const key of allKeys) {
+      const oldEntry = oldQtyByProd.get(key);
+      const newEntry = newQtyByProd.get(key);
+      const oldQty = oldEntry?.qty || 0;
+      const newQty = newEntry?.qty || 0;
+      const refItem = newEntry?.item || oldEntry?.item;
+      const refLocId = newEntry?.locId || oldEntry?.locId || MAIN_SHOWROOM_ID;
+      const refLocName = newEntry?.locName || oldEntry?.locName || MAIN_SHOWROOM_NAME;
+      if (!refItem) continue;
+      const delta = oldQty - newQty;
+      if (delta >= 0) continue;
+      const prod = resolveProduct(refItem);
+      if (prod && prod.category !== 'services') {
+        const availableAtLoc = getLocationAvailableQty(prod, refLocId);
+        const additionalNeeded = Math.abs(delta);
+        if (additionalNeeded > availableAtLoc + 0.0001) {
+          return {
+            success: false,
+            message: `Insufficient stock in ${refLocName} for "${prod.name}". Available: ${availableAtLoc} ${prod.unit || 'pcs'}, additional required: ${additionalNeeded} ${prod.unit || 'pcs'}.`,
+          };
+        }
+      }
+    }
+
     allKeys.forEach((key) => {
       const oldEntry = oldQtyByProd.get(key);
       const newEntry = newQtyByProd.get(key);
       const oldQty = oldEntry?.qty || 0;
       const newQty = newEntry?.qty || 0;
       const refItem = newEntry?.item || oldEntry?.item;
+      const refLocId = newEntry?.locId || oldEntry?.locId || MAIN_SHOWROOM_ID;
+      const refLocName = newEntry?.locName || oldEntry?.locName || MAIN_SHOWROOM_NAME;
       if (!refItem) return;
 
       const delta = oldQty - newQty; // positive means returned to inventory; negative means deducted from inventory
       if (delta === 0) return;
 
       const prod = resolveProduct(refItem);
-      if (prod) {
+      if (prod && prod.category !== 'services') {
         const previousStock = prod.stock;
-        const newStock = Math.max(0, prod.stock + delta);
+        const locDeltaRes = applyLocationStockDelta(prod, refLocId, delta);
+        const newStock = locDeltaRes.success ? locDeltaRes.newTotalStock : Math.max(0, prod.stock + delta);
         let updatedBatches = prod.stockBatches;
         const fallbackUnitCost = oldEntry?.item?.unitCost ?? refItem.unitCost ?? prod.costPrice ?? 0;
         let movementUnitCost = fallbackUnitCost;
@@ -9660,7 +10357,7 @@ export class StorageRepository {
             {
               referenceNumber: sale.invoiceNumber,
               sourceId: sale.id,
-              notes: `Returned ${delta} unit(s) to inventory from editing invoice ${sale.invoiceNumber}`,
+              notes: `Returned ${delta} unit(s) to ${refLocName} from editing invoice ${sale.invoiceNumber}`,
             }
           );
 
@@ -9737,6 +10434,7 @@ export class StorageRepository {
         this.updateProduct(prod.id, {
           stock: newStock,
           quantity: newStock,
+          ...(locDeltaRes.success ? { locationStocks: locDeltaRes.locationStocks } : {}),
           ...(updatedBatches ? { stockBatches: updatedBatches } : {}),
         });
 
@@ -9748,6 +10446,8 @@ export class StorageRepository {
           quantity: delta > 0 ? delta : -Math.abs(delta),
           previousStock,
           newStock,
+          locationId: refLocId,
+          locationName: refLocName,
           referenceType: delta > 0 ? 'refund' : 'sale',
           referenceId: sale.id,
           referenceNumber: sale.invoiceNumber,
@@ -9760,8 +10460,8 @@ export class StorageRepository {
           performedByName: this.getActiveUser().name,
           notes:
             delta > 0
-              ? `Returned ${delta} unit(s) to inventory from editing invoice ${sale.invoiceNumber}`
-              : `Deducted ${Math.abs(delta)} unit(s) from inventory for edited invoice ${sale.invoiceNumber}`,
+              ? `Returned ${delta} unit(s) to ${refLocName} from editing invoice ${sale.invoiceNumber}`
+              : `Deducted ${Math.abs(delta)} unit(s) from ${refLocName} for edited invoice ${sale.invoiceNumber}`,
           createdAt: getBahrainNowDateTime(),
           allowMultiple: true,
         });
@@ -10468,11 +11168,12 @@ export class StorageRepository {
 
   public addCustomer(
     cust: Omit<Customer, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>,
-    options?: { allowSameNameDifferentPhone?: boolean }
+    options?: { allowSameNameDifferentPhone?: boolean; failOnDuplicate?: boolean }
   ): Customer {
+    const requestedShopId = cust.shopId && cust.shopId !== 'all' ? cust.shopId : undefined;
     const targetShopId = this.isSuperAdmin()
-      ? (cust.shopId || this.resolveNewItemShopId())
-      : this.getActiveShopId();
+      ? (requestedShopId || this.resolveNewItemShopId())
+      : (this.getActiveShopId() || requestedShopId || 'branch_1');
     const isMain = targetShopId === 'branch_1';
     const matchesShop = (c: Customer) => c.shopId === targetShopId || (!c.shopId && isMain);
 
@@ -10486,6 +11187,7 @@ export class StorageRepository {
     const cleanName = (cust.name || '').trim().replace(/\s+/g, ' ');
     const cleanPhone = (cust.phone || '').trim();
     const inputPhoneDigits = normalizeLocalPhone(cleanPhone);
+    const rawPhoneDigits = cleanPhone.replace(/\D/g, '');
 
     if (inputPhoneDigits && inputPhoneDigits.length >= 6) {
       const existingByPhone = this.state.customers.filter(matchesShop).find((c) => {
@@ -10497,6 +11199,14 @@ export class StorageRepository {
         return cDigits === inputPhoneDigits;
       });
       if (existingByPhone) {
+        if (options?.failOnDuplicate) {
+          const isArch = existingByPhone.status === 'archived' || existingByPhone.status === 'inactive';
+          throw new Error(
+            isArch
+              ? `Mobile number "${cleanPhone}" belongs to archived customer "${existingByPhone.name}". Restore that archived record or use a different mobile number.`
+              : `Duplicate mobile blocked: Customer "${existingByPhone.name}" already uses "${existingByPhone.phone}".`
+          );
+        }
         if (
           cleanName &&
           cleanName.toLowerCase() !== 'walk-in customer' &&
@@ -10508,20 +11218,44 @@ export class StorageRepository {
       }
     }
 
-    if (!options?.allowSameNameDifferentPhone && !inputPhoneDigits && cleanName && cleanName.toLowerCase() !== 'walk-in customer') {
+    if (!options?.allowSameNameDifferentPhone && cleanName && cleanName.toLowerCase() !== 'walk-in customer') {
       const existingByName = this.state.customers.filter(matchesShop).find(
         (c) => (c.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === cleanName.toLowerCase()
       );
-      if (existingByName) {
+      if (existingByName && (!inputPhoneDigits || !normalizeLocalPhone(existingByName.phone))) {
+        if (options?.failOnDuplicate) {
+          throw new Error(
+            `A customer named "${existingByName.name}" already exists in this shop.`
+          );
+        }
         return existingByName;
       }
     }
+
+    const newId = generateStableUniqueId(
+      'cust',
+      inputPhoneDigits ? `${targetShopId}_phone_${inputPhoneDigits}` : undefined
+    );
+    const nowIso = new Date().toISOString();
+
+    // Clear any prior deletion tombstones for this ID or phone within this shop so the newly created customer can never be ghost-deleted
+    this.removeDeletion(
+      newId,
+      'customers',
+      [
+        inputPhoneDigits ? `${targetShopId}_${inputPhoneDigits}` : '',
+        rawPhoneDigits ? `${targetShopId}_${rawPhoneDigits}` : '',
+        inputPhoneDigits,
+        rawPhoneDigits,
+      ].filter(Boolean),
+      targetShopId
+    );
 
     const newCust: Customer = {
       ...cust,
       name: cleanName || cust.name,
       phone: cleanPhone,
-      id: generateStableUniqueId('cust', inputPhoneDigits ? `${targetShopId}_phone_${inputPhoneDigits}` : undefined),
+      id: newId,
       shopId: targetShopId,
       status: cust.status || 'active',
       totalPurchases: 0,
@@ -10529,9 +11263,9 @@ export class StorageRepository {
       dueBalance: 0,
       balanceDue: 0,
       advanceBalance: cust.advanceBalance ?? 0,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      lastVisit: new Date().toISOString().split('T')[0],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      lastVisit: nowIso.split('T')[0],
     };
     this.state.customers = [newCust, ...this.state.customers];
     this.persist();
@@ -10663,40 +11397,33 @@ export class StorageRepository {
     return updatedCust;
   }
 
-  public deleteOrArchiveCustomer(id: string): {
-    success: boolean;
-    action: 'archived' | 'deleted' | 'denied' | 'not_found';
-    message: string;
+  public getCustomerDeletionEligibility(id: string): {
+    found: boolean;
+    canDeletePermanently: boolean;
+    isArchived: boolean;
+    reasons: string[];
+    counts: {
+      sales: number;
+      invoices: number;
+      payments: number;
+      advances: number;
+      creditNotes: number;
+      repairs: number;
+      cheques: number;
+    };
+    dueBalance: number;
+    advanceBalance: number;
   } {
-    const activeUser = this.getActiveUser();
-    const isAdmin =
-      !activeUser ||
-      activeUser.role === 'admin' ||
-      activeUser.role === 'manager' ||
-      activeUser.role === 'super_admin' ||
-      this.isSuperAdmin(activeUser);
-    if (!isAdmin) {
-      return {
-        success: false,
-        action: 'denied',
-        message: 'Access Denied: Only authorized Admin users can delete or archive customers.',
-      };
-    }
-
     const cust = this.state.customers.find((c) => c.id === id);
     if (!cust) {
       return {
-        success: false,
-        action: 'not_found',
-        message: 'Customer record not found.',
-      };
-    }
-
-    if (!this.isItemAccessible(cust.shopId)) {
-      return {
-        success: false,
-        action: 'denied',
-        message: 'Access Denied: You cannot delete or archive customers from another shop.',
+        found: false,
+        canDeletePermanently: false,
+        isArchived: false,
+        reasons: ['Customer record not found.'],
+        counts: { sales: 0, invoices: 0, payments: 0, advances: 0, creditNotes: 0, repairs: 0, cheques: 0 },
+        dueBalance: 0,
+        advanceBalance: 0,
       };
     }
 
@@ -10713,35 +11440,148 @@ export class StorageRepository {
       }
       return !isWalkInName && Boolean(nameLower) && (docName || '').trim().replace(/\s+/g, ' ').toLowerCase() === nameLower;
     };
-    const hasDue = (cust.balanceDue || 0) > 0.0001 || (cust.dueBalance || 0) > 0.0001;
-    const hasSales = this.state.sales.some(
-      (s) => s.customerId === id || unlinkedCustMatch(s.shopId, s.customerId, s.customerName, s.customerPhone)
-    );
-    const hasInvoices = (this.state.invoices || []).some(
-      (inv) => inv.customerId === id || unlinkedCustMatch(inv.shopId, inv.customerId, inv.customerName, inv.customerPhone)
-    );
-    const hasPayments = (this.state.payments || []).some(
-      (p) => p.partyId === id || (p.type !== 'supplier_payment' && unlinkedCustMatch(p.shopId, p.partyId, p.partyName))
-    );
-    const hasRepairs = (this.state.repairs || []).some(
-      (r) => r.customerId === id || unlinkedCustMatch(r.shopId, r.customerId, r.customerName, r.customerPhone)
-    );
-    const hasAdvanceHistory =
-      (cust.advanceBalance || 0) > 0.0001 ||
-      (this.state.customer_advances || []).some((ca) => ca.customerId === id);
-    const hasFinancialHistory =
-      hasDue || hasAdvanceHistory || hasSales || hasInvoices || hasPayments || hasRepairs || (cust.totalPurchases || 0) > 0;
 
-    if (hasFinancialHistory) {
-      const today = new Date().toISOString().split('T')[0];
-      this.state.customers = this.state.customers.map((c) =>
-        c.id === id ? { ...c, status: 'archived', archivedAt: today } : c
-      );
-      this.persist();
+    const salesCount = (this.state.sales || []).filter(
+      (s) => s.customerId === id || unlinkedCustMatch(s.shopId, s.customerId, s.customerName, s.customerPhone)
+    ).length;
+    const invoicesCount = (this.state.invoices || []).filter(
+      (inv) => inv.customerId === id || unlinkedCustMatch(inv.shopId, inv.customerId, inv.customerName, inv.customerPhone)
+    ).length;
+    const paymentsCount = (this.state.payments || []).filter(
+      (p) => p.partyId === id || (p.type !== 'supplier_payment' && unlinkedCustMatch(p.shopId, p.partyId, p.partyName))
+    ).length;
+    const advancesCount = (this.state.customer_advances || []).filter((ca) => ca.customerId === id).length;
+    const creditNotesCount = (this.state.credit_notes || []).filter(
+      (cn) => cn.customerId === id || unlinkedCustMatch(cn.shopId, cn.customerId, cn.customerName, cn.customerPhone)
+    ).length;
+    const repairsCount = (this.state.repairs || []).filter(
+      (r) => r.customerId === id || unlinkedCustMatch(r.shopId, r.customerId, r.customerName, r.customerPhone)
+    ).length;
+    const chequesCount = (this.state.cheques || []).filter(
+      (ch) => ch.partyId === id && ch.partyType === 'customer'
+    ).length;
+
+    const dueBalance = Number(Math.max(0, cust.dueBalance ?? cust.balanceDue ?? 0).toFixed(3));
+    const advanceBalance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+
+    const reasons: string[] = [];
+    if (salesCount > 0) reasons.push(`${salesCount} sales record(s)`);
+    if (invoicesCount > 0) reasons.push(`${invoicesCount} invoice(s)`);
+    if (paymentsCount > 0) reasons.push(`${paymentsCount} payment transaction(s)`);
+    if (creditNotesCount > 0) reasons.push(`${creditNotesCount} return / credit note(s)`);
+    if (advancesCount > 0) reasons.push(`${advancesCount} advance ledger entry(s)`);
+    if (repairsCount > 0) reasons.push(`${repairsCount} repair ticket(s)`);
+    if (chequesCount > 0) reasons.push(`${chequesCount} cheque record(s)`);
+    if (dueBalance > 0.0001) reasons.push(`outstanding due balance (${formatBHD(dueBalance)})`);
+    if (advanceBalance > 0.0001) reasons.push(`available advance balance (${formatBHD(advanceBalance)})`);
+    if ((cust.totalPurchases || 0) > 0.0001 && reasons.length === 0) {
+      reasons.push(`recorded historical sales total (${formatBHD(cust.totalPurchases || 0)})`);
+    }
+
+    const canDeletePermanently = reasons.length === 0;
+    const isArchived = cust.status === 'archived' || cust.status === 'inactive';
+
+    return {
+      found: true,
+      canDeletePermanently,
+      isArchived,
+      reasons,
+      counts: {
+        sales: salesCount,
+        invoices: invoicesCount,
+        payments: paymentsCount,
+        advances: advancesCount,
+        creditNotes: creditNotesCount,
+        repairs: repairsCount,
+        cheques: chequesCount,
+      },
+      dueBalance,
+      advanceBalance,
+    };
+  }
+
+  public archiveCustomer(id: string): {
+    success: boolean;
+    action: 'archived' | 'denied' | 'not_found';
+    message: string;
+  } {
+    const activeUser = this.getActiveUser();
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
+    if (!isAdmin) {
       return {
-        success: true,
-        action: 'archived',
-        message: `Customer "${cust.name}" has linked financial history/due and was safely archived (inactive) while preserving all invoices, payments, and due records.`,
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: Only authorized Admin users can archive customers.',
+      };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === id);
+    if (!cust) {
+      return { success: false, action: 'not_found', message: 'Customer record not found.' };
+    }
+    if (!this.isItemAccessible(cust.shopId)) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: You cannot archive customers from another shop.',
+      };
+    }
+
+    const today = new Date().toISOString().split('T')[0];
+    this.state.customers = this.state.customers.map((c) =>
+      c.id === id ? { ...c, status: 'archived', archivedAt: today, updatedAt: new Date().toISOString() } : c
+    );
+    this.persist();
+    return {
+      success: true,
+      action: 'archived',
+      message: `Customer "${cust.name}" was safely archived (deactivated). All historical invoices, reports, and financial transactions remain intact.`,
+    };
+  }
+
+  public deleteCustomerPermanently(id: string): {
+    success: boolean;
+    action: 'deleted' | 'blocked' | 'denied' | 'not_found';
+    message: string;
+  } {
+    const activeUser = this.getActiveUser();
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
+    if (!isAdmin) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: Only authorized Admin users can delete customers.',
+      };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === id);
+    if (!cust) {
+      return { success: false, action: 'not_found', message: 'Customer record not found.' };
+    }
+    if (!this.isItemAccessible(cust.shopId)) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: You cannot delete customers from another shop.',
+      };
+    }
+
+    const elig = this.getCustomerDeletionEligibility(id);
+    if (!elig.canDeletePermanently) {
+      return {
+        success: false,
+        action: 'blocked',
+        message: `Permanent deletion blocked for "${cust.name}" because linked history exists (${elig.reasons.join(', ')}). Use Archive / Deactivate instead to keep historical invoices and reports intact.`,
       };
     }
 
@@ -10759,19 +11599,43 @@ export class StorageRepository {
     return {
       success: true,
       action: 'deleted',
-      message: `Customer "${cust.name}" had no linked financial records and was permanently deleted.`,
+      message: `Customer "${cust.name}" had no transaction history and was permanently deleted.`,
+    };
+  }
+
+  public deleteOrArchiveCustomer(id: string): {
+    success: boolean;
+    action: 'archived' | 'deleted' | 'denied' | 'not_found';
+    message: string;
+  } {
+    const elig = this.getCustomerDeletionEligibility(id);
+    if (!elig.found) {
+      return { success: false, action: 'not_found', message: 'Customer record not found.' };
+    }
+    if (!elig.canDeletePermanently) {
+      return this.archiveCustomer(id);
+    }
+    const perm = this.deleteCustomerPermanently(id);
+    return {
+      success: perm.success,
+      action: perm.action === 'blocked' ? 'denied' : perm.action,
+      message: perm.message,
     };
   }
 
   public restoreCustomer(id: string): void {
     const cust = this.state.customers.find((c) => c.id === id);
     if (!cust || !this.isItemAccessible(cust.shopId)) return;
-    this.removeDeletion(id, 'customers');
-    if (cust.phone) {
-      this.removeDeletion(cust.phone.replace(/\D/g, ''), 'customers');
-    }
+    const custShop = cust.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = cust.phone ? cust.phone.replace(/\D/g, '') : '';
+    this.removeDeletion(
+      id,
+      'customers',
+      cleanPhone ? [`${custShop}_${cleanPhone}`, cleanPhone] : [],
+      custShop
+    );
     this.state.customers = this.state.customers.map((c) =>
-      c.id === id ? { ...c, status: 'active', archivedAt: undefined } : c
+      c.id === id ? { ...c, status: 'active', archivedAt: undefined, updatedAt: new Date().toISOString() } : c
     );
     this.persist();
   }
@@ -11420,11 +12284,12 @@ export class StorageRepository {
 
   public addSupplier(
     sup: Omit<Supplier, 'id' | 'totalPurchases' | 'dueBalance' | 'createdAt'>,
-    options?: { allowSameNameDifferentPhone?: boolean }
+    options?: { allowSameNameDifferentPhone?: boolean; failOnDuplicate?: boolean }
   ): Supplier {
+    const requestedShopId = sup.shopId && sup.shopId !== 'all' ? sup.shopId : undefined;
     const targetShopId = this.isSuperAdmin()
-      ? (sup.shopId || this.resolveNewItemShopId())
-      : this.getActiveShopId();
+      ? (requestedShopId || this.resolveNewItemShopId())
+      : (this.getActiveShopId() || requestedShopId || 'branch_1');
     const isMain = targetShopId === 'branch_1';
     const matchesShop = (s: Supplier) => s.shopId === targetShopId || (!s.shopId && isMain);
 
@@ -11439,6 +12304,7 @@ export class StorageRepository {
     const cleanCompany = (sup.companyName || sup.name || '').trim().replace(/\s+/g, ' ');
     const cleanPhone = (sup.phone || '').trim();
     const inputPhoneDigits = normalizeLocalPhone(cleanPhone);
+    const rawPhoneDigits = cleanPhone.replace(/\D/g, '');
 
     const existing = this.state.suppliers.filter(matchesShop).find((s) => {
       const sName = (s.companyName || s.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -11460,17 +12326,42 @@ export class StorageRepository {
       return false;
     });
     if (existing) {
+      if (options?.failOnDuplicate) {
+        const isArch = existing.status === 'archived' || existing.status === 'inactive';
+        throw new Error(
+          isArch
+            ? `Supplier "${existing.companyName || existing.name}" with matching mobile/name is archived. Restore that record or change details.`
+            : `Duplicate blocked: Supplier "${existing.companyName || existing.name}" already exists.`
+        );
+      }
       return existing;
     }
 
+    const newId = generateStableUniqueId(
+      'sup',
+      cleanCompany
+        ? `${targetShopId}_co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}${inputPhoneDigits ? `_${inputPhoneDigits}` : ''}`
+        : undefined
+    );
+    const nowIso = new Date().toISOString();
+    const cleanCompanyLower = cleanCompany.toLowerCase();
+
+    this.removeDeletion(
+      newId,
+      'suppliers',
+      [
+        inputPhoneDigits ? `${targetShopId}_${inputPhoneDigits}` : '',
+        rawPhoneDigits ? `${targetShopId}_${rawPhoneDigits}` : '',
+        cleanCompanyLower ? `${targetShopId}_${cleanCompanyLower}` : '',
+        inputPhoneDigits,
+        rawPhoneDigits,
+      ].filter(Boolean),
+      targetShopId
+    );
+
     const newSup: Supplier = {
       ...sup,
-      id: generateStableUniqueId(
-        'sup',
-        cleanCompany
-          ? `${targetShopId}_co_${cleanCompany.toLowerCase().replace(/[^a-z0-9]/g, '_')}${inputPhoneDigits ? `_${inputPhoneDigits}` : ''}`
-          : undefined
-      ),
+      id: newId,
       shopId: targetShopId,
       name: cleanCompany,
       companyName: cleanCompany,
@@ -11482,8 +12373,8 @@ export class StorageRepository {
       balanceDue: 0,
       advanceBalance: sup.advanceBalance ?? 0,
       status: sup.status || 'active',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     this.state.suppliers = [newSup, ...this.state.suppliers];
     this.persist();
@@ -11597,9 +12488,103 @@ export class StorageRepository {
     return updatedSup;
   }
 
-  public deleteOrArchiveSupplier(id: string): {
+  public getSupplierDeletionEligibility(id: string): {
+    found: boolean;
+    canDeletePermanently: boolean;
+    isArchived: boolean;
+    reasons: string[];
+    counts: {
+      purchases: number;
+      payments: number;
+      advances: number;
+      products: number;
+      imeis: number;
+      consignments: number;
+      cheques: number;
+    };
+    payableBalance: number;
+    advanceBalance: number;
+  } {
+    const sup = this.state.suppliers.find((s) => s.id === id);
+    if (!sup) {
+      return {
+        found: false,
+        canDeletePermanently: false,
+        isArchived: false,
+        reasons: ['Supplier record not found.'],
+        counts: { purchases: 0, payments: 0, advances: 0, products: 0, imeis: 0, consignments: 0, cheques: 0 },
+        payableBalance: 0,
+        advanceBalance: 0,
+      };
+    }
+
+    const companyLower = (sup.companyName || sup.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+    const supShop = sup.shopId || 'branch_1';
+    const unlinkedSupMatch = (docShop?: string, docId?: string, docName?: string) => {
+      if (docId && docId !== id) return false;
+      if ((docShop || 'branch_1') !== supShop) return false;
+      return Boolean(companyLower) && (docName || '').trim().replace(/\s+/g, ' ').toLowerCase() === companyLower;
+    };
+
+    const purchasesCount = (this.state.purchases || []).filter(
+      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
+    ).length;
+    const paymentsCount = (this.state.payments || []).filter(
+      (p) => p.partyId === id || (p.type === 'supplier_payment' && unlinkedSupMatch(p.shopId, p.partyId, p.partyName))
+    ).length;
+    const productsCount = (this.state.products || []).filter(
+      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
+    ).length;
+    const imeisCount = (this.state.product_imei || []).filter(
+      (im) => im.supplierId === id || unlinkedSupMatch(im.shopId, im.supplierId, im.supplierName)
+    ).length;
+    const advancesCount = (this.state.supplier_advances || []).filter((sa) => sa.supplierId === id).length;
+    const consignmentsCount =
+      (this.state.consignment_batches || []).filter((b: any) => b.supplierId === id).length +
+      (this.state.consignment_stocks || []).filter((c: any) => c.supplierId === id).length;
+    const chequesCount = (this.state.cheques || []).filter(
+      (ch) => ch.partyId === id && ch.partyType === 'supplier'
+    ).length;
+
+    const payableBalance = Number(Math.max(0, sup.dueBalance ?? sup.balanceDue ?? 0).toFixed(3));
+    const advanceBalance = Number(Math.max(0, sup.advanceBalance || 0).toFixed(3));
+
+    const reasons: string[] = [];
+    if (purchasesCount > 0) reasons.push(`${purchasesCount} purchase bill(s)`);
+    if (paymentsCount > 0) reasons.push(`${paymentsCount} payment transaction(s)`);
+    if (advancesCount > 0) reasons.push(`${advancesCount} advance ledger entry(s)`);
+    if (productsCount > 0) reasons.push(`${productsCount} linked product(s)`);
+    if (imeisCount > 0) reasons.push(`${imeisCount} linked IMEI unit(s)`);
+    if (consignmentsCount > 0) reasons.push(`${consignmentsCount} consignment batch(es)`);
+    if (chequesCount > 0) reasons.push(`${chequesCount} cheque record(s)`);
+    if (payableBalance > 0.0001) reasons.push(`outstanding payable (${formatBHD(payableBalance)})`);
+    if (advanceBalance > 0.0001) reasons.push(`advance balance (${formatBHD(advanceBalance)})`);
+    if (((sup.totalPurchased || 0) > 0.0001 || (sup.totalPurchases || 0) > 0.0001) && reasons.length === 0) {
+      reasons.push(`recorded historical purchases (${formatBHD(sup.totalPurchased || sup.totalPurchases || 0)})`);
+    }
+
+    return {
+      found: true,
+      canDeletePermanently: reasons.length === 0,
+      isArchived: sup.status === 'archived' || sup.status === 'inactive',
+      reasons,
+      counts: {
+        purchases: purchasesCount,
+        payments: paymentsCount,
+        advances: advancesCount,
+        products: productsCount,
+        imeis: imeisCount,
+        consignments: consignmentsCount,
+        cheques: chequesCount,
+      },
+      payableBalance,
+      advanceBalance,
+    };
+  }
+
+  public archiveSupplier(id: string): {
     success: boolean;
-    action: 'archived' | 'deleted' | 'denied' | 'not_found';
+    action: 'archived' | 'denied' | 'not_found';
     message: string;
   } {
     const activeUser = this.getActiveUser();
@@ -11613,70 +12598,72 @@ export class StorageRepository {
       return {
         success: false,
         action: 'denied',
-        message: 'Access Denied: Only authorized Admin users can delete or archive suppliers.',
+        message: 'Access Denied: Only authorized Admin users can archive suppliers.',
       };
     }
 
     const sup = this.state.suppliers.find((s) => s.id === id);
     if (!sup) {
-      return {
-        success: false,
-        action: 'not_found',
-        message: 'Supplier record not found.',
-      };
+      return { success: false, action: 'not_found', message: 'Supplier record not found.' };
     }
-
     if (!this.isItemAccessible(sup.shopId)) {
       return {
         success: false,
         action: 'denied',
-        message: 'Access Denied: You cannot delete or archive suppliers from another shop.',
+        message: 'Access Denied: You cannot archive suppliers from another shop.',
       };
     }
 
-    const companyLower = (sup.companyName || sup.name || '').trim().replace(/\s+/g, ' ').toLowerCase();
-    const supShop = sup.shopId || 'branch_1';
-    const unlinkedSupMatch = (docShop?: string, docId?: string, docName?: string) => {
-      if (docId && docId !== id) return false;
-      if ((docShop || 'branch_1') !== supShop) return false;
-      return Boolean(companyLower) && (docName || '').trim().replace(/\s+/g, ' ').toLowerCase() === companyLower;
+    const today = new Date().toISOString().split('T')[0];
+    this.state.suppliers = this.state.suppliers.map((s) =>
+      s.id === id ? { ...s, status: 'archived', archivedAt: today, updatedAt: new Date().toISOString() } : s
+    );
+    this.persist();
+    return {
+      success: true,
+      action: 'archived',
+      message: `Supplier "${sup.companyName || sup.name}" was safely archived (deactivated). All historical purchases, payments, and reports remain intact.`,
     };
-    const hasDue = (sup.balanceDue || 0) > 0.0001 || (sup.dueBalance || 0) > 0.0001;
-    const hasPurchases = (this.state.purchases || []).some(
-      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
-    );
-    const hasPayments = (this.state.payments || []).some(
-      (p) => p.partyId === id || (p.type === 'supplier_payment' && unlinkedSupMatch(p.shopId, p.partyId, p.partyName))
-    );
-    const hasProducts = (this.state.products || []).some(
-      (p) => p.supplierId === id || unlinkedSupMatch(p.shopId, p.supplierId, p.supplierName || p.supplier)
-    );
-    const hasImeis = (this.state.product_imei || []).some(
-      (im) => im.supplierId === id || unlinkedSupMatch(im.shopId, im.supplierId, im.supplierName)
-    );
-    const hasAdvanceHistory =
-      (sup.advanceBalance || 0) > 0.0001 ||
-      (this.state.supplier_advances || []).some((sa) => sa.supplierId === id);
-    const hasFinancialHistory =
-      hasDue ||
-      hasAdvanceHistory ||
-      hasPurchases ||
-      hasPayments ||
-      hasProducts ||
-      hasImeis ||
-      (sup.totalPurchased || 0) > 0 ||
-      (sup.totalPurchases || 0) > 0;
+  }
 
-    if (hasFinancialHistory) {
-      const today = new Date().toISOString().split('T')[0];
-      this.state.suppliers = this.state.suppliers.map((s) =>
-        s.id === id ? { ...s, status: 'archived', archivedAt: today } : s
-      );
-      this.persist();
+  public deleteSupplierPermanently(id: string): {
+    success: boolean;
+    action: 'deleted' | 'blocked' | 'denied' | 'not_found';
+    message: string;
+  } {
+    const activeUser = this.getActiveUser();
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
+    if (!isAdmin) {
       return {
-        success: true,
-        action: 'archived',
-        message: `Supplier "${sup.companyName}" has linked purchase/financial history and was safely archived (inactive) while preserving all historical purchases, payments, and due records.`,
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: Only authorized Admin users can delete suppliers.',
+      };
+    }
+
+    const sup = this.state.suppliers.find((s) => s.id === id);
+    if (!sup) {
+      return { success: false, action: 'not_found', message: 'Supplier record not found.' };
+    }
+    if (!this.isItemAccessible(sup.shopId)) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: You cannot delete suppliers from another shop.',
+      };
+    }
+
+    const elig = this.getSupplierDeletionEligibility(id);
+    if (!elig.canDeletePermanently) {
+      return {
+        success: false,
+        action: 'blocked',
+        message: `Permanent deletion blocked for "${sup.companyName || sup.name}" because linked history exists (${elig.reasons.join(', ')}). Use Archive / Deactivate instead.`,
       };
     }
 
@@ -11695,19 +12682,48 @@ export class StorageRepository {
     return {
       success: true,
       action: 'deleted',
-      message: `Supplier "${sup.companyName}" had no linked financial records and was permanently deleted.`,
+      message: `Supplier "${sup.companyName || sup.name}" had no transaction history and was permanently deleted.`,
+    };
+  }
+
+  public deleteOrArchiveSupplier(id: string): {
+    success: boolean;
+    action: 'archived' | 'deleted' | 'denied' | 'not_found';
+    message: string;
+  } {
+    const elig = this.getSupplierDeletionEligibility(id);
+    if (!elig.found) {
+      return { success: false, action: 'not_found', message: 'Supplier record not found.' };
+    }
+    if (!elig.canDeletePermanently) {
+      return this.archiveSupplier(id);
+    }
+    const perm = this.deleteSupplierPermanently(id);
+    return {
+      success: perm.success,
+      action: perm.action === 'blocked' ? 'denied' : perm.action,
+      message: perm.message,
     };
   }
 
   public restoreSupplier(id: string): void {
     const sup = this.state.suppliers.find((s) => s.id === id);
     if (!sup || !this.isItemAccessible(sup.shopId)) return;
-    this.removeDeletion(id, 'suppliers');
-    if (sup.phone) {
-      this.removeDeletion(sup.phone.replace(/\D/g, ''), 'suppliers');
-    }
+    const supShop = sup.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = sup.phone ? sup.phone.replace(/\D/g, '') : '';
+    const cleanCompany = (sup.companyName || sup.name || '').trim().toLowerCase();
+    this.removeDeletion(
+      id,
+      'suppliers',
+      [
+        cleanPhone ? `${supShop}_${cleanPhone}` : '',
+        cleanPhone,
+        cleanCompany ? `${supShop}_${cleanCompany}` : '',
+      ].filter(Boolean),
+      supShop
+    );
     this.state.suppliers = this.state.suppliers.map((s) =>
-      s.id === id ? { ...s, status: 'active', archivedAt: undefined } : s
+      s.id === id ? { ...s, status: 'active', archivedAt: undefined, updatedAt: new Date().toISOString() } : s
     );
     this.persist();
   }
@@ -14144,7 +15160,16 @@ export class StorageRepository {
             const product = this.state.products.find((p) => p.id === item.productId);
             if (product) {
               const oldStock = product.stock || product.quantity || 0;
-              const newStock = oldStock + item.quantity;
+              const restockLocId = isMainShowroomId((item as any).sourceLocationId)
+                ? MAIN_SHOWROOM_ID
+                : String((item as any).sourceLocationId);
+              const restockLocName = resolveLocationName(
+                restockLocId,
+                this.state.godowns || [],
+                (item as any).sourceLocationName
+              );
+              const locDeltaRes = applyLocationStockDelta(product, restockLocId, item.quantity);
+              const newStock = locDeltaRes.newTotalStock;
               const restoredBatches = this.restoreBatchesMut(
                 product,
                 item.quantity,
@@ -14158,6 +15183,7 @@ export class StorageRepository {
               );
               product.stock = newStock;
               product.quantity = newStock;
+              product.locationStocks = locDeltaRes.locationStocks;
               product.stockBatches = restoredBatches;
               product.updatedAt = new Date().toISOString();
 
@@ -14171,12 +15197,14 @@ export class StorageRepository {
                 quantity: item.quantity,
                 previousStock: oldStock,
                 newStock,
+                locationId: restockLocId,
+                locationName: restockLocName,
                 unitCost: product.costPrice || product.purchasePrice || 0,
                 unitPrice: item.unitPrice || product.sellingPrice || 0,
                 referenceType: 'refund',
                 referenceNumber: uniqueNumber,
                 referenceId: uniqueNumber,
-                notes: params.notes || `Credit Note Return: ${params.reason || 'Goods returned to store'} (${uniqueNumber})`,
+                notes: params.notes || `Credit Note Return to ${restockLocName}: ${params.reason || 'Goods returned to store'} (${uniqueNumber})`,
                 performedByName: currentUser.name,
                 performedById: currentUser.id,
                 shopId: resolvedShopId,
@@ -17513,6 +18541,8 @@ export class StorageRepository {
     this.state.cheques = (this.state.cheques || []).filter(
       (ch) => ch.shopId !== id
     );
+    this.state.godowns = (this.state.godowns || []).filter((g) => g.shopId !== id);
+    this.state.stock_transfers = (this.state.stock_transfers || []).filter((t) => t.shopId !== id);
 
     // 4. Reset activeShopId if the deleted shop was active
     if (this.state.activeShopId === id) {
@@ -18587,6 +19617,12 @@ export class StorageRepository {
           cheques: Array.isArray(parsed.cheques)
             ? parsed.cheques
             : this.state.cheques || [],
+          godowns: Array.isArray(parsed.godowns)
+            ? parsed.godowns
+            : this.state.godowns || [],
+          stock_transfers: Array.isArray(parsed.stock_transfers)
+            ? parsed.stock_transfers
+            : this.state.stock_transfers || [],
         };
         this.persist();
         try {
@@ -18710,6 +19746,18 @@ export class StorageRepository {
           ...filterOther(this.state.cheques),
           ...tagShop(parsed.cheques),
         ] as ChequeRecord[];
+      }
+      if (Array.isArray(parsed.godowns)) {
+        this.state.godowns = [
+          ...filterOther(this.state.godowns),
+          ...tagShop(parsed.godowns),
+        ] as Godown[];
+      }
+      if (Array.isArray(parsed.stock_transfers)) {
+        this.state.stock_transfers = [
+          ...filterOther(this.state.stock_transfers),
+          ...tagShop(parsed.stock_transfers),
+        ] as StockTransferRecord[];
       }
       if (parsed.settings && typeof parsed.settings === 'object') {
         this.updateSettings(parsed.settings, shopId);
@@ -18898,6 +19946,12 @@ export class StorageRepository {
         : [],
       cheques: Array.isArray(recoveryState.cheques)
         ? recoveryState.cheques
+        : [],
+      godowns: Array.isArray(recoveryState.godowns)
+        ? recoveryState.godowns
+        : [],
+      stock_transfers: Array.isArray(recoveryState.stock_transfers)
+        ? recoveryState.stock_transfers
         : [],
       activeShopId: recoveryState.activeShopId || this.state.activeShopId || 'branch_1',
     };

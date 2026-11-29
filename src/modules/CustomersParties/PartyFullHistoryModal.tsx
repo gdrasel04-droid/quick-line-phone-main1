@@ -23,6 +23,8 @@ import {
   exportSupplierFullHistoryExcel,
 } from '../../utils/partyExportAndShare';
 import {
+  AlertTriangle,
+  Archive,
   Calendar,
   ChevronDown,
   ChevronRight,
@@ -32,6 +34,8 @@ import {
   MessageCircle,
   RotateCcw,
   Search,
+  ShieldAlert,
+  Trash2,
   X,
 } from 'lucide-react';
 
@@ -42,6 +46,11 @@ interface PartyFullHistoryModalProps {
   onClose: () => void;
   onWhatsAppShare: () => void;
   onEditAdvanceTx: (tx: CustomerAdvanceTransaction | SupplierAdvanceTransaction, mode: 'edit' | 'reverse') => void;
+  onPartyActionComplete?: (result: {
+    action: 'deleted' | 'archived' | 'restored';
+    message: string;
+    tone?: 'success' | 'info' | 'error';
+  }) => void;
 }
 
 type HistorySubTab = 'ledger' | 'docs' | 'items' | 'returns' | 'payments' | 'advances';
@@ -53,6 +62,7 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
   onClose,
   onWhatsAppShare,
   onEditAdvanceTx,
+  onPartyActionComplete,
 }) => {
   const { state, storage } = useStorage();
   const [datePreset, setDatePreset] = useState<LedgerDatePreset>('all');
@@ -63,6 +73,8 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
   const [subTab, setSubTab] = useState<HistorySubTab>('ledger');
   const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [deleteDialogError, setDeleteDialogError] = useState<string | null>(null);
 
   const activeShopSettings = storage.getShopSettings(state.activeShopId || 'branch_1');
   const dateRange = useMemo(
@@ -117,6 +129,68 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
     ? liveCustomer.name
     : liveSupplier?.companyName || liveSupplier?.name || 'Supplier';
   const partyPhone = liveCustomer ? liveCustomer.phone : liveSupplier?.phone;
+  const isArchived =
+    (liveCustomer && (liveCustomer.status === 'archived' || liveCustomer.status === 'inactive')) ||
+    (liveSupplier && (liveSupplier.status === 'archived' || liveSupplier.status === 'inactive'));
+
+  const deletionEligibility =
+    showDeleteDialog && liveCustomer
+      ? storage.getCustomerDeletionEligibility(liveCustomer.id)
+      : showDeleteDialog && liveSupplier
+      ? storage.getSupplierDeletionEligibility(liveSupplier.id)
+      : null;
+
+  const handlePermanentDelete = () => {
+    setDeleteDialogError(null);
+    const res = liveCustomer
+      ? storage.deleteCustomerPermanently(liveCustomer.id)
+      : liveSupplier
+      ? storage.deleteSupplierPermanently(liveSupplier.id)
+      : null;
+    if (!res) return;
+    if (!res.success) {
+      setDeleteDialogError(res.message);
+      return;
+    }
+    setShowDeleteDialog(false);
+    onPartyActionComplete?.({ action: 'deleted', message: res.message, tone: 'info' });
+    onClose();
+  };
+
+  const handleSafeArchive = () => {
+    setDeleteDialogError(null);
+    const res = liveCustomer
+      ? storage.archiveCustomer(liveCustomer.id)
+      : liveSupplier
+      ? storage.archiveSupplier(liveSupplier.id)
+      : null;
+    if (!res) return;
+    if (!res.success) {
+      setDeleteDialogError(res.message);
+      return;
+    }
+    setShowDeleteDialog(false);
+    onPartyActionComplete?.({ action: 'archived', message: res.message, tone: 'info' });
+    onClose();
+  };
+
+  const handleRestoreParty = () => {
+    if (liveCustomer) {
+      storage.restoreCustomer(liveCustomer.id);
+      onPartyActionComplete?.({
+        action: 'restored',
+        message: `Restored customer "${liveCustomer.name}" to Active directory.`,
+        tone: 'success',
+      });
+    } else if (liveSupplier) {
+      storage.restoreSupplier(liveSupplier.id);
+      onPartyActionComplete?.({
+        action: 'restored',
+        message: `Restored supplier "${liveSupplier.companyName || liveSupplier.name}" to Active directory.`,
+        tone: 'success',
+      });
+    }
+  };
 
   const toggleExpand = (id: string) => {
     setExpandedEntryIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -217,6 +291,11 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
               <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
                 {partyKind === 'customer' ? 'CUSTOMER STATEMENT' : (liveSupplier?.partyType || 'SUPPLIER').toUpperCase()}
               </span>
+              {isArchived && (
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                  ARCHIVED
+                </span>
+              )}
             </div>
             <div className="text-xs text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
               <span>Tel: {partyPhone || 'Not saved'}</span>
@@ -246,6 +325,30 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
               <FileSpreadsheet className="w-3.5 h-3.5" />
               Excel (7 Sheets)
             </button>
+            {isArchived ? (
+              <button
+                type="button"
+                onClick={handleRestoreParty}
+                title={`Restore ${partyKind === 'customer' ? 'Customer' : 'Supplier'} to active list`}
+                className="px-2.5 py-2 rounded-xl text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-300 flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Restore
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteDialogError(null);
+                  setShowDeleteDialog(true);
+                }}
+                title={`Delete or Safely Archive ${partyKind === 'customer' ? 'Customer' : 'Supplier'}`}
+                className="px-2.5 py-2 rounded-xl text-xs font-bold bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/35 text-rose-300 flex items-center gap-1 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -862,6 +965,90 @@ export const PartyFullHistoryModal: React.FC<PartyFullHistoryModalProps> = ({
           )}
         </div>
       </div>
+
+      {/* Safe Delete / Archive Confirmation Dialog inside Party Ledger */}
+      {showDeleteDialog && deletionEligibility && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-100 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  deletionEligibility.canDeletePermanently
+                    ? 'bg-rose-500/20 text-rose-400'
+                    : 'bg-amber-500/20 text-amber-400'
+                }`}
+              >
+                {deletionEligibility.canDeletePermanently ? (
+                  <AlertTriangle className="w-5 h-5" />
+                ) : (
+                  <ShieldAlert className="w-5 h-5" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-bold text-white">
+                  {deletionEligibility.canDeletePermanently
+                    ? `Permanently Delete ${partyKind === 'customer' ? 'Customer' : 'Supplier'}?`
+                    : `Permanent Delete Blocked — Safe Archive Available`}
+                </h3>
+                {deletionEligibility.canDeletePermanently ? (
+                  <p className="text-xs text-slate-300 mt-1.5 leading-relaxed">
+                    <strong>{partyTitle}</strong> has <strong>zero transaction history</strong> (no sales, invoices, payments, returns, repairs, or advances). You can safely delete this record permanently.
+                  </p>
+                ) : (
+                  <div className="text-xs text-slate-300 mt-1.5 space-y-2 leading-relaxed">
+                    <p>
+                      <strong>{partyTitle}</strong> cannot be permanently deleted because linked financial records exist:
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-amber-300 font-medium">
+                      {deletionEligibility.reasons.map((r) => (
+                        <li key={r}>{r}</li>
+                      ))}
+                    </ul>
+                    <p className="text-slate-400">
+                      To preserve historical invoices, customer reports, and ledger balances without deleting any financial data, you can <strong>Archive / Deactivate</strong> this {partyKind}.
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {deleteDialogError && (
+              <div className="px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-300">
+                {deleteDialogError}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowDeleteDialog(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+              {deletionEligibility.canDeletePermanently ? (
+                <button
+                  type="button"
+                  onClick={handlePermanentDelete}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-500 flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Delete Permanently
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSafeArchive}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 flex items-center gap-1.5"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  Archive / Deactivate
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -28,6 +28,8 @@ import {
   Scale,
   FileSpreadsheet,
   UserCheck,
+  BookOpen,
+  Warehouse,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { formatDateTime12h } from '../../utils/dateUtils';
@@ -53,6 +55,9 @@ import { IMEIReportSection } from './components/IMEIReportSection';
 import { BalanceSheetSection } from './components/BalanceSheetSection';
 import { CashBankReportsSection } from './components/CashBankReportsSection';
 import { ProfitAndStockReportsSection } from './components/ProfitAndStockReportsSection';
+import { PartyLedgerKhataSection } from './components/PartyLedgerKhataSection';
+import { MultiGodownValuationSection } from './components/MultiGodownValuationSection';
+import { GodownReportSection } from './components/GodownReportSection';
 import {
   resolveReportDateRange,
   computeCashFlowReport,
@@ -100,9 +105,20 @@ export type ActiveReportTab =
   | 'inventory_valuation'
   | 'discounts'
   | 'tax_expense'
-  | 'balance_sheet';
+  | 'balance_sheet'
+  | 'party_ledger'
+  | 'godown_valuation_dead_stock'
+  | 'godown_reports';
 
-export const ReportsView: React.FC = () => {
+interface ReportsViewProps {
+  initialTab?: ActiveReportTab;
+  initialLocationId?: string;
+}
+
+export const ReportsView: React.FC<ReportsViewProps> = ({
+  initialTab,
+  initialLocationId,
+}) => {
   const { state, storage, activeUser } = useStorage();
   const canAdvancedReports = storage.hasFeatureAccess('special.advanced_reports');
   const canViewProfitAndCost = storage.hasSpecialPermission('viewProfitAndCost');
@@ -124,6 +140,9 @@ export const ReportsView: React.FC = () => {
       'inventory',
       'customer_due',
       'supplier_due',
+      'party_ledger',
+      'godown_reports',
+      'godown_valuation_dead_stock',
       'repairs',
       'imei',
       'cash_flow',
@@ -143,9 +162,18 @@ export const ReportsView: React.FC = () => {
       : ([canAdvancedReports ? 'analytics' : 'sales'] as ActiveReportTab[]);
   }, [canAdvancedReports, canViewProfitAndCost, storage, state.users, state.custom_roles]);
 
-  const [activeReport, setActiveReport] = useState<ActiveReportTab>(
-    allowedReportTabs[0] || (canAdvancedReports ? 'analytics' : 'sales')
-  );
+  const [activeReport, setActiveReport] = useState<ActiveReportTab>(() => {
+    if (initialTab && allowedReportTabs.includes(initialTab)) {
+      return initialTab;
+    }
+    return allowedReportTabs[0] || (canAdvancedReports ? 'analytics' : 'sales');
+  });
+
+  useEffect(() => {
+    if (initialTab && allowedReportTabs.includes(initialTab)) {
+      setActiveReport(initialTab);
+    }
+  }, [initialTab, initialLocationId]);
 
   useEffect(() => {
     if (!allowedReportTabs.includes(activeReport)) {
@@ -903,6 +931,8 @@ export const ReportsView: React.FC = () => {
       'discounts',
       'tax_expense',
       'balance_sheet',
+      'party_ledger',
+      'godown_valuation_dead_stock',
     ];
     if (specializedTabs.includes(activeReport)) {
       // Specialized tabs have their own top-bar Download PDF (A4) button; also fallback cleanly for Sales/Analytics/Operational tabs below
@@ -1295,6 +1325,9 @@ export const ReportsView: React.FC = () => {
     'discounts',
     'tax_expense',
     'balance_sheet',
+    'party_ledger',
+    'godown_reports',
+    'godown_valuation_dead_stock',
   ].includes(activeReport);
 
   return (
@@ -1505,6 +1538,9 @@ export const ReportsView: React.FC = () => {
         {/* Financial Statements, Cash/Bank, Profit & Valuation Suite */}
         <div className="flex flex-wrap items-center gap-1.5 p-1 bg-indigo-50/70 rounded-2xl border border-indigo-200/80 w-fit">
           {[
+            { id: 'party_ledger', label: 'Party Ledger (Khata)', icon: BookOpen, color: 'text-blue-700' },
+            { id: 'godown_reports', label: 'Godown Reports', icon: Warehouse, color: 'text-teal-700' },
+            { id: 'godown_valuation_dead_stock', label: 'Multi-Godown & Dead Stock', icon: Warehouse, color: 'text-emerald-700' },
             { id: 'cash_flow', label: 'Cash Flow', icon: Banknote, color: 'text-emerald-600' },
             { id: 'bank_accounts', label: 'Bank Accounts', icon: Building2, color: 'text-blue-600' },
             { id: 'payment_reconciliation', label: 'Payment Reconciliation', icon: CreditCard, color: 'text-indigo-600' },
@@ -2215,6 +2251,54 @@ export const ReportsView: React.FC = () => {
           onSaveConfig={(balanceSheetConfig) =>
             storage.updateSettings({ balanceSheetConfig }, currentShopId)
           }
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Party Ledger Statement (Customer & Supplier Khata) */}
+      {activeReport === 'party_ledger' && (
+        <PartyLedgerKhataSection
+          state={state}
+          shopId={currentShopId}
+          startDate={resolvedStartDate || undefined}
+          endDate={resolvedEndDate || undefined}
+          periodLabel={periodLabel}
+          searchFilter={searchFilter}
+          settings={shopSettings}
+          shopName={shopName}
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Multi-Godown Inventory Valuation & Dead Stock Report */}
+      {activeReport === 'godown_valuation_dead_stock' && (
+        <MultiGodownValuationSection
+          state={state}
+          shopId={currentShopId}
+          startDate={resolvedStartDate}
+          endDate={resolvedEndDate}
+          periodLabel={periodLabel}
+          searchFilter={searchFilter}
+          canViewProfitAndCost={canViewProfitAndCost}
+          settings={shopSettings}
+          shopName={shopName}
+          formatBHD={formatBHD}
+        />
+      )}
+
+      {/* Dedicated Multi-Godown Stock, Transfers, Sales, Purchases & History Reports */}
+      {activeReport === 'godown_reports' && (
+        <GodownReportSection
+          state={state}
+          shopId={currentShopId}
+          startDate={resolvedStartDate}
+          endDate={resolvedEndDate}
+          periodLabel={periodLabel}
+          searchFilter={searchFilter}
+          initialLocationId={initialLocationId}
+          canViewProfitAndCost={canViewProfitAndCost}
+          settings={shopSettings}
+          shopName={shopName}
           formatBHD={formatBHD}
         />
       )}

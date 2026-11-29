@@ -211,7 +211,7 @@ export function computeShortChecksum(input: any): string {
 const LOGICAL_SHARD_GROUPS: Array<{ group: string; keys: string[] }> = [
   { group: 'config', keys: ['settings', 'deleted_markers'] },
   { group: 'org', keys: ['branches', 'subscription_plans', 'custom_roles', 'users', 'salesmen', 'product_categories', 'product_brands'] },
-  { group: 'inventory', keys: ['products', 'product_imei', 'accessories', 'stock_movements'] },
+  { group: 'inventory', keys: ['products', 'product_imei', 'accessories', 'stock_movements', 'godowns', 'stock_transfers'] },
   { group: 'parties', keys: ['customers', 'customer_advances', 'suppliers', 'supplier_advances', 'reminder_templates'] },
   { group: 'sales', keys: ['sales', 'sale_items', 'invoices', 'heldCarts', 'staff_assignment_logs'] },
   { group: 'purchases', keys: ['purchases', 'purchase_items', 'payments', 'expenses'] },

@@ -164,6 +164,16 @@ class PWAService {
         onRegisteredSW: (_swUrl, reg) => {
           if (reg) {
             this.swRegistration = reg;
+            const pendingWorker = reg.installing || reg.waiting;
+            if (pendingWorker) {
+              pendingWorker.addEventListener('statechange', () => {
+                if (pendingWorker.state === 'activated') {
+                  void this.warmAndVerifyOfflineCache();
+                } else {
+                  void this.checkStatus();
+                }
+              });
+            }
           }
           void this.warmAndVerifyOfflineCache();
         },
@@ -180,14 +190,14 @@ class PWAService {
         void this.warmAndVerifyOfflineCache();
       });
 
-      // Perform initial cache verification & app-shell warm shortly after boot if online
+      // Wait briefly for initial SW registration/activation then warm & verify offline cache
       setTimeout(() => {
         if (navigator.onLine) {
           void this.warmAndVerifyOfflineCache();
         } else {
           void this.checkStatus();
         }
-      }, 900);
+      }, 1200);
     } catch (err: any) {
       this.status.error = err?.message || 'Service Worker initialization failed.';
       this.status.registrationState = 'error';
@@ -205,21 +215,27 @@ class PWAService {
     const allSet = new Set<string>(CORE_STATIC_ASSETS);
     const scriptSet = new Set<string>();
     const styleSet = new Set<string>();
+    let hasDevMainScript = false;
 
     if (typeof document !== 'undefined') {
       document.querySelectorAll('script[src]').forEach((el) => {
         const src = el.getAttribute('src');
         if (src && isCacheEligibleSameOriginPath(src)) {
-          const url = new URL(src, window.location.origin).pathname + new URL(src, window.location.origin).search;
+          const parsed = new URL(src, window.location.origin);
+          const url = parsed.pathname + parsed.search;
           allSet.add(url);
           scriptSet.add(url);
+          if (parsed.pathname.includes('/src/main.')) {
+            hasDevMainScript = true;
+          }
         }
       });
 
       document.querySelectorAll('link[rel="stylesheet"][href]').forEach((el) => {
         const href = el.getAttribute('href');
         if (href && isCacheEligibleSameOriginPath(href)) {
-          const url = new URL(href, window.location.origin).pathname + new URL(href, window.location.origin).search;
+          const parsed = new URL(href, window.location.origin);
+          const url = parsed.pathname + parsed.search;
           allSet.add(url);
           styleSet.add(url);
         }
@@ -228,11 +244,17 @@ class PWAService {
       document.querySelectorAll('link[rel="modulepreload"][href]').forEach((el) => {
         const href = el.getAttribute('href');
         if (href && isCacheEligibleSameOriginPath(href)) {
-          const url = new URL(href, window.location.origin).pathname + new URL(href, window.location.origin).search;
+          const parsed = new URL(href, window.location.origin);
+          const url = parsed.pathname + parsed.search;
           allSet.add(url);
           scriptSet.add(url);
         }
       });
+    }
+
+    if (hasDevMainScript) {
+      allSet.add('/src/index.css');
+      styleSet.add('/src/index.css');
     }
 
     if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
@@ -275,6 +297,33 @@ class PWAService {
     };
   }
 
+  private async matchCachedAsset(url: string): Promise<Response | undefined> {
+    const cleanPath = url.split('?')[0].toLowerCase();
+    const expectsNonHtml = /\.(js|mjs|css|json|png|svg|ico|woff2?)$/i.test(cleanPath);
+    const isValidResponse = (res?: Response): Response | undefined => {
+      if (!res) return undefined;
+      if (expectsNonHtml) {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('text/html')) return undefined;
+      }
+      return res;
+    };
+
+    try {
+      const appShellCache = await caches.open(APP_SHELL_CACHE_NAME);
+      const fromShell =
+        isValidResponse(await appShellCache.match(url)) ||
+        isValidResponse(await appShellCache.match(url, { ignoreSearch: true }));
+      if (fromShell) return fromShell;
+    } catch {}
+
+    return (
+      isValidResponse(await caches.match(url)) ||
+      isValidResponse(await caches.match(url, { ignoreSearch: true })) ||
+      undefined
+    );
+  }
+
   private async warmEssentialShellAssets(): Promise<void> {
     if (
       typeof window === 'undefined' ||
@@ -299,10 +348,16 @@ class PWAService {
           await Promise.all(
             batch.map(async (relUrl) => {
               try {
-                const alreadyCached =
-                  (await caches.match(relUrl)) ||
-                  (await caches.match(relUrl, { ignoreSearch: false }));
-                if (alreadyCached) return;
+                const alreadyCached = await this.matchCachedAsset(relUrl);
+                if (alreadyCached) {
+                  // Ensure stale HTML fallback is never stored for a non-HTML asset
+                  const cachedCt = (alreadyCached.headers.get('content-type') || '').toLowerCase();
+                  const cleanPath = relUrl.split('?')[0].toLowerCase();
+                  const expectsNonHtml = /\.(js|mjs|css|json|png|svg|ico|woff2?)$/i.test(cleanPath);
+                  if (!expectsNonHtml || !cachedCt.includes('text/html')) {
+                    return;
+                  }
+                }
 
                 const res = await fetch(relUrl, {
                   method: 'GET',
@@ -312,11 +367,15 @@ class PWAService {
                 if (!res || !res.ok || res.status !== 200) return;
 
                 const ct = (res.headers.get('content-type') || '').toLowerCase();
+                const cleanPath = relUrl.split('?')[0].toLowerCase();
                 if (
-                  (relUrl.endsWith('.js') || relUrl.endsWith('.css') || relUrl.endsWith('.json')) &&
+                  (cleanPath.endsWith('.js') ||
+                    cleanPath.endsWith('.css') ||
+                    cleanPath.endsWith('.json') ||
+                    cleanPath.endsWith('.png') ||
+                    cleanPath.endsWith('.svg')) &&
                   ct.includes('text/html')
                 ) {
-                  // Do not pollute asset cache with an SPA HTML fallback page
                   return;
                 }
                 await cache.put(relUrl, res.clone());
@@ -337,6 +396,14 @@ class PWAService {
   }
 
   public async warmAndVerifyOfflineCache(): Promise<PWAOfflineStatus> {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      try {
+        await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      } catch {}
+    }
     await this.warmEssentialShellAssets();
     return await this.checkStatus();
   }
@@ -380,16 +447,15 @@ class PWAService {
 
       const cachedAssetCount = uniqueCachedPaths.size;
 
-      // Strict, honest verification of EVERY required asset category
+      // Verification of required shell assets supporting Workbox revisioned query parameters (?__WB_REVISION__)
       const hasIndexHtml = Boolean(
-        (await caches.match('/index.html')) ||
-          (await caches.match('/')) ||
-          (await caches.match('/index.html', { ignoreSearch: true }))
+        (await this.matchCachedAsset('/index.html')) ||
+          (await this.matchCachedAsset('/'))
       );
 
-      const hasManifest = Boolean(await caches.match('/manifest.json'));
-      const hasPrimaryIcon = Boolean(await caches.match('/pwa-192x192.png'));
-      const hasSvgIcon = Boolean(await caches.match('/icon.svg'));
+      const hasManifest = Boolean(await this.matchCachedAsset('/manifest.json'));
+      const hasPrimaryIcon = Boolean(await this.matchCachedAsset('/pwa-192x192.png'));
+      const hasSvgIcon = Boolean(await this.matchCachedAsset('/icon.svg'));
       const hasIcons = hasPrimaryIcon && hasSvgIcon;
 
       const { scriptUrls, styleUrls } = this.collectEssentialDomAndRuntimeUrls();
@@ -412,9 +478,9 @@ class PWAService {
       if (!hasPrimaryIcon) missingAssets.push('/pwa-192x192.png');
       if (!hasSvgIcon) missingAssets.push('/icon.svg');
 
-      let allActiveScriptsCached = cachedScriptsInStorage.length > 0;
+      let allActiveScriptsCached = cachedScriptsInStorage.length > 0 || scriptUrls.length > 0;
       for (const sUrl of scriptUrls) {
-        const hit = await caches.match(sUrl);
+        const hit = await this.matchCachedAsset(sUrl);
         if (!hit) {
           allActiveScriptsCached = false;
           missingAssets.push(sUrl);
@@ -427,7 +493,7 @@ class PWAService {
 
       let allActiveStylesCached = true;
       for (const cssUrl of styleUrls) {
-        const hit = await caches.match(cssUrl);
+        const hit = await this.matchCachedAsset(cssUrl);
         if (!hit) {
           allActiveStylesCached = false;
           missingAssets.push(cssUrl);
