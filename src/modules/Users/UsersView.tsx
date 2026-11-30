@@ -3692,15 +3692,42 @@ export const UsersView: React.FC = () => {
             )}
 
             {factoryResetProgress && (
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 mb-4 text-[11px]">
-                <div className="font-semibold text-blue-700">{factoryResetProgress.message}</div>
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 mb-4 text-[11px]">
+                <div className="font-semibold text-blue-700 break-words">{factoryResetProgress.message}</div>
+                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                  <div className="p-1.5 rounded bg-white border border-slate-200">
+                    <span className="text-slate-500">Page: </span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {factoryResetProgress.currentPage ? `#${factoryResetProgress.currentPage}` : '—'}
+                    </span>
+                  </div>
+                  <div className="p-1.5 rounded bg-white border border-slate-200">
+                    <span className="text-slate-500">Found: </span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {factoryResetProgress.docsFoundInPage ?? 0}
+                    </span>
+                  </div>
+                  <div className="p-1.5 rounded bg-white border border-slate-200">
+                    <span className="text-slate-500">Deleted: </span>
+                    <span className="font-mono font-bold text-emerald-700">
+                      {factoryResetProgress.deletedCount ?? 0}
+                    </span>
+                  </div>
+                </div>
                 <div className="space-y-1 max-h-44 overflow-y-auto">
                   {factoryResetProgress.stages.map((st) => (
                     <div
                       key={st.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200"
+                      className="flex items-start justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200"
                     >
-                      <span className="truncate font-medium text-slate-700">{st.label}</span>
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-700 break-words">{st.label}</div>
+                        {st.error ? (
+                          <div className="text-[10px] text-rose-700 break-words">{st.error}</div>
+                        ) : st.detail ? (
+                          <div className="text-[10px] text-slate-500 break-words">{st.detail}</div>
+                        ) : null}
+                      </div>
                       <span className="font-mono text-[10px] text-slate-500 shrink-0">
                         {st.totalUnits !== null ? `${st.completedUnits}/${st.totalUnits}` : st.completedUnits} • {st.status.toUpperCase()}
                       </span>

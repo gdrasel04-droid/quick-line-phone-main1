@@ -206,6 +206,68 @@ export const BackupView: React.FC = () => {
     setErrorMessage(null);
   };
 
+  const renderResetTelemetry = (progress: CleanResetProgress) => {
+    const pageNum = progress.currentPage || progress.checkpoint?.storeSyncPageNumber || 0;
+    const docsInPage = progress.docsFoundInPage ?? progress.checkpoint?.lastPageDocsFound ?? 0;
+    const deletedCount =
+      progress.deletedCount ?? progress.checkpoint?.deletedStoreSyncShardCount ?? 0;
+    const remainingCount =
+      progress.remainingCount ??
+      (progress.checkpoint?.knownShardIds?.length
+        ? progress.checkpoint.knownShardIds.length
+        : progress.checkpoint?.storeSyncSweepDone
+        ? 0
+        : null);
+    const cursorId = progress.checkpoint?.lastStoreSyncCursorId || null;
+
+    return (
+      <div className="space-y-2">
+        {(progress.errorDetail || errorMessage) && !isRunningCleanReset && (
+          <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-900 space-y-1 break-words">
+            <div className="font-bold flex items-center gap-1.5">
+              <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+              <span>
+                {progress.errorCode
+                  ? `Error (${progress.errorCode}) at stage "${progress.checkpoint?.failedStage || progress.currentStage}"`
+                  : `Stage "${progress.checkpoint?.failedStage || progress.currentStage}" paused`}
+              </span>
+            </div>
+            <div className="font-mono text-[10px] leading-relaxed">
+              {progress.errorDetail || errorMessage}
+            </div>
+          </div>
+        )}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
+          <div className="p-2 rounded-lg bg-white border border-slate-200">
+            <div className="text-slate-500">Current Page</div>
+            <div className="font-mono font-bold text-slate-900">
+              {pageNum > 0 ? `#${pageNum}` : '—'}
+            </div>
+          </div>
+          <div className="p-2 rounded-lg bg-white border border-slate-200">
+            <div className="text-slate-500">Docs Found (Page)</div>
+            <div className="font-mono font-bold text-slate-900">{docsInPage}</div>
+          </div>
+          <div className="p-2 rounded-lg bg-white border border-slate-200">
+            <div className="text-slate-500">Deleted (Shards)</div>
+            <div className="font-mono font-bold text-emerald-700">{deletedCount}</div>
+          </div>
+          <div className="p-2 rounded-lg bg-white border border-slate-200">
+            <div className="text-slate-500">Known Remaining</div>
+            <div className="font-mono font-bold text-slate-900">
+              {remainingCount !== null ? remainingCount : 'Sweeping'}
+            </div>
+          </div>
+        </div>
+        {cursorId && (
+          <div className="text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all">
+            Saved Checkpoint Cursor: {cursorId}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const renderResetStageChecklist = (stages: CleanResetStageInfo[]) => (
     <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
       {stages.map((st) => {
@@ -223,7 +285,7 @@ export const BackupView: React.FC = () => {
           st.totalUnits !== null
             ? `${st.completedUnits}/${st.totalUnits}`
             : st.completedUnits > 0
-            ? `${st.completedUnits} processed`
+            ? `${st.completedUnits} deleted`
             : '—';
 
         return (
@@ -245,11 +307,11 @@ export const BackupView: React.FC = () => {
                 <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
               )}
               <div className="min-w-0">
-                <div className="font-semibold text-slate-800 truncate">{st.label}</div>
+                <div className="font-semibold text-slate-800 break-words">{st.label}</div>
                 {st.error ? (
                   <div className="text-[10px] text-rose-700 font-medium break-words">{st.error}</div>
                 ) : st.detail ? (
-                  <div className="text-[10px] text-slate-500 truncate">{st.detail}</div>
+                  <div className="text-[10px] text-slate-500 break-words">{st.detail}</div>
                 ) : null}
               </div>
             </div>
@@ -649,9 +711,11 @@ export const BackupView: React.FC = () => {
                 )}
               </div>
 
-              <div className="text-[11px] text-amber-900">
+              <div className="text-[11px] text-amber-900 break-words">
                 {cleanResetStep || cleanResetProgress.message}
               </div>
+
+              {renderResetTelemetry(cleanResetProgress)}
 
               {renderResetStageChecklist(cleanResetProgress.stages)}
 
@@ -779,10 +843,11 @@ export const BackupView: React.FC = () => {
             )}
 
             {cleanResetProgress && (isRunningCleanReset || hasPausedCheckpoint) && (
-              <div className="space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
-                <div className="text-xs font-semibold text-blue-700">
+              <div className="space-y-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-xs font-semibold text-blue-700 break-words">
                   {cleanResetStep || cleanResetProgress.message}
                 </div>
+                {renderResetTelemetry(cleanResetProgress)}
                 {renderResetStageChecklist(cleanResetProgress.stages)}
               </div>
             )}
