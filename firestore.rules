@@ -351,6 +351,7 @@ service cloud.firestore {
     // Super Admin Registry
     match /admins/{adminId} {
       allow get: if isVerifiedUser() && isValidId(adminId) && (request.auth.uid == adminId || isSuperAdmin());
+      allow list: if isSuperAdmin();
       allow create, update, delete: if isSuperAdmin() && isValidId(adminId);
     }
 
@@ -565,14 +566,16 @@ service cloud.firestore {
           isShopLicenseValid(incoming().shopId)
         )
       );
+
+      allow delete: if isSuperAdmin() && isValidId(docId);
     }
 
     // Read-Only Public Tax Invoices (Accessed solely by unguessable publicInvoiceId + accessToken from QR links)
     match /public_invoices/{publicInvoiceId} {
       // Unauthenticated customers can fetch ONLY a single invoice when holding its exact unguessable document ID.
-      // Listing/querying/scraping invoices across any shop is strictly disabled.
+      // Only verified Super Admin can list for factory maintenance; scraping by anyone else is strictly blocked.
       allow get: if isValidId(publicInvoiceId);
-      allow list: if false;
+      allow list: if isSuperAdmin();
 
       // Only verified, licensed shop-authorized staff (or Super Admin) can publish or update public invoice snapshots
       allow create: if isVerifiedUser() &&

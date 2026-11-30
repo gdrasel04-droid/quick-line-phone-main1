@@ -339,7 +339,7 @@ export const Header: React.FC<HeaderProps> = ({
               >
                 <Building2 className="w-3.5 h-3.5 text-purple-600" />
                 <span className="truncate max-w-[120px] sm:max-w-[160px]">
-                  {activeShop.id === 'all' ? 'All Shops (Overview)' : activeShop.name}
+                  {activeShop.id === 'all' ? 'All Shops (Overview)' : (activeShop.name || 'Unconfigured Shop')}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 text-purple-500 shrink-0" />
               </button>
@@ -401,12 +401,12 @@ export const Header: React.FC<HeaderProps> = ({
                             <Store className="w-3.5 h-3.5 text-purple-600 shrink-0" />
                             <div className="truncate">
                               <div className="truncate flex items-center gap-1.5">
-                                <span>{shop.name}</span>
+                                <span>{shop.name || 'Unconfigured Default Shop'}</span>
                                 {shop.isMain && (
                                   <span className="text-[9px] font-bold px-1 rounded bg-purple-100 text-purple-800">Main</span>
                                 )}
                               </div>
-                              <div className="text-[10px] text-slate-400 font-normal truncate">{shop.location}</div>
+                              <div className="text-[10px] text-slate-400 font-normal truncate">{shop.location || 'No address configured'}</div>
                             </div>
                           </div>
                           {isSelected && (
@@ -435,7 +435,7 @@ export const Header: React.FC<HeaderProps> = ({
           ) : (
             <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold" title="Assigned Shop Branch">
               <Store className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span className="truncate max-w-[130px]">{activeShop.name}</span>
+              <span className="truncate max-w-[130px]">{activeShop.name || 'Unconfigured Shop'}</span>
             </div>
           )}
 

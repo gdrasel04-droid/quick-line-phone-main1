@@ -647,9 +647,37 @@
         "updatedBy": { "type": "string", "maxLength": 200 }
       },
       "required": ["id", "shopId", "name", "allowedModules", "actions", "special"]
+    },
+    "StoreSequence": {
+      "title": "StoreSequence",
+      "description": "Atomic per-shop invoice sequence counter document",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "prefix": { "type": "string", "maxLength": 30 },
+        "lastSeq": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "shopId", "lastSeq"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Verified Super Admin registry entries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id"]
     }
   },
   "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Super Admin registry entries"
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Shop user and staff records with role and branch assignment"
@@ -669,6 +697,10 @@
     "/store_sync/{docId}": {
       "schema": { "$ref": "#/entities/StoreSyncSnapshot" },
       "description": "Cloud store sync records scoped per branch or globally"
+    },
+    "/store_sequences/{docId}": {
+      "schema": { "$ref": "#/entities/StoreSequence" },
+      "description": "Atomic per-shop invoice sequence counters"
     },
     "/public_invoices/{publicInvoiceId}": {
       "schema": { "$ref": "#/entities/PublicInvoiceReceipt" },

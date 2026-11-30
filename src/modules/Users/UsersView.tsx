@@ -349,8 +349,17 @@ export const UsersView: React.FC = () => {
       setFactoryResetProgress(syncService.getCleanResetProgressSnapshot());
       if (result.success) {
         setFactoryResetModalOpen(false);
+        const totalCloudDeleted =
+          result.deletedStoreSyncDocs +
+          result.deletedPublicInvoices +
+          result.deletedLegacySubDocs +
+          result.resetSequenceDocs +
+          result.deletedShops +
+          result.deletedUsers +
+          result.deletedCustomRoles +
+          result.deletedAdminDocs;
         setToast({
-          message: `Clean Data Reset complete: All business/demo records & ${result.deletedStoreSyncDocs} Firestore snapshot docs cleared (0 pending ops).`,
+          message: `Factory Fresh Start complete: ${totalCloudDeleted} Firestore doc(s) wiped (${result.deletedShops} shop(s), ${result.deletedUsers} user(s), ${result.deletedCustomRoles} role(s)), 0 pending ops. Only Super Admin gdrasel04@gmail.com remains.`,
           type: 'success',
         });
       } else {
@@ -2731,7 +2740,7 @@ export const UsersView: React.FC = () => {
                           {branchLogo ? (
                             <img
                               src={branchLogo}
-                              alt={branch.name}
+                              alt={branch.name || 'Default Shop'}
                               className="w-12 h-12 rounded-xl object-contain border border-slate-200 bg-white p-1 shrink-0 shadow-xs"
                             />
                           ) : (
@@ -2742,8 +2751,8 @@ export const UsersView: React.FC = () => {
 
                           <div className="space-y-1.5 flex-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
-                              <h4 className="font-bold text-slate-900 text-sm truncate" title={branch.name}>
-                                {branch.name}
+                              <h4 className="font-bold text-slate-900 text-sm truncate" title={branch.name || 'Unconfigured Default Shop'}>
+                                {branch.name || 'Unconfigured Default Shop'}
                               </h4>
                               {branch.isMain && (
                                 <span className="bg-purple-100 text-purple-800 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase">
@@ -2975,7 +2984,7 @@ export const UsersView: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-rose-800 font-bold text-sm">
                     <AlertTriangle className="w-4 h-4 text-rose-600" />
-                    <span>Complete Clean Data Reset</span>
+                    <span>Complete Fresh Start Factory Cleanup</span>
                   </div>
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 uppercase flex items-center gap-1">
                     <Shield className="w-3 h-3 text-purple-600" />
@@ -2983,7 +2992,7 @@ export const UsersView: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-xs text-rose-700 leading-relaxed">
-                  Deletes all business, demo, and test records from Firestore, IndexedDB, localStorage, and clears the pending sync queue while preserving Auth accounts, roles, subscription plans, and shop configuration.
+                  Deletes ALL shops, branding/CR/VAT/logos/settings/licenses, custom roles, non-Super-Admin users, and all business/demo/test records from Firestore, IndexedDB, localStorage, sessionStorage, and the pending sync queue — preserving ONLY Super Admin (gdrasel04@gmail.com), app features/Feature Registry, global subscription plans, license logic, and Firebase config.
                 </p>
                 <div>
                   <button
@@ -2992,7 +3001,7 @@ export const UsersView: React.FC = () => {
                     className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 active:scale-98"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>Clean Reset System Data (Zero Demo Data)</span>
+                    <span>Factory Fresh Start Cleanup (Zero Data)</span>
                   </button>
                 </div>
               </div>
@@ -3669,7 +3678,7 @@ export const UsersView: React.FC = () => {
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="font-bold text-base text-slate-900">Clean Reset System Database</h3>
+                <h3 className="font-bold text-base text-slate-900">Factory Fresh Start System Cleanup</h3>
                 <p className="text-xs text-rose-600 font-semibold">
                   Paginated &amp; Checkpointed • Safe Resume
                 </p>
@@ -3678,10 +3687,10 @@ export const UsersView: React.FC = () => {
 
             <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs mb-4 space-y-2">
               <p className="text-rose-900 font-bold">
-                Wipe all business, demo &amp; pending sync data to zero?
+                Wipe ALL shops, non-Super-Admin users, roles, business records &amp; sync queues?
               </p>
               <p className="text-rose-700 leading-relaxed">
-                This deletes Firestore business shards/manifests in safe timed batches, resets invoice sequences, clears IndexedDB &amp; pending sync queue operations, and zeroes all business modules while preserving Auth accounts, Super Admin access, shops, roles, and plans.
+                This deletes ALL Firestore <code>store_sync</code>, <code>public_invoices</code>, <code>store_sequences</code>, <code>shops</code> (and subcollections), <code>custom_roles</code>, and non-Super-Admin <code>users</code>, plus clears IndexedDB, localStorage, sessionStorage &amp; pending sync ops — keeping ONLY Super Admin (<code>gdrasel04@gmail.com</code>), app features, global plans &amp; license logic. Legacy Firebase Auth logins for deleted staff must be removed manually in Firebase Console &gt; Authentication.
               </p>
             </div>
 

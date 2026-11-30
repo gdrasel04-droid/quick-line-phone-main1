@@ -19922,10 +19922,11 @@ export class StorageRepository {
   }
 
   /**
-   * Executes a complete clean business data reset across in-memory state and localStorage/sessionStorage:
+   * Executes a Complete Fresh Start Factory Cleanup across in-memory state and localStorage/sessionStorage:
    * - Removes ALL business, demo, test, temporary, tombstone, sequence, and recovery backup data.
-   * - Preserves Super Admin access, registered user accounts, non-demo shop branches/settings,
-   *   custom roles, subscription plans, and product categories/brands reference catalogs.
+   * - Removes ALL other shop branches, ALL non-Super-Admin users/staff, ALL custom roles, and ALL old shop branding/CR/VAT/logos/settings/licenses.
+   * - Preserves ONLY the verified Super Admin account (gdrasel04@gmail.com), empty structural branch_1 baseline,
+   *   global subscription plans, and default catalog reference categories/brands.
    */
   public executeCleanBusinessDataReset(options?: {
     suppressSyncEnqueue?: boolean;
@@ -19936,9 +19937,12 @@ export class StorageRepository {
   } {
     const activeUser = this.getActiveUser();
     const email = (activeUser?.email || '').trim().toLowerCase();
+    const authEmail = (auth?.currentUser?.email || '').trim().toLowerCase();
     const isAllowed =
       email === 'gdrasel04@gmail.com' ||
       email === 'vrsstar8767@gmail.com' ||
+      authEmail === 'gdrasel04@gmail.com' ||
+      authEmail === 'vrsstar8767@gmail.com' ||
       this.isSuperAdmin();
 
     if (!isAllowed) {
@@ -19950,100 +19954,66 @@ export class StorageRepository {
       };
     }
 
-    // Preserve valid non-demo auth users and guarantee Super Admin account stays intact
-    const preservedUsersRaw = (this.state.users || []).filter((u) => {
-      if (!u) return false;
-      const uEmail = (u.email || '').trim().toLowerCase();
-      const uName = (u.name || '').trim().toLowerCase();
-      const uUsername = (u.username || '').trim().toLowerCase();
-      if (
-        uEmail === 'gdrasel04@gmail.com' ||
-        uEmail === 'vrsstar8767@gmail.com' ||
-        u.id === 'usr_1'
-      ) {
-        return true;
-      }
-      const isConfirmedDemo =
-        DEMO_USER_EMAILS.has(uEmail) ||
-        DEMO_USERNAMES.has(uUsername) ||
-        DEMO_USER_NAMES.has(uName) ||
-        (uEmail.endsWith('@quicklinephone.com') && uEmail !== 'sitra@quicklinephone.com');
-      return !isConfirmedDemo;
-    });
-    const sanitizedUsers = sanitizeUsersList(
-      preservedUsersRaw.length > 0 ? preservedUsersRaw : initialStaff
+    // Preserve ONLY the verified Super Admin account: gdrasel04@gmail.com
+    const existingSuper = (this.state.users || []).find(
+      (u) => u && (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com'
     );
-    if (
-      !sanitizedUsers.some(
-        (u) =>
-          (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com' ||
-          (u.email || '').trim().toLowerCase() === 'vrsstar8767@gmail.com'
-      )
-    ) {
-      sanitizedUsers.unshift({
-        id: 'usr_1',
-        name: 'Rasel',
-        username: 'rasel',
-        email: 'gdrasel04@gmail.com',
+    const superAdminUser: UserStaff = {
+      id: 'usr_1',
+      name: existingSuper?.name || 'Rasel',
+      username: existingSuper?.username || 'rasel',
+      email: 'gdrasel04@gmail.com',
+      phone: '',
+      role: 'super_admin',
+      shopId: 'all',
+      active: true,
+      avatarColor: existingSuper?.avatarColor || 'bg-purple-600',
+      createdAt: existingSuper?.createdAt || '2024-01-01',
+    };
+    const sanitizedUsers: UserStaff[] = [superAdminUser];
+
+    // Wipe ALL shops, old branding, CR/VAT, logos, WhatsApp tokens, custom print overrides & licenses.
+    // Keep only an empty structural baseline branch_1 (never written to Firestore) so the UI shell never crashes.
+    const cleanDefaultSettings: StoreSettings = { ...initialStoreSettings };
+    const finalBranches: ShopBranch[] = [
+      {
+        id: 'branch_1',
+        name: '',
+        location: '',
         phone: '',
-        role: 'super_admin',
-        shopId: 'all',
+        email: '',
+        crNumber: '',
+        vatNumber: '',
+        logo: '',
+        logoUrl: '',
+        adminEmail: 'gdrasel04@gmail.com',
+        adminName: superAdminUser.name,
+        isMain: true,
         active: true,
+        subscriptionPlanId: 'silver',
+        featureOverrides: {},
         createdAt: '2024-01-01',
-      });
-    }
+        settings: { ...initialStoreSettings },
+      },
+    ];
 
-    // Preserve registered non-demo shops and branch_1
-    const allShops = Array.isArray(this.state.branches) ? this.state.branches : [];
-    const preservedBranches = allShops.filter((b) => {
-      if (!b || !b.id) return false;
-      if (b.isMain || b.id === 'branch_1') return true;
-      const sName = (b.name || '').trim().toLowerCase();
-      const sId = b.id.trim().toLowerCase();
-      const adminEmail = (b.adminEmail || '').trim().toLowerCase();
-      const isConfirmedDemoShop =
-        /^(demo|test|sample)\b/i.test(sName) ||
-        /\b(demo\s*shop|test\s*branch|sample\s*store|test\s*shop)\b/i.test(sName) ||
-        sId.startsWith('demo_') ||
-        sId.startsWith('test_') ||
-        DEMO_USER_EMAILS.has(adminEmail);
-      return !isConfirmedDemoShop;
-    });
-    const finalBranches: ShopBranch[] =
-      preservedBranches.length > 0
-        ? preservedBranches
-        : [
-            {
-              id: 'branch_1',
-              name: this.state.settings?.shopName || this.state.settings?.storeName || '',
-              location: this.state.settings?.address || this.state.settings?.location || '',
-              phone: this.state.settings?.phone || '',
-              email: this.state.settings?.email || '',
-              crNumber: this.state.settings?.crNumber || '',
-              vatNumber: this.state.settings?.vatNumber || '',
-              isMain: true,
-              active: true,
-              createdAt: '2024-01-01',
-            },
-          ];
+    const preservedActiveUserId = 'usr_1';
+    const preservedActiveShopId = 'all';
 
-    const preservedActiveUserId = sanitizedUsers.some((u) => u.id === this.state.activeUserId)
-      ? this.state.activeUserId
-      : (sanitizedUsers[0]?.id || 'usr_1');
-    const preservedActiveShopId =
-      this.state.activeShopId === 'all' ||
-      finalBranches.some((b) => b.id === this.state.activeShopId)
-        ? (this.state.activeShopId || 'branch_1')
-        : (finalBranches[0]?.id || 'branch_1');
-
-    // Clear all business, demo, temporary, and tombstone localStorage keys
+    // Clear ALL business, shop, user, role, settings, printer, theme, demo, temporary, and tombstone localStorage keys
     let clearedLocalKeys = 0;
-    const staticBusinessKeys = [
+    const staticKeysToRemove = [
       STORAGE_KEY,
       DELETED_MARKERS_KEY,
+      CUSTOM_ROLES_KEY,
       REMINDER_TEMPLATES_KEY,
       WARRANTY_REPLACEMENTS_KEY,
       STAFF_ASSIGNMENT_LOGS_KEY,
+      'quickline_users_v1',
+      'quickline_shop_branches_v1',
+      'quickline_shop_status_map_v1',
+      'quickline_active_shop_id_v1',
+      'quickline_staff_auth_session_v1',
       'quickline_pending_sync_v1',
       'quickline_sync_arch_meta_v2',
       'quickline_pending_public_invoices_v1',
@@ -20057,11 +20027,34 @@ export class StorageRepository {
       'quickline_deleted_shops_v1',
       'qlp_vat_recovery_overrides_v1',
       'qlp_vat_manual_adjustments_v1',
+      'quickline_phone_settings_v1',
+      'quickline_invoice_footer_v1',
+      'quickline_invoice_terms_v1',
+      'quickline_qr_code_url_v1',
+      'quickline_whatsapp_test_phone_v1',
+      'quickline_thermal_printer_v1',
+      'quickline_barcode_printer_v1',
+      'quickline_a4_printer_v1',
+      'quickline_invoice_theme_v1',
+      'quickline_thermal_logo_size_v1',
+      'quickline_barcode_label_size_v1',
+      'quickline_thermal_logo_custom_w_v1',
+      'quickline_thermal_logo_custom_h_v1',
+      'quickline_qr_code_size_v1',
+      'quickline_thermal_qr_custom_size_v1',
+      'quickline_thermal_logo_darkness_v1',
+      'quickline_thermal_qr_darkness_v1',
+      'quickline_thermal_text_darkness_v1',
+      'quickline_card_fee_enabled_v1',
+      'quickline_card_fee_percentage_v1',
+      'qlp_detailed_pdf_fields_v1',
+      'pos_active_cart',
+      'qlp_monotonic_clock_floor_v1',
     ];
 
     if (typeof localStorage !== 'undefined') {
       try {
-        for (const k of staticBusinessKeys) {
+        for (const k of staticKeysToRemove) {
           if (localStorage.getItem(k) !== null) {
             localStorage.removeItem(k);
             clearedLocalKeys++;
@@ -20072,6 +20065,7 @@ export class StorageRepository {
           const k = localStorage.key(i);
           if (!k) continue;
           if (
+            k.startsWith('quickline_shop_settings_') ||
             k.startsWith('quickline_last_invoice_seq_') ||
             k.startsWith('purchase_bill_att_') ||
             k.startsWith('temp_') ||
@@ -20096,7 +20090,12 @@ export class StorageRepository {
         const sessionKeys: string[] = [];
         for (let i = 0; i < sessionStorage.length; i++) {
           const k = sessionStorage.key(i);
-          if (k && (k.startsWith('temp_') || k.includes('_cache_'))) {
+          if (
+            k &&
+            (k.startsWith('quickline_passcode_unlocked_v1') ||
+              k.startsWith('temp_') ||
+              k.includes('_cache_'))
+          ) {
             sessionKeys.push(k);
           }
         }
@@ -20106,17 +20105,11 @@ export class StorageRepository {
       }
     }
 
-    // Build completely clean zero-record business state
+    // Build completely clean zero-record fresh-start state
     this.state = {
       products: [],
-      product_categories:
-        Array.isArray(this.state.product_categories) && this.state.product_categories.length > 0
-          ? this.state.product_categories.map((c) => ({ ...c, productCount: 0 }))
-          : initialCategories.map((c) => ({ ...c, productCount: 0 })),
-      product_brands:
-        Array.isArray(this.state.product_brands) && this.state.product_brands.length > 0
-          ? this.state.product_brands.map((b) => ({ ...b, productCount: 0 }))
-          : initialBrands.map((b) => ({ ...b, productCount: 0 })),
+      product_categories: initialCategories.map((c) => ({ ...c, productCount: 0 })),
+      product_brands: initialBrands.map((b) => ({ ...b, productCount: 0 })),
       product_imei: [],
       purchases: [],
       purchase_items: [],
@@ -20136,14 +20129,10 @@ export class StorageRepository {
       invoices: [],
       users: sanitizedUsers,
       stock_movements: [],
-      settings: this.state.settings || { ...initialStoreSettings },
+      settings: cleanDefaultSettings,
       branches: finalBranches,
       subscription_plans: sanitizeSubscriptionPlansList(this.state.subscription_plans),
-      custom_roles: Array.isArray(this.state.custom_roles)
-        ? this.state.custom_roles
-            .map((cr) => sanitizeCustomRole(cr))
-            .filter((cr): cr is CustomRole => Boolean(cr))
-        : [],
+      custom_roles: [],
       reminder_templates: [],
       activeShopId: preservedActiveShopId,
       salesmen: [],
@@ -20159,7 +20148,7 @@ export class StorageRepository {
       staff: sanitizedUsers,
       accessories: [],
       cloudConfig: {
-        ...(this.state.cloudConfig || initialCloudConfig),
+        ...initialCloudConfig,
         lastSyncTimestamp: '',
         pendingChangesCount: 0,
       },
@@ -20208,7 +20197,9 @@ export class StorageRepository {
       this.internalHydrationActive = prevHydrationFlag;
     }
 
-    this.notify();
+    if (options?.suppressSyncEnqueue === false) {
+      this.notify();
+    }
 
     return {
       success: true,

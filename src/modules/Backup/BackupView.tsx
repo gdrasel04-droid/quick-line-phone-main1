@@ -176,8 +176,17 @@ export const BackupView: React.FC = () => {
       if (result.success) {
         setCleanResetModalOpen(false);
         setCleanResetConfirmText('');
+        const totalCloudDeleted =
+          result.deletedStoreSyncDocs +
+          result.deletedPublicInvoices +
+          result.deletedLegacySubDocs +
+          result.resetSequenceDocs +
+          result.deletedShops +
+          result.deletedUsers +
+          result.deletedCustomRoles +
+          result.deletedAdminDocs;
         setRestoreMessage(
-          `Complete Clean Data Reset finished${result.resumedFromCheckpoint ? ' (resumed from checkpoint)' : ''}: 0 business records remain, pending sync queue cleared (0 ops), ${result.deletedStoreSyncDocs} Firestore snapshot/shard doc(s) deleted.`
+          `Complete Fresh Start Factory Cleanup finished${result.resumedFromCheckpoint ? ' (resumed from checkpoint)' : ''}: 0 business records remain, pending sync queue cleared (0 ops), ${totalCloudDeleted} Firestore doc(s) deleted (${result.deletedShops} shop(s), ${result.deletedUsers} user profile(s), ${result.deletedCustomRoles} custom role(s)). Only Super Admin gdrasel04@gmail.com, app features, and global plans remain.`
         );
       } else {
         setErrorMessage(
@@ -652,7 +661,7 @@ export const BackupView: React.FC = () => {
             <div className="flex items-center gap-2">
               <Trash2 className="w-4 h-4 text-rose-600" />
               <h3 className="font-bold text-sm text-rose-950">
-                Complete Clean Data Reset (Pre-Launch Zero-Data Wipe)
+                Complete Fresh Start Factory Cleanup (Zero Shop &amp; Business Data)
               </h3>
             </div>
             <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 uppercase">
@@ -661,7 +670,7 @@ export const BackupView: React.FC = () => {
           </div>
 
           <p className="text-xs text-rose-900 leading-relaxed">
-            Permanently deletes all demo, test, sample, temporary, and business records across Firebase Firestore (<code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code>, invoice sequences), IndexedDB, localStorage, sessionStorage, audit logs, and clears all <strong>{sync.pendingQueueCount}</strong> pending sync operation(s). Preserves Firebase Config, Auth users, Super Admin access, shop registrations, custom roles, and subscription plans.
+            Permanently deletes ALL shops, shop branding/CR/VAT/logos/settings/licenses, non-Super-Admin users, custom roles, and all business/demo/test records across Firebase Firestore (<code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code>, <code className="bg-rose-100 px-1 rounded">store_sequences</code>, <code className="bg-rose-100 px-1 rounded">shops</code>, <code className="bg-rose-100 px-1 rounded">custom_roles</code>, non-Super-Admin <code className="bg-rose-100 px-1 rounded">users</code>), IndexedDB, localStorage, sessionStorage, audit logs, and all <strong>{sync.pendingQueueCount}</strong> pending sync operation(s). Preserves <strong>ONLY</strong> Super Admin (<code className="bg-rose-100 px-1 rounded">gdrasel04@gmail.com</code>), app modules &amp; Feature Registry, global subscription plans, license logic, and Firebase config.
           </p>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px]">
@@ -684,7 +693,7 @@ export const BackupView: React.FC = () => {
               </div>
             </div>
             <div className="p-2.5 rounded-xl bg-white border border-rose-200">
-              <div className="text-slate-500">Preserved Config (Users / Shops)</div>
+              <div className="text-slate-500">Users / Shop Contexts</div>
               <div className="font-mono font-bold text-sm text-emerald-700">
                 {verificationCounts.preservedUsers} / {verificationCounts.preservedShops}
               </div>
@@ -759,11 +768,34 @@ export const BackupView: React.FC = () => {
                 <div>Purchases: {cleanResetResult.verificationCounts.purchases}</div>
                 <div>Expenses/Pay: {cleanResetResult.verificationCounts.expenses + cleanResetResult.verificationCounts.payments}</div>
                 <div>Repairs/Warr: {cleanResetResult.verificationCounts.repairs + cleanResetResult.verificationCounts.warrantyReplacements}</div>
-                <div>Salesmen: {cleanResetResult.verificationCounts.salesmen}</div>
-                <div>Godowns/Trans: {cleanResetResult.verificationCounts.godowns + cleanResetResult.verificationCounts.stockTransfers}</div>
-                <div>Pending Queue: {sync.pendingQueueCount}</div>
-                <div>Firestore Deleted: {cleanResetResult.deletedStoreSyncDocs + cleanResetResult.deletedPublicInvoices + cleanResetResult.deletedLegacySubDocs}</div>
+                <div>Shops Deleted: {cleanResetResult.deletedShops}</div>
+                <div>Users Deleted: {cleanResetResult.deletedUsers}</div>
+                <div>Roles Deleted: {cleanResetResult.deletedCustomRoles}</div>
+                <div>
+                  Firestore Deleted:{' '}
+                  {cleanResetResult.deletedStoreSyncDocs +
+                    cleanResetResult.deletedPublicInvoices +
+                    cleanResetResult.deletedLegacySubDocs +
+                    cleanResetResult.resetSequenceDocs +
+                    cleanResetResult.deletedShops +
+                    cleanResetResult.deletedUsers +
+                    cleanResetResult.deletedCustomRoles +
+                    cleanResetResult.deletedAdminDocs}
+                </div>
               </div>
+              {cleanResetResult.deletedUserEmails.length > 0 && (
+                <div className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 space-y-1">
+                  <div className="font-bold text-slate-800">
+                    Removed Shop/Staff Profiles ({cleanResetResult.deletedUserEmails.length}):
+                  </div>
+                  <div className="font-mono text-[10px] break-all">
+                    {cleanResetResult.deletedUserEmails.join(', ')}
+                  </div>
+                  <div className="text-amber-800">
+                    Note: These accounts are blocked from accessing the app immediately. Because the client SDK cannot delete other users&apos; Firebase Auth logins, remove any legacy Auth login entries in Firebase Console &gt; Authentication &gt; Users.
+                  </div>
+                </div>
+              )}
               {cleanResetResult.offlineOrUnauthenticatedSkippedCloud && (
                 <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                   Local IndexedDB &amp; browser storage were wiped, but Firestore cloud wipe was skipped because you are offline or not signed into Firebase Auth. Sign in online as Super Admin and run again to wipe cloud collections.
@@ -814,12 +846,12 @@ export const BackupView: React.FC = () => {
 
             {!hasPausedCheckpoint && (
               <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
-                <p className="font-bold">This action permanently removes all business data:</p>
+                <p className="font-bold">This permanently executes a Complete Fresh Start Factory Cleanup:</p>
                 <p>
-                  • Deletes Firestore <code className="bg-rose-100 px-1 rounded">store_sync</code> (in safe paginated batches), <code className="bg-rose-100 px-1 rounded">public_invoices</code> &amp; resets sequences<br />
-                  • Wipes IndexedDB, localStorage, audit logs &amp; all {sync.pendingQueueCount} pending queue ops<br />
-                  • Zeroes all business modules (0 records, 0 auto-seeding)<br />
-                  • Keeps Firebase config, Auth accounts, roles, plans &amp; shop registrations
+                  • Deletes ALL Firestore <code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code>, <code className="bg-rose-100 px-1 rounded">store_sequences</code>, <code className="bg-rose-100 px-1 rounded">shops</code> &amp; subcollections, <code className="bg-rose-100 px-1 rounded">custom_roles</code>, and all non-Super-Admin <code className="bg-rose-100 px-1 rounded">users</code><br />
+                  • Wipes IndexedDB, localStorage shop/printer/theme/VAT caches, sessionStorage, audit logs &amp; all {sync.pendingQueueCount} pending queue ops<br />
+                  • Keeps <strong>ONLY</strong> Super Admin (<code className="bg-rose-100 px-1 rounded">gdrasel04@gmail.com</code>), App Features &amp; Feature Registry, global subscription plans, license logic &amp; Firebase config<br />
+                  • Any old staff Firebase Auth credentials must be removed manually in Firebase Console &gt; Authentication
                 </p>
               </div>
             )}

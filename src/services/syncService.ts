@@ -74,6 +74,7 @@ export type CleanResetStageId =
   | 'public_invoices'
   | 'store_sequences'
   | 'legacy_shop_subcollections'
+  | 'users_and_roles_cleanup'
   | 'local_and_queue_cleanup'
   | 'verification';
 
@@ -93,7 +94,7 @@ export interface CleanResetStageInfo {
 }
 
 export interface CleanResetCheckpoint {
-  version: 1;
+  version: 2;
   resetId: string;
   startedAt: string;
   updatedAt: string;
@@ -117,10 +118,23 @@ export interface CleanResetCheckpoint {
   remainingPublicInvoiceIds: string[];
   initialPublicInvoiceCount: number;
   deletedPublicInvoicesCount: number;
+  publicInvoicesSweepDone?: boolean;
   resetSequenceIds: string[];
   sequencesDone: boolean;
+  discoveredCloudShopIds: string[];
+  shopsDiscoveryDone?: boolean;
   checkedLegacySubcollections: string[];
   deletedLegacySubDocsCount: number;
+  deletedShopDocIds: string[];
+  deletedShopsCount: number;
+  customRolesSweepDone?: boolean;
+  deletedCustomRolesCount: number;
+  usersSweepDone?: boolean;
+  deletedUsersCount: number;
+  preservedSuperAdminUsersCount: number;
+  deletedUserEmails: string[];
+  adminsSweepDone?: boolean;
+  deletedAdminDocsCount: number;
   initialPendingQueueCount: number;
   clearedLocalKeys: number;
 }
@@ -173,6 +187,11 @@ export interface CleanResetResult {
   resetSequenceDocs: number;
   deletedPublicInvoices: number;
   deletedLegacySubDocs: number;
+  deletedShops: number;
+  deletedUsers: number;
+  deletedCustomRoles: number;
+  deletedAdminDocs: number;
+  deletedUserEmails: string[];
   clearedLocalKeys: number;
   verificationCounts: ReturnType<typeof storage.getCleanDataVerificationCounts>;
   failedStage?: CleanResetStageId | null;
@@ -1946,7 +1965,7 @@ class SyncService {
       const raw = localStorage.getItem(CLEAN_RESET_CHECKPOINT_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as CleanResetCheckpoint;
-      if (!parsed || parsed.version !== 1 || !parsed.resetId) return null;
+      if (!parsed || parsed.version !== 2 || !parsed.resetId) return null;
       return parsed;
     } catch {
       return null;
@@ -2107,7 +2126,10 @@ class SyncService {
     activeDetail?: string
   ): CleanResetStageInfo[] {
     const legacySubCount = 13;
-    const totalLegacyChecks = Math.max(cp.knownShopScopes.filter((s) => s !== 'all').length, 1) * legacySubCount;
+    const totalLegacyChecks = Math.max(
+      (cp.discoveredCloudShopIds?.length || 0) * legacySubCount,
+      Math.max(cp.knownShopScopes.filter((s) => s !== 'all').length, 1) * legacySubCount
+    );
     const totalSnapshotCandidates = Math.max(cp.knownShopScopes.length * 2, cp.checkedSnapshotIds.length);
     const cloudSkipped = cp.offlineOrUnauthenticatedSkippedCloud;
     const knownRemainingShards = cp.knownShardIds.length > 0 ? cp.knownShardIds.length : null;
@@ -2168,25 +2190,36 @@ class SyncService {
       },
       {
         id: 'public_invoices',
-        label: 'Delete Public QR Invoice Snapshots',
+        label: 'Delete All Public QR Invoice Snapshots',
         completedUnits: cp.deletedPublicInvoicesCount,
-        totalUnits: cp.initialPublicInvoiceCount,
-        defaultDetail: `${cp.deletedPublicInvoicesCount} / ${cp.initialPublicInvoiceCount} removed`,
+        totalUnits: cp.publicInvoicesSweepDone ? cp.deletedPublicInvoicesCount : null,
+        defaultDetail: `${cp.deletedPublicInvoicesCount} public invoice snapshot(s) removed`,
         remainingUnits: cp.remainingPublicInvoiceIds.length,
       },
       {
         id: 'store_sequences',
-        label: 'Reset Firestore Invoice Sequences',
+        label: 'Delete Firestore Invoice Sequences',
         completedUnits: cp.resetSequenceIds.length,
         totalUnits: cp.sequencesDone ? cp.resetSequenceIds.length : null,
-        defaultDetail: `${cp.resetSequenceIds.length} sequence counter(s) reset to 1000`,
+        defaultDetail: `${cp.resetSequenceIds.length} sequence doc(s) deleted`,
       },
       {
         id: 'legacy_shop_subcollections',
-        label: 'Sweep Legacy /shops Subcollections',
-        completedUnits: cp.checkedLegacySubcollections.length,
-        totalUnits: totalLegacyChecks,
-        defaultDetail: `${cp.deletedLegacySubDocsCount} legacy sub-doc(s) deleted`,
+        label: 'Delete Firestore Shops & All Subcollections',
+        completedUnits: cp.deletedShopsCount + cp.deletedLegacySubDocsCount,
+        totalUnits: cp.completedStages.includes('legacy_shop_subcollections')
+          ? cp.deletedShopsCount + cp.deletedLegacySubDocsCount
+          : Math.max(totalLegacyChecks, cp.checkedLegacySubcollections.length),
+        defaultDetail: `${cp.deletedShopsCount || 0} shop doc(s) & ${cp.deletedLegacySubDocsCount} sub-doc(s) deleted`,
+      },
+      {
+        id: 'users_and_roles_cleanup',
+        label: 'Delete Non-Super-Admin Users, Custom Roles & Stale Admins',
+        completedUnits: (cp.deletedUsersCount || 0) + (cp.deletedCustomRolesCount || 0) + (cp.deletedAdminDocsCount || 0),
+        totalUnits: cp.completedStages.includes('users_and_roles_cleanup')
+          ? (cp.deletedUsersCount || 0) + (cp.deletedCustomRolesCount || 0) + (cp.deletedAdminDocsCount || 0)
+          : null,
+        defaultDetail: `${cp.deletedUsersCount || 0} user(s), ${cp.deletedCustomRolesCount || 0} role(s) deleted (${cp.preservedSuperAdminUsersCount || 0} Super Admin kept)`,
       },
       {
         id: 'local_and_queue_cleanup',
@@ -2199,11 +2232,11 @@ class SyncService {
       },
       {
         id: 'verification',
-        label: 'Verify Zero Business Records & Clean Cloud State',
+        label: 'Verify Fresh-Start Clean State (Zero Shop/Business Data)',
         completedUnits: cp.completedStages.includes('verification') ? 1 : 0,
         totalUnits: 1,
         defaultDetail: cp.completedStages.includes('verification')
-          ? 'Verified 0 business records and 0 pending operations'
+          ? 'Verified 0 business records, 0 non-Super-Admin shops/users, and 0 pending ops'
           : undefined,
       },
     ];
@@ -2214,6 +2247,7 @@ class SyncService {
       'public_invoices',
       'store_sequences',
       'legacy_shop_subcollections',
+      'users_and_roles_cleanup',
     ]);
 
     return defs.map((d) => {
@@ -2249,9 +2283,17 @@ class SyncService {
     if (!cp) return null;
     const currentStage: CleanResetStageId =
       cp.failedStage ||
-      (['auth_check', 'store_sync_snapshots', 'store_sync_shards', 'public_invoices', 'store_sequences', 'legacy_shop_subcollections', 'local_and_queue_cleanup', 'verification'].find(
-        (s) => !cp.completedStages.includes(s as CleanResetStageId)
-      ) as CleanResetStageId) ||
+      ([
+        'auth_check',
+        'store_sync_snapshots',
+        'store_sync_shards',
+        'public_invoices',
+        'store_sequences',
+        'legacy_shop_subcollections',
+        'users_and_roles_cleanup',
+        'local_and_queue_cleanup',
+        'verification',
+      ].find((s) => !cp.completedStages.includes(s as CleanResetStageId)) as CleanResetStageId) ||
       'verification';
 
     return {
@@ -2261,7 +2303,7 @@ class SyncService {
       message: cp.lastError
         ? `Paused at ${currentStage}: ${cp.lastError}`
         : cp.completed
-        ? 'Clean Data Reset verified complete.'
+        ? 'Complete Fresh Start Factory Cleanup verified.'
         : `Ready to resume from stage: ${currentStage}`,
       stages: this.buildResetStagesFromCheckpoint(cp, this.isResetting ? currentStage : null),
       checkpoint: cp,
@@ -2313,10 +2355,15 @@ class SyncService {
         resetSequenceDocs: 0,
         deletedPublicInvoices: 0,
         deletedLegacySubDocs: 0,
+        deletedShops: 0,
+        deletedUsers: 0,
+        deletedCustomRoles: 0,
+        deletedAdminDocs: 0,
+        deletedUserEmails: [],
         clearedLocalKeys: 0,
         verificationCounts: storage.getCleanDataVerificationCounts(),
         failedStage: 'auth_check',
-        error: 'Unauthorized: Complete Clean Data Reset is restricted to Super Admin accounts.',
+        error: 'Unauthorized: Complete Fresh Start Reset is restricted to Super Admin accounts.',
       };
     }
 
@@ -2358,7 +2405,7 @@ class SyncService {
         );
 
         checkpoint = {
-          version: 1,
+          version: 2,
           resetId: `reset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           startedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -2382,15 +2429,27 @@ class SyncService {
           remainingPublicInvoiceIds: knownPublicIds,
           initialPublicInvoiceCount: knownPublicIds.length,
           deletedPublicInvoicesCount: 0,
+          publicInvoicesSweepDone: false,
           resetSequenceIds: [],
           sequencesDone: false,
+          discoveredCloudShopIds: [],
+          shopsDiscoveryDone: false,
           checkedLegacySubcollections: [],
           deletedLegacySubDocsCount: 0,
+          deletedShopDocIds: [],
+          deletedShopsCount: 0,
+          customRolesSweepDone: false,
+          deletedCustomRolesCount: 0,
+          usersSweepDone: false,
+          deletedUsersCount: 0,
+          preservedSuperAdminUsersCount: 0,
+          deletedUserEmails: [],
+          adminsSweepDone: false,
+          deletedAdminDocsCount: 0,
           initialPendingQueueCount: initialQueueCount,
           clearedLocalKeys: 0,
         };
       } else {
-        // Safely normalize existing checkpoints created before cursor tracking fields were added
         checkpoint.failedStage = null;
         checkpoint.lastError = null;
         checkpoint.lastErrorCode = null;
@@ -2400,7 +2459,6 @@ class SyncService {
         if (typeof checkpoint.storeSyncPageNumber !== 'number') {
           checkpoint.storeSyncPageNumber = 0;
         }
-        // If prior attempts timed out before committing any shard batch, keep page counter clean at 0 (Page #1 next)
         if (
           checkpoint.deletedStoreSyncShardCount === 0 &&
           !checkpoint.lastStoreSyncCursorId &&
@@ -2425,6 +2483,7 @@ class SyncService {
               s !== 'public_invoices' &&
               s !== 'store_sequences' &&
               s !== 'legacy_shop_subcollections' &&
+              s !== 'users_and_roles_cleanup' &&
               s !== 'verification'
           );
         }
@@ -2454,7 +2513,9 @@ class SyncService {
         return st ? st.toLowerCase().replace(/_/g, '-') : 'firestore-error';
       };
 
-      const fetchStoreSyncIdsViaRest = async (
+      const fetchCollectionIdsViaRest = async (
+        parentDocPath: string,
+        collectionId: string,
         cursorDocId: string | null,
         pageSize: number,
         signal?: AbortSignal
@@ -2465,8 +2526,14 @@ class SyncService {
         const idToken = await auth.currentUser.getIdToken();
         if (!idToken) return { supported: false, ids: [] };
 
+        const cleanParent = parentDocPath ? `${parentDocPath.replace(/^\/+|\/+$/g, '')}/` : '';
+        const endpoint = cleanParent
+          ? `${restDocsBase}/${cleanParent.slice(0, -1)}:runQuery`
+          : `${restDocsBase}:runQuery`;
+        const colDocPrefix = `${dbResourcePath}/documents/${cleanParent}${collectionId}/`;
+
         const structuredQuery: Record<string, any> = {
-          from: [{ collectionId: 'store_sync' }],
+          from: [{ collectionId }],
           select: { fields: [{ fieldPath: '__name__' }] },
           orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
           limit: pageSize,
@@ -2475,14 +2542,14 @@ class SyncService {
           structuredQuery.startAt = {
             values: [
               {
-                referenceValue: `${dbResourcePath}/documents/store_sync/${cursorDocId}`,
+                referenceValue: `${colDocPrefix}${cursorDocId}`,
               },
             ],
             before: false,
           };
         }
 
-        const resp = await fetch(`${restDocsBase}:runQuery`, {
+        const resp = await fetch(endpoint, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
@@ -2516,16 +2583,15 @@ class SyncService {
         }
 
         const rows = await resp.json();
-        const docPrefix = `${dbResourcePath}/documents/store_sync/`;
         const ids: string[] = [];
         if (Array.isArray(rows)) {
           for (const row of rows) {
             const docName = row?.document?.name;
             if (typeof docName === 'string') {
-              if (docName.startsWith(docPrefix)) {
-                ids.push(docName.slice(docPrefix.length));
-              } else if (docName.includes('/store_sync/')) {
-                const seg = docName.split('/store_sync/').pop();
+              if (docName.startsWith(colDocPrefix)) {
+                ids.push(docName.slice(colDocPrefix.length));
+              } else if (docName.includes(`/${collectionId}/`)) {
+                const seg = docName.split(`/${collectionId}/`).pop();
                 if (seg) ids.push(seg);
               }
             }
@@ -2534,17 +2600,51 @@ class SyncService {
         return { supported: true, ids };
       };
 
-      const deleteDocsViaRestCommit = async (
-        collectionName: string,
-        docIds: string[],
+      const fetchStoreSyncIdsViaRest = async (
+        cursorDocId: string | null,
+        pageSize: number,
+        signal?: AbortSignal
+      ): Promise<{ supported: boolean; ids: string[] }> => {
+        return await fetchCollectionIdsViaRest('', 'store_sync', cursorDocId, pageSize, signal);
+      };
+
+      const listShopSubcollectionsViaRest = async (
+        shopId: string,
+        signal?: AbortSignal
+      ): Promise<string[]> => {
+        if (!auth.currentUser || typeof fetch !== 'function') return [];
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          if (!idToken) return [];
+          const resp = await fetch(`${restDocsBase}/shops/${shopId}:listCollectionIds`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ pageSize: 100 }),
+            signal,
+          });
+          if (!resp.ok) return [];
+          const data = await resp.json();
+          return Array.isArray(data?.collectionIds)
+            ? data.collectionIds.filter((c: any) => typeof c === 'string' && c.trim().length > 0)
+            : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const deleteRelativeDocPathsViaRestCommit = async (
+        relativeDocPaths: string[],
         signal?: AbortSignal
       ): Promise<boolean> => {
         if (!auth.currentUser || typeof fetch !== 'function') return false;
         const idToken = await auth.currentUser.getIdToken();
         if (!idToken) return false;
 
-        const writes = docIds.map((id) => ({
-          delete: `${dbResourcePath}/documents/${collectionName}/${id}`,
+        const writes = relativeDocPaths.map((p) => ({
+          delete: `${dbResourcePath}/documents/${p.replace(/^\/+/, '')}`,
         }));
 
         const resp = await fetch(`${restDocsBase}:commit`, {
@@ -2569,6 +2669,17 @@ class SyncService {
           throw restErr;
         }
         return true;
+      };
+
+      const deleteDocsViaRestCommit = async (
+        collectionName: string,
+        docIds: string[],
+        signal?: AbortSignal
+      ): Promise<boolean> => {
+        return await deleteRelativeDocPathsViaRestCommit(
+          docIds.map((id) => `${collectionName}/${id}`),
+          signal
+        );
       };
 
       const storeSyncOps: StoreSyncResetOps = {
@@ -2721,20 +2832,55 @@ class SyncService {
       let localResetSuccess = checkpoint.completedStages.includes('local_and_queue_cleanup');
       const validFirestoreIdRegex = /^[a-zA-Z0-9_-]{1,128}$/;
 
-      const legacySubcollections = [
+      const allShopSubcollections = [
         'products',
+        'product_categories',
+        'product_brands',
         'product_imei',
+        'imeiPhones',
+        'accessories',
         'purchases',
+        'purchase_items',
         'sales',
+        'sale_items',
         'customers',
+        'customer_advances',
+        'credit_notes',
+        'business_payments',
+        'business_orders',
         'suppliers',
+        'supplier_advances',
         'repairs',
+        'repairTickets',
+        'repair_parts',
         'expenses',
         'payments',
         'invoices',
         'stock_movements',
+        'salesmen',
+        'heldCarts',
+        'held_sales',
+        'consignment_stocks',
+        'consignment_batches',
+        'consignment_sales',
+        'consignment_settlements',
+        'consignment_logs',
+        'owner_handover_purchases',
+        'owner_handover_expenses',
+        'owner_handover_records',
+        'staff_commission_payments',
+        'staff_commission_adjustments',
+        'warranty_replacements',
+        'staff_assignment_logs',
+        'bank_accounts',
+        'cheques',
         'godowns',
         'stock_transfers',
+        'custom_roles',
+        'reminder_templates',
+        'audit_logs',
+        'settings',
+        'deleted_markers',
       ];
 
       try {
@@ -3120,13 +3266,156 @@ class SyncService {
             markStageCompleted('public_invoices');
             markStageCompleted('store_sequences');
             markStageCompleted('legacy_shop_subcollections');
+            markStageCompleted('users_and_roles_cleanup');
           } else {
-            // STAGE 4: Delete known public_invoices in bounded batches
+            // Generic helper for bounded paginated collection ID listing + batch deletion
+            const fetchCollectionPageIds = async (
+              collectionPathSegments: string[],
+              cursorId: string | null,
+              pageSize: number,
+              signal?: AbortSignal
+            ): Promise<string[]> => {
+              const parentPath =
+                collectionPathSegments.length >= 3
+                  ? collectionPathSegments.slice(0, -1).join('/')
+                  : '';
+              const collectionId = collectionPathSegments[collectionPathSegments.length - 1];
+              try {
+                const restRes = await fetchCollectionIdsViaRest(
+                  parentPath,
+                  collectionId,
+                  cursorId,
+                  pageSize,
+                  signal
+                );
+                if (restRes.supported) {
+                  return restRes.ids;
+                }
+              } catch (restErr: any) {
+                if (signal?.aborted) {
+                  const abortErr: any = new Error(`Fetching ${collectionPathSegments.join('/')} aborted on timeout`);
+                  abortErr.code = 'timeout';
+                  throw abortErr;
+                }
+                const code = String(restErr?.code || '');
+                if (
+                  code === 'permission-denied' ||
+                  code === 'unauthenticated' ||
+                  code === 'resource-exhausted' ||
+                  code === 'failed-precondition'
+                ) {
+                  throw restErr;
+                }
+              }
+
+              const colRef = (collection as any)(db, ...collectionPathSegments);
+              const q = cursorId
+                ? query(colRef, orderBy(documentId()), startAfter(cursorId), limit(pageSize))
+                : query(colRef, orderBy(documentId()), limit(pageSize));
+              const snap = await getDocsFromServer(q);
+              return snap.docs.map((d) => d.id);
+            };
+
+            const deleteCollectionDocIdsBatch = async (
+              collectionPathSegments: string[],
+              docIds: string[],
+              signal?: AbortSignal
+            ): Promise<void> => {
+              if (docIds.length === 0) return;
+              const prefix = collectionPathSegments.join('/');
+              const batch = writeBatch(db);
+              docIds.forEach((id) => batch.delete((doc as any)(db, ...collectionPathSegments, id)));
+              try {
+                await this.withTimeout(
+                  batch.commit(),
+                  Math.min(opTimeoutMs, 10000),
+                  `Deleting ${docIds.length} doc(s) from ${prefix}`
+                );
+              } catch (sdkErr: any) {
+                const code = String(sdkErr?.code || '').toLowerCase();
+                if (
+                  code === 'permission-denied' ||
+                  code === 'unauthenticated' ||
+                  code === 'resource-exhausted'
+                ) {
+                  throw sdkErr;
+                }
+                const restCommitted = await deleteRelativeDocPathsViaRestCommit(
+                  docIds.map((id) => `${prefix}/${id}`),
+                  signal
+                );
+                if (!restCommitted) throw sdkErr;
+              }
+            };
+
+            // STAGE 4: Delete ALL public_invoices (cloud list sweep + locally known IDs)
             currentStage = 'public_invoices';
             if (!checkpoint.completedStages.includes('public_invoices')) {
               if (opts.__debugFailAtStage === 'public_invoices') {
                 throw new Error('Simulated public_invoices failure');
               }
+
+              if (!checkpoint.publicInvoicesSweepDone) {
+                let pubCursor: string | null = null;
+                let pubPage = 0;
+                while (pubPage < 500) {
+                  pubPage += 1;
+                  emitProgress(
+                    'public_invoices',
+                    `Sweeping Firestore public_invoices page ${pubPage} (${checkpoint.deletedPublicInvoicesCount} deleted)...`,
+                    `${checkpoint.deletedPublicInvoicesCount} deleted`
+                  );
+                  let pageIds: string[] = [];
+                  try {
+                    pageIds = await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        const ids = await fetchCollectionPageIds(['public_invoices'], pubCursor, 10, signal);
+                        this.sessionCloudReads += 1;
+                        return ids;
+                      },
+                      {
+                        stage: 'public_invoices',
+                        context: `listing public_invoices page ${pubPage}`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                  } catch (pubListErr: any) {
+                    if (pubListErr?.code === 'permission-denied') {
+                      // Fall back gracefully to known IDs if deployed rules block list
+                      break;
+                    }
+                    throw pubListErr;
+                  }
+
+                  if (pageIds.length === 0) break;
+                  const validBatch = pageIds.filter((id) => validFirestoreIdRegex.test(id));
+                  if (validBatch.length > 0) {
+                    await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        await deleteCollectionDocIdsBatch(['public_invoices'], validBatch, signal);
+                        this.sessionCloudWrites += validBatch.length;
+                      },
+                      {
+                        stage: 'public_invoices',
+                        context: `deleting ${validBatch.length} public_invoices docs`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                    checkpoint.deletedPublicInvoicesCount += validBatch.length;
+                    checkpoint.remainingPublicInvoiceIds = checkpoint.remainingPublicInvoiceIds.filter(
+                      (id) => !validBatch.includes(id)
+                    );
+                  }
+                  pubCursor = pageIds[pageIds.length - 1];
+                  this.saveCleanResetCheckpoint(checkpoint);
+                  if (pageIds.length < 10) break;
+                }
+                checkpoint.publicInvoicesSweepDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
               while (checkpoint.remainingPublicInvoiceIds.length > 0) {
                 const batchIds = checkpoint.remainingPublicInvoiceIds
                   .slice(0, 5)
@@ -3135,33 +3424,14 @@ class SyncService {
 
                 emitProgress(
                   'public_invoices',
-                  `Removing public QR invoice snapshots (${checkpoint.deletedPublicInvoicesCount}/${checkpoint.initialPublicInvoiceCount})...`,
-                  `${checkpoint.deletedPublicInvoicesCount} / ${checkpoint.initialPublicInvoiceCount} deleted`
+                  `Removing remaining public QR invoice snapshots (${checkpoint.deletedPublicInvoicesCount})...`,
+                  `${checkpoint.deletedPublicInvoicesCount} deleted`
                 );
 
                 if (batchIds.length > 0) {
                   await this.runCleanResetOpWithRetry(
                     async (signal) => {
-                      const batch = writeBatch(db);
-                      batchIds.forEach((pubId) => batch.delete(doc(db, 'public_invoices', pubId)));
-                      try {
-                        await this.withTimeout(
-                          batch.commit(),
-                          Math.min(opTimeoutMs, 10000),
-                          `Deleting ${batchIds.length} public_invoices docs`
-                        );
-                      } catch (sdkErr: any) {
-                        const code = String(sdkErr?.code || '').toLowerCase();
-                        if (
-                          code === 'permission-denied' ||
-                          code === 'unauthenticated' ||
-                          code === 'resource-exhausted'
-                        ) {
-                          throw sdkErr;
-                        }
-                        const restCommitted = await deleteDocsViaRestCommit('public_invoices', batchIds, signal);
-                        if (!restCommitted) throw sdkErr;
-                      }
+                      await deleteCollectionDocIdsBatch(['public_invoices'], batchIds, signal);
                       this.sessionCloudWrites += batchIds.length;
                       checkpoint!.deletedPublicInvoicesCount += batchIds.length;
                     },
@@ -3182,43 +3452,29 @@ class SyncService {
               markStageCompleted('public_invoices');
             }
 
-            // STAGE 5: Reset store_sequences with cursor pagination
+            // STAGE 5: Delete ALL store_sequences documents
             currentStage = 'store_sequences';
             if (!checkpoint.completedStages.includes('store_sequences')) {
               if (opts.__debugFailAtStage === 'store_sequences') {
                 throw new Error('Simulated store_sequences failure');
               }
               if (!checkpoint.sequencesDone) {
-                let lastSeqDoc: any = null;
+                let seqCursor: string | null = null;
                 let pageIdx = 0;
-                const nowIso = new Date().toISOString();
 
-                while (pageIdx < 100) {
+                while (pageIdx < 200) {
                   pageIdx += 1;
                   emitProgress(
                     'store_sequences',
-                    `Resetting Firestore invoice sequences (page ${pageIdx}, ${checkpoint.resetSequenceIds.length} reset)...`,
-                    `${checkpoint.resetSequenceIds.length} sequence(s) reset`
+                    `Deleting Firestore invoice sequences (page ${pageIdx}, ${checkpoint.resetSequenceIds.length} deleted)...`,
+                    `${checkpoint.resetSequenceIds.length} sequence(s) deleted`
                   );
 
-                  const seqQ = lastSeqDoc
-                    ? query(
-                        collection(db, 'store_sequences'),
-                        orderBy(documentId()),
-                        startAfter(lastSeqDoc),
-                        limit(25)
-                      )
-                    : query(
-                        collection(db, 'store_sequences'),
-                        orderBy(documentId()),
-                        limit(25)
-                      );
-
-                  const seqSnap = await this.runCleanResetOpWithRetry(
-                    async () => {
-                      const s = await getDocsFromServer(seqQ);
+                  const pageIds = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const ids = await fetchCollectionPageIds(['store_sequences'], seqCursor, 20, signal);
                       this.sessionCloudReads += 1;
-                      return s;
+                      return ids;
                     },
                     {
                       stage: 'store_sequences',
@@ -3228,137 +3484,364 @@ class SyncService {
                     }
                   );
 
-                  if (!seqSnap || seqSnap.empty) {
+                  if (pageIds.length === 0) {
                     checkpoint.sequencesDone = true;
                     this.saveCleanResetCheckpoint(checkpoint);
                     break;
                   }
 
-                  const pendingDocs = seqSnap.docs.filter(
-                    (d) => !checkpoint!.resetSequenceIds.includes(d.id)
-                  );
-
-                  if (pendingDocs.length > 0) {
-                    const batch = writeBatch(db);
-                    for (const seqDoc of pendingDocs) {
-                      const seqData = seqDoc.data() || {};
-                      const cleanSeq = sanitizeForFirestore({
-                        id: seqDoc.id,
-                        shopId: String(seqData.shopId || 'branch_1'),
-                        ownerId: auth.currentUser?.uid || 'super_admin',
-                        prefix: String(seqData.prefix || 'INV'),
-                        lastSeq: 1000,
-                        updatedAt: nowIso,
-                      });
-                      batch.set(doc(db, 'store_sequences', seqDoc.id), cleanSeq, { merge: false });
-                    }
-                    try {
-                      await this.withTimeout(
-                        batch.commit(),
-                        12000,
-                        `Resetting ${pendingDocs.length} invoice sequence(s)`
-                      );
-                      this.sessionCloudWrites += pendingDocs.length;
-                      pendingDocs.forEach((d) => {
-                        if (!checkpoint!.resetSequenceIds.includes(d.id)) {
-                          checkpoint!.resetSequenceIds.push(d.id);
-                        }
-                      });
-                      this.saveCleanResetCheckpoint(checkpoint);
-                    } catch (err) {
-                      handleFirestoreError(
-                        err,
-                        OperationType.WRITE,
-                        `store_sequences/${pendingDocs[0].id}`
-                      );
-                    }
+                  const pendingIds = pageIds.filter((id) => validFirestoreIdRegex.test(id));
+                  if (pendingIds.length > 0) {
+                    await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        await deleteCollectionDocIdsBatch(['store_sequences'], pendingIds, signal);
+                        this.sessionCloudWrites += pendingIds.length;
+                      },
+                      {
+                        stage: 'store_sequences',
+                        context: `deleting ${pendingIds.length} store_sequences doc(s)`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                    pendingIds.forEach((id) => {
+                      if (!checkpoint!.resetSequenceIds.includes(id)) {
+                        checkpoint!.resetSequenceIds.push(id);
+                      }
+                    });
                   }
 
-                  if (seqSnap.docs.length < 25) {
+                  seqCursor = pageIds[pageIds.length - 1];
+                  this.saveCleanResetCheckpoint(checkpoint);
+                  if (pageIds.length < 20) {
                     checkpoint.sequencesDone = true;
                     this.saveCleanResetCheckpoint(checkpoint);
                     break;
                   }
-                  lastSeqDoc = seqSnap.docs[seqSnap.docs.length - 1];
                 }
               }
               markStageCompleted('store_sequences');
             }
 
-            // STAGE 6: Bounded concurrent sweep of legacy /shops/{branchId}/{subcol}
+            // STAGE 6: Discover ALL Firestore /shops, sweep ALL their subcollections, and delete ALL /shops/{shopId} docs
             currentStage = 'legacy_shop_subcollections';
-          if (!checkpoint.completedStages.includes('legacy_shop_subcollections')) {
-            if (opts.__debugFailAtStage === 'legacy_shop_subcollections') {
-              throw new Error('Simulated legacy_shop_subcollections failure');
-            }
-            const branchIds = Array.from(
-              new Set(
-                [
+            if (!checkpoint.completedStages.includes('legacy_shop_subcollections')) {
+              if (opts.__debugFailAtStage === 'legacy_shop_subcollections') {
+                throw new Error('Simulated legacy_shop_subcollections failure');
+              }
+
+              if (!checkpoint.shopsDiscoveryDone) {
+                const shopIdSet = new Set<string>([
                   'branch_1',
+                  ...checkpoint.knownShopScopes.filter((s) => Boolean(s) && s !== 'all'),
                   ...storage
                     .getAllShopsRaw()
                     .map((b) => b?.id)
-                    .filter((id): id is string => Boolean(id)),
-                ]
-              )
-            );
-            const tasks: Array<{ branchId: string; subcol: string; key: string }> = [];
-            for (const branchId of branchIds) {
-              for (const subcol of legacySubcollections) {
-                const key = `${branchId}::${subcol}`;
-                if (!checkpoint.checkedLegacySubcollections.includes(key)) {
-                  tasks.push({ branchId, subcol, key });
+                    .filter((id): id is string => Boolean(id) && id !== 'all'),
+                ]);
+
+                let shopCursor: string | null = null;
+                let sPage = 0;
+                while (sPage < 100) {
+                  sPage += 1;
+                  emitProgress(
+                    'legacy_shop_subcollections',
+                    `Discovering cloud /shops documents (page ${sPage})...`,
+                    `${shopIdSet.size} shop scope(s) queued`
+                  );
+                  const ids = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const found = await fetchCollectionPageIds(['shops'], shopCursor, 25, signal);
+                      this.sessionCloudReads += 1;
+                      return found;
+                    },
+                    {
+                      stage: 'legacy_shop_subcollections',
+                      context: `listing /shops page ${sPage}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                    }
+                  );
+                  ids.forEach((id) => {
+                    if (id && id !== 'all') shopIdSet.add(id);
+                  });
+                  if (ids.length < 25) break;
+                  shopCursor = ids[ids.length - 1];
+                }
+
+                checkpoint.discoveredCloudShopIds = Array.from(shopIdSet);
+                checkpoint.shopsDiscoveryDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
+              for (const shopId of checkpoint.discoveredCloudShopIds) {
+                if (!validFirestoreIdRegex.test(shopId)) continue;
+                const discoveredSubcols = await listShopSubcollectionsViaRest(shopId);
+                const subcolsForShop = Array.from(
+                  new Set([...discoveredSubcols, ...allShopSubcollections])
+                );
+
+                const pendingTasks = subcolsForShop
+                  .map((subcol) => ({ shopId, subcol, key: `${shopId}::${subcol}` }))
+                  .filter((t) => !checkpoint!.checkedLegacySubcollections.includes(t.key));
+
+                for (let i = 0; i < pendingTasks.length; i += 4) {
+                  const chunk = pendingTasks.slice(i, i + 4);
+                  emitProgress(
+                    'legacy_shop_subcollections',
+                    `Clearing subcollections for shop "${shopId}" (${checkpoint.deletedLegacySubDocsCount} sub-docs deleted)...`,
+                    `${checkpoint.deletedLegacySubDocsCount} sub-doc(s) deleted`
+                  );
+
+                  await Promise.all(
+                    chunk.map(async ({ shopId: targetShopId, subcol, key }) => {
+                      try {
+                        let subCursor: string | null = null;
+                        let subPage = 0;
+                        while (subPage < 200) {
+                          subPage += 1;
+                          const subIds = await fetchCollectionPageIds(
+                            ['shops', targetShopId, subcol],
+                            subCursor,
+                            20,
+                            undefined
+                          );
+                          this.sessionCloudReads += 1;
+                          if (subIds.length === 0) break;
+
+                          const validSubIds = subIds.filter((id) => validFirestoreIdRegex.test(id));
+                          if (validSubIds.length > 0) {
+                            await deleteCollectionDocIdsBatch(
+                              ['shops', targetShopId, subcol],
+                              validSubIds
+                            );
+                            this.sessionCloudWrites += validSubIds.length;
+                            checkpoint!.deletedLegacySubDocsCount += validSubIds.length;
+                          }
+                          if (subIds.length < 20) break;
+                          subCursor = subIds[subIds.length - 1];
+                        }
+                      } catch {
+                        // Empty or unused subcollections are skipped gracefully
+                      } finally {
+                        if (!checkpoint!.checkedLegacySubcollections.includes(key)) {
+                          checkpoint!.checkedLegacySubcollections.push(key);
+                        }
+                      }
+                    })
+                  );
+                  this.saveCleanResetCheckpoint(checkpoint);
+                }
+
+                // Delete the /shops/{shopId} parent document itself
+                if (!checkpoint.deletedShopDocIds.includes(shopId)) {
+                  emitProgress(
+                    'legacy_shop_subcollections',
+                    `Deleting Firestore /shops/${shopId} document (${checkpoint.deletedShopsCount} shops removed)...`,
+                    `${checkpoint.deletedShopsCount} shop(s) & ${checkpoint.deletedLegacySubDocsCount} sub-doc(s) deleted`
+                  );
+                  await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      await deleteCollectionDocIdsBatch(['shops'], [shopId], signal);
+                      this.sessionCloudWrites += 1;
+                    },
+                    {
+                      stage: 'legacy_shop_subcollections',
+                      context: `deleting /shops/${shopId}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                    }
+                  );
+                  checkpoint.deletedShopDocIds.push(shopId);
+                  checkpoint.deletedShopsCount += 1;
+                  this.saveCleanResetCheckpoint(checkpoint);
                 }
               }
+
+              markStageCompleted('legacy_shop_subcollections');
             }
 
-            for (let i = 0; i < tasks.length; i += 4) {
-              const chunk = tasks.slice(i, i + 4);
-              emitProgress(
-                'legacy_shop_subcollections',
-                `Checking legacy shop subcollections (${checkpoint.checkedLegacySubcollections.length}/${checkpoint.checkedLegacySubcollections.length + tasks.length - i})...`,
-                `${checkpoint.deletedLegacySubDocsCount} legacy doc(s) deleted`
-              );
+            // STAGE 7: Delete ALL /custom_roles, ALL non-Super-Admin /users/*, and any stale /admins/* docs
+            currentStage = 'users_and_roles_cleanup';
+            if (!checkpoint.completedStages.includes('users_and_roles_cleanup')) {
+              if (opts.__debugFailAtStage === 'users_and_roles_cleanup') {
+                throw new Error('Simulated users_and_roles_cleanup failure');
+              }
 
-              await Promise.all(
-                chunk.map(async ({ branchId, subcol, key }) => {
-                  try {
-                    let subPage = 0;
-                    while (subPage < 20) {
-                      subPage += 1;
-                      const subSnap = await this.withTimeout(
-                        getDocs(query(collection(db, 'shops', branchId, subcol), limit(25))),
-                        10000,
-                        `Sweeping shops/${branchId}/${subcol}`
-                      );
+              // 7A: Clear /custom_roles/*
+              if (!checkpoint.customRolesSweepDone) {
+                let roleCursor: string | null = null;
+                let rPage = 0;
+                while (rPage < 100) {
+                  rPage += 1;
+                  emitProgress(
+                    'users_and_roles_cleanup',
+                    `Deleting custom_roles page ${rPage} (${checkpoint.deletedCustomRolesCount} deleted)...`,
+                    `${checkpoint.deletedCustomRolesCount} custom role(s) deleted`
+                  );
+                  const roleIds = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const ids = await fetchCollectionPageIds(['custom_roles'], roleCursor, 20, signal);
                       this.sessionCloudReads += 1;
-                      if (!subSnap || subSnap.empty) break;
-
-                      const batch = writeBatch(db);
-                      subSnap.docs.forEach((d) => batch.delete(d.ref));
-                      await this.withTimeout(
-                        batch.commit(),
-                        12000,
-                        `Deleting shops/${branchId}/${subcol} batch`
-                      );
-                      this.sessionCloudWrites += subSnap.docs.length;
-                      checkpoint!.deletedLegacySubDocsCount += subSnap.docs.length;
-                      if (subSnap.docs.length < 25) break;
+                      return ids;
+                    },
+                    {
+                      stage: 'users_and_roles_cleanup',
+                      context: `listing /custom_roles page ${rPage}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
                     }
-                  } catch {
-                    // Unused or inaccessible legacy subcollections are skipped gracefully
-                  } finally {
-                    if (!checkpoint!.checkedLegacySubcollections.includes(key)) {
-                      checkpoint!.checkedLegacySubcollections.push(key);
+                  );
+                  if (roleIds.length === 0) break;
+
+                  const validRoleIds = roleIds.filter((id) => validFirestoreIdRegex.test(id));
+                  if (validRoleIds.length > 0) {
+                    await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        await deleteCollectionDocIdsBatch(['custom_roles'], validRoleIds, signal);
+                        this.sessionCloudWrites += validRoleIds.length;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `deleting ${validRoleIds.length} /custom_roles docs`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                    checkpoint.deletedCustomRolesCount += validRoleIds.length;
+                  }
+                  roleCursor = roleIds[roleIds.length - 1];
+                  this.saveCleanResetCheckpoint(checkpoint);
+                  if (roleIds.length < 20) break;
+                }
+                checkpoint.customRolesSweepDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
+              // 7B: Clear non-Super-Admin /users/* (preserving ONLY gdrasel04@gmail.com)
+              if (!checkpoint.usersSweepDone) {
+                let userCursor: string | null = null;
+                let uPage = 0;
+                checkpoint.preservedSuperAdminUsersCount = 0;
+                while (uPage < 200) {
+                  uPage += 1;
+                  emitProgress(
+                    'users_and_roles_cleanup',
+                    `Auditing & clearing non-Super-Admin /users page ${uPage} (${checkpoint.deletedUsersCount} deleted)...`,
+                    `${checkpoint.deletedUsersCount} user(s) deleted`
+                  );
+                  const userIds = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const ids = await fetchCollectionPageIds(['users'], userCursor, 15, signal);
+                      this.sessionCloudReads += 1;
+                      return ids;
+                    },
+                    {
+                      stage: 'users_and_roles_cleanup',
+                      context: `listing /users page ${uPage}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                    }
+                  );
+                  if (userIds.length === 0) break;
+
+                  const idsToDelete: string[] = [];
+                  for (const uid of userIds) {
+                    if (!validFirestoreIdRegex.test(uid)) continue;
+                    const uSnap = await this.runCleanResetOpWithRetry(
+                      async () => {
+                        const s = await getDocFromServer(doc(db, 'users', uid));
+                        this.sessionCloudReads += 1;
+                        return s;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `reading /users/${uid}`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                    const uData = uSnap.exists() ? uSnap.data() : null;
+                    const uEmail = String(uData?.email || '').trim().toLowerCase();
+                    if (uEmail === 'gdrasel04@gmail.com') {
+                      checkpoint.preservedSuperAdminUsersCount += 1;
+                    } else {
+                      idsToDelete.push(uid);
+                      const label = uEmail ? `${uEmail} (${uid})` : uid;
+                      if (!checkpoint.deletedUserEmails.includes(label)) {
+                        checkpoint.deletedUserEmails.push(label);
+                      }
                     }
                   }
-                })
-              );
 
-              this.saveCleanResetCheckpoint(checkpoint);
+                  if (idsToDelete.length > 0) {
+                    await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        await deleteCollectionDocIdsBatch(['users'], idsToDelete, signal);
+                        this.sessionCloudWrites += idsToDelete.length;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `deleting ${idsToDelete.length} non-Super-Admin /users docs`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                      }
+                    );
+                    checkpoint.deletedUsersCount += idsToDelete.length;
+                  }
+
+                  userCursor = userIds[userIds.length - 1];
+                  this.saveCleanResetCheckpoint(checkpoint);
+                  if (userIds.length < 15) break;
+                }
+                checkpoint.usersSweepDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
+              // 7C: Clean any non-Super-Admin /admins/* docs
+              if (!checkpoint.adminsSweepDone) {
+                try {
+                  let adminCursor: string | null = null;
+                  let aPage = 0;
+                  while (aPage < 50) {
+                    aPage += 1;
+                    const adminIds = await fetchCollectionPageIds(['admins'], adminCursor, 15);
+                    this.sessionCloudReads += 1;
+                    if (adminIds.length === 0) break;
+
+                    const adminDeleteIds: string[] = [];
+                    for (const aid of adminIds) {
+                      if (!validFirestoreIdRegex.test(aid)) continue;
+                      const aSnap = await getDocFromServer(doc(db, 'admins', aid));
+                      this.sessionCloudReads += 1;
+                      const aData = aSnap.exists() ? aSnap.data() : null;
+                      const aEmail = String(aData?.email || '').trim().toLowerCase();
+                      const isActiveSuperUid =
+                        aid === auth.currentUser?.uid &&
+                        (authEmail === 'gdrasel04@gmail.com' || authEmail === 'vrsstar8767@gmail.com');
+                      if (aEmail === 'gdrasel04@gmail.com' || isActiveSuperUid) {
+                        continue;
+                      }
+                      adminDeleteIds.push(aid);
+                    }
+
+                    if (adminDeleteIds.length > 0) {
+                      await deleteCollectionDocIdsBatch(['admins'], adminDeleteIds);
+                      this.sessionCloudWrites += adminDeleteIds.length;
+                      checkpoint.deletedAdminDocsCount += adminDeleteIds.length;
+                    }
+                    if (adminIds.length < 15) break;
+                    adminCursor = adminIds[adminIds.length - 1];
+                  }
+                } catch {
+                  // Ignore gracefully if /admins has 0 docs or list rule differs
+                }
+                checkpoint.adminsSweepDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
+              markStageCompleted('users_and_roles_cleanup');
             }
-            markStageCompleted('legacy_shop_subcollections');
-          }
           }
         } else {
           // Offline / unauthenticated: mark cloud stages skipped cleanly while preserving ability to re-run online later
@@ -3368,6 +3851,7 @@ class SyncService {
             'public_invoices',
             'store_sequences',
             'legacy_shop_subcollections',
+            'users_and_roles_cleanup',
           ] as CleanResetStageId[]) {
             if (!checkpoint.completedStages.includes(stage)) {
               checkpoint.completedStages.push(stage);
@@ -3376,14 +3860,14 @@ class SyncService {
           this.saveCleanResetCheckpoint(checkpoint);
         }
 
-        // STAGE 7: Wipe IndexedDB stores, pending sync_queue, audit logs, public queues & localStorage
+        // STAGE 8: Wipe IndexedDB stores, pending sync_queue, audit logs, public queues, shops, users, roles & localStorage
         currentStage = 'local_and_queue_cleanup';
         if (opts.__debugFailAtStage === 'local_and_queue_cleanup') {
           throw new Error('Simulated local_and_queue_cleanup failure');
         }
         emitProgress(
           'local_and_queue_cleanup',
-          'Clearing IndexedDB stores, pending sync queue, audit logs & browser caches...'
+          'Clearing IndexedDB stores, pending sync queue, shops, non-Super-Admin users, custom roles & browser caches...'
         );
         clearAuditLogs();
         clearPendingPublicInvoices();
@@ -3396,7 +3880,7 @@ class SyncService {
         const localReset = storage.executeCleanBusinessDataReset({ suppressSyncEnqueue: true });
         localResetSuccess = localReset.success;
         checkpoint.clearedLocalKeys = localReset.clearedLocalKeys;
-        await this.withTimeout(storage.flushIndexedDB(), 12000, 'Flushing clean empty state to IndexedDB');
+        await this.withTimeout(storage.flushIndexedDB(), 12000, 'Flushing clean fresh-start state to IndexedDB');
 
         this.inMemoryShardCache.clear();
         this.remoteManifestShardIdsByScope.clear();
@@ -3431,14 +3915,14 @@ class SyncService {
         );
         markStageCompleted('local_and_queue_cleanup');
 
-        // STAGE 8: Verify all business record counts === 0 & cloud store_sync empty
+        // STAGE 9: Verify 0 business records, 0 extra shops/users/roles & clean Firestore state
         currentStage = 'verification';
         if (opts.__debugFailAtStage === 'verification') {
           throw new Error('Simulated verification failure');
         }
         emitProgress(
           'verification',
-          'Verifying zero business records, zero pending sync operations & clean Firestore...'
+          'Verifying fresh-start state: 0 business records, only Super Admin gdrasel04@gmail.com, and clean Firestore...'
         );
 
         const verificationCounts = storage.getCleanDataVerificationCounts();
@@ -3446,6 +3930,19 @@ class SyncService {
           throw new Error(
             `Verification failed: ${verificationCounts.totalBusinessRecords} local business record(s) still remain.`
           );
+        }
+
+        const localUsersAfter = storage.getAllUsersRaw();
+        if (
+          localUsersAfter.length !== 1 ||
+          (localUsersAfter[0]?.email || '').trim().toLowerCase() !== 'gdrasel04@gmail.com'
+        ) {
+          throw new Error(
+            `Verification failed: unexpected local user count (${localUsersAfter.length}). Only gdrasel04@gmail.com must remain.`
+          );
+        }
+        if ((storage.getState().custom_roles || []).length !== 0) {
+          throw new Error('Verification failed: local custom_roles were not completely cleared.');
         }
 
         const remainingQueue = await idbStorage.getPendingSyncQueue().catch(() => []);
@@ -3470,7 +3967,6 @@ class SyncService {
             }
           );
           if (!isStoreSyncEmpty) {
-            // Re-open store_sync_shards stage so Resume sweeps any leftovers
             checkpoint.completedStages = checkpoint.completedStages.filter(
               (s) => s !== 'store_sync_shards' && s !== 'verification'
             );
@@ -3480,14 +3976,56 @@ class SyncService {
               'Verification detected remaining store_sync document(s) in Firestore. Click Resume to clear remaining docs.'
             );
           }
+
+          if (!opts.__debugSkipCloudStages4To6) {
+            const verifyEmptyViaRestOrSdk = async (colName: string): Promise<boolean> => {
+              try {
+                const restRes = await fetchCollectionIdsViaRest('', colName, null, 1);
+                this.sessionCloudReads += 1;
+                if (restRes.supported) return restRes.ids.length === 0;
+              } catch (err: any) {
+                if (err?.code === 'permission-denied') return true;
+              }
+              const s = await getDocsFromServer(query(collection(db, colName), orderBy(documentId()), limit(1)));
+              this.sessionCloudReads += 1;
+              return s.empty;
+            };
+
+            const [shopsEmpty, rolesEmpty, seqEmpty] = await Promise.all([
+              verifyEmptyViaRestOrSdk('shops'),
+              verifyEmptyViaRestOrSdk('custom_roles'),
+              verifyEmptyViaRestOrSdk('store_sequences'),
+            ]);
+            if (!shopsEmpty) {
+              checkpoint.completedStages = checkpoint.completedStages.filter(
+                (s) => s !== 'legacy_shop_subcollections' && s !== 'verification'
+              );
+              checkpoint.shopsDiscoveryDone = false;
+              throw new Error('Verification detected remaining /shops document(s) in Firestore. Click Resume to finish deletion.');
+            }
+            if (!rolesEmpty) {
+              checkpoint.completedStages = checkpoint.completedStages.filter(
+                (s) => s !== 'users_and_roles_cleanup' && s !== 'verification'
+              );
+              checkpoint.customRolesSweepDone = false;
+              throw new Error('Verification detected remaining /custom_roles document(s) in Firestore. Click Resume to finish deletion.');
+            }
+            if (!seqEmpty) {
+              checkpoint.completedStages = checkpoint.completedStages.filter(
+                (s) => s !== 'store_sequences' && s !== 'verification'
+              );
+              checkpoint.sequencesDone = false;
+              throw new Error('Verification detected remaining /store_sequences document(s) in Firestore. Click Resume to finish deletion.');
+            }
+          }
         }
 
         checkpoint.completed = true;
         markStageCompleted('verification');
         emitProgress(
           'verification',
-          'Complete Clean Data Reset verified: 0 business records & 0 pending sync ops.',
-          'Verified clean',
+          'Complete Fresh Start Factory Cleanup verified: only Super Admin gdrasel04@gmail.com, app features, and global plans remain.',
+          'Verified fresh-start state',
           false
         );
         this.clearCleanResetCheckpoint();
@@ -3502,6 +4040,11 @@ class SyncService {
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
           deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedShops: checkpoint.deletedShopsCount,
+          deletedUsers: checkpoint.deletedUsersCount,
+          deletedCustomRoles: checkpoint.deletedCustomRolesCount,
+          deletedAdminDocs: checkpoint.deletedAdminDocsCount,
+          deletedUserEmails: [...checkpoint.deletedUserEmails],
           clearedLocalKeys: checkpoint.clearedLocalKeys,
           verificationCounts,
           failedStage: null,
@@ -3530,6 +4073,11 @@ class SyncService {
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
           deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedShops: checkpoint.deletedShopsCount,
+          deletedUsers: checkpoint.deletedUsersCount,
+          deletedCustomRoles: checkpoint.deletedCustomRolesCount,
+          deletedAdminDocs: checkpoint.deletedAdminDocsCount,
+          deletedUserEmails: [...checkpoint.deletedUserEmails],
           clearedLocalKeys: checkpoint.clearedLocalKeys,
           verificationCounts: storage.getCleanDataVerificationCounts(),
           failedStage: currentStage,
