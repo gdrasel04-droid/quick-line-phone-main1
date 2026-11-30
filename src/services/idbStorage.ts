@@ -733,6 +733,18 @@ class IndexedDBStorageManager {
     }
 
     const ok = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        this.lastError = 'IndexedDB clear transaction timed out.';
+        finish(false);
+      }, 10000);
+
       try {
         const tx = database.transaction(
           [
@@ -748,15 +760,15 @@ class IndexedDBStorageManager {
         tx.objectStore(IDB_STORES.SYNC_QUEUE).clear();
         tx.objectStore(IDB_STORES.SYNC_META).clear();
 
-        tx.oncomplete = () => resolve(true);
+        tx.oncomplete = () => finish(true);
         tx.onerror = () => {
           this.lastError = tx.error?.message || 'Failed to clear IndexedDB stores.';
-          resolve(false);
+          finish(false);
         };
-        tx.onabort = () => resolve(false);
+        tx.onabort = () => finish(false);
       } catch (err: any) {
         this.lastError = err?.message || 'IndexedDB clear transaction error.';
-        resolve(false);
+        finish(false);
       }
     });
 

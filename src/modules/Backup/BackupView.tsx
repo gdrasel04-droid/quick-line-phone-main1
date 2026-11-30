@@ -14,10 +14,19 @@ import {
   Layers,
   ShieldCheck,
   Trash2,
+  Play,
+  RotateCcw,
+  XCircle,
+  Clock,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { useSyncStatus } from '../../hooks/useSyncStatus';
-import { syncService, CleanResetResult } from '../../services/syncService';
+import {
+  syncService,
+  CleanResetResult,
+  CleanResetProgress,
+  CleanResetStageInfo,
+} from '../../services/syncService';
 import { idbStorage, IDBDiagnostics } from '../../services/idbStorage';
 import { pwaService, PWAOfflineStatus } from '../../services/pwaService';
 import { PWAInstallButton } from '../../components/common/PWAInstallButton';
@@ -40,20 +49,31 @@ export const BackupView: React.FC = () => {
   const [checkingCache, setCheckingCache] = useState(false);
   const [cleanResetModalOpen, setCleanResetModalOpen] = useState(false);
   const [cleanResetConfirmText, setCleanResetConfirmText] = useState('');
-  const [isRunningCleanReset, setIsRunningCleanReset] = useState(false);
+  const [isRunningCleanReset, setIsRunningCleanReset] = useState(() => syncService.isCleanResetRunning());
   const [cleanResetStep, setCleanResetStep] = useState('');
+  const [cleanResetProgress, setCleanResetProgress] = useState<CleanResetProgress | null>(() =>
+    syncService.getCleanResetProgressSnapshot()
+  );
   const [cleanResetResult, setCleanResetResult] = useState<CleanResetResult | null>(null);
   const isSuperAdmin = storage.isSuperAdmin();
   const verificationCounts = storage.getCleanDataVerificationCounts();
+  const existingResetCheckpoint = syncService.getCleanResetCheckpoint();
+  const hasPausedCheckpoint = Boolean(existingResetCheckpoint && !existingResetCheckpoint.completed);
 
   useEffect(() => {
     const unsubIdb = idbStorage.subscribe((diag) => setIdbDiag(diag));
     const unsubPwa = pwaService.subscribe((st) => setPwaStatus(st));
+    const unsubSync = syncService.subscribe(() => {
+      setIsRunningCleanReset(syncService.isCleanResetRunning());
+      const snap = syncService.getCleanResetProgressSnapshot();
+      setCleanResetProgress(snap);
+    });
     void idbStorage.refreshDiagnostics();
     void pwaService.checkStatus();
     return () => {
       unsubIdb();
       unsubPwa();
+      unsubSync();
     };
   }, []);
 
@@ -127,40 +147,123 @@ export const BackupView: React.FC = () => {
     }
   };
 
-  const handleConfirmCleanDataReset = async () => {
-    if (cleanResetConfirmText.trim().toUpperCase() !== 'RESET') {
+  const executeCleanResetFlow = async (mode: 'start_fresh' | 'resume') => {
+    if (isRunningCleanReset || syncService.isCleanResetRunning()) {
+      return;
+    }
+    if (mode === 'start_fresh' && cleanResetConfirmText.trim().toUpperCase() !== 'RESET') {
       setErrorMessage('Please type RESET to confirm the complete clean data reset.');
       return;
     }
     setErrorMessage(null);
     setRestoreMessage(null);
     setIsRunningCleanReset(true);
-    setCleanResetStep('Starting complete cloud and offline data reset...');
+    setCleanResetStep(
+      mode === 'resume'
+        ? 'Resuming complete clean data reset from last verified checkpoint...'
+        : 'Starting paginated cloud & offline clean data reset...'
+    );
     try {
-      const result = await syncService.performCompleteCloudAndLocalReset((step) => {
-        setCleanResetStep(step);
+      const result = await syncService.performCompleteCloudAndLocalReset({
+        restartFresh: mode === 'start_fresh',
+        onStepText: (step) => setCleanResetStep(step),
+        onProgress: (progress) => setCleanResetProgress(progress),
       });
       await idbStorage.refreshDiagnostics();
       setCleanResetResult(result);
-      setCleanResetModalOpen(false);
-      setCleanResetConfirmText('');
+      setCleanResetProgress(syncService.getCleanResetProgressSnapshot());
+
       if (result.success) {
+        setCleanResetModalOpen(false);
+        setCleanResetConfirmText('');
         setRestoreMessage(
-          `Complete Clean Data Reset finished: 0 business records remain, pending sync queue cleared (0 ops), ${result.deletedStoreSyncDocs} Firestore snapshot/shard doc(s) deleted.`
+          `Complete Clean Data Reset finished${result.resumedFromCheckpoint ? ' (resumed from checkpoint)' : ''}: 0 business records remain, pending sync queue cleared (0 ops), ${result.deletedStoreSyncDocs} Firestore snapshot/shard doc(s) deleted.`
         );
       } else {
         setErrorMessage(
           result.error ||
-            'Clean reset completed locally, but cloud Firestore cleanup could not finish. Reconnect as Super Admin and retry.'
+            `Clean reset paused at stage "${result.failedStage || 'unknown'}". Progress saved to checkpoint — click Resume to continue.`
         );
       }
     } catch (err: any) {
       setErrorMessage(err?.message || 'Failed to complete clean data reset.');
+      setCleanResetProgress(syncService.getCleanResetProgressSnapshot());
     } finally {
       setIsRunningCleanReset(false);
       setCleanResetStep('');
     }
   };
+
+  const handleConfirmCleanDataReset = async () => {
+    await executeCleanResetFlow(hasPausedCheckpoint ? 'resume' : 'start_fresh');
+  };
+
+  const handleDiscardCheckpoint = () => {
+    if (isRunningCleanReset) return;
+    syncService.discardCleanResetCheckpoint();
+    setCleanResetProgress(null);
+    setCleanResetResult(null);
+    setErrorMessage(null);
+  };
+
+  const renderResetStageChecklist = (stages: CleanResetStageInfo[]) => (
+    <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+      {stages.map((st) => {
+        const badgeStyle =
+          st.status === 'completed'
+            ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+            : st.status === 'running'
+            ? 'bg-blue-100 text-blue-800 border-blue-200'
+            : st.status === 'failed'
+            ? 'bg-rose-100 text-rose-800 border-rose-200'
+            : st.status === 'skipped'
+            ? 'bg-amber-100 text-amber-800 border-amber-200'
+            : 'bg-slate-100 text-slate-600 border-slate-200';
+        const countText =
+          st.totalUnits !== null
+            ? `${st.completedUnits}/${st.totalUnits}`
+            : st.completedUnits > 0
+            ? `${st.completedUnits} processed`
+            : '—';
+
+        return (
+          <div
+            key={st.id}
+            className="flex items-start justify-between gap-2 p-2 rounded-lg bg-white border border-slate-200 text-[11px]"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              {st.status === 'completed' && (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+              )}
+              {st.status === 'running' && (
+                <RefreshCw className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0 mt-0.5" />
+              )}
+              {st.status === 'failed' && (
+                <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+              )}
+              {(st.status === 'pending' || st.status === 'skipped') && (
+                <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0">
+                <div className="font-semibold text-slate-800 truncate">{st.label}</div>
+                {st.error ? (
+                  <div className="text-[10px] text-rose-700 font-medium break-words">{st.error}</div>
+                ) : st.detail ? (
+                  <div className="text-[10px] text-slate-500 truncate">{st.detail}</div>
+                ) : null}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="font-mono text-[10px] text-slate-600">{countText}</span>
+              <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold uppercase ${badgeStyle}`}>
+                {st.status}
+              </span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 
   return (
     <div className="space-y-5 pb-12 max-w-4xl">
@@ -528,6 +631,53 @@ export const BackupView: React.FC = () => {
             </div>
           </div>
 
+          {cleanResetProgress && (hasPausedCheckpoint || isRunningCleanReset) && (
+            <div className="p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-amber-950 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600" />
+                  <span>
+                    {isRunningCleanReset
+                      ? 'Clean Data Reset In Progress (Paginated & Checkpointed)'
+                      : 'Interrupted Clean Reset Checkpoint Detected — Ready to Resume'}
+                  </span>
+                </div>
+                {existingResetCheckpoint?.failedStage && !isRunningCleanReset && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                    Failed Stage: {existingResetCheckpoint.failedStage}
+                  </span>
+                )}
+              </div>
+
+              <div className="text-[11px] text-amber-900">
+                {cleanResetStep || cleanResetProgress.message}
+              </div>
+
+              {renderResetStageChecklist(cleanResetProgress.stages)}
+
+              {!isRunningCleanReset && hasPausedCheckpoint && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void executeCleanResetFlow('resume')}
+                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Resume from Last Checkpoint</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDiscardCheckpoint}
+                    className="px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Discard Checkpoint</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {cleanResetResult && (
             <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
               <div className="font-bold text-slate-900 flex items-center gap-1.5">
@@ -560,7 +710,7 @@ export const BackupView: React.FC = () => {
             </div>
           )}
 
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
@@ -570,7 +720,11 @@ export const BackupView: React.FC = () => {
               className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 active:scale-98"
             >
               <Trash2 className="w-4 h-4" />
-              <span>Execute Complete Clean Data Reset</span>
+              <span>
+                {hasPausedCheckpoint
+                  ? 'Open Clean Reset & Resume'
+                  : 'Execute Complete Clean Data Reset'}
+              </span>
             </button>
           </div>
         </div>
@@ -579,68 +733,94 @@ export const BackupView: React.FC = () => {
       {/* In-App Clean Reset Confirmation Modal */}
       {cleanResetModalOpen && isSuperAdmin && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 space-y-4">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center border border-rose-200 shrink-0">
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
                 <h3 className="font-bold text-base text-slate-900">
-                  Confirm Complete Clean Data Reset
+                  {hasPausedCheckpoint
+                    ? 'Resume Clean Data Reset from Checkpoint'
+                    : 'Confirm Complete Clean Data Reset'}
                 </h3>
                 <p className="text-xs text-rose-600 font-semibold">
-                  Zero Demo Data • Clear Cloud &amp; Local Pending Queue
+                  Paginated &amp; Checkpointed • Zero Demo Data • Safe Resume
                 </p>
               </div>
             </div>
 
-            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
-              <p className="font-bold">This action permanently removes all business data:</p>
-              <p>
-                • Deletes Firestore <code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code> &amp; resets sequences<br />
-                • Wipes IndexedDB, localStorage, audit logs &amp; all {sync.pendingQueueCount} pending queue ops<br />
-                • Zeroes all business modules (0 records, 0 auto-seeding)<br />
-                • Keeps Firebase config, Auth accounts, roles, plans &amp; shop registrations
-              </p>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
-                Type <span className="font-mono text-rose-600">RESET</span> to confirm:
-              </label>
-              <input
-                type="text"
-                value={cleanResetConfirmText}
-                onChange={(e) => setCleanResetConfirmText(e.target.value)}
-                placeholder="RESET"
-                disabled={isRunningCleanReset}
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500"
-              />
-            </div>
-
-            {isRunningCleanReset && cleanResetStep && (
-              <div className="text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
-                {cleanResetStep}
+            {!hasPausedCheckpoint && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+                <p className="font-bold">This action permanently removes all business data:</p>
+                <p>
+                  • Deletes Firestore <code className="bg-rose-100 px-1 rounded">store_sync</code> (in safe paginated batches), <code className="bg-rose-100 px-1 rounded">public_invoices</code> &amp; resets sequences<br />
+                  • Wipes IndexedDB, localStorage, audit logs &amp; all {sync.pendingQueueCount} pending queue ops<br />
+                  • Zeroes all business modules (0 records, 0 auto-seeding)<br />
+                  • Keeps Firebase config, Auth accounts, roles, plans &amp; shop registrations
+                </p>
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-1">
+            {!hasPausedCheckpoint && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Type <span className="font-mono text-rose-600">RESET</span> to confirm:
+                </label>
+                <input
+                  type="text"
+                  value={cleanResetConfirmText}
+                  onChange={(e) => setCleanResetConfirmText(e.target.value)}
+                  placeholder="RESET"
+                  disabled={isRunningCleanReset}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+            )}
+
+            {cleanResetProgress && (isRunningCleanReset || hasPausedCheckpoint) && (
+              <div className="space-y-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="text-xs font-semibold text-blue-700">
+                  {cleanResetStep || cleanResetProgress.message}
+                </div>
+                {renderResetStageChecklist(cleanResetProgress.stages)}
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setCleanResetModalOpen(false)}
-                disabled={isRunningCleanReset}
                 className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold text-xs cursor-pointer"
               >
-                Cancel
+                {isRunningCleanReset ? 'Minimize' : 'Close'}
               </button>
+              {hasPausedCheckpoint && !isRunningCleanReset && (
+                <button
+                  type="button"
+                  onClick={handleDiscardCheckpoint}
+                  className="px-3.5 py-2 rounded-xl text-slate-700 bg-slate-100 hover:bg-slate-200 font-semibold text-xs cursor-pointer"
+                >
+                  Discard &amp; Start Fresh
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleConfirmCleanDataReset}
-                disabled={isRunningCleanReset || cleanResetConfirmText.trim().toUpperCase() !== 'RESET'}
+                onClick={() => void handleConfirmCleanDataReset()}
+                disabled={
+                  isRunningCleanReset ||
+                  (!hasPausedCheckpoint && cleanResetConfirmText.trim().toUpperCase() !== 'RESET')
+                }
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold text-xs shadow-xs transition-all cursor-pointer disabled:cursor-not-allowed flex items-center gap-1.5"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>{isRunningCleanReset ? 'Resetting...' : 'Wipe All Business Data'}</span>
+                {hasPausedCheckpoint ? <Play className="w-3.5 h-3.5" /> : <Trash2 className="w-3.5 h-3.5" />}
+                <span>
+                  {isRunningCleanReset
+                    ? 'Running Timed Batches...'
+                    : hasPausedCheckpoint
+                    ? 'Resume Clean Reset'
+                    : 'Wipe All Business Data'}
+                </span>
               </button>
             </div>
           </div>

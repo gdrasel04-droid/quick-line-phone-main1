@@ -48,7 +48,7 @@ import {
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
-import { syncService } from '../../services/syncService';
+import { syncService, CleanResetProgress } from '../../services/syncService';
 import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
 import {
   ReadOnlyShopLicenseCard,
@@ -229,7 +229,11 @@ export const UsersView: React.FC = () => {
   const [customRolesModalOpen, setCustomRolesModalOpen] = useState(false);
   const [customRolesModalShopId, setCustomRolesModalShopId] = useState<string | undefined>(undefined);
   const [factoryResetModalOpen, setFactoryResetModalOpen] = useState(false);
-  const [isResettingFactory, setIsResettingFactory] = useState(false);
+  const [isResettingFactory, setIsResettingFactory] = useState(() => syncService.isCleanResetRunning());
+  const [factoryResetProgress, setFactoryResetProgress] = useState<CleanResetProgress | null>(() =>
+    syncService.getCleanResetProgressSnapshot()
+  );
+  const [factoryResetError, setFactoryResetError] = useState<string | null>(null);
   const [demoCleanupModalOpen, setDemoCleanupModalOpen] = useState(false);
   const [demoCleanupReport, setDemoCleanupReport] = useState<{
     backupCreated: boolean;
@@ -325,7 +329,8 @@ export const UsersView: React.FC = () => {
     };
   };
 
-  const handleConfirmFactoryReset = async () => {
+  const handleConfirmFactoryReset = async (restartFresh: boolean = false) => {
+    if (isResettingFactory || syncService.isCleanResetRunning()) return;
     const currentEmail = (activeUser?.email || firebaseUser?.email || '').trim().toLowerCase();
     if (!isSuperAdminEmail(currentEmail) && !isSuperAdmin) {
       setToast({
@@ -335,23 +340,35 @@ export const UsersView: React.FC = () => {
       return;
     }
     setIsResettingFactory(true);
+    setFactoryResetError(null);
     try {
-      const result = await syncService.performCompleteCloudAndLocalReset();
-      setFactoryResetModalOpen(false);
+      const result = await syncService.performCompleteCloudAndLocalReset({
+        restartFresh,
+        onProgress: (prog) => setFactoryResetProgress(prog),
+      });
+      setFactoryResetProgress(syncService.getCleanResetProgressSnapshot());
       if (result.success) {
+        setFactoryResetModalOpen(false);
         setToast({
           message: `Clean Data Reset complete: All business/demo records & ${result.deletedStoreSyncDocs} Firestore snapshot docs cleared (0 pending ops).`,
           type: 'success',
         });
       } else {
+        const msg =
+          result.error ||
+          `Clean Data Reset paused at stage "${result.failedStage || 'unknown'}". Resume from checkpoint to continue.`;
+        setFactoryResetError(msg);
         setToast({
-          message: result.error || 'Clean Data Reset finished locally; check Firestore sign-in for cloud wipe.',
+          message: msg,
           type: 'error',
         });
       }
     } catch (err: any) {
+      const msg = err?.message || 'Failed to perform clean data reset.';
+      setFactoryResetError(msg);
+      setFactoryResetProgress(syncService.getCleanResetProgressSnapshot());
       setToast({
-        message: err?.message || 'Failed to perform clean data reset.',
+        message: msg,
         type: 'error',
       });
     } finally {
@@ -3646,14 +3663,16 @@ export const UsersView: React.FC = () => {
       {/* Super Admin Complete Clean Data Reset Confirmation Modal */}
       {factoryResetModalOpen && isSuperAdmin && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center gap-3 mb-4">
               <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center border border-rose-200 shrink-0">
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
                 <h3 className="font-bold text-base text-slate-900">Clean Reset System Database</h3>
-                <p className="text-xs text-rose-600 font-semibold">Super Admin Clean Reset (Zero Demo Data)</p>
+                <p className="text-xs text-rose-600 font-semibold">
+                  Paginated &amp; Checkpointed • Safe Resume
+                </p>
               </div>
             </div>
 
@@ -3662,27 +3681,70 @@ export const UsersView: React.FC = () => {
                 Wipe all business, demo &amp; pending sync data to zero?
               </p>
               <p className="text-rose-700 leading-relaxed">
-                This permanently deletes all Firestore business shards/manifests, resets invoice sequences, clears IndexedDB &amp; pending sync queue operations, and zeroes all business modules while preserving Auth accounts, Super Admin access, shops, roles, and plans.
+                This deletes Firestore business shards/manifests in safe timed batches, resets invoice sequences, clears IndexedDB &amp; pending sync queue operations, and zeroes all business modules while preserving Auth accounts, Super Admin access, shops, roles, and plans.
               </p>
             </div>
 
-            <div className="flex justify-end gap-2">
+            {factoryResetError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-800 mb-3">
+                {factoryResetError}
+              </div>
+            )}
+
+            {factoryResetProgress && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 mb-4 text-[11px]">
+                <div className="font-semibold text-blue-700">{factoryResetProgress.message}</div>
+                <div className="space-y-1 max-h-44 overflow-y-auto">
+                  {factoryResetProgress.stages.map((st) => (
+                    <div
+                      key={st.id}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200"
+                    >
+                      <span className="truncate font-medium text-slate-700">{st.label}</span>
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                        {st.totalUnits !== null ? `${st.completedUnits}/${st.totalUnits}` : st.completedUnits} • {st.status.toUpperCase()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setFactoryResetModalOpen(false)}
-                disabled={isResettingFactory}
                 className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold text-xs cursor-pointer"
               >
-                Cancel
+                {isResettingFactory ? 'Minimize' : 'Close'}
               </button>
+              {syncService.hasIncompleteCleanResetCheckpoint() && !isResettingFactory && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    syncService.discardCleanResetCheckpoint();
+                    setFactoryResetProgress(null);
+                    setFactoryResetError(null);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs cursor-pointer"
+                >
+                  Discard Checkpoint
+                </button>
+              )}
               <button
                 type="button"
-                onClick={handleConfirmFactoryReset}
+                onClick={() => void handleConfirmFactoryReset(false)}
                 disabled={isResettingFactory}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>{isResettingFactory ? 'Resetting...' : 'Confirm Clean Reset'}</span>
+                <span>
+                  {isResettingFactory
+                    ? 'Running Timed Batches...'
+                    : syncService.hasIncompleteCleanResetCheckpoint()
+                    ? 'Resume Clean Reset'
+                    : 'Confirm Clean Reset'}
+                </span>
               </button>
             </div>
           </div>
