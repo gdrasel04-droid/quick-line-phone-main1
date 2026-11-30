@@ -259,11 +259,9 @@ export const BackupView: React.FC = () => {
             </div>
           </div>
         </div>
-        {cursorId && (
-          <div className="text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all">
-            Saved Checkpoint Cursor: {cursorId}
-          </div>
-        )}
+        <div className="text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all">
+          Saved Checkpoint Cursor: {cursorId || 'Start of collection (no shard cursor committed yet)'}
+        </div>
       </div>
     );
   };

@@ -17,6 +17,7 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { db, auth, handleFirestoreError, OperationType } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { storage } from './storage';
 import { idbStorage, ShopSyncWatermark } from './idbStorage';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
@@ -144,10 +145,11 @@ export interface StoreSyncResetOps {
   deleteDocById: (docId: string) => Promise<void>;
   fetchStoreSyncPage: (
     cursorDocId: string | null,
-    pageSize: number
+    pageSize: number,
+    signal?: AbortSignal
   ) => Promise<Array<{ id: string }>>;
-  deleteStoreSyncBatch: (docIds: string[]) => Promise<void>;
-  verifyStoreSyncEmpty: () => Promise<boolean>;
+  deleteStoreSyncBatch: (docIds: string[], signal?: AbortSignal) => Promise<void>;
+  verifyStoreSyncEmpty: (signal?: AbortSignal) => Promise<boolean>;
 }
 
 export interface CleanResetOptions {
@@ -1515,12 +1517,14 @@ class SyncService {
           const refreshedQueue = await idbStorage.getPendingSyncQueue();
           this.pendingQueueCount = refreshedQueue.length + getPendingPublicInvoiceCountSync();
         }
-        this.scheduleRetryWithBackoff();
+        if (!this.isResetting && !this.hasIncompleteCleanResetCheckpoint()) {
+          this.scheduleRetryWithBackoff();
+        }
         return { success: false, error: errMsg };
       } finally {
         this.isSyncing = false;
         this.activeSyncPromise = null;
-        if (this.hasPendingSyncRequest) {
+        if (this.hasPendingSyncRequest && !this.isResetting && !this.hasIncompleteCleanResetCheckpoint()) {
           this.hasPendingSyncRequest = false;
           this.hasPendingChanges = true;
           const nextForce = this.pendingForcePull;
@@ -1910,16 +1914,24 @@ class SyncService {
     return null;
   }
 
-  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  private async withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    label: string,
+    abortController?: AbortController
+  ): Promise<T> {
     let timer: any = null;
     try {
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(
-            new Error(
-              `${label} timed out after ${Math.round(timeoutMs / 1000)}s. Progress has been saved — you can safely resume from the last checkpoint.`
-            )
+          try {
+            abortController?.abort();
+          } catch {}
+          const err: any = new Error(
+            `${label} timed out after ${Math.round(timeoutMs / 1000)}s. Progress has been saved — you can safely resume from the last checkpoint.`
           );
+          err.code = 'timeout';
+          reject(err);
         }, timeoutMs);
       });
       return await Promise.race([promise, timeoutPromise]);
@@ -2055,7 +2067,7 @@ class SyncService {
   }
 
   private async runCleanResetOpWithRetry<T>(
-    op: () => Promise<T>,
+    op: (signal: AbortSignal) => Promise<T>,
     options: {
       stage: CleanResetStageId;
       context: string;
@@ -2064,13 +2076,17 @@ class SyncService {
       onRetry?: (attempt: number, maxAttempts: number, code: string, msg: string) => void;
     }
   ): Promise<T> {
-    const delays = options.retryDelaysMs ?? [1000, 2500];
+    const delays = options.retryDelaysMs ?? [1500];
     const maxAttempts = delays.length + 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
       try {
-        return await this.withTimeout(op(), options.timeoutMs, options.context);
+        return await this.withTimeout(op(controller.signal), options.timeoutMs, options.context, controller);
       } catch (err: any) {
+        try {
+          controller.abort();
+        } catch {}
         const classified = this.classifyCleanResetFirestoreError(err, options.stage, options.context);
         if (!classified.retryable || attempt >= maxAttempts) {
           const finalErr: any = new Error(classified.message);
@@ -2312,6 +2328,12 @@ class SyncService {
       }
       this.clearRetryTimer();
       this.cleanupRealtimeListeners();
+      if (this.activeSyncPromise) {
+        await Promise.race([
+          this.activeSyncPromise.catch(() => {}),
+          new Promise((r) => setTimeout(r, 2500)),
+        ]);
+      }
 
       let checkpoint = !opts.restartFresh ? this.getCleanResetCheckpoint() : null;
       const resumedFromCheckpoint = Boolean(checkpoint && !checkpoint.completed);
@@ -2378,6 +2400,14 @@ class SyncService {
         if (typeof checkpoint.storeSyncPageNumber !== 'number') {
           checkpoint.storeSyncPageNumber = 0;
         }
+        // If prior attempts timed out before committing any shard batch, keep page counter clean at 0 (Page #1 next)
+        if (
+          checkpoint.deletedStoreSyncShardCount === 0 &&
+          !checkpoint.lastStoreSyncCursorId &&
+          checkpoint.storeSyncPageNumber > 0
+        ) {
+          checkpoint.storeSyncPageNumber = 0;
+        }
         if (typeof checkpoint.lastPageDocsFound !== 'number') {
           checkpoint.lastPageDocsFound = 0;
         }
@@ -2402,8 +2432,144 @@ class SyncService {
 
       this.saveCleanResetCheckpoint(checkpoint);
 
-      const opTimeoutMs = opts.__debugOpTimeoutMs ?? 25000;
+      const opTimeoutMs = opts.__debugOpTimeoutMs ?? 20000;
       const retryDelaysMs = opts.__debugRetryDelaysMs;
+
+      const projectId = firebaseConfig.projectId;
+      const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+      const dbResourcePath = `projects/${projectId}/databases/${databaseId}`;
+      const restDocsBase = `https://firestore.googleapis.com/v1/${dbResourcePath}/documents`;
+
+      const mapRestStatusToCode = (httpStatus: number, rpcStatus?: string): string => {
+        const st = String(rpcStatus || '').toUpperCase();
+        if (httpStatus === 403 || st === 'PERMISSION_DENIED') return 'permission-denied';
+        if (httpStatus === 401 || st === 'UNAUTHENTICATED') return 'unauthenticated';
+        if (httpStatus === 429 || st === 'RESOURCE_EXHAUSTED') return 'resource-exhausted';
+        if (st === 'FAILED_PRECONDITION') return 'failed-precondition';
+        if (httpStatus === 503 || st === 'UNAVAILABLE') return 'unavailable';
+        if (httpStatus === 504 || st === 'DEADLINE_EXCEEDED') return 'deadline-exceeded';
+        if (st === 'ABORTED') return 'aborted';
+        if (st === 'INVALID_ARGUMENT') return 'invalid-argument';
+        if (st === 'NOT_FOUND') return 'not-found';
+        return st ? st.toLowerCase().replace(/_/g, '-') : 'firestore-error';
+      };
+
+      const fetchStoreSyncIdsViaRest = async (
+        cursorDocId: string | null,
+        pageSize: number,
+        signal?: AbortSignal
+      ): Promise<{ supported: boolean; ids: string[] }> => {
+        if (!auth.currentUser || typeof fetch !== 'function') {
+          return { supported: false, ids: [] };
+        }
+        const idToken = await auth.currentUser.getIdToken();
+        if (!idToken) return { supported: false, ids: [] };
+
+        const structuredQuery: Record<string, any> = {
+          from: [{ collectionId: 'store_sync' }],
+          select: { fields: [{ fieldPath: '__name__' }] },
+          orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+          limit: pageSize,
+        };
+        if (cursorDocId) {
+          structuredQuery.startAt = {
+            values: [
+              {
+                referenceValue: `${dbResourcePath}/documents/store_sync/${cursorDocId}`,
+              },
+            ],
+            before: false,
+          };
+        }
+
+        const resp = await fetch(`${restDocsBase}:runQuery`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ structuredQuery }),
+          signal,
+        });
+
+        if (!resp.ok) {
+          let errPayload: any = null;
+          try {
+            errPayload = await resp.json();
+          } catch {}
+          const errObj = Array.isArray(errPayload) ? errPayload[0]?.error : errPayload?.error;
+          const mappedCode = mapRestStatusToCode(resp.status, errObj?.status);
+          if (
+            mappedCode === 'permission-denied' ||
+            mappedCode === 'unauthenticated' ||
+            mappedCode === 'resource-exhausted' ||
+            mappedCode === 'failed-precondition' ||
+            mappedCode === 'unavailable' ||
+            mappedCode === 'deadline-exceeded' ||
+            mappedCode === 'aborted'
+          ) {
+            const restErr: any = new Error(errObj?.message || `Firestore REST HTTP ${resp.status}`);
+            restErr.code = mappedCode;
+            throw restErr;
+          }
+          return { supported: false, ids: [] };
+        }
+
+        const rows = await resp.json();
+        const docPrefix = `${dbResourcePath}/documents/store_sync/`;
+        const ids: string[] = [];
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            const docName = row?.document?.name;
+            if (typeof docName === 'string') {
+              if (docName.startsWith(docPrefix)) {
+                ids.push(docName.slice(docPrefix.length));
+              } else if (docName.includes('/store_sync/')) {
+                const seg = docName.split('/store_sync/').pop();
+                if (seg) ids.push(seg);
+              }
+            }
+          }
+        }
+        return { supported: true, ids };
+      };
+
+      const deleteDocsViaRestCommit = async (
+        collectionName: string,
+        docIds: string[],
+        signal?: AbortSignal
+      ): Promise<boolean> => {
+        if (!auth.currentUser || typeof fetch !== 'function') return false;
+        const idToken = await auth.currentUser.getIdToken();
+        if (!idToken) return false;
+
+        const writes = docIds.map((id) => ({
+          delete: `${dbResourcePath}/documents/${collectionName}/${id}`,
+        }));
+
+        const resp = await fetch(`${restDocsBase}:commit`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ writes }),
+          signal,
+        });
+
+        if (!resp.ok) {
+          let errPayload: any = null;
+          try {
+            errPayload = await resp.json();
+          } catch {}
+          const errObj = errPayload?.error;
+          const mappedCode = mapRestStatusToCode(resp.status, errObj?.status);
+          const restErr: any = new Error(errObj?.message || `Firestore REST commit HTTP ${resp.status}`);
+          restErr.code = mappedCode;
+          throw restErr;
+        }
+        return true;
+      };
 
       const storeSyncOps: StoreSyncResetOps = {
         getSnapshotDoc: async (docId: string) => {
@@ -2413,24 +2579,95 @@ class SyncService {
         deleteDocById: async (docId: string) => {
           await deleteDoc(doc(db, 'store_sync', docId));
         },
-        fetchStoreSyncPage: async (cursorDocId: string | null, pageSize: number) => {
+        fetchStoreSyncPage: async (
+          cursorDocId: string | null,
+          pageSize: number,
+          signal?: AbortSignal
+        ) => {
+          // 1. Primary path: Firestore REST ID-only :runQuery (downloads 0 KB of shard payload, real AbortController)
+          try {
+            const restRes = await fetchStoreSyncIdsViaRest(cursorDocId, pageSize, signal);
+            if (restRes.supported) {
+              return restRes.ids.map((id) => ({ id }));
+            }
+          } catch (restErr: any) {
+            if (signal?.aborted) {
+              const abortErr: any = new Error('Firestore server page fetch aborted on timeout');
+              abortErr.code = 'timeout';
+              throw abortErr;
+            }
+            const code = String(restErr?.code || '');
+            if (
+              code === 'permission-denied' ||
+              code === 'unauthenticated' ||
+              code === 'resource-exhausted' ||
+              code === 'failed-precondition'
+            ) {
+              throw restErr;
+            }
+            // Transport/CORS/400 issues fall through to minimal limit(1) getDocsFromServer query
+            console.warn('REST ID-only store_sync query fallback to SDK limit(1):', restErr?.message || restErr);
+          }
+
+          // 2. Fallback path: smallest possible SDK server query (limit(1)) with deterministic orderBy(documentId())
+          const sdkLimit = Math.max(1, Math.min(pageSize, 1));
           const q = cursorDocId
             ? query(
                 collection(db, 'store_sync'),
                 orderBy(documentId()),
                 startAfter(cursorDocId),
-                limit(pageSize)
+                limit(sdkLimit)
               )
-            : query(collection(db, 'store_sync'), orderBy(documentId()), limit(pageSize));
+            : query(collection(db, 'store_sync'), orderBy(documentId()), limit(sdkLimit));
           const snap = await getDocsFromServer(q);
           return snap.docs.map((d) => ({ id: d.id }));
         },
-        deleteStoreSyncBatch: async (docIds: string[]) => {
+        deleteStoreSyncBatch: async (docIds: string[], signal?: AbortSignal) => {
           const batch = writeBatch(db);
           docIds.forEach((id) => batch.delete(doc(db, 'store_sync', id)));
-          await batch.commit();
+          try {
+            // Bound SDK writeBatch commit so a stalled local persistence queue falls back cleanly to REST :commit
+            await this.withTimeout(
+              batch.commit(),
+              Math.min(opTimeoutMs, 10000),
+              `SDK writeBatch delete (${docIds.length} doc(s))`
+            );
+          } catch (sdkErr: any) {
+            const code = String(sdkErr?.code || '').toLowerCase();
+            if (
+              code === 'permission-denied' ||
+              code === 'unauthenticated' ||
+              code === 'resource-exhausted'
+            ) {
+              throw sdkErr;
+            }
+            const restCommitted = await deleteDocsViaRestCommit('store_sync', docIds, signal);
+            if (!restCommitted) {
+              throw sdkErr;
+            }
+          }
         },
-        verifyStoreSyncEmpty: async () => {
+        verifyStoreSyncEmpty: async (signal?: AbortSignal) => {
+          try {
+            const restRes = await fetchStoreSyncIdsViaRest(null, 1, signal);
+            if (restRes.supported) {
+              return restRes.ids.length === 0;
+            }
+          } catch (restErr: any) {
+            if (signal?.aborted) {
+              const abortErr: any = new Error('Firestore empty verification aborted on timeout');
+              abortErr.code = 'timeout';
+              throw abortErr;
+            }
+            const code = String(restErr?.code || '');
+            if (
+              code === 'permission-denied' ||
+              code === 'unauthenticated' ||
+              code === 'resource-exhausted'
+            ) {
+              throw restErr;
+            }
+          }
           const snap = await getDocsFromServer(
             query(collection(db, 'store_sync'), orderBy(documentId()), limit(1))
           );
@@ -2443,8 +2680,14 @@ class SyncService {
         stageId: CleanResetStageId,
         message: string,
         detail?: string,
-        running: boolean = true
+        running: boolean = true,
+        overrides?: {
+          currentPage?: number;
+          docsFoundInPage?: number;
+        }
       ) => {
+        const activePage = overrides?.currentPage ?? (checkpoint!.storeSyncPageNumber || 0);
+        const activeDocsFound = overrides?.docsFoundInPage ?? (checkpoint!.lastPageDocsFound || 0);
         const progress: CleanResetProgress = {
           resetId: checkpoint!.resetId,
           isRunning: running,
@@ -2452,8 +2695,8 @@ class SyncService {
           message,
           stages: this.buildResetStagesFromCheckpoint(checkpoint!, running ? stageId : null, detail),
           checkpoint: { ...checkpoint! },
-          currentPage: checkpoint!.storeSyncPageNumber || 0,
-          docsFoundInPage: checkpoint!.lastPageDocsFound || 0,
+          currentPage: activePage,
+          docsFoundInPage: activeDocsFound,
           deletedCount: checkpoint!.deletedStoreSyncShardCount,
           remainingCount: checkpoint!.knownShardIds.length > 0 ? checkpoint!.knownShardIds.length : null,
           errorCode: checkpoint!.lastErrorCode || null,
@@ -2640,7 +2883,8 @@ class SyncService {
 
             const deleteBatchWithDiagnosis = async (
               docIds: string[],
-              pageLabel: string
+              pageLabel: string,
+              advanceCursorOnPartialProbe: boolean
             ): Promise<void> => {
               const invalidIds = docIds.filter((id) => !validFirestoreIdRegex.test(id));
               if (invalidIds.length > 0) {
@@ -2653,8 +2897,8 @@ class SyncService {
 
               try {
                 await this.runCleanResetOpWithRetry(
-                  async () => {
-                    await storeSyncOps.deleteStoreSyncBatch(docIds);
+                  async (signal) => {
+                    await storeSyncOps.deleteStoreSyncBatch(docIds, signal);
                     this.sessionCloudWrites += docIds.length;
                   },
                   {
@@ -2684,6 +2928,9 @@ class SyncService {
                       this.sessionCloudWrites += 1;
                       checkpoint!.deletedStoreSyncShardCount += 1;
                       checkpoint!.knownShardIds = checkpoint!.knownShardIds.filter((k) => k !== id);
+                      if (advanceCursorOnPartialProbe) {
+                        checkpoint!.lastStoreSyncCursorId = id;
+                      }
                       this.saveCleanResetCheckpoint(checkpoint!);
                     } catch (singleErr: any) {
                       const classified = this.classifyCleanResetFirestoreError(
@@ -2711,7 +2958,7 @@ class SyncService {
                 `${checkpoint.deletedStoreSyncShardCount} deleted • ${checkpoint.knownShardIds.length} known remaining`
               );
 
-              await deleteBatchWithDiagnosis(batchIds, 'known shards');
+              await deleteBatchWithDiagnosis(batchIds, 'known shards', false);
 
               checkpoint.knownShardIds = checkpoint.knownShardIds.slice(batchIds.length);
               checkpoint.deletedStoreSyncShardCount += batchIds.length;
@@ -2719,44 +2966,65 @@ class SyncService {
               await new Promise((r) => setTimeout(r, 15));
             }
 
-            // 3B: Direct server cursor-paginated sweep (orderBy(documentId()), startAfter(cursor), limit(2))
+            // 3B: Direct server cursor-paginated sweep (REST ID-only primary + getDocsFromServer limit(1) fallback)
             if (!checkpoint.storeSyncSweepDone) {
               const PAGE_SIZE = 2;
               const MAX_SWEEP_PAGES = 1000;
               let cursorDocId: string | null = checkpoint.lastStoreSyncCursorId ?? null;
-              let pageNumber: number = checkpoint.storeSyncPageNumber ?? 0;
+              let completedPages: number = checkpoint.storeSyncPageNumber ?? 0;
+              let sweepIterations = 0;
 
-              while (pageNumber < MAX_SWEEP_PAGES) {
-                pageNumber += 1;
-                checkpoint.storeSyncPageNumber = pageNumber;
-                checkpoint.lastPageDocsFound = 0;
+              while (sweepIterations < MAX_SWEEP_PAGES) {
+                sweepIterations += 1;
+                const activePageNumber = completedPages + 1;
 
                 emitProgress(
                   'store_sync_shards',
-                  `Fetching store_sync server page ${pageNumber}${cursorDocId ? ` (after ${cursorDocId})` : ''} • ${checkpoint.deletedStoreSyncShardCount} deleted...`,
-                  `Page ${pageNumber} fetching • ${checkpoint.deletedStoreSyncShardCount} deleted`
+                  `Fetching store_sync server page ${activePageNumber}${cursorDocId ? ` (after ${cursorDocId})` : ''} • ${checkpoint.deletedStoreSyncShardCount} deleted...`,
+                  `Page ${activePageNumber} fetching • ${checkpoint.deletedStoreSyncShardCount} deleted`,
+                  true,
+                  { currentPage: activePageNumber, docsFoundInPage: 0 }
                 );
 
-                const pageDocs = await this.runCleanResetOpWithRetry(
-                  async () => {
-                    const docs = await storeSyncOps.fetchStoreSyncPage(cursorDocId, PAGE_SIZE);
-                    this.sessionCloudReads += 1;
-                    return docs;
-                  },
-                  {
-                    stage: 'store_sync_shards',
-                    context: `fetching store_sync server page ${pageNumber}${cursorDocId ? ` after ${cursorDocId}` : ''}`,
-                    timeoutMs: opTimeoutMs,
-                    retryDelaysMs,
-                    onRetry: (attempt, maxAttempts, code) => {
-                      emitProgress(
-                        'store_sync_shards',
-                        `Page ${pageNumber} read hit ${code} — retrying (${attempt}/${maxAttempts})...`,
-                        `Retrying page ${pageNumber}`
+                let pageDocs: Array<{ id: string }>;
+                try {
+                  pageDocs = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const docs = await storeSyncOps.fetchStoreSyncPage(
+                        cursorDocId,
+                        PAGE_SIZE,
+                        signal
                       );
+                      this.sessionCloudReads += 1;
+                      return docs;
                     },
+                    {
+                      stage: 'store_sync_shards',
+                      context: `fetching store_sync server page ${activePageNumber}${cursorDocId ? ` after ${cursorDocId}` : ''}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                      onRetry: (attempt, maxAttempts, code) => {
+                        emitProgress(
+                          'store_sync_shards',
+                          `Page ${activePageNumber} read hit ${code} — retrying (${attempt}/${maxAttempts})...`,
+                          `Retrying page ${activePageNumber}`,
+                          true,
+                          { currentPage: activePageNumber, docsFoundInPage: 0 }
+                        );
+                      },
+                    }
+                  );
+                } catch (fetchErr: any) {
+                  const errCode = String(fetchErr?.code || '').toLowerCase();
+                  // Deleted or invalid cursor recovery: verify from start so remaining docs are NEVER skipped
+                  if (cursorDocId !== null && (errCode === 'not-found' || errCode === 'invalid-argument')) {
+                    cursorDocId = null;
+                    checkpoint.lastStoreSyncCursorId = null;
+                    this.saveCleanResetCheckpoint(checkpoint);
+                    continue;
                   }
-                );
+                  throw fetchErr;
+                }
 
                 checkpoint.lastPageDocsFound = pageDocs.length;
 
@@ -2766,11 +3034,13 @@ class SyncService {
                     emitProgress(
                       'store_sync_shards',
                       `Verifying store_sync is completely empty from collection start...`,
-                      `Page ${pageNumber}: 0 docs • verifying collection empty`
+                      `Page ${activePageNumber}: 0 docs • verifying collection empty`,
+                      true,
+                      { currentPage: activePageNumber, docsFoundInPage: 0 }
                     );
                     const isCollectionEmpty = await this.runCleanResetOpWithRetry(
-                      async () => {
-                        const empty = await storeSyncOps.verifyStoreSyncEmpty();
+                      async (signal) => {
+                        const empty = await storeSyncOps.verifyStoreSyncEmpty(signal);
                         this.sessionCloudReads += 1;
                         return empty;
                       },
@@ -2793,38 +3063,45 @@ class SyncService {
                   checkpoint.storeSyncSweepDone = true;
                   checkpoint.lastStoreSyncCursorId = null;
                   checkpoint.lastPageDocsFound = 0;
+                  checkpoint.storeSyncPageNumber = completedPages;
                   this.saveCleanResetCheckpoint(checkpoint);
                   break;
                 }
 
                 const pageIds = pageDocs.map((d) => d.id);
-                if (cursorDocId && pageIds.includes(cursorDocId)) {
+                if (cursorDocId && (pageIds.includes(cursorDocId) || pageIds.some((id) => id <= cursorDocId!))) {
                   throw new Error(
-                    `Pagination cursor stall on page ${pageNumber}: startAfter("${cursorDocId}") returned "${cursorDocId}" again.`
+                    `Pagination cursor stall on page ${activePageNumber}: startAfter("${cursorDocId}") returned non-advancing ID (${pageIds.join(', ')}).`
                   );
                 }
 
                 emitProgress(
                   'store_sync_shards',
-                  `Page ${pageNumber}: found ${pageIds.length} doc(s), deleting batch (${checkpoint.deletedStoreSyncShardCount} deleted so far)...`,
-                  `Page ${pageNumber}: ${pageIds.length} found • ${checkpoint.deletedStoreSyncShardCount} deleted`
+                  `Page ${activePageNumber}: found ${pageIds.length} doc(s), deleting batch (${checkpoint.deletedStoreSyncShardCount} deleted so far)...`,
+                  `Page ${activePageNumber}: ${pageIds.length} found • ${checkpoint.deletedStoreSyncShardCount} deleted`,
+                  true,
+                  { currentPage: activePageNumber, docsFoundInPage: pageIds.length }
                 );
 
-                await deleteBatchWithDiagnosis(pageIds, `page ${pageNumber}`);
+                await deleteBatchWithDiagnosis(pageIds, `page ${activePageNumber}`, true);
 
-                // Advance cursor & counts ONLY AFTER confirmed batch commit success
+                // Advance cursor & confirmed page count ONLY AFTER confirmed batch commit success
                 cursorDocId = pageIds[pageIds.length - 1];
+                completedPages = activePageNumber;
                 checkpoint.lastStoreSyncCursorId = cursorDocId;
-                checkpoint.storeSyncPageNumber = pageNumber;
+                checkpoint.storeSyncPageNumber = completedPages;
                 checkpoint.deletedStoreSyncShardCount += pageIds.length;
+                checkpoint.lastPageDocsFound = pageIds.length;
                 checkpoint.lastErrorCode = null;
                 checkpoint.lastError = null;
                 this.saveCleanResetCheckpoint(checkpoint);
 
                 emitProgress(
                   'store_sync_shards',
-                  `Page ${pageNumber} cleared (${pageIds.length} deleted, total ${checkpoint.deletedStoreSyncShardCount} deleted).`,
-                  `Page ${pageNumber}: ${pageIds.length} deleted • Total: ${checkpoint.deletedStoreSyncShardCount}`
+                  `Page ${activePageNumber} cleared (${pageIds.length} deleted, total ${checkpoint.deletedStoreSyncShardCount} deleted).`,
+                  `Page ${activePageNumber}: ${pageIds.length} deleted • Total: ${checkpoint.deletedStoreSyncShardCount}`,
+                  true,
+                  { currentPage: activePageNumber, docsFoundInPage: pageIds.length }
                 );
                 await new Promise((r) => setTimeout(r, 15));
               }
@@ -2852,9 +3129,9 @@ class SyncService {
               }
               while (checkpoint.remainingPublicInvoiceIds.length > 0) {
                 const batchIds = checkpoint.remainingPublicInvoiceIds
-                  .slice(0, 8)
+                  .slice(0, 5)
                   .filter((id) => validFirestoreIdRegex.test(id));
-                const rawCount = Math.min(8, checkpoint.remainingPublicInvoiceIds.length);
+                const rawCount = Math.min(5, checkpoint.remainingPublicInvoiceIds.length);
 
                 emitProgress(
                   'public_invoices',
@@ -2863,23 +3140,38 @@ class SyncService {
                 );
 
                 if (batchIds.length > 0) {
-                  try {
-                    const batch = writeBatch(db);
-                    batchIds.forEach((pubId) => batch.delete(doc(db, 'public_invoices', pubId)));
-                    await this.withTimeout(
-                      batch.commit(),
-                      15000,
-                      `Deleting ${batchIds.length} public_invoices docs`
-                    );
-                    this.sessionCloudWrites += batchIds.length;
-                    checkpoint.deletedPublicInvoicesCount += batchIds.length;
-                  } catch (err: any) {
-                    const msg = String(err?.message || '').toLowerCase();
-                    if (msg.includes('permission') || msg.includes('insufficient')) {
-                      handleFirestoreError(err, OperationType.DELETE, `public_invoices/${batchIds[0]}`);
+                  await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const batch = writeBatch(db);
+                      batchIds.forEach((pubId) => batch.delete(doc(db, 'public_invoices', pubId)));
+                      try {
+                        await this.withTimeout(
+                          batch.commit(),
+                          Math.min(opTimeoutMs, 10000),
+                          `Deleting ${batchIds.length} public_invoices docs`
+                        );
+                      } catch (sdkErr: any) {
+                        const code = String(sdkErr?.code || '').toLowerCase();
+                        if (
+                          code === 'permission-denied' ||
+                          code === 'unauthenticated' ||
+                          code === 'resource-exhausted'
+                        ) {
+                          throw sdkErr;
+                        }
+                        const restCommitted = await deleteDocsViaRestCommit('public_invoices', batchIds, signal);
+                        if (!restCommitted) throw sdkErr;
+                      }
+                      this.sessionCloudWrites += batchIds.length;
+                      checkpoint!.deletedPublicInvoicesCount += batchIds.length;
+                    },
+                    {
+                      stage: 'public_invoices',
+                      context: `deleting ${batchIds.length} public_invoices doc(s)`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
                     }
-                    throw err;
-                  }
+                  );
                 }
 
                 checkpoint.remainingPublicInvoiceIds =
@@ -2909,30 +3201,32 @@ class SyncService {
                     `${checkpoint.resetSequenceIds.length} sequence(s) reset`
                   );
 
-                  let seqSnap;
-                  try {
-                    const seqQ = lastSeqDoc
-                      ? query(
-                          collection(db, 'store_sequences'),
-                          orderBy(documentId()),
-                          startAfter(lastSeqDoc),
-                          limit(25)
-                        )
-                      : query(
-                          collection(db, 'store_sequences'),
-                          orderBy(documentId()),
-                          limit(25)
-                        );
-                    seqSnap = await this.withTimeout(
-                      getDocsFromServer(seqQ),
-                      12000,
-                      `Listing store_sequences page ${pageIdx}`
-                    );
-                    this.sessionCloudReads += 1;
-                  } catch (err) {
-                    handleFirestoreError(err, OperationType.LIST, 'store_sequences');
-                    break;
-                  }
+                  const seqQ = lastSeqDoc
+                    ? query(
+                        collection(db, 'store_sequences'),
+                        orderBy(documentId()),
+                        startAfter(lastSeqDoc),
+                        limit(25)
+                      )
+                    : query(
+                        collection(db, 'store_sequences'),
+                        orderBy(documentId()),
+                        limit(25)
+                      );
+
+                  const seqSnap = await this.runCleanResetOpWithRetry(
+                    async () => {
+                      const s = await getDocsFromServer(seqQ);
+                      this.sessionCloudReads += 1;
+                      return s;
+                    },
+                    {
+                      stage: 'store_sequences',
+                      context: `listing store_sequences page ${pageIdx}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                    }
+                  );
 
                   if (!seqSnap || seqSnap.empty) {
                     checkpoint.sequencesDone = true;
@@ -3163,8 +3457,8 @@ class SyncService {
 
         if (canTouchCloud) {
           const isStoreSyncEmpty = await this.runCleanResetOpWithRetry(
-            async () => {
-              const empty = await storeSyncOps.verifyStoreSyncEmpty();
+            async (signal) => {
+              const empty = await storeSyncOps.verifyStoreSyncEmpty(signal);
               this.sessionCloudReads += 1;
               return empty;
             },
