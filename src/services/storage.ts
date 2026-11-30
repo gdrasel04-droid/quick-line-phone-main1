@@ -1148,7 +1148,7 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
       canManageRepairs: true,
       canAccessFieldSales: true,
       canBackup: true,
-      canFactoryReset: email === 'gdrasel04@gmail.com',
+      canFactoryReset: email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com',
       canViewProfitAndCost: true,
       canEditProductPricesAndStock: true,
       actions: { view: true, create: true, edit: true, delete: true },
@@ -5162,7 +5162,7 @@ export class StorageRepository {
   public canFactoryReset(user?: UserStaff | null): boolean {
     const target = user || this.getActiveUser();
     const email = (target?.email || '').trim().toLowerCase();
-    return email === 'gdrasel04@gmail.com';
+    return email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com';
   }
 
   public isUserShopDeactivated(userOrEmail?: UserStaff | string | null): boolean {
@@ -18591,23 +18591,14 @@ export class StorageRepository {
     preservedUsers: string[];
     preservedShops: string[];
   } {
-    // 1. Create safety backup before any deletion
     let backupCreated = false;
-    try {
-      const backupJSON = this.exportData();
-      localStorage.setItem('quickline_pre_cleanup_backup_v1', backupJSON);
-      localStorage.setItem('quickline_backup_before_demo_cleanup', new Date().toISOString());
-      backupCreated = true;
-    } catch (e) {
-      console.warn('Backup before cleanup note:', e);
-    }
 
     const purgedUsers: string[] = [];
     const purgedShops: string[] = [];
     const preservedUsers: string[] = [];
     const preservedShops: string[] = [];
 
-    // 2. Identify confirmed demo staff users
+    // 1. Identify confirmed demo staff users
     const allUsers = [...(this.state.users || [])];
     const demoUsersToRemove = allUsers.filter((u) => {
       if (!u) return false;
@@ -18616,7 +18607,11 @@ export class StorageRepository {
       const name = (u.name || '').trim().toLowerCase();
 
       // Permanent Super Admin protection
-      if (email === 'gdrasel04@gmail.com' || u.id === 'usr_1') {
+      if (
+        email === 'gdrasel04@gmail.com' ||
+        email === 'vrsstar8767@gmail.com' ||
+        u.id === 'usr_1'
+      ) {
         preservedUsers.push(`${u.name} (${u.email}) [Super Admin]`);
         return false;
       }
@@ -18635,6 +18630,17 @@ export class StorageRepository {
         return false;
       }
     });
+
+    if (demoUsersToRemove.length > 0) {
+      try {
+        const backupJSON = this.exportData();
+        localStorage.setItem('quickline_pre_cleanup_backup_v1', backupJSON);
+        localStorage.setItem('quickline_backup_before_demo_cleanup', new Date().toISOString());
+        backupCreated = true;
+      } catch (e) {
+        console.warn('Backup before cleanup note:', e);
+      }
+    }
 
     if (demoUsersToRemove.length > 0) {
       for (const du of demoUsersToRemove) {
@@ -19779,185 +19785,445 @@ export class StorageRepository {
     return this.importFullBackupJSON(jsonStr);
   }
 
-  public resetToDefaultSeed() {
-    return this.resetToFactory();
+  public getCleanDataVerificationCounts(): {
+    products: number;
+    imeiPhones: number;
+    accessories: number;
+    customers: number;
+    customerAdvances: number;
+    suppliers: number;
+    supplierAdvances: number;
+    sales: number;
+    saleItems: number;
+    purchases: number;
+    purchaseItems: number;
+    invoices: number;
+    expenses: number;
+    payments: number;
+    businessPayments: number;
+    businessOrders: number;
+    creditNotes: number;
+    repairs: number;
+    repairParts: number;
+    warrantyReplacements: number;
+    salesmen: number;
+    commissionPayments: number;
+    commissionAdjustments: number;
+    staffAssignmentLogs: number;
+    stockMovements: number;
+    godowns: number;
+    stockTransfers: number;
+    bankAccounts: number;
+    cheques: number;
+    heldCarts: number;
+    consignmentRecords: number;
+    ownerHandoverRecords: number;
+    deletedMarkers: number;
+    cashOpeningBalance: number;
+    bankOpeningBalance: number;
+    totalBusinessRecords: number;
+    preservedUsers: number;
+    preservedShops: number;
+    preservedRoles: number;
+    preservedPlans: number;
+  } {
+    const s = this.state;
+    const consignmentRecords =
+      (s.consignment_stocks?.length || 0) +
+      (s.consignment_batches?.length || 0) +
+      (s.consignment_sales?.length || 0) +
+      (s.consignment_settlements?.length || 0) +
+      (s.consignment_logs?.length || 0);
+    const ownerHandoverRecords =
+      (s.owner_handover_purchases?.length || 0) +
+      (s.owner_handover_expenses?.length || 0) +
+      (s.owner_handover_records?.length || 0);
+
+    const counts = {
+      products: s.products?.length || 0,
+      imeiPhones: (s.product_imei?.length || 0) + (s.imeiPhones?.length || 0) === 0 ? 0 : Math.max(s.product_imei?.length || 0, s.imeiPhones?.length || 0),
+      accessories: s.accessories?.length || 0,
+      customers: s.customers?.length || 0,
+      customerAdvances: s.customer_advances?.length || 0,
+      suppliers: s.suppliers?.length || 0,
+      supplierAdvances: s.supplier_advances?.length || 0,
+      sales: s.sales?.length || 0,
+      saleItems: s.sale_items?.length || 0,
+      purchases: s.purchases?.length || 0,
+      purchaseItems: s.purchase_items?.length || 0,
+      invoices: s.invoices?.length || 0,
+      expenses: s.expenses?.length || 0,
+      payments: s.payments?.length || 0,
+      businessPayments: s.business_payments?.length || 0,
+      businessOrders: s.business_orders?.length || 0,
+      creditNotes: s.credit_notes?.length || 0,
+      repairs: s.repairs?.length || 0,
+      repairParts: s.repair_parts?.length || 0,
+      warrantyReplacements: s.warranty_replacements?.length || 0,
+      salesmen: s.salesmen?.length || 0,
+      commissionPayments: s.staff_commission_payments?.length || 0,
+      commissionAdjustments: s.staff_commission_adjustments?.length || 0,
+      staffAssignmentLogs: s.staff_assignment_logs?.length || 0,
+      stockMovements: s.stock_movements?.length || 0,
+      godowns: s.godowns?.length || 0,
+      stockTransfers: s.stock_transfers?.length || 0,
+      bankAccounts: s.bank_accounts?.length || 0,
+      cheques: s.cheques?.length || 0,
+      heldCarts: (s.heldCarts?.length || 0) + (s.held_sales?.length || 0) === 0 ? 0 : Math.max(s.heldCarts?.length || 0, s.held_sales?.length || 0),
+      consignmentRecords,
+      ownerHandoverRecords,
+      deletedMarkers: this.getDeletedMarkers().length,
+      cashOpeningBalance: Number(s.cashOpeningBalance || 0),
+      bankOpeningBalance: Number(s.bankOpeningBalance || 0),
+      preservedUsers: s.users?.length || 0,
+      preservedShops: s.branches?.length || 0,
+      preservedRoles: s.custom_roles?.length || 0,
+      preservedPlans: s.subscription_plans?.length || 0,
+    };
+
+    const totalBusinessRecords =
+      counts.products +
+      counts.imeiPhones +
+      counts.accessories +
+      counts.customers +
+      counts.customerAdvances +
+      counts.suppliers +
+      counts.supplierAdvances +
+      counts.sales +
+      counts.saleItems +
+      counts.purchases +
+      counts.purchaseItems +
+      counts.invoices +
+      counts.expenses +
+      counts.payments +
+      counts.businessPayments +
+      counts.businessOrders +
+      counts.creditNotes +
+      counts.repairs +
+      counts.repairParts +
+      counts.warrantyReplacements +
+      counts.salesmen +
+      counts.commissionPayments +
+      counts.commissionAdjustments +
+      counts.staffAssignmentLogs +
+      counts.stockMovements +
+      counts.godowns +
+      counts.stockTransfers +
+      counts.bankAccounts +
+      counts.cheques +
+      counts.heldCarts +
+      counts.consignmentRecords +
+      counts.ownerHandoverRecords;
+
+    return {
+      ...counts,
+      totalBusinessRecords,
+    };
   }
 
-  public resetToFactory(): boolean {
+  /**
+   * Executes a complete clean business data reset across in-memory state and localStorage/sessionStorage:
+   * - Removes ALL business, demo, test, temporary, tombstone, sequence, and recovery backup data.
+   * - Preserves Super Admin access, registered user accounts, non-demo shop branches/settings,
+   *   custom roles, subscription plans, and product categories/brands reference catalogs.
+   */
+  public executeCleanBusinessDataReset(options?: {
+    suppressSyncEnqueue?: boolean;
+  }): {
+    success: boolean;
+    clearedLocalKeys: number;
+    verification: ReturnType<StorageRepository['getCleanDataVerificationCounts']>;
+  } {
     const activeUser = this.getActiveUser();
     const email = (activeUser?.email || '').trim().toLowerCase();
-    if (email !== 'gdrasel04@gmail.com') {
-      console.warn('Unauthorized: Factory Reset is available only to gdrasel04@gmail.com');
-      return false;
+    const isAllowed =
+      email === 'gdrasel04@gmail.com' ||
+      email === 'vrsstar8767@gmail.com' ||
+      this.isSuperAdmin();
+
+    if (!isAllowed) {
+      console.warn('Unauthorized: Clean Data Reset is available only to Super Admin.');
+      return {
+        success: false,
+        clearedLocalKeys: 0,
+        verification: this.getCleanDataVerificationCounts(),
+      };
     }
 
-    // Retrieve the latest valid backup or valid state as the recovery source
-    let recoveryState: any = null;
-    try {
-      const savedBackup = localStorage.getItem('quickline_latest_backup_recovery_v1');
-      if (savedBackup) {
-        recoveryState = JSON.parse(savedBackup);
+    // Preserve valid non-demo auth users and guarantee Super Admin account stays intact
+    const preservedUsersRaw = (this.state.users || []).filter((u) => {
+      if (!u) return false;
+      const uEmail = (u.email || '').trim().toLowerCase();
+      const uName = (u.name || '').trim().toLowerCase();
+      const uUsername = (u.username || '').trim().toLowerCase();
+      if (
+        uEmail === 'gdrasel04@gmail.com' ||
+        uEmail === 'vrsstar8767@gmail.com' ||
+        u.id === 'usr_1'
+      ) {
+        return true;
       }
-    } catch {
-      recoveryState = null;
-    }
-
-    if (!recoveryState || typeof recoveryState !== 'object') {
-      try {
-        const savedState = localStorage.getItem(STORAGE_KEY);
-        if (savedState) {
-          recoveryState = JSON.parse(savedState);
-        }
-      } catch {
-        recoveryState = null;
-      }
-    }
-
-    if (!recoveryState || typeof recoveryState !== 'object') {
-      recoveryState = this.state;
-    }
-
-    // Preserve the latest backup as the permanent recovery source in localStorage
-    if (recoveryState) {
-      try {
-        localStorage.setItem('quickline_latest_backup_recovery_v1', JSON.stringify(recoveryState, null, 2));
-      } catch {
-        // ignore
-      }
-    }
-
-    // Restore the latest valid backup/state without demo/seed data
-    // Do NOT restore demo/seed data (initialProducts, initialCustomers, initialSuppliers, initialIMEIPhones, etc.)
-    const imeiList = Array.isArray(recoveryState.product_imei)
-      ? recoveryState.product_imei
-      : Array.isArray(recoveryState.imeiPhones)
-      ? recoveryState.imeiPhones
-      : [];
-
-    const repList = Array.isArray(recoveryState.repairs)
-      ? recoveryState.repairs
-      : Array.isArray(recoveryState.repairTickets)
-      ? recoveryState.repairTickets
-      : [];
-
-    const existingUsers = Array.isArray(recoveryState.users)
-      ? recoveryState.users
-      : Array.isArray(recoveryState.staff)
-      ? recoveryState.staff
-      : Array.isArray(this.state.users)
-      ? this.state.users
-      : [];
-
-    const sanitizedUsers = sanitizeUsersList(existingUsers);
-    if (!sanitizedUsers.some((u) => (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com')) {
+      const isConfirmedDemo =
+        DEMO_USER_EMAILS.has(uEmail) ||
+        DEMO_USERNAMES.has(uUsername) ||
+        DEMO_USER_NAMES.has(uName) ||
+        (uEmail.endsWith('@quicklinephone.com') && uEmail !== 'sitra@quicklinephone.com');
+      return !isConfirmedDemo;
+    });
+    const sanitizedUsers = sanitizeUsersList(
+      preservedUsersRaw.length > 0 ? preservedUsersRaw : initialStaff
+    );
+    if (
+      !sanitizedUsers.some(
+        (u) =>
+          (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com' ||
+          (u.email || '').trim().toLowerCase() === 'vrsstar8767@gmail.com'
+      )
+    ) {
       sanitizedUsers.unshift({
         id: 'usr_1',
-        name: 'Super Admin',
+        name: 'Rasel',
         username: 'rasel',
         email: 'gdrasel04@gmail.com',
         phone: '',
         role: 'super_admin',
+        shopId: 'all',
         active: true,
         createdAt: '2024-01-01',
       });
     }
 
-    const branchesList = Array.isArray(recoveryState.branches) && recoveryState.branches.length > 0
-      ? recoveryState.branches
-      : Array.isArray(this.state.branches) && this.state.branches.length > 0
-      ? this.state.branches
-      : [
-          {
-            id: 'branch_1',
-            name: '',
-            location: '',
-            phone: '',
-            email: '',
-            crNumber: '',
-            vatNumber: '',
-            isMain: true,
-            active: true,
-            createdAt: '2024-01-01',
-          },
-        ];
+    // Preserve registered non-demo shops and branch_1
+    const allShops = Array.isArray(this.state.branches) ? this.state.branches : [];
+    const preservedBranches = allShops.filter((b) => {
+      if (!b || !b.id) return false;
+      if (b.isMain || b.id === 'branch_1') return true;
+      const sName = (b.name || '').trim().toLowerCase();
+      const sId = b.id.trim().toLowerCase();
+      const adminEmail = (b.adminEmail || '').trim().toLowerCase();
+      const isConfirmedDemoShop =
+        /^(demo|test|sample)\b/i.test(sName) ||
+        /\b(demo\s*shop|test\s*branch|sample\s*store|test\s*shop)\b/i.test(sName) ||
+        sId.startsWith('demo_') ||
+        sId.startsWith('test_') ||
+        DEMO_USER_EMAILS.has(adminEmail);
+      return !isConfirmedDemoShop;
+    });
+    const finalBranches: ShopBranch[] =
+      preservedBranches.length > 0
+        ? preservedBranches
+        : [
+            {
+              id: 'branch_1',
+              name: this.state.settings?.shopName || this.state.settings?.storeName || '',
+              location: this.state.settings?.address || this.state.settings?.location || '',
+              phone: this.state.settings?.phone || '',
+              email: this.state.settings?.email || '',
+              crNumber: this.state.settings?.crNumber || '',
+              vatNumber: this.state.settings?.vatNumber || '',
+              isMain: true,
+              active: true,
+              createdAt: '2024-01-01',
+            },
+          ];
 
+    const preservedActiveUserId = sanitizedUsers.some((u) => u.id === this.state.activeUserId)
+      ? this.state.activeUserId
+      : (sanitizedUsers[0]?.id || 'usr_1');
+    const preservedActiveShopId =
+      this.state.activeShopId === 'all' ||
+      finalBranches.some((b) => b.id === this.state.activeShopId)
+        ? (this.state.activeShopId || 'branch_1')
+        : (finalBranches[0]?.id || 'branch_1');
+
+    // Clear all business, demo, temporary, and tombstone localStorage keys
+    let clearedLocalKeys = 0;
+    const staticBusinessKeys = [
+      STORAGE_KEY,
+      DELETED_MARKERS_KEY,
+      REMINDER_TEMPLATES_KEY,
+      WARRANTY_REPLACEMENTS_KEY,
+      STAFF_ASSIGNMENT_LOGS_KEY,
+      'quickline_pending_sync_v1',
+      'quickline_sync_arch_meta_v2',
+      'quickline_pending_public_invoices_v1',
+      'quickline_pre_cleanup_backup_v1',
+      'quickline_latest_backup_recovery_v1',
+      'quickline_backup_before_demo_cleanup',
+      'qlp_audit_logs_v1',
+      'qlp_last_whatsapp_dispatch_v1',
+      'quickline_last_sync_time_v1',
+      'quickline_last_cloud_test_v1',
+      'quickline_deleted_shops_v1',
+      'qlp_vat_recovery_overrides_v1',
+      'qlp_vat_manual_adjustments_v1',
+    ];
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        for (const k of staticBusinessKeys) {
+          if (localStorage.getItem(k) !== null) {
+            localStorage.removeItem(k);
+            clearedLocalKeys++;
+          }
+        }
+        const dynamicKeys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          if (
+            k.startsWith('quickline_last_invoice_seq_') ||
+            k.startsWith('purchase_bill_att_') ||
+            k.startsWith('temp_') ||
+            k.startsWith('test_') ||
+            k.includes('_cache_')
+          ) {
+            dynamicKeys.push(k);
+          }
+        }
+        for (const k of dynamicKeys) {
+          localStorage.removeItem(k);
+          clearedLocalKeys++;
+        }
+      } catch {
+        // ignore localStorage cleanup errors
+      }
+    }
+
+    if (typeof sessionStorage !== 'undefined') {
+      try {
+        sessionStorage.removeItem('qlp_last_whatsapp_dispatch_v1');
+        const sessionKeys: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (k && (k.startsWith('temp_') || k.includes('_cache_'))) {
+            sessionKeys.push(k);
+          }
+        }
+        sessionKeys.forEach((k) => sessionStorage.removeItem(k));
+      } catch {
+        // ignore sessionStorage cleanup errors
+      }
+    }
+
+    // Build completely clean zero-record business state
     this.state = {
-      products: Array.isArray(recoveryState.products) ? recoveryState.products : [],
-      product_categories: Array.isArray(recoveryState.product_categories) ? recoveryState.product_categories : [],
-      product_brands: Array.isArray(recoveryState.product_brands) ? recoveryState.product_brands : [],
-      product_imei: imeiList,
-      purchases: Array.isArray(recoveryState.purchases) ? recoveryState.purchases : [],
-      purchase_items: Array.isArray(recoveryState.purchase_items) ? recoveryState.purchase_items : [],
-      sales: Array.isArray(recoveryState.sales) ? recoveryState.sales : [],
-      sale_items: Array.isArray(recoveryState.sale_items) ? recoveryState.sale_items : [],
-      customers: Array.isArray(recoveryState.customers) ? recoveryState.customers : [],
-      suppliers: Array.isArray(recoveryState.suppliers) ? recoveryState.suppliers : [],
-      repairs: repList,
-      repair_parts: Array.isArray(recoveryState.repair_parts) ? recoveryState.repair_parts : [],
-      expenses: Array.isArray(recoveryState.expenses) ? recoveryState.expenses : [],
-      payments: Array.isArray(recoveryState.payments) ? recoveryState.payments : [],
-      invoices: Array.isArray(recoveryState.invoices) ? recoveryState.invoices : [],
+      products: [],
+      product_categories:
+        Array.isArray(this.state.product_categories) && this.state.product_categories.length > 0
+          ? this.state.product_categories.map((c) => ({ ...c, productCount: 0 }))
+          : initialCategories.map((c) => ({ ...c, productCount: 0 })),
+      product_brands:
+        Array.isArray(this.state.product_brands) && this.state.product_brands.length > 0
+          ? this.state.product_brands.map((b) => ({ ...b, productCount: 0 }))
+          : initialBrands.map((b) => ({ ...b, productCount: 0 })),
+      product_imei: [],
+      purchases: [],
+      purchase_items: [],
+      sales: [],
+      sale_items: [],
+      customers: [],
+      customer_advances: [],
+      credit_notes: [],
+      business_payments: [],
+      business_orders: [],
+      suppliers: [],
+      supplier_advances: [],
+      repairs: [],
+      repair_parts: [],
+      expenses: [],
+      payments: [],
+      invoices: [],
       users: sanitizedUsers,
-      stock_movements: Array.isArray(recoveryState.stock_movements) ? recoveryState.stock_movements : [],
-      settings: recoveryState.settings || this.state.settings || initialStoreSettings,
-      salesmen: Array.isArray(recoveryState.salesmen) ? recoveryState.salesmen : [],
-      cashOpeningBalance: recoveryState.cashOpeningBalance || 0,
-      bankOpeningBalance: recoveryState.bankOpeningBalance || 0,
-      cashOpeningBalanceSetBy: recoveryState.cashOpeningBalanceSetBy || '',
-      bankOpeningBalanceSetBy: recoveryState.bankOpeningBalanceSetBy || '',
-      cashOpeningBalanceDate: recoveryState.cashOpeningBalanceDate || '',
-      bankOpeningBalanceDate: recoveryState.bankOpeningBalanceDate || '',
+      stock_movements: [],
+      settings: this.state.settings || { ...initialStoreSettings },
+      branches: finalBranches,
+      subscription_plans: sanitizeSubscriptionPlansList(this.state.subscription_plans),
+      custom_roles: Array.isArray(this.state.custom_roles)
+        ? this.state.custom_roles
+            .map((cr) => sanitizeCustomRole(cr))
+            .filter((cr): cr is CustomRole => Boolean(cr))
+        : [],
+      reminder_templates: [],
+      activeShopId: preservedActiveShopId,
+      salesmen: [],
+      cashOpeningBalance: 0,
+      bankOpeningBalance: 0,
+      cashOpeningBalanceSetBy: '',
+      bankOpeningBalanceSetBy: '',
+      cashOpeningBalanceDate: '',
+      bankOpeningBalanceDate: '',
 
-      imeiPhones: imeiList,
-      repairTickets: repList,
+      imeiPhones: [],
+      repairTickets: [],
       staff: sanitizedUsers,
-      accessories: Array.isArray(recoveryState.accessories) ? recoveryState.accessories : [],
-      cloudConfig: recoveryState.cloudConfig || this.state.cloudConfig || initialCloudConfig,
-      activeUserId: 'usr_1',
-      heldCarts: Array.isArray(recoveryState.heldCarts) ? recoveryState.heldCarts : [],
-      held_sales: Array.isArray(recoveryState.held_sales) ? recoveryState.held_sales : [],
-      consignment_stocks: Array.isArray(recoveryState.consignment_stocks) ? recoveryState.consignment_stocks : [],
-      consignment_batches: Array.isArray(recoveryState.consignment_batches) ? recoveryState.consignment_batches : [],
-      consignment_sales: Array.isArray(recoveryState.consignment_sales) ? recoveryState.consignment_sales : [],
-      consignment_settlements: Array.isArray(recoveryState.consignment_settlements) ? recoveryState.consignment_settlements : [],
-      consignment_logs: Array.isArray(recoveryState.consignment_logs) ? recoveryState.consignment_logs : [],
-      branches: branchesList,
-      subscription_plans: sanitizeSubscriptionPlansList(
-        recoveryState.subscription_plans || this.state.subscription_plans
-      ),
-      custom_roles: Array.isArray(recoveryState.custom_roles)
-        ? recoveryState.custom_roles
-            .map((cr: any) => sanitizeCustomRole(cr))
-            .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr))
-        : [],
-      reminder_templates: Array.isArray(recoveryState.reminder_templates)
-        ? recoveryState.reminder_templates
-            .map((rt: any) => sanitizeReminderTemplate(rt))
-            .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt))
-        : [],
-      warranty_replacements: Array.isArray(recoveryState.warranty_replacements)
-        ? recoveryState.warranty_replacements
-        : [],
-      staff_assignment_logs: Array.isArray(recoveryState.staff_assignment_logs)
-        ? recoveryState.staff_assignment_logs
-        : [],
-      bank_accounts: Array.isArray(recoveryState.bank_accounts)
-        ? recoveryState.bank_accounts
-        : [],
-      cheques: Array.isArray(recoveryState.cheques)
-        ? recoveryState.cheques
-        : [],
-      godowns: Array.isArray(recoveryState.godowns)
-        ? recoveryState.godowns
-        : [],
-      stock_transfers: Array.isArray(recoveryState.stock_transfers)
-        ? recoveryState.stock_transfers
-        : [],
-      activeShopId: recoveryState.activeShopId || this.state.activeShopId || 'branch_1',
+      accessories: [],
+      cloudConfig: {
+        ...(this.state.cloudConfig || initialCloudConfig),
+        lastSyncTimestamp: '',
+        pendingChangesCount: 0,
+      },
+      activeUserId: preservedActiveUserId,
+      heldCarts: [],
+      held_sales: [],
+      consignment_stocks: [],
+      consignment_batches: [],
+      consignment_sales: [],
+      consignment_settlements: [],
+      consignment_logs: [],
+      owner_handover_purchases: [],
+      owner_handover_expenses: [],
+      owner_handover_records: [],
+      staff_commission_payments: [],
+      staff_commission_adjustments: [],
+      warranty_replacements: [],
+      staff_assignment_logs: [],
+      bank_accounts: [],
+      cheques: [],
+      godowns: [],
+      stock_transfers: [],
+      deleted_markers: [],
     };
 
-    this.persist();
-    return true;
+    const prevHydrationFlag = this.internalHydrationActive;
+    if (options?.suppressSyncEnqueue !== false) {
+      this.internalHydrationActive = true;
+    }
+    try {
+      this.localRevision = -1; // persist() increments localRevision to 0
+      this.persist();
+      this.localRevision = 0;
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem('quickline_local_revision_v1', '0');
+          localStorage.setItem('quickline_demo_cleanup_done_v1', new Date().toISOString());
+          localStorage.removeItem('quickline_latest_backup_recovery_v1');
+          localStorage.removeItem('quickline_pre_cleanup_backup_v1');
+          localStorage.removeItem('quickline_backup_before_demo_cleanup');
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      this.internalHydrationActive = prevHydrationFlag;
+    }
+
+    this.notify();
+
+    return {
+      success: true,
+      clearedLocalKeys,
+      verification: this.getCleanDataVerificationCounts(),
+    };
+  }
+
+  public resetToDefaultSeed() {
+    return this.resetToFactory();
+  }
+
+  public resetToFactory(): boolean {
+    const res = this.executeCleanBusinessDataReset({ suppressSyncEnqueue: true });
+    return res.success;
   }
 
   // Compatibility method aliases for existing modules

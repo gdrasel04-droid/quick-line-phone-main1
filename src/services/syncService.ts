@@ -13,7 +13,13 @@ import { db, auth, handleFirestoreError, OperationType } from '../firebase';
 import { storage } from './storage';
 import { idbStorage, ShopSyncWatermark } from './idbStorage';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
-import { flushPendingPublicInvoices, getPendingPublicInvoiceCountSync } from './publicInvoiceService';
+import {
+  clearPendingPublicInvoices,
+  collectAllKnownPublicInvoiceIds,
+  flushPendingPublicInvoices,
+  getPendingPublicInvoiceCountSync,
+} from './publicInvoiceService';
+import { clearAuditLogs } from '../utils/auditLogger';
 import { ShopBranch, SubscriptionPlan } from '../types';
 import {
   getTrustedNowMs,
@@ -49,6 +55,20 @@ export interface SyncStatusState {
   largestShardBytes: number;
   migratedLegacySnapshot: boolean;
   error: string | null;
+}
+
+export interface CleanResetResult {
+  success: boolean;
+  cloudCleared: boolean;
+  localCleared: boolean;
+  offlineOrUnauthenticatedSkippedCloud: boolean;
+  deletedStoreSyncDocs: number;
+  resetSequenceDocs: number;
+  deletedPublicInvoices: number;
+  deletedLegacySubDocs: number;
+  clearedLocalKeys: number;
+  verificationCounts: ReturnType<typeof storage.getCleanDataVerificationCounts>;
+  error?: string;
 }
 
 type SyncListener = (state: SyncStatusState) => void;
@@ -96,6 +116,7 @@ class SyncService {
   private remoteManifestShardIdsByScope: Map<string, Set<string>> = new Map();
   private inMemoryShardCache: Map<string, Record<string, any>> = new Map();
   private lastBootUid: string | null = null;
+  private isResetting: boolean = false;
 
   constructor() {
     this.init();
@@ -980,6 +1001,7 @@ class SyncService {
     actionType: 'shop_mutation' | 'settings_update' | 'deletion' | 'full_sync' = 'shop_mutation',
     summary: string = 'Local shop record update'
   ) {
+    if (this.isResetting) return;
     this.hasPendingChanges = true;
     const activeShopId = storage.getActiveShopId() || 'branch_1';
     const revision = storage.getLocalRevision();
@@ -1022,6 +1044,7 @@ class SyncService {
   }
 
   public triggerSync(delayMs: number = 0, options?: { forcePull?: boolean }) {
+    if (this.isResetting) return;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -1762,6 +1785,249 @@ class SyncService {
       if (raw) return JSON.parse(raw);
     } catch {}
     return null;
+  }
+
+  /**
+   * Executes a complete clean business data reset across Firestore, IndexedDB (including sync_queue),
+   * localStorage, sessionStorage, and in-memory state while preserving Firebase config, auth accounts,
+   * Super Admin access, shop registration/settings, custom roles, and subscription plans.
+   */
+  public async performCompleteCloudAndLocalReset(
+    onProgress?: (step: string) => void
+  ): Promise<CleanResetResult> {
+    const authEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+    const isAllowed =
+      storage.isSuperAdmin() ||
+      authEmail === 'gdrasel04@gmail.com' ||
+      authEmail === 'vrsstar8767@gmail.com';
+
+    if (!isAllowed) {
+      return {
+        success: false,
+        cloudCleared: false,
+        localCleared: false,
+        offlineOrUnauthenticatedSkippedCloud: false,
+        deletedStoreSyncDocs: 0,
+        resetSequenceDocs: 0,
+        deletedPublicInvoices: 0,
+        deletedLegacySubDocs: 0,
+        clearedLocalKeys: 0,
+        verificationCounts: storage.getCleanDataVerificationCounts(),
+        error: 'Unauthorized: Complete Clean Data Reset is restricted to Super Admin accounts.',
+      };
+    }
+
+    this.isResetting = true;
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.clearRetryTimer();
+    this.cleanupRealtimeListeners();
+
+    let deletedStoreSyncDocs = 0;
+    let resetSequenceDocs = 0;
+    let deletedPublicInvoices = 0;
+    let deletedLegacySubDocs = 0;
+    let cloudCleared = false;
+    let offlineOrUnauthenticatedSkippedCloud = false;
+    let cloudError: string | undefined;
+
+    try {
+      const knownPublicInvoiceIds = await collectAllKnownPublicInvoiceIds(
+        storage.getState().sales || []
+      );
+      const existingBranches = storage.getAllShopsRaw();
+
+      const canTouchCloud =
+        Boolean(auth.currentUser) &&
+        (typeof navigator === 'undefined' || navigator.onLine);
+
+      if (canTouchCloud && auth.currentUser) {
+        try {
+          // 1. Delete ALL store_sync documents (manifest_*, shard_*, snapshot_*)
+          onProgress?.('Clearing Firebase Firestore store_sync snapshots & shards...');
+          let storeSyncSnap;
+          try {
+            storeSyncSnap = await getDocs(collection(db, 'store_sync'));
+            this.sessionCloudReads += 1;
+          } catch (err) {
+            handleFirestoreError(err, OperationType.LIST, 'store_sync');
+          }
+
+          if (storeSyncSnap && storeSyncSnap.docs.length > 0) {
+            const docs = storeSyncSnap.docs;
+            for (let i = 0; i < docs.length; i += 8) {
+              const batch = docs.slice(i, i + 8);
+              await Promise.all(
+                batch.map(async (d) => {
+                  try {
+                    await deleteDoc(doc(db, 'store_sync', d.id));
+                    this.sessionCloudWrites += 1;
+                    deletedStoreSyncDocs += 1;
+                  } catch (err) {
+                    handleFirestoreError(err, OperationType.DELETE, `store_sync/${d.id}`);
+                  }
+                })
+              );
+            }
+          }
+
+          // 2. Reset all store_sequences invoice counters cleanly (rules allow create/update, not delete)
+          onProgress?.('Resetting Firestore invoice sequences...');
+          try {
+            const seqSnap = await getDocs(collection(db, 'store_sequences'));
+            this.sessionCloudReads += 1;
+            const nowIso = new Date().toISOString();
+            for (const seqDoc of seqSnap.docs) {
+              const seqData = seqDoc.data() || {};
+              const cleanSeq = sanitizeForFirestore({
+                id: seqDoc.id,
+                shopId: String(seqData.shopId || 'branch_1'),
+                ownerId: auth.currentUser.uid,
+                prefix: String(seqData.prefix || 'INV'),
+                lastSeq: 1000,
+                updatedAt: nowIso,
+              });
+              try {
+                await setDoc(doc(db, 'store_sequences', seqDoc.id), cleanSeq, { merge: false });
+                this.sessionCloudWrites += 1;
+                resetSequenceDocs += 1;
+              } catch (err) {
+                handleFirestoreError(err, OperationType.WRITE, `store_sequences/${seqDoc.id}`);
+              }
+            }
+          } catch (err) {
+            handleFirestoreError(err, OperationType.LIST, 'store_sequences');
+          }
+
+          // 3. Delete all known public_invoices documents
+          if (knownPublicInvoiceIds.length > 0) {
+            onProgress?.(`Removing ${knownPublicInvoiceIds.length} public QR invoice receipt(s)...`);
+            for (let i = 0; i < knownPublicInvoiceIds.length; i += 8) {
+              const batch = knownPublicInvoiceIds.slice(i, i + 8);
+              await Promise.all(
+                batch.map(async (pubId) => {
+                  try {
+                    await deleteDoc(doc(db, 'public_invoices', pubId));
+                    this.sessionCloudWrites += 1;
+                    deletedPublicInvoices += 1;
+                  } catch (err: any) {
+                    const msg = String(err?.message || '').toLowerCase();
+                    if (msg.includes('permission') || msg.includes('insufficient')) {
+                      handleFirestoreError(err, OperationType.DELETE, `public_invoices/${pubId}`);
+                    }
+                  }
+                })
+              );
+            }
+          }
+
+          // 4. Best-effort wipe of any legacy business subcollections under registered /shops/{shopId}/...
+          onProgress?.('Checking legacy shop subcollections...');
+          const legacySubcollections = [
+            'products',
+            'product_imei',
+            'purchases',
+            'sales',
+            'customers',
+            'suppliers',
+            'repairs',
+            'expenses',
+            'payments',
+            'invoices',
+            'stock_movements',
+            'godowns',
+            'stock_transfers',
+          ];
+          for (const branch of existingBranches) {
+            if (!branch?.id) continue;
+            for (const subcol of legacySubcollections) {
+              try {
+                const subSnap = await getDocs(collection(db, 'shops', branch.id, subcol));
+                this.sessionCloudReads += 1;
+                for (const subDoc of subSnap.docs) {
+                  await deleteDoc(doc(db, 'shops', branch.id, subcol, subDoc.id));
+                  this.sessionCloudWrites += 1;
+                  deletedLegacySubDocs += 1;
+                }
+              } catch {
+                // Subcollection may be unused or inaccessible; skip gracefully
+              }
+            }
+          }
+
+          cloudCleared = true;
+        } catch (err: any) {
+          cloudError = err?.message || 'Cloud Firestore cleanup failed.';
+        }
+      } else {
+        offlineOrUnauthenticatedSkippedCloud = true;
+      }
+
+      // 5. Wipe all IndexedDB stores (including pending sync_queue & sync_meta), audit logs, public queues & localStorage
+      onProgress?.('Clearing IndexedDB stores, pending sync queue, and local caches...');
+      clearAuditLogs();
+      clearPendingPublicInvoices();
+      await idbStorage.clearAllDataForCleanReset();
+
+      onProgress?.('Resetting all in-memory & localStorage business collections...');
+      const localReset = storage.executeCleanBusinessDataReset({ suppressSyncEnqueue: true });
+      await storage.flushIndexedDB();
+
+      // Clear all SyncService in-memory caches and reset pending queue flags
+      this.inMemoryShardCache.clear();
+      this.remoteManifestShardIdsByScope.clear();
+      this.primedManifestScopes.clear();
+      this.cachedOwnerIdByDoc.clear();
+      this.hasPendingChanges = false;
+      this.hasPendingSyncRequest = false;
+      this.pendingForcePull = false;
+      this.pendingQueueCount = 0;
+      this.retryAttemptCount = 0;
+      this.activeShardsCount = 0;
+      this.largestShardBytes = 0;
+      this.migratedLegacySnapshot = false;
+      this.lastManifestPublishedAt = null;
+      this.lastSyncTime = null;
+      this.lastPullTime = null;
+      this.error = cloudError || null;
+
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.removeItem('quickline_pending_sync_v1');
+          localStorage.removeItem('quickline_sync_arch_meta_v2');
+          localStorage.removeItem('quickline_pending_public_invoices_v1');
+          localStorage.removeItem('quickline_last_sync_time_v1');
+        } catch {}
+      }
+
+      await idbStorage.refreshDiagnostics();
+
+      const verificationCounts = storage.getCleanDataVerificationCounts();
+      const overallSuccess =
+        localReset.success &&
+        verificationCounts.totalBusinessRecords === 0 &&
+        (!canTouchCloud || cloudCleared);
+
+      return {
+        success: overallSuccess,
+        cloudCleared,
+        localCleared: localReset.success,
+        offlineOrUnauthenticatedSkippedCloud,
+        deletedStoreSyncDocs,
+        resetSequenceDocs,
+        deletedPublicInvoices,
+        deletedLegacySubDocs,
+        clearedLocalKeys: localReset.clearedLocalKeys,
+        verificationCounts,
+        error: cloudError,
+      };
+    } finally {
+      this.isResetting = false;
+      this.setupRealtimeListeners();
+      this.notify();
+    }
   }
 }
 

@@ -455,3 +455,65 @@ export async function flushPendingPublicInvoices(): Promise<void> {
     // ignore
   }
 }
+
+/**
+ * Collects all known public_invoices document IDs from sales and pending local/IDB queues
+ * so they can be deleted individually from Firestore (where collection list is disallowed).
+ */
+export async function collectAllKnownPublicInvoiceIds(sales: Sale[]): Promise<string[]> {
+  const ids = new Set<string>();
+  if (Array.isArray(sales)) {
+    for (const s of sales) {
+      if (!s) continue;
+      if (s.publicQrId && isValidPublicInvoiceId(s.publicQrId)) {
+        ids.add(s.publicQrId);
+      }
+      if (s.invoiceNumber) {
+        const shopId = sanitizePublicIdSegment(s.shopId || 'branch_1', 128);
+        const saleId = sanitizePublicIdSegment(s.id || s.invoiceNumber, 128);
+        const { publicQrId } = resolvePublicInvoiceCredentials({
+          shopId,
+          saleId,
+          invoiceNumber: s.invoiceNumber,
+          dateSeed: s.createdAt || s.date || '',
+          publicQrId: s.publicQrId,
+          publicQrToken: s.publicQrToken,
+        });
+        if (publicQrId && isValidPublicInvoiceId(publicQrId)) {
+          ids.add(publicQrId);
+        }
+      }
+    }
+  }
+  const lsMap = readLocalPendingMap();
+  for (const key of Object.keys(lsMap)) {
+    if (isValidPublicInvoiceId(key)) ids.add(key);
+  }
+  try {
+    const idbMap = await idbStorage.loadPendingPublicInvoices();
+    for (const key of Object.keys(idbMap)) {
+      if (isValidPublicInvoiceId(key)) ids.add(key);
+    }
+  } catch {
+    // ignore
+  }
+  return Array.from(ids);
+}
+
+/**
+ * Clears all pending public invoice publish queues and in-memory caches.
+ */
+export function clearPendingPublicInvoices(): void {
+  lastPublishedDigestById.clear();
+  publishedCreatedAtById.clear();
+  inFlightPublishes.clear();
+  lastPendingPublicCount = 0;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(PENDING_PUBLIC_INVOICES_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  void idbStorage.savePendingPublicInvoices({});
+}

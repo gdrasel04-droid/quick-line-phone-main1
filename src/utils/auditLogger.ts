@@ -133,6 +133,22 @@ export function getExplicitAuditLogs(targetShopId?: string): AuditLogEntry[] {
 }
 
 /**
+ * Clears all persisted and cached audit logs during a full clean data reset.
+ */
+export function clearAuditLogs(): void {
+  cachedIdbLogs = [];
+  auditHydrated = true;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(AUDIT_LOGS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  void idbStorage.saveAuditLogs([]);
+}
+
+/**
  * Builds a unified, complete read-only compliance audit trail merging explicit
  * immutable audit events with operational records scoped strictly by shopId.
  */

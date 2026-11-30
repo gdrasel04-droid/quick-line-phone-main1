@@ -13,10 +13,11 @@ import {
   WifiOff,
   Layers,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { useSyncStatus } from '../../hooks/useSyncStatus';
-import { syncService } from '../../services/syncService';
+import { syncService, CleanResetResult } from '../../services/syncService';
 import { idbStorage, IDBDiagnostics } from '../../services/idbStorage';
 import { pwaService, PWAOfflineStatus } from '../../services/pwaService';
 import { PWAInstallButton } from '../../components/common/PWAInstallButton';
@@ -37,6 +38,13 @@ export const BackupView: React.FC = () => {
   const [idbDiag, setIdbDiag] = useState<IDBDiagnostics>(() => idbStorage.getDiagnostics());
   const [pwaStatus, setPwaStatus] = useState<PWAOfflineStatus>(() => pwaService.getStatus());
   const [checkingCache, setCheckingCache] = useState(false);
+  const [cleanResetModalOpen, setCleanResetModalOpen] = useState(false);
+  const [cleanResetConfirmText, setCleanResetConfirmText] = useState('');
+  const [isRunningCleanReset, setIsRunningCleanReset] = useState(false);
+  const [cleanResetStep, setCleanResetStep] = useState('');
+  const [cleanResetResult, setCleanResetResult] = useState<CleanResetResult | null>(null);
+  const isSuperAdmin = storage.isSuperAdmin();
+  const verificationCounts = storage.getCleanDataVerificationCounts();
 
   useEffect(() => {
     const unsubIdb = idbStorage.subscribe((diag) => setIdbDiag(diag));
@@ -116,6 +124,41 @@ export const BackupView: React.FC = () => {
       await idbStorage.refreshDiagnostics();
     } finally {
       setCheckingCache(false);
+    }
+  };
+
+  const handleConfirmCleanDataReset = async () => {
+    if (cleanResetConfirmText.trim().toUpperCase() !== 'RESET') {
+      setErrorMessage('Please type RESET to confirm the complete clean data reset.');
+      return;
+    }
+    setErrorMessage(null);
+    setRestoreMessage(null);
+    setIsRunningCleanReset(true);
+    setCleanResetStep('Starting complete cloud and offline data reset...');
+    try {
+      const result = await syncService.performCompleteCloudAndLocalReset((step) => {
+        setCleanResetStep(step);
+      });
+      await idbStorage.refreshDiagnostics();
+      setCleanResetResult(result);
+      setCleanResetModalOpen(false);
+      setCleanResetConfirmText('');
+      if (result.success) {
+        setRestoreMessage(
+          `Complete Clean Data Reset finished: 0 business records remain, pending sync queue cleared (0 ops), ${result.deletedStoreSyncDocs} Firestore snapshot/shard doc(s) deleted.`
+        );
+      } else {
+        setErrorMessage(
+          result.error ||
+            'Clean reset completed locally, but cloud Firestore cleanup could not finish. Reconnect as Super Admin and retry.'
+        );
+      }
+    } catch (err: any) {
+      setErrorMessage(err?.message || 'Failed to complete clean data reset.');
+    } finally {
+      setIsRunningCleanReset(false);
+      setCleanResetStep('');
     }
   };
 
@@ -438,6 +481,171 @@ export const BackupView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Super Admin Complete Clean Data Reset (Zero Demo / Test Records) */}
+      {isSuperAdmin && (
+        <div className="bg-rose-50/70 p-5 rounded-2xl border border-rose-200 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-rose-200/70">
+            <div className="flex items-center gap-2">
+              <Trash2 className="w-4 h-4 text-rose-600" />
+              <h3 className="font-bold text-sm text-rose-950">
+                Complete Clean Data Reset (Pre-Launch Zero-Data Wipe)
+              </h3>
+            </div>
+            <span className="text-[10px] font-bold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 uppercase">
+              Super Admin Only
+            </span>
+          </div>
+
+          <p className="text-xs text-rose-900 leading-relaxed">
+            Permanently deletes all demo, test, sample, temporary, and business records across Firebase Firestore (<code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code>, invoice sequences), IndexedDB, localStorage, sessionStorage, audit logs, and clears all <strong>{sync.pendingQueueCount}</strong> pending sync operation(s). Preserves Firebase Config, Auth users, Super Admin access, shop registrations, custom roles, and subscription plans.
+          </p>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px]">
+            <div className="p-2.5 rounded-xl bg-white border border-rose-200">
+              <div className="text-slate-500">Total Business Records</div>
+              <div className="font-mono font-bold text-sm text-slate-900">
+                {verificationCounts.totalBusinessRecords}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white border border-rose-200">
+              <div className="text-slate-500">Pending Sync Queue</div>
+              <div className="font-mono font-bold text-sm text-slate-900">
+                {sync.pendingQueueCount}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white border border-rose-200">
+              <div className="text-slate-500">Deleted Markers / Tombstones</div>
+              <div className="font-mono font-bold text-sm text-slate-900">
+                {verificationCounts.deletedMarkers}
+              </div>
+            </div>
+            <div className="p-2.5 rounded-xl bg-white border border-rose-200">
+              <div className="text-slate-500">Preserved Config (Users / Shops)</div>
+              <div className="font-mono font-bold text-sm text-emerald-700">
+                {verificationCounts.preservedUsers} / {verificationCounts.preservedShops}
+              </div>
+            </div>
+          </div>
+
+          {cleanResetResult && (
+            <div className="p-3.5 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
+              <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                <CheckCircle2
+                  className={`w-4 h-4 ${
+                    cleanResetResult.success ? 'text-emerald-600' : 'text-amber-600'
+                  }`}
+                />
+                <span>Clean Data Reset Verification Report</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[11px] text-slate-700">
+                <div>Products: {cleanResetResult.verificationCounts.products}</div>
+                <div>IMEIs: {cleanResetResult.verificationCounts.imeiPhones}</div>
+                <div>Customers: {cleanResetResult.verificationCounts.customers}</div>
+                <div>Suppliers: {cleanResetResult.verificationCounts.suppliers}</div>
+                <div>Sales/Invoices: {cleanResetResult.verificationCounts.sales}</div>
+                <div>Purchases: {cleanResetResult.verificationCounts.purchases}</div>
+                <div>Expenses/Pay: {cleanResetResult.verificationCounts.expenses + cleanResetResult.verificationCounts.payments}</div>
+                <div>Repairs/Warr: {cleanResetResult.verificationCounts.repairs + cleanResetResult.verificationCounts.warrantyReplacements}</div>
+                <div>Salesmen: {cleanResetResult.verificationCounts.salesmen}</div>
+                <div>Godowns/Trans: {cleanResetResult.verificationCounts.godowns + cleanResetResult.verificationCounts.stockTransfers}</div>
+                <div>Pending Queue: {sync.pendingQueueCount}</div>
+                <div>Firestore Deleted: {cleanResetResult.deletedStoreSyncDocs + cleanResetResult.deletedPublicInvoices + cleanResetResult.deletedLegacySubDocs}</div>
+              </div>
+              {cleanResetResult.offlineOrUnauthenticatedSkippedCloud && (
+                <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  Local IndexedDB &amp; browser storage were wiped, but Firestore cloud wipe was skipped because you are offline or not signed into Firebase Auth. Sign in online as Super Admin and run again to wipe cloud collections.
+                </div>
+              )}
+            </div>
+          )}
+
+          <div>
+            <button
+              type="button"
+              onClick={() => {
+                setCleanResetConfirmText('');
+                setCleanResetModalOpen(true);
+              }}
+              className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 active:scale-98"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>Execute Complete Clean Data Reset</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* In-App Clean Reset Confirmation Modal */}
+      {cleanResetModalOpen && isSuperAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center border border-rose-200 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-base text-slate-900">
+                  Confirm Complete Clean Data Reset
+                </h3>
+                <p className="text-xs text-rose-600 font-semibold">
+                  Zero Demo Data • Clear Cloud &amp; Local Pending Queue
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+              <p className="font-bold">This action permanently removes all business data:</p>
+              <p>
+                • Deletes Firestore <code className="bg-rose-100 px-1 rounded">store_sync</code>, <code className="bg-rose-100 px-1 rounded">public_invoices</code> &amp; resets sequences<br />
+                • Wipes IndexedDB, localStorage, audit logs &amp; all {sync.pendingQueueCount} pending queue ops<br />
+                • Zeroes all business modules (0 records, 0 auto-seeding)<br />
+                • Keeps Firebase config, Auth accounts, roles, plans &amp; shop registrations
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                Type <span className="font-mono text-rose-600">RESET</span> to confirm:
+              </label>
+              <input
+                type="text"
+                value={cleanResetConfirmText}
+                onChange={(e) => setCleanResetConfirmText(e.target.value)}
+                placeholder="RESET"
+                disabled={isRunningCleanReset}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+            </div>
+
+            {isRunningCleanReset && cleanResetStep && (
+              <div className="text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-xl px-3 py-2">
+                {cleanResetStep}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setCleanResetModalOpen(false)}
+                disabled={isRunningCleanReset}
+                className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCleanDataReset}
+                disabled={isRunningCleanReset || cleanResetConfirmText.trim().toUpperCase() !== 'RESET'}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold text-xs shadow-xs transition-all cursor-pointer disabled:cursor-not-allowed flex items-center gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isRunningCleanReset ? 'Resetting...' : 'Wipe All Business Data'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

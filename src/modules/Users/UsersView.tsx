@@ -325,33 +325,33 @@ export const UsersView: React.FC = () => {
     };
   };
 
-  const handleConfirmFactoryReset = () => {
+  const handleConfirmFactoryReset = async () => {
     const currentEmail = (activeUser?.email || firebaseUser?.email || '').trim().toLowerCase();
-    if (currentEmail !== 'gdrasel04@gmail.com') {
+    if (!isSuperAdminEmail(currentEmail) && !isSuperAdmin) {
       setToast({
-        message: 'Unauthorized: Factory Reset is available only to gdrasel04@gmail.com.',
+        message: 'Unauthorized: Clean Data Reset is available only to Super Admin accounts.',
         type: 'error',
       });
       return;
     }
     setIsResettingFactory(true);
     try {
-      const success = storage.resetToFactory();
+      const result = await syncService.performCompleteCloudAndLocalReset();
       setFactoryResetModalOpen(false);
-      if (success) {
+      if (result.success) {
         setToast({
-          message: 'Latest valid backup state restored successfully. Recovery source preserved.',
+          message: `Clean Data Reset complete: All business/demo records & ${result.deletedStoreSyncDocs} Firestore snapshot docs cleared (0 pending ops).`,
           type: 'success',
         });
       } else {
         setToast({
-          message: 'Factory Reset failed: Access restricted to gdrasel04@gmail.com.',
+          message: result.error || 'Clean Data Reset finished locally; check Firestore sign-in for cloud wipe.',
           type: 'error',
         });
       }
     } catch (err: any) {
       setToast({
-        message: err?.message || 'Failed to perform factory reset.',
+        message: err?.message || 'Failed to perform clean data reset.',
         type: 'error',
       });
     } finally {
@@ -2952,21 +2952,21 @@ export const UsersView: React.FC = () => {
               </div>
             </div>
 
-            {/* Super Admin Danger Zone: Factory Reset */}
+            {/* Super Admin Danger Zone: Complete Clean Data Reset */}
             {isSuperAdmin && (
               <div className="bg-rose-50/60 p-5 rounded-2xl border border-rose-200 shadow-xs space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2 text-rose-800 font-bold text-sm">
                     <AlertTriangle className="w-4 h-4 text-rose-600" />
-                    <span>Factory Reset Data</span>
+                    <span>Complete Clean Data Reset</span>
                   </div>
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 uppercase flex items-center gap-1">
                     <Shield className="w-3 h-3 text-purple-600" />
-                    gdrasel04@gmail.com Only
+                    Super Admin Only
                   </span>
                 </div>
                 <p className="text-xs text-rose-700 leading-relaxed">
-                  Restore system records from the latest valid backup state without demo or seed data. Preserves the latest backup as the recovery source. Restricted exclusively to gdrasel04@gmail.com.
+                  Deletes all business, demo, and test records from Firestore, IndexedDB, localStorage, and clears the pending sync queue while preserving Auth accounts, roles, subscription plans, and shop configuration.
                 </p>
                 <div>
                   <button
@@ -2975,7 +2975,7 @@ export const UsersView: React.FC = () => {
                     className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 active:scale-98"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>Reset to Factory (Restore Latest Backup)</span>
+                    <span>Clean Reset System Data (Zero Demo Data)</span>
                   </button>
                 </div>
               </div>
@@ -3643,7 +3643,7 @@ export const UsersView: React.FC = () => {
         </div>
       )}
 
-      {/* Super Admin Factory Reset Confirmation Modal */}
+      {/* Super Admin Complete Clean Data Reset Confirmation Modal */}
       {factoryResetModalOpen && isSuperAdmin && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
@@ -3652,17 +3652,17 @@ export const UsersView: React.FC = () => {
                 <AlertTriangle className="w-5 h-5" />
               </div>
               <div>
-                <h3 className="font-bold text-base text-slate-900">Reset System Database</h3>
-                <p className="text-xs text-rose-600 font-semibold">Super Admin Factory Reset (gdrasel04@gmail.com)</p>
+                <h3 className="font-bold text-base text-slate-900">Clean Reset System Database</h3>
+                <p className="text-xs text-rose-600 font-semibold">Super Admin Clean Reset (Zero Demo Data)</p>
               </div>
             </div>
 
             <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs mb-4 space-y-2">
               <p className="text-rose-900 font-bold">
-                Restore database from the latest valid backup state?
+                Wipe all business, demo &amp; pending sync data to zero?
               </p>
               <p className="text-rose-700 leading-relaxed">
-                This restores records from the latest valid backup recovery source. Demo or seed data will not be restored, and no demo products, customers, or parties will be recreated. The latest backup will be preserved as the recovery source.
+                This permanently deletes all Firestore business shards/manifests, resets invoice sequences, clears IndexedDB &amp; pending sync queue operations, and zeroes all business modules while preserving Auth accounts, Super Admin access, shops, roles, and plans.
               </p>
             </div>
 
@@ -3682,7 +3682,7 @@ export const UsersView: React.FC = () => {
                 className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>{isResettingFactory ? 'Resetting...' : 'Confirm Factory Reset'}</span>
+                <span>{isResettingFactory ? 'Resetting...' : 'Confirm Clean Reset'}</span>
               </button>
             </div>
           </div>

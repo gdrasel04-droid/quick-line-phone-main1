@@ -702,6 +702,73 @@ class IndexedDBStorageManager {
     }
     return ok;
   }
+
+  /**
+   * Completely wipes all IndexedDB stores (app_state, shop_partitions, sync_queue, sync_meta)
+   * and clears purchase attachment fallback keys during a full Super Admin clean data reset.
+   */
+  public async clearAllDataForCleanReset(): Promise<boolean> {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('purchase_bill_att_')) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => localStorage.removeItem(k));
+      } catch {
+        // ignore localStorage cleanup errors
+      }
+    }
+
+    const database = await this.openDatabase();
+    if (!database) {
+      this.cachedPartitionIds = [];
+      this.cachedPendingCount = 0;
+      this.lastPersistedAt = null;
+      this.notify();
+      return false;
+    }
+
+    const ok = await new Promise<boolean>((resolve) => {
+      try {
+        const tx = database.transaction(
+          [
+            IDB_STORES.APP_STATE,
+            IDB_STORES.SHOP_PARTITIONS,
+            IDB_STORES.SYNC_QUEUE,
+            IDB_STORES.SYNC_META,
+          ],
+          'readwrite'
+        );
+        tx.objectStore(IDB_STORES.APP_STATE).clear();
+        tx.objectStore(IDB_STORES.SHOP_PARTITIONS).clear();
+        tx.objectStore(IDB_STORES.SYNC_QUEUE).clear();
+        tx.objectStore(IDB_STORES.SYNC_META).clear();
+
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => {
+          this.lastError = tx.error?.message || 'Failed to clear IndexedDB stores.';
+          resolve(false);
+        };
+        tx.onabort = () => resolve(false);
+      } catch (err: any) {
+        this.lastError = err?.message || 'IndexedDB clear transaction error.';
+        resolve(false);
+      }
+    });
+
+    this.cachedPartitionIds = [];
+    this.cachedPendingCount = 0;
+    this.lastPersistedAt = null;
+    if (ok) {
+      this.lastError = null;
+    }
+    this.notify();
+    return ok;
+  }
 }
 
 export const idbStorage = new IndexedDBStorageManager();
