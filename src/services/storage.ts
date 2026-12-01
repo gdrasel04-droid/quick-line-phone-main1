@@ -1148,7 +1148,7 @@ export function getRolePermissionsForUser(user?: UserStaff | null): RolePermissi
       canManageRepairs: true,
       canAccessFieldSales: true,
       canBackup: true,
-      canFactoryReset: email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com',
+      canFactoryReset: email === 'gdrasel04@gmail.com',
       canViewProfitAndCost: true,
       canEditProductPricesAndStock: true,
       actions: { view: true, create: true, edit: true, delete: true },
@@ -1674,16 +1674,20 @@ function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
       const normName = (u.name || '').trim().toLowerCase();
       const normUser = (u.username || '').trim().toLowerCase();
       const normEmail = (u.email || '').trim().toLowerCase();
+      if (normEmail === 'gdrasel04@gmail.com') {
+        return true;
+      }
       if (
+        normEmail === 'quicklinephone@gmail.com' ||
         DEMO_USER_NAMES.has(normName) ||
-        DEMO_USERNAMES.has(normUser) ||
+        DEMO_USER_NAMES.has(normUser) ||
         DEMO_USER_EMAILS.has(normEmail)
       ) {
         return false;
       }
       return true;
     })
-    .map((u) => {
+    .map((u, idx) => {
       const email = (u.email || '').trim().toLowerCase();
       let role = normalizeUserRole(u.role);
       if (email === 'gdrasel04@gmail.com') {
@@ -1691,23 +1695,26 @@ function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
       } else if (role === 'super_admin') {
         role = 'admin';
       }
+      const safeId =
+        email !== 'gdrasel04@gmail.com' && u.id === 'usr_1'
+          ? `usr_staff_${idx}_${Math.abs(email.length)}`
+          : u.id;
       return {
         ...u,
+        id: safeId,
         role,
       };
     });
 
   const existingSuperAdminIdx = filtered.findIndex(
-    (u) =>
-      (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com' ||
-      (u.id === 'usr_1' && (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com')
+    (u) => (u.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com'
   );
 
   if (existingSuperAdminIdx >= 0) {
     const existing = filtered[existingSuperAdminIdx];
     filtered[existingSuperAdminIdx] = {
       ...existing,
-      id: existing.id || 'usr_1',
+      id: 'usr_1',
       name: 'Rasel',
       username:
         existing.username && !DEMO_USERNAMES.has(existing.username.toLowerCase())
@@ -1718,7 +1725,7 @@ function sanitizeUsersList(rawUsers?: UserStaff[]): UserStaff[] {
       phone: existing.phone ?? superAdminDefault.phone,
       active: true,
       avatarColor: existing.avatarColor || 'bg-purple-600',
-      shopId: existing.shopId || 'all',
+      shopId: 'all',
     };
     return filtered;
   }
@@ -4283,7 +4290,26 @@ export class StorageRepository {
       );
     }
     if (cloudData.users) {
-      this.state.users = mergeRecords('users', this.state.users || [], cloudData.users, (u) => (u.email ? u.email.trim().toLowerCase() : undefined));
+      const sanitizedCloudUsers = Array.isArray(cloudData.users)
+        ? cloudData.users
+            .filter((u: any) => {
+              if (!u) return false;
+              const uEmail = String(u.email || '').trim().toLowerCase();
+              return uEmail !== 'quicklinephone@gmail.com';
+            })
+            .map((u: any, idx: number) => {
+              const uEmail = String(u.email || '').trim().toLowerCase();
+              if (uEmail === 'gdrasel04@gmail.com') {
+                return { ...u, id: 'usr_1', role: 'super_admin', shopId: 'all' };
+              }
+              return {
+                ...u,
+                id: u.id === 'usr_1' ? `usr_cloud_${idx}` : u.id,
+                role: u.role === 'super_admin' ? 'admin' : u.role,
+              };
+            })
+        : [];
+      this.state.users = mergeRecords('users', this.state.users || [], sanitizedCloudUsers, (u) => (u.email ? u.email.trim().toLowerCase() : undefined));
       this.state.users = sanitizeUsersList(this.state.users);
       this.state.staff = this.state.users;
     }
@@ -5117,7 +5143,7 @@ export class StorageRepository {
       this.state.users[0] ||
       initialStaff[0];
     const email = (resolved.email || '').trim().toLowerCase();
-    const isSuperAdminAccount = email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com';
+    const isSuperAdminAccount = email === 'gdrasel04@gmail.com';
     const normalizedRole = normalizeUserRole(resolved.role);
     const effectiveRole = isSuperAdminAccount
       ? 'super_admin'
@@ -5162,7 +5188,7 @@ export class StorageRepository {
   public canFactoryReset(user?: UserStaff | null): boolean {
     const target = user || this.getActiveUser();
     const email = (target?.email || '').trim().toLowerCase();
-    return email === 'gdrasel04@gmail.com' || email === 'vrsstar8767@gmail.com';
+    return email === 'gdrasel04@gmail.com';
   }
 
   public isUserShopDeactivated(userOrEmail?: UserStaff | string | null): boolean {
@@ -5256,7 +5282,7 @@ export class StorageRepository {
 
     if (typeof target === 'string') {
       cleanEmail = target.trim().toLowerCase();
-      if (cleanEmail === 'gdrasel04@gmail.com' || cleanEmail === 'vrsstar8767@gmail.com') {
+      if (cleanEmail === 'gdrasel04@gmail.com') {
         return null;
       }
       const found = (this.state.users || []).find(
@@ -5276,7 +5302,6 @@ export class StorageRepository {
       if (
         this.isSuperAdmin(target) ||
         cleanEmail === 'gdrasel04@gmail.com' ||
-        cleanEmail === 'vrsstar8767@gmail.com' ||
         target.role === 'super_admin' ||
         shopId === 'all'
       ) {
@@ -17071,8 +17096,11 @@ export class StorageRepository {
     const isSuper = this.isSuperAdmin();
     const activeUser = this.getActiveUser();
     const cleanEmail = (user.email || '').trim().toLowerCase();
+    if (cleanEmail === 'quicklinephone@gmail.com') {
+      throw new Error('The removed account (quicklinephone@gmail.com) cannot be recreated.');
+    }
     let normalizedRole = normalizeUserRole(user.role);
-    // Super Admin role is permanently locked: only global Super Admin emails can ever be Super Admin
+    // Super Admin role is permanently locked: only global Super Admin email can ever be Super Admin
     if (normalizedRole === 'super_admin' && !isSuperAdminIdentityEmail(cleanEmail)) {
       normalizedRole = 'admin';
     }
@@ -18607,11 +18635,7 @@ export class StorageRepository {
       const name = (u.name || '').trim().toLowerCase();
 
       // Permanent Super Admin protection
-      if (
-        email === 'gdrasel04@gmail.com' ||
-        email === 'vrsstar8767@gmail.com' ||
-        u.id === 'usr_1'
-      ) {
+      if (email === 'gdrasel04@gmail.com') {
         preservedUsers.push(`${u.name} (${u.email}) [Super Admin]`);
         return false;
       }
@@ -19940,9 +19964,7 @@ export class StorageRepository {
     const authEmail = (auth?.currentUser?.email || '').trim().toLowerCase();
     const isAllowed =
       email === 'gdrasel04@gmail.com' ||
-      email === 'vrsstar8767@gmail.com' ||
       authEmail === 'gdrasel04@gmail.com' ||
-      authEmail === 'vrsstar8767@gmail.com' ||
       this.isSuperAdmin();
 
     if (!isAllowed) {

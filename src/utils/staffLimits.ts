@@ -3,7 +3,7 @@ import { ShopBranch, StaffLimitType, UserStaff } from '../types';
 export const STAFF_LIMIT_EXCEEDED_MESSAGE =
   'Staff account limit reached. Please contact Super Admin to increase your staff limit.';
 
-export const SUPER_ADMIN_LOCKED_EMAILS = ['gdrasel04@gmail.com', 'vrsstar8767@gmail.com'];
+export const SUPER_ADMIN_LOCKED_EMAILS = ['gdrasel04@gmail.com'];
 
 export type ShopStaffLimitStatus = 'available' | 'full' | 'over_limit' | 'unlimited';
 

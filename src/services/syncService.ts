@@ -66,6 +66,8 @@ export interface SyncStatusState {
 }
 
 export const CLEAN_RESET_CHECKPOINT_KEY = 'quickline_clean_reset_checkpoint_v1';
+export const CLEAN_RESET_LOCK_KEY = 'quickline_factory_reset_lock_v1';
+export const CLEAN_RESET_BROADCAST_CHANNEL = 'quickline_factory_reset_v1';
 
 export type CleanResetStageId =
   | 'auth_check'
@@ -94,7 +96,7 @@ export interface CleanResetStageInfo {
 }
 
 export interface CleanResetCheckpoint {
-  version: 2;
+  version: 3;
   resetId: string;
   startedAt: string;
   updatedAt: string;
@@ -135,6 +137,8 @@ export interface CleanResetCheckpoint {
   deletedUserEmails: string[];
   adminsSweepDone?: boolean;
   deletedAdminDocsCount: number;
+  extraRootCollectionsSweepDone?: boolean;
+  deletedExtraCollectionDocsCount?: number;
   initialPendingQueueCount: number;
   clearedLocalKeys: number;
 }
@@ -247,11 +251,99 @@ class SyncService {
   private inMemoryShardCache: Map<string, Record<string, any>> = new Map();
   private lastBootUid: string | null = null;
   private isResetting: boolean = false;
+  private externalResetLockActive: boolean = false;
+  private resetChannel: BroadcastChannel | null = null;
   private activeResetPromise: Promise<CleanResetResult> | null = null;
   private activeResetProgress: CleanResetProgress | null = null;
 
   constructor() {
     this.init();
+  }
+
+  private isResetLockActive(): boolean {
+    if (this.isResetting || this.externalResetLockActive || this.hasIncompleteCleanResetCheckpoint()) {
+      return true;
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem(CLEAN_RESET_LOCK_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const startedAtMs = Number(parsed?.startedAtMs || 0);
+          if (parsed?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
+            return true;
+          }
+          localStorage.removeItem(CLEAN_RESET_LOCK_KEY);
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  private handleRemoteResetSignal(msg: { type?: string; resetId?: string }) {
+    if (!msg || !msg.type) return;
+    if (msg.type === 'RESET_STARTED') {
+      this.externalResetLockActive = true;
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      this.clearRetryTimer();
+      this.cleanupRealtimeListeners();
+      this.hasPendingChanges = false;
+      this.hasPendingSyncRequest = false;
+      this.pendingQueueCount = 0;
+      this.notify();
+    } else if (msg.type === 'RESET_COMPLETED') {
+      this.externalResetLockActive = false;
+      if (this.debounceTimer) {
+        clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      this.clearRetryTimer();
+      this.cleanupRealtimeListeners();
+      try {
+        storage.executeCleanBusinessDataReset({ suppressSyncEnqueue: true });
+      } catch {}
+      this.inMemoryShardCache.clear();
+      this.remoteManifestShardIdsByScope.clear();
+      this.primedManifestScopes.clear();
+      this.cachedOwnerIdByDoc.clear();
+      this.hasPendingChanges = false;
+      this.hasPendingSyncRequest = false;
+      this.pendingForcePull = false;
+      this.pendingQueueCount = 0;
+      this.retryAttemptCount = 0;
+      this.activeShardsCount = 0;
+      this.largestShardBytes = 0;
+      this.migratedLegacySnapshot = false;
+      this.lastManifestPublishedAt = null;
+      this.lastSyncTime = null;
+      this.lastPullTime = null;
+      this.error = null;
+      this.notify();
+    } else if (msg.type === 'RESET_ABORTED') {
+      this.externalResetLockActive = false;
+      this.notify();
+    }
+  }
+
+  private broadcastResetSignal(type: 'RESET_STARTED' | 'RESET_COMPLETED' | 'RESET_ABORTED', resetId: string) {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        if (type === 'RESET_STARTED') {
+          localStorage.setItem(
+            CLEAN_RESET_LOCK_KEY,
+            JSON.stringify({ active: true, resetId, startedAtMs: Date.now() })
+          );
+        } else {
+          localStorage.removeItem(CLEAN_RESET_LOCK_KEY);
+        }
+      } catch {}
+    }
+    try {
+      this.resetChannel?.postMessage({ type, resetId });
+    } catch {}
   }
 
   private init() {
@@ -279,9 +371,29 @@ class SyncService {
 
     // Hydrate durable pending queue & v2 shard watermarks from IndexedDB
     if (typeof window !== 'undefined') {
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          this.resetChannel = new BroadcastChannel(CLEAN_RESET_BROADCAST_CHANNEL);
+          this.resetChannel.onmessage = (ev) => {
+            this.handleRemoteResetSignal(ev?.data || {});
+          };
+        } catch {}
+      }
+
+      window.addEventListener('storage', (ev) => {
+        if (ev.key === CLEAN_RESET_LOCK_KEY) {
+          if (ev.newValue) {
+            this.handleRemoteResetSignal({ type: 'RESET_STARTED' });
+          } else if (this.externalResetLockActive) {
+            this.handleRemoteResetSignal({ type: 'RESET_COMPLETED' });
+          }
+        }
+      });
+
       void this.hydrateQueueStateFromIdb();
 
       window.addEventListener('online', () => {
+        if (this.isResetLockActive()) return;
         this.isOnline = true;
         this.error = null;
         this.retryAttemptCount = 0;
@@ -299,6 +411,7 @@ class SyncService {
 
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
+          if (this.isResetLockActive()) return;
           if (document.visibilityState === 'visible' && navigator.onLine) {
             this.isOnline = true;
             if (this.hasPendingChanges || this.pendingQueueCount > 0) {
@@ -311,6 +424,7 @@ class SyncService {
 
       // Safety fallback check: sync every 60s only if online and pending changes exist
       this.periodicTimer = setInterval(() => {
+        if (this.isResetLockActive()) return;
         if (this.isOnline && !this.isSyncing && (this.hasPendingChanges || this.pendingQueueCount > 0)) {
           void this.syncWithFirebase();
         }
@@ -427,12 +541,12 @@ class SyncService {
         }
       }
 
-      if (items.length > 0 && !this.hasIncompleteCleanResetCheckpoint()) {
+      if (items.length > 0 && !this.isResetLockActive()) {
         this.hasPendingChanges = true;
         try {
           localStorage.setItem('quickline_pending_sync_v1', 'true');
         } catch {}
-        if (this.isOnline && auth.currentUser && !this.isSyncing && !this.isResetting) {
+        if (this.isOnline && auth.currentUser && !this.isSyncing) {
           this.triggerSync(500);
         }
       }
@@ -451,12 +565,13 @@ class SyncService {
 
   private scheduleRetryWithBackoff() {
     this.clearRetryTimer();
-    if (!this.isOnline) return;
+    if (!this.isOnline || this.isResetLockActive()) return;
     const delayMs =
       RETRY_BACKOFF_MS[Math.min(this.retryAttemptCount, RETRY_BACKOFF_MS.length - 1)];
     this.retryAttemptCount = Math.min(this.retryAttemptCount + 1, RETRY_BACKOFF_MS.length);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
+      if (this.isResetLockActive()) return;
       if (this.isOnline && !this.isSyncing && (this.hasPendingChanges || this.pendingQueueCount > 0)) {
         void this.syncWithFirebase();
       }
@@ -874,7 +989,7 @@ class SyncService {
    */
   public setupRealtimeListeners() {
     if (typeof window === 'undefined') return;
-    if (this.isResetting || this.hasIncompleteCleanResetCheckpoint()) {
+    if (this.isResetLockActive()) {
       this.cleanupRealtimeListeners();
       return;
     }
@@ -1137,7 +1252,7 @@ class SyncService {
     actionType: 'shop_mutation' | 'settings_update' | 'deletion' | 'full_sync' = 'shop_mutation',
     summary: string = 'Local shop record update'
   ) {
-    if (this.isResetting || this.hasIncompleteCleanResetCheckpoint()) return;
+    if (this.isResetLockActive()) return;
     this.hasPendingChanges = true;
     const activeShopId = storage.getActiveShopId() || 'branch_1';
     const revision = storage.getLocalRevision();
@@ -1180,7 +1295,7 @@ class SyncService {
   }
 
   public triggerSync(delayMs: number = 0, options?: { forcePull?: boolean }) {
-    if (this.isResetting || this.hasIncompleteCleanResetCheckpoint()) return;
+    if (this.isResetLockActive()) return;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -1190,7 +1305,7 @@ class SyncService {
     }
     if (delayMs > 0) {
       this.debounceTimer = setTimeout(() => {
-        if (this.isResetting || this.hasIncompleteCleanResetCheckpoint()) return;
+        if (this.isResetLockActive()) return;
         const forcePull = this.pendingForcePull;
         this.pendingForcePull = false;
         void this.syncWithFirebase({ forcePull });
@@ -1260,7 +1375,7 @@ class SyncService {
   public async syncWithFirebase(options?: {
     forcePull?: boolean;
   }): Promise<{ success: boolean; error?: string }> {
-    if (this.isResetting || this.hasIncompleteCleanResetCheckpoint()) {
+    if (this.isResetLockActive()) {
       return {
         success: false,
         error: 'Sync paused while Complete Clean Data Reset is active or waiting to resume from checkpoint.',
@@ -1403,6 +1518,10 @@ class SyncService {
         pullSuccessful = false;
         console.warn('Sync pull error:', pullErr?.message || pullErr);
         throw new Error(`Cloud read failed: ${pullErr?.message || 'Unable to verify cloud data'}`);
+      }
+
+      if (this.isResetLockActive()) {
+        return { success: false, error: 'Sync aborted because Factory Reset lock is active.' };
       }
 
       // 2. PUSH SHARDED V2 SNAPSHOTS TO FIRESTORE
@@ -1965,7 +2084,13 @@ class SyncService {
       const raw = localStorage.getItem(CLEAN_RESET_CHECKPOINT_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as CleanResetCheckpoint;
-      if (!parsed || parsed.version !== 2 || !parsed.resetId) return null;
+      if (!parsed || parsed.version !== 3 || !parsed.resetId) {
+        // Automatically discard stale or incompatible v1/v2 stuck checkpoints
+        try {
+          localStorage.removeItem(CLEAN_RESET_CHECKPOINT_KEY);
+        } catch {}
+        return null;
+      }
       return parsed;
     } catch {
       return null;
@@ -2045,7 +2170,7 @@ class SyncService {
       return {
         code: resolvedCode,
         retryable: false,
-        message: `[${resolvedCode}] Firestore refused ${context} at stage "${stage}" (signed in as: ${authEmail}). Super Admin email ("vrsstar8767@gmail.com" / "gdrasel04@gmail.com") and valid document IDs (^[a-zA-Z0-9_-]{1,128}$) are required by firestore.rules. Details: ${rawMsg}`,
+        message: `[${resolvedCode}] Firestore refused ${context} at stage "${stage}" (signed in as: ${authEmail}). Super Admin email ("gdrasel04@gmail.com") and valid document IDs (^[a-zA-Z0-9_-]{1,128}$) are required by firestore.rules. Details: ${rawMsg}`,
       };
     }
     if (resolvedCode === 'resource-exhausted') {
@@ -2341,9 +2466,7 @@ class SyncService {
     const isAllowed =
       storage.isSuperAdmin() ||
       authEmail === 'gdrasel04@gmail.com' ||
-      authEmail === 'vrsstar8767@gmail.com' ||
-      localEmail === 'gdrasel04@gmail.com' ||
-      localEmail === 'vrsstar8767@gmail.com';
+      localEmail === 'gdrasel04@gmail.com';
 
     if (!isAllowed) {
       return {
@@ -2363,7 +2486,7 @@ class SyncService {
         clearedLocalKeys: 0,
         verificationCounts: storage.getCleanDataVerificationCounts(),
         failedStage: 'auth_check',
-        error: 'Unauthorized: Complete Fresh Start Reset is restricted to Super Admin accounts.',
+        error: 'Unauthorized: Complete Fresh Start Reset is restricted to Super Admin (gdrasel04@gmail.com).',
       };
     }
 
@@ -2405,7 +2528,7 @@ class SyncService {
         );
 
         checkpoint = {
-          version: 2,
+          version: 3,
           resetId: `reset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           startedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
@@ -2446,6 +2569,8 @@ class SyncService {
           deletedUserEmails: [],
           adminsSweepDone: false,
           deletedAdminDocsCount: 0,
+          extraRootCollectionsSweepDone: false,
+          deletedExtraCollectionDocsCount: 0,
           initialPendingQueueCount: initialQueueCount,
           clearedLocalKeys: 0,
         };
@@ -2490,6 +2615,7 @@ class SyncService {
       }
 
       this.saveCleanResetCheckpoint(checkpoint);
+      this.broadcastResetSignal('RESET_STARTED', checkpoint.resetId);
 
       const opTimeoutMs = opts.__debugOpTimeoutMs ?? 20000;
       const retryDelaysMs = opts.__debugRetryDelaysMs;
@@ -2608,15 +2734,19 @@ class SyncService {
         return await fetchCollectionIdsViaRest('', 'store_sync', cursorDocId, pageSize, signal);
       };
 
-      const listShopSubcollectionsViaRest = async (
-        shopId: string,
+      const listChildCollectionsViaRest = async (
+        parentDocPath: string,
         signal?: AbortSignal
       ): Promise<string[]> => {
         if (!auth.currentUser || typeof fetch !== 'function') return [];
         try {
           const idToken = await auth.currentUser.getIdToken();
           if (!idToken) return [];
-          const resp = await fetch(`${restDocsBase}/shops/${shopId}:listCollectionIds`, {
+          const cleanParent = parentDocPath.replace(/^\/+|\/+$/g, '');
+          const endpoint = cleanParent
+            ? `${restDocsBase}/${cleanParent}:listCollectionIds`
+            : `${restDocsBase}:listCollectionIds`;
+          const resp = await fetch(endpoint, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${idToken}`,
@@ -2633,6 +2763,13 @@ class SyncService {
         } catch {
           return [];
         }
+      };
+
+      const listShopSubcollectionsViaRest = async (
+        shopId: string,
+        signal?: AbortSignal
+      ): Promise<string[]> => {
+        return await listChildCollectionsViaRest(`shops/${shopId}`, signal);
       };
 
       const deleteRelativeDocPathsViaRestCommit = async (
@@ -3817,12 +3954,14 @@ class SyncService {
                       const aData = aSnap.exists() ? aSnap.data() : null;
                       const aEmail = String(aData?.email || '').trim().toLowerCase();
                       const isActiveSuperUid =
-                        aid === auth.currentUser?.uid &&
-                        (authEmail === 'gdrasel04@gmail.com' || authEmail === 'vrsstar8767@gmail.com');
-                      if (aEmail === 'gdrasel04@gmail.com' || isActiveSuperUid) {
+                        aid === auth.currentUser?.uid && authEmail === 'gdrasel04@gmail.com';
+                      if (aEmail === 'gdrasel04@gmail.com' || (isActiveSuperUid && aEmail !== 'quicklinephone@gmail.com')) {
                         continue;
                       }
                       adminDeleteIds.push(aid);
+                      if (aEmail && !checkpoint.deletedUserEmails.includes(`${aEmail} (admin:${aid})`)) {
+                        checkpoint.deletedUserEmails.push(`${aEmail} (admin:${aid})`);
+                      }
                     }
 
                     if (adminDeleteIds.length > 0) {
@@ -3837,6 +3976,73 @@ class SyncService {
                   // Ignore gracefully if /admins has 0 docs or list rule differs
                 }
                 checkpoint.adminsSweepDone = true;
+                this.saveCleanResetCheckpoint(checkpoint);
+              }
+
+              // 7D: Dynamically discover & purge any remaining legacy/extra root collections and nested subcollections
+              if (!checkpoint.extraRootCollectionsSweepDone) {
+                const preservedOrHandledRoots = new Set([
+                  'subscription_plans',
+                  'test',
+                  'store_sync',
+                  'public_invoices',
+                  'store_sequences',
+                  'shops',
+                  'custom_roles',
+                  'users',
+                  'admins',
+                ]);
+
+                const deleteCollectionPathRecursively = async (
+                  segments: string[],
+                  depth: number
+                ): Promise<void> => {
+                  if (depth > 3) return;
+                  let colCursor: string | null = null;
+                  let cPage = 0;
+                  while (cPage < 200) {
+                    cPage += 1;
+                    const docIds = await fetchCollectionPageIds(segments, colCursor, 20);
+                    this.sessionCloudReads += 1;
+                    if (docIds.length === 0) break;
+
+                    const validIds = docIds.filter((id) => validFirestoreIdRegex.test(id));
+                    for (const dId of validIds) {
+                      const docRelPath = [...segments, dId].join('/');
+                      const nestedCols = await listChildCollectionsViaRest(docRelPath);
+                      for (const nestedCol of nestedCols) {
+                        await deleteCollectionPathRecursively([...segments, dId, nestedCol], depth + 1);
+                      }
+                    }
+
+                    if (validIds.length > 0) {
+                      await deleteCollectionDocIdsBatch(segments, validIds);
+                      this.sessionCloudWrites += validIds.length;
+                      checkpoint!.deletedExtraCollectionDocsCount =
+                        (checkpoint!.deletedExtraCollectionDocsCount || 0) + validIds.length;
+                    }
+                    if (docIds.length < 20) break;
+                    colCursor = docIds[docIds.length - 1];
+                  }
+                };
+
+                try {
+                  const discoveredRoots = await listChildCollectionsViaRest('');
+                  for (const rootCol of discoveredRoots) {
+                    if (preservedOrHandledRoots.has(rootCol)) continue;
+                    emitProgress(
+                      'users_and_roles_cleanup',
+                      `Clearing discovered root collection "${rootCol}"...`,
+                      `${checkpoint.deletedExtraCollectionDocsCount || 0} extra doc(s) deleted`
+                    );
+                    await deleteCollectionPathRecursively([rootCol], 0);
+                    this.saveCleanResetCheckpoint(checkpoint);
+                  }
+                } catch {
+                  // Ignore gracefully if REST :listCollectionIds is unavailable in mock/offline mode
+                }
+
+                checkpoint.extraRootCollectionsSweepDone = true;
                 this.saveCleanResetCheckpoint(checkpoint);
               }
 
@@ -3991,10 +4197,11 @@ class SyncService {
               return s.empty;
             };
 
-            const [shopsEmpty, rolesEmpty, seqEmpty] = await Promise.all([
+            const [shopsEmpty, rolesEmpty, seqEmpty, publicEmpty] = await Promise.all([
               verifyEmptyViaRestOrSdk('shops'),
               verifyEmptyViaRestOrSdk('custom_roles'),
               verifyEmptyViaRestOrSdk('store_sequences'),
+              verifyEmptyViaRestOrSdk('public_invoices'),
             ]);
             if (!shopsEmpty) {
               checkpoint.completedStages = checkpoint.completedStages.filter(
@@ -4017,6 +4224,35 @@ class SyncService {
               checkpoint.sequencesDone = false;
               throw new Error('Verification detected remaining /store_sequences document(s) in Firestore. Click Resume to finish deletion.');
             }
+            if (!publicEmpty) {
+              checkpoint.completedStages = checkpoint.completedStages.filter(
+                (s) => s !== 'public_invoices' && s !== 'verification'
+              );
+              checkpoint.publicInvoicesSweepDone = false;
+              throw new Error('Verification detected remaining /public_invoices document(s) in Firestore. Click Resume to finish deletion.');
+            }
+
+            // Verify ONLY gdrasel04@gmail.com exists in /users (if any user doc exists)
+            try {
+              const userSample = await getDocsFromServer(query(collection(db, 'users'), orderBy(documentId()), limit(10)));
+              this.sessionCloudReads += 1;
+              const strayUser = userSample.docs.find(
+                (d) => String(d.data()?.email || '').trim().toLowerCase() !== 'gdrasel04@gmail.com'
+              );
+              if (strayUser) {
+                checkpoint.completedStages = checkpoint.completedStages.filter(
+                  (s) => s !== 'users_and_roles_cleanup' && s !== 'verification'
+                );
+                checkpoint.usersSweepDone = false;
+                throw new Error(
+                  `Verification detected remaining non-Super-Admin /users document (${strayUser.data()?.email || strayUser.id}). Click Resume to delete it.`
+                );
+              }
+            } catch (uVerErr: any) {
+              if (uVerErr?.message?.includes('Verification detected remaining')) {
+                throw uVerErr;
+              }
+            }
           }
         }
 
@@ -4029,6 +4265,7 @@ class SyncService {
           false
         );
         this.clearCleanResetCheckpoint();
+        this.broadcastResetSignal('RESET_COMPLETED', checkpoint.resetId);
 
         return {
           success: localResetSuccess,
@@ -4039,7 +4276,8 @@ class SyncService {
             checkpoint.deletedStoreSyncSnapshotCount + checkpoint.deletedStoreSyncShardCount,
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
-          deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedLegacySubDocs:
+            checkpoint.deletedLegacySubDocsCount + (checkpoint.deletedExtraCollectionDocsCount || 0),
           deletedShops: checkpoint.deletedShopsCount,
           deletedUsers: checkpoint.deletedUsersCount,
           deletedCustomRoles: checkpoint.deletedCustomRolesCount,
@@ -4060,6 +4298,7 @@ class SyncService {
         checkpoint.lastErrorCode = errCode;
         checkpoint.completed = false;
         this.saveCleanResetCheckpoint(checkpoint);
+        this.broadcastResetSignal('RESET_ABORTED', checkpoint.resetId);
         this.error = errMsg;
         emitProgress(currentStage, `Paused at ${currentStage}: ${errMsg}`, errMsg, false);
 
@@ -4072,7 +4311,8 @@ class SyncService {
             checkpoint.deletedStoreSyncSnapshotCount + checkpoint.deletedStoreSyncShardCount,
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
-          deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedLegacySubDocs:
+            checkpoint.deletedLegacySubDocsCount + (checkpoint.deletedExtraCollectionDocsCount || 0),
           deletedShops: checkpoint.deletedShopsCount,
           deletedUsers: checkpoint.deletedUsersCount,
           deletedCustomRoles: checkpoint.deletedCustomRolesCount,

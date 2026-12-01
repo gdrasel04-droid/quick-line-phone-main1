@@ -16,12 +16,12 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && (
-        request.auth.token.email_verified == true ||
-        request.auth.token.firebase.sign_in_provider == 'password' ||
-        request.auth.token.email == "gdrasel04@gmail.com" ||
-        request.auth.token.email == "vrsstar8767@gmail.com"
-      );
+      return isSignedIn() &&
+        request.auth.token.email != "quicklinephone@gmail.com" && (
+          request.auth.token.email_verified == true ||
+          request.auth.token.firebase.sign_in_provider == 'password' ||
+          request.auth.token.email == "gdrasel04@gmail.com"
+        );
     }
 
     function isValidId(id) {
@@ -61,10 +61,8 @@ service cloud.firestore {
     // ----------------------------------------------------
 
     function isSuperAdmin() {
-      return isSignedIn() && (
-        request.auth.token.email == "gdrasel04@gmail.com" ||
-        request.auth.token.email == "vrsstar8767@gmail.com"
-      );
+      return isSignedIn() &&
+        request.auth.token.email == "gdrasel04@gmail.com";
     }
 
     function isShopAdmin(targetShopId) {
@@ -473,21 +471,24 @@ service cloud.firestore {
       // Authenticated users can register their own initial profile document (cannot self-assign super_admin)
       allow create: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == userId && (
         isSuperAdmin() || (
-          isShopAdmin(incoming().shopId) &&
-          incoming().role != 'super_admin'
-        ) ||
-        (request.auth.uid == userId && incoming().role != 'super_admin')
+          request.auth.token.email != "quicklinephone@gmail.com" && (
+            (isShopAdmin(incoming().shopId) && incoming().role != 'super_admin') ||
+            (request.auth.uid == userId && incoming().role != 'super_admin')
+          )
+        )
       );
       
       // Super Admin can update any user; Shop Admin can only update users in their shop (cannot promote to super_admin or edit super_admin)
       allow update: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == existing().id && (
         isSuperAdmin() || (
-          isShopAdmin(existing().shopId) &&
-          incoming().shopId == existing().shopId &&
-          incoming().role != 'super_admin' &&
-          existing().role != 'super_admin'
-        ) ||
-        (request.auth.uid == userId && incoming().role == existing().role && incoming().shopId == existing().shopId)
+          request.auth.token.email != "quicklinephone@gmail.com" && (
+            (isShopAdmin(existing().shopId) &&
+              incoming().shopId == existing().shopId &&
+              incoming().role != 'super_admin' &&
+              existing().role != 'super_admin') ||
+            (request.auth.uid == userId && incoming().role == existing().role && incoming().shopId == existing().shopId)
+          )
+        )
       );
       
       // Super Admin can delete any user; Shop Admin can only delete users in their shop (cannot delete super_admin or self)
@@ -604,6 +605,14 @@ service cloud.firestore {
     // Diagnostic test connection probe
     match /test/{docId} {
       allow read, write: if isValidId(docId);
+    }
+
+    // Legacy / dynamic root collections audit & cleanup (Super Admin only; core system plans & test untouched)
+    match /{rootCol}/{docId} {
+      allow list, get, delete: if isSuperAdmin() && !(rootCol in ['subscription_plans', 'test']);
+      match /{nested=**} {
+        allow list, get, delete: if isSuperAdmin() && !(rootCol in ['subscription_plans', 'test']);
+      }
     }
   }
 }

@@ -778,6 +778,59 @@ class IndexedDBStorageManager {
     if (ok) {
       this.lastError = null;
     }
+
+    // Safely delete any legacy/stray non-Firebase IndexedDB databases while keeping Firebase Auth SDK DBs intact
+    if (typeof indexedDB !== 'undefined' && typeof (indexedDB as any).databases === 'function') {
+      try {
+        const dbs: Array<{ name?: string }> = await Promise.race([
+          (indexedDB as any).databases(),
+          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 3000)),
+        ]);
+        if (Array.isArray(dbs)) {
+          for (const dbInfo of dbs) {
+            const dbName = String(dbInfo?.name || '').trim();
+            if (
+              !dbName ||
+              dbName === IDB_DATABASE_NAME ||
+              dbName.toLowerCase().startsWith('firebase')
+            ) {
+              continue;
+            }
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (!done) {
+                  done = true;
+                  resolve();
+                }
+              };
+              const t = setTimeout(finish, 2000);
+              try {
+                const delReq = indexedDB.deleteDatabase(dbName);
+                delReq.onsuccess = () => {
+                  clearTimeout(t);
+                  finish();
+                };
+                delReq.onerror = () => {
+                  clearTimeout(t);
+                  finish();
+                };
+                delReq.onblocked = () => {
+                  clearTimeout(t);
+                  finish();
+                };
+              } catch {
+                clearTimeout(t);
+                finish();
+              }
+            });
+          }
+        }
+      } catch {
+        // ignore unsupported indexedDB.databases() environments
+      }
+    }
+
     this.notify();
     return ok;
   }

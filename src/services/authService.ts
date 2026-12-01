@@ -24,10 +24,17 @@ export const SUPER_ADMIN_EMAILS = [
   'gdrasel04@gmail.com',
 ];
 
+export const REMOVED_BLOCKED_EMAILS = [
+  'quicklinephone@gmail.com',
+];
+
 export const ADMIN_EMAILS: string[] = [];
 
 export const DEACTIVATED_ACCESS_DENIED_MESSAGE =
   'Access Denied: This account is currently deactivated. Please contact your system administrator or the developer to request activation.';
+
+export const REMOVED_ACCOUNT_ACCESS_DENIED_MESSAGE =
+  'Access Denied: This account (quicklinephone@gmail.com) has been permanently removed from QUICK BILL.';
 
 let lastAuthError: string | null = null;
 let lastBlockedLicenseInfo: ResolvedShopLicenseInfo | null = null;
@@ -53,7 +60,13 @@ export function clearLastBlockedLicenseInfo(): void {
 export function isSuperAdminEmail(email?: string | null): boolean {
   if (!email) return false;
   const clean = email.trim().toLowerCase();
-  return clean === 'gdrasel04@gmail.com' || clean === 'vrsstar8767@gmail.com';
+  return clean === 'gdrasel04@gmail.com';
+}
+
+export function isRemovedBlockedEmail(email?: string | null): boolean {
+  if (!email) return false;
+  const clean = email.trim().toLowerCase();
+  return REMOVED_BLOCKED_EMAILS.includes(clean);
 }
 
 export function isAdminEmail(email?: string | null): boolean {
@@ -132,6 +145,13 @@ export async function loginWithEmailAndPassword(
   if (!cleanEmail || !password) {
     return { success: false, error: 'Please enter both email and password.' };
   }
+  if (isRemovedBlockedEmail(cleanEmail)) {
+    try {
+      await signOut(auth);
+    } catch {}
+    clearLocalSession();
+    return { success: false, error: REMOVED_ACCOUNT_ACCESS_DENIED_MESSAGE };
+  }
 
   const allUsers = storage.getAllUsersRaw();
   const isSuper = isSuperAdminEmail(cleanEmail);
@@ -139,7 +159,7 @@ export async function loginWithEmailAndPassword(
     (u) => (u.email || '').trim().toLowerCase() === cleanEmail
   );
   const superAdminStaff = isSuper
-    ? (allUsers.find((u) => isSuperAdminEmail(u.email) || u.id === 'usr_1' || u.role === 'super_admin') || matchedUser)
+    ? (allUsers.find((u) => isSuperAdminEmail(u.email)) || matchedUser)
     : matchedUser;
 
   // Offline pre-check only: when online, authenticate first so authoritative cloud renewals/license edits apply
@@ -165,13 +185,8 @@ export async function loginWithEmailAndPassword(
 
     if (isSuper) {
       const users = storage.getAllUsersRaw();
-      const superAdmin = users.find(
-        (u) =>
-          isSuperAdminEmail(u.email) ||
-          (u.name || '').toLowerCase() === 'rasel' ||
-          u.role === 'super_admin' ||
-          u.id === 'usr_1'
-      ) || superAdminStaff;
+      const superAdmin =
+        users.find((u) => isSuperAdminEmail(u.email)) || superAdminStaff;
 
       if (superAdmin) {
         if (cleanEmail && (superAdmin.email !== cleanEmail || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
@@ -883,6 +898,13 @@ export function subscribeToFirebaseAuthState(
   const unsubscribeFirebase = onAuthStateChanged(auth, async (u) => {
     if (u) {
       const email = (u.email || '').trim().toLowerCase();
+      if (isRemovedBlockedEmail(email)) {
+        await signOut(auth);
+        clearLocalSession();
+        setLastAuthError(REMOVED_ACCOUNT_ACCESS_DENIED_MESSAGE);
+        callback(null, 'cashier');
+        return;
+      }
       const isSuper = isSuperAdminEmail(email);
 
       // Non-blocking revocation check when online so cached offline launches open immediately
@@ -914,13 +936,7 @@ export function subscribeToFirebaseAuthState(
 
       if (isSuper) {
         const users = storage.getAllUsersRaw();
-        const superAdmin = users.find(
-          (staff) =>
-            isSuperAdminEmail(staff.email) ||
-            (staff.name || '').toLowerCase() === 'rasel' ||
-            staff.role === 'super_admin' ||
-            staff.id === 'usr_1'
-        );
+        const superAdmin = users.find((staff) => isSuperAdminEmail(staff.email));
         if (superAdmin) {
           if (email && (superAdmin.email !== email || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
             storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
@@ -1109,6 +1125,12 @@ export function subscribeToFirebaseAuthState(
 export function getCurrentFirebaseUser(): FirebaseUser | null {
   if (auth.currentUser) {
     const email = (auth.currentUser.email || '').trim().toLowerCase();
+    if (isRemovedBlockedEmail(email)) {
+      signOut(auth).catch(() => {});
+      clearLocalSession();
+      setLastAuthError(REMOVED_ACCOUNT_ACCESS_DENIED_MESSAGE);
+      return null;
+    }
     const isSuper = isSuperAdminEmail(email);
     if (!isSuper && storage.isUserShopDeactivated(email)) {
       signOut(auth).catch(() => {});
@@ -1118,7 +1140,7 @@ export function getCurrentFirebaseUser(): FirebaseUser | null {
     }
     return auth.currentUser;
   }
-  if (simulatedUser && !isSuperAdminEmail(simulatedUser.email)) {
+  if (simulatedUser && !isSuperAdminEmail(simulatedUser.email) && !isRemovedBlockedEmail(simulatedUser.email)) {
     return simulatedUser;
   }
   try {
@@ -1127,6 +1149,10 @@ export function getCurrentFirebaseUser(): FirebaseUser | null {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.email) {
         const clean = (parsed.email || '').trim().toLowerCase();
+        if (isRemovedBlockedEmail(clean)) {
+          clearLocalSession();
+          return null;
+        }
         const isSuper = isSuperAdminEmail(clean);
         if (isSuper) {
           // Super Admin cannot be hydrated from local session without Firebase Auth

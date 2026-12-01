@@ -709,11 +709,7 @@ export const UsersView: React.FC = () => {
 
   const handleToggleStatus = (u: UserStaff) => {
     if (!canManageUsers) return;
-    const isProtected =
-      u.id === 'usr_1' ||
-      u.role === 'super_admin' ||
-      isSuperAdminEmail(u.email) ||
-      (u.name || '').trim().toLowerCase() === 'rasel';
+    const isProtected = isSuperAdminEmail(u.email);
 
     if (isProtected) {
       setToast({
@@ -777,11 +773,7 @@ export const UsersView: React.FC = () => {
 
   const handleConfirmDeleteUser = () => {
     if (!deleteConfirmUser || !canManageUsers) return;
-    const isProtected =
-      deleteConfirmUser.id === 'usr_1' ||
-      deleteConfirmUser.role === 'super_admin' ||
-      isSuperAdminEmail(deleteConfirmUser.email) ||
-      (deleteConfirmUser.name || '').trim().toLowerCase() === 'rasel';
+    const isProtected = isSuperAdminEmail(deleteConfirmUser.email);
 
     if (isProtected) {
       setToast({
@@ -1407,10 +1399,7 @@ export const UsersView: React.FC = () => {
   };
 
   const getRoleBadge = (u: UserStaff) => {
-    const isSA =
-      u.role === 'super_admin' ||
-      isSuperAdminEmail(u.email) ||
-      u.name.trim().toLowerCase() === 'rasel';
+    const isSA = isSuperAdminEmail(u.email);
     if (isSA) {
       return (
         <span className="bg-gradient-to-r from-purple-700 to-indigo-700 text-white shadow-xs px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider flex items-center gap-1 w-fit">
@@ -1821,8 +1810,7 @@ export const UsersView: React.FC = () => {
               : state.users.filter((u) => {
                   const uEmail = (u.email || '').trim().toLowerCase();
                   const isSuperAccount =
-                    uEmail === 'gdrasel04@gmail.com' ||
-                    (u.role === 'super_admin' && uEmail === 'gdrasel04@gmail.com') ||
+                    isSuperAdminEmail(uEmail) ||
                     u.shopId === 'all';
                   return !isSuperAccount && (u.shopId === activeUser.shopId || !u.shopId);
                 })
@@ -1931,10 +1919,7 @@ export const UsersView: React.FC = () => {
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {state.users.map((u) => {
-                    const isProtectedSuperAdmin =
-                      u.role === 'super_admin' ||
-                      isSuperAdminEmail(u.email) ||
-                      u.id === 'usr_1';
+                    const isProtectedSuperAdmin = isSuperAdminEmail(u.email);
                     const rolePerms = storage.getUserPermissions(u);
                     const isUserActive = u.active !== false;
                     const userShopIdForRoles = u.shopId && u.shopId !== 'all' ? u.shopId : 'branch_1';

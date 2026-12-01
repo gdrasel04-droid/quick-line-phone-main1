@@ -85,10 +85,8 @@ export default function AuthenticatedApp() {
   const permissions = storage.getUserPermissions(activeUser);
 
   const isSuperUser =
-    permissions.isSuperAdmin ||
-    activeUser?.role === 'super_admin' ||
-    isSuperAdminEmail(activeUser?.email) ||
-    isSuperAdminEmail(user?.email);
+    isSuperAdminEmail(user?.email) ||
+    (permissions.isSuperAdmin && isSuperAdminEmail(activeUser?.email));
 
   const blockedLicenseInfo =
     isAuthenticated && !isSuperUser
