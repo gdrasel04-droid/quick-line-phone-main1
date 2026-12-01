@@ -16,7 +16,13 @@ import {
   writeBatch,
   Unsubscribe,
 } from 'firebase/firestore';
-import { db, auth, handleFirestoreError, OperationType } from '../firebase';
+import {
+  db,
+  auth,
+  handleFirestoreError,
+  OperationType,
+  markFirestoreCacheForRecovery,
+} from '../firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { storage } from './storage';
 import { idbStorage, ShopSyncWatermark } from './idbStorage';
@@ -139,6 +145,12 @@ export interface CleanResetCheckpoint {
   deletedAdminDocsCount: number;
   extraRootCollectionsSweepDone?: boolean;
   deletedExtraCollectionDocsCount?: number;
+  inspectedExtraCollections?: Array<{
+    collection: string;
+    sampleDocs: number;
+    classification: 'global_system_config_preserved' | 'business_or_legacy_data_deleted';
+    deletedDocs: number;
+  }>;
   initialPendingQueueCount: number;
   clearedLocalKeys: number;
 }
@@ -191,7 +203,10 @@ export interface CleanResetResult {
   resetSequenceDocs: number;
   deletedPublicInvoices: number;
   deletedLegacySubDocs: number;
+  deletedExtraCollectionDocsCount: number;
+  inspectedExtraCollections?: CleanResetCheckpoint['inspectedExtraCollections'];
   deletedShops: number;
+  preservedShops: number;
   deletedUsers: number;
   deletedCustomRoles: number;
   deletedAdminDocs: number;
@@ -1525,8 +1540,14 @@ class SyncService {
       }
 
       // 2. PUSH SHARDED V2 SNAPSHOTS TO FIRESTORE
+      const registeredShops = storage.getAllShopsRaw();
+      const hasAnyDataOrChanges =
+        hadPendingChanges ||
+        registeredShops.length > 0 ||
+        storage.getCleanDataVerificationCounts().totalBusinessRecords > 0;
       const shouldPush =
         pullSuccessful &&
+        hasAnyDataOrChanges &&
         (hadPendingChanges || !shopManifestExists || (isSuper && !globalManifestExists));
       const revisionAtPushStart = storage.getLocalRevision();
       const pushSnapshotAtIso = new Date().toISOString();
@@ -1539,18 +1560,21 @@ class SyncService {
         const nowIso = new Date().toISOString();
 
         const pendingShopIds = new Set<string>();
-        if (cleanShopId !== 'all') {
+        if (cleanShopId !== 'all' && registeredShops.some((b) => b.id === activeShopId)) {
           pendingShopIds.add(activeShopId);
         }
         for (const qItem of queuedBeforeSync) {
-          if (qItem.shopId && qItem.shopId !== 'all') {
+          if (qItem.shopId && qItem.shopId !== 'all' && registeredShops.some((b) => b.id === qItem.shopId)) {
             pendingShopIds.add(qItem.shopId);
-          } else if (!qItem.shopId && cleanShopId !== 'all') {
+          } else if (!qItem.shopId && cleanShopId !== 'all' && registeredShops.some((b) => b.id === activeShopId)) {
             pendingShopIds.add(activeShopId);
           }
         }
-        if (pendingShopIds.size === 0 && cleanShopId === 'all') {
-          pendingShopIds.add(storage.resolveNewItemShopId() || 'branch_1');
+        if (pendingShopIds.size === 0 && cleanShopId === 'all' && registeredShops.length > 0) {
+          const fallbackShop = storage.resolveNewItemShopId();
+          if (fallbackShop && registeredShops.some((b) => b.id === fallbackShop)) {
+            pendingShopIds.add(fallbackShop);
+          }
         }
 
         for (const pushShopId of pendingShopIds) {
@@ -2083,15 +2107,73 @@ class SyncService {
     try {
       const raw = localStorage.getItem(CLEAN_RESET_CHECKPOINT_KEY);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as CleanResetCheckpoint;
-      if (!parsed || parsed.version !== 3 || !parsed.resetId) {
-        // Automatically discard stale or incompatible v1/v2 stuck checkpoints
+      const parsed = JSON.parse(raw) as Partial<CleanResetCheckpoint> & { version?: number };
+      if (!parsed || typeof parsed !== 'object' || !parsed.resetId) {
         try {
           localStorage.removeItem(CLEAN_RESET_CHECKPOINT_KEY);
         } catch {}
         return null;
       }
-      return parsed;
+      if (parsed.version === 3) {
+        return parsed as CleanResetCheckpoint;
+      }
+      // Migrate existing incomplete v1/v2 checkpoint cleanly to v3 without losing cursor or deleted counts
+      if ((parsed.version === 1 || parsed.version === 2) && !parsed.completed) {
+        const migrated: CleanResetCheckpoint = {
+          version: 3,
+          resetId: String(parsed.resetId),
+          startedAt: parsed.startedAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          initiatedByEmail: parsed.initiatedByEmail || 'gdrasel04@gmail.com',
+          completed: false,
+          failedStage: parsed.failedStage || null,
+          lastError: parsed.lastError || null,
+          lastErrorCode: parsed.lastErrorCode || null,
+          offlineOrUnauthenticatedSkippedCloud: Boolean(parsed.offlineOrUnauthenticatedSkippedCloud),
+          completedStages: Array.isArray(parsed.completedStages) ? parsed.completedStages : [],
+          knownShopScopes: Array.isArray(parsed.knownShopScopes) ? parsed.knownShopScopes : ['all', 'branch_1'],
+          checkedSnapshotIds: Array.isArray(parsed.checkedSnapshotIds) ? parsed.checkedSnapshotIds : [],
+          knownShardIds: Array.isArray(parsed.knownShardIds) ? parsed.knownShardIds : [],
+          initialKnownShardCount: Number(parsed.initialKnownShardCount) || 0,
+          deletedStoreSyncSnapshotCount: Number(parsed.deletedStoreSyncSnapshotCount) || 0,
+          deletedStoreSyncShardCount: Number(parsed.deletedStoreSyncShardCount) || 0,
+          storeSyncSweepDone: Boolean(parsed.storeSyncSweepDone),
+          lastStoreSyncCursorId: parsed.lastStoreSyncCursorId ?? null,
+          storeSyncPageNumber: Number(parsed.storeSyncPageNumber) || 0,
+          lastPageDocsFound: Number(parsed.lastPageDocsFound) || 0,
+          remainingPublicInvoiceIds: Array.isArray(parsed.remainingPublicInvoiceIds) ? parsed.remainingPublicInvoiceIds : [],
+          initialPublicInvoiceCount: Number(parsed.initialPublicInvoiceCount) || 0,
+          deletedPublicInvoicesCount: Number(parsed.deletedPublicInvoicesCount) || 0,
+          publicInvoicesSweepDone: Boolean(parsed.publicInvoicesSweepDone),
+          resetSequenceIds: Array.isArray(parsed.resetSequenceIds) ? parsed.resetSequenceIds : [],
+          sequencesDone: Boolean(parsed.sequencesDone),
+          discoveredCloudShopIds: Array.isArray(parsed.discoveredCloudShopIds) ? parsed.discoveredCloudShopIds : [],
+          shopsDiscoveryDone: Boolean(parsed.shopsDiscoveryDone),
+          checkedLegacySubcollections: Array.isArray(parsed.checkedLegacySubcollections) ? parsed.checkedLegacySubcollections : [],
+          deletedLegacySubDocsCount: Number(parsed.deletedLegacySubDocsCount) || 0,
+          deletedShopDocIds: Array.isArray(parsed.deletedShopDocIds) ? parsed.deletedShopDocIds : [],
+          deletedShopsCount: Number(parsed.deletedShopsCount) || 0,
+          customRolesSweepDone: Boolean(parsed.customRolesSweepDone),
+          deletedCustomRolesCount: Number(parsed.deletedCustomRolesCount) || 0,
+          usersSweepDone: Boolean(parsed.usersSweepDone),
+          deletedUsersCount: Number(parsed.deletedUsersCount) || 0,
+          preservedSuperAdminUsersCount: Number(parsed.preservedSuperAdminUsersCount) || 0,
+          deletedUserEmails: Array.isArray(parsed.deletedUserEmails) ? parsed.deletedUserEmails : [],
+          adminsSweepDone: Boolean(parsed.adminsSweepDone),
+          deletedAdminDocsCount: Number(parsed.deletedAdminDocsCount) || 0,
+          extraRootCollectionsSweepDone: false,
+          deletedExtraCollectionDocsCount: 0,
+          inspectedExtraCollections: [],
+          initialPendingQueueCount: Number(parsed.initialPendingQueueCount) || 0,
+          clearedLocalKeys: Number(parsed.clearedLocalKeys) || 0,
+        };
+        this.saveCleanResetCheckpoint(migrated);
+        return migrated;
+      }
+      try {
+        localStorage.removeItem(CLEAN_RESET_CHECKPOINT_KEY);
+      } catch {}
+      return null;
     } catch {
       return null;
     }
@@ -2478,7 +2560,10 @@ class SyncService {
         resetSequenceDocs: 0,
         deletedPublicInvoices: 0,
         deletedLegacySubDocs: 0,
+        deletedExtraCollectionDocsCount: 0,
+        inspectedExtraCollections: [],
         deletedShops: 0,
+        preservedShops: storage.getAllShopsRaw().length,
         deletedUsers: 0,
         deletedCustomRoles: 0,
         deletedAdminDocs: 0,
@@ -2571,6 +2656,7 @@ class SyncService {
           deletedAdminDocsCount: 0,
           extraRootCollectionsSweepDone: false,
           deletedExtraCollectionDocsCount: 0,
+          inspectedExtraCollections: [],
           initialPendingQueueCount: initialQueueCount,
           clearedLocalKeys: 0,
         };
@@ -2597,7 +2683,7 @@ class SyncService {
         if (
           checkpoint.offlineOrUnauthenticatedSkippedCloud &&
           Boolean(auth.currentUser) &&
-          (typeof navigator === 'undefined' || navigator.onLine)
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
         ) {
           checkpoint.offlineOrUnauthenticatedSkippedCloud = false;
           checkpoint.completedStages = checkpoint.completedStages.filter(
@@ -2819,12 +2905,109 @@ class SyncService {
         );
       };
 
+      const decodeFirestoreRestValue = (val: any): any => {
+        if (!val || typeof val !== 'object') return undefined;
+        if ('nullValue' in val) return null;
+        if ('booleanValue' in val) return Boolean(val.booleanValue);
+        if ('integerValue' in val) return Number(val.integerValue);
+        if ('doubleValue' in val) return Number(val.doubleValue);
+        if ('stringValue' in val) return String(val.stringValue);
+        if ('timestampValue' in val) return String(val.timestampValue);
+        if ('referenceValue' in val) return String(val.referenceValue);
+        if ('arrayValue' in val) {
+          return Array.isArray(val.arrayValue?.values)
+            ? val.arrayValue.values.map((v: any) => decodeFirestoreRestValue(v))
+            : [];
+        }
+        if ('mapValue' in val) {
+          const out: Record<string, any> = {};
+          const fields = val.mapValue?.fields || {};
+          for (const [k, v] of Object.entries(fields)) {
+            out[k] = decodeFirestoreRestValue(v);
+          }
+          return out;
+        }
+        return undefined;
+      };
+
+      const getDocViaRest = async (
+        collectionPathSegments: string[],
+        docId: string,
+        signal?: AbortSignal
+      ): Promise<{ supported: boolean; exists: boolean; data: Record<string, any> | null }> => {
+        if (!auth.currentUser || typeof fetch !== 'function') {
+          return { supported: false, exists: false, data: null };
+        }
+        const idToken = await auth.currentUser.getIdToken();
+        if (!idToken) return { supported: false, exists: false, data: null };
+        const cleanRelPath = [...collectionPathSegments, docId].join('/').replace(/^\/+/, '');
+        const resp = await fetch(`${restDocsBase}/${cleanRelPath}`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+          signal,
+        });
+        if (resp.status === 404) {
+          return { supported: true, exists: false, data: null };
+        }
+        if (!resp.ok) {
+          let errPayload: any = null;
+          try {
+            errPayload = await resp.json();
+          } catch {}
+          const errObj = errPayload?.error;
+          const mappedCode = mapRestStatusToCode(resp.status, errObj?.status);
+          if (
+            mappedCode === 'permission-denied' ||
+            mappedCode === 'unauthenticated' ||
+            mappedCode === 'resource-exhausted' ||
+            mappedCode === 'unavailable' ||
+            mappedCode === 'deadline-exceeded'
+          ) {
+            const restErr: any = new Error(errObj?.message || `Firestore REST GET HTTP ${resp.status}`);
+            restErr.code = mappedCode;
+            throw restErr;
+          }
+          return { supported: false, exists: false, data: null };
+        }
+        const rawDoc = await resp.json();
+        const decoded: Record<string, any> = {};
+        const fields = rawDoc?.fields || {};
+        for (const [k, v] of Object.entries(fields)) {
+          decoded[k] = decodeFirestoreRestValue(v);
+        }
+        return { supported: true, exists: true, data: decoded };
+      };
+
       const storeSyncOps: StoreSyncResetOps = {
         getSnapshotDoc: async (docId: string) => {
+          try {
+            const restRes = await getDocViaRest(['store_sync'], docId);
+            if (restRes.supported) {
+              return { exists: restRes.exists, data: restRes.data };
+            }
+          } catch (restErr: any) {
+            const code = String(restErr?.code || '');
+            if (code === 'permission-denied' || code === 'unauthenticated' || code === 'resource-exhausted') {
+              throw restErr;
+            }
+          }
           const snap = await getDocFromServer(doc(db, 'store_sync', docId));
           return { exists: snap.exists(), data: snap.exists() ? snap.data() : null };
         },
         deleteDocById: async (docId: string) => {
+          if (auth.currentUser && typeof fetch === 'function') {
+            try {
+              const committed = await deleteDocsViaRestCommit('store_sync', [docId]);
+              if (committed) return;
+            } catch (restErr: any) {
+              const code = String(restErr?.code || '');
+              if (code === 'permission-denied' || code === 'unauthenticated' || code === 'resource-exhausted') {
+                throw restErr;
+              }
+            }
+          }
           await deleteDoc(doc(db, 'store_sync', docId));
         },
         fetchStoreSyncPage: async (
@@ -2832,7 +3015,7 @@ class SyncService {
           pageSize: number,
           signal?: AbortSignal
         ) => {
-          // 1. Primary path: Firestore REST ID-only :runQuery (downloads 0 KB of shard payload, real AbortController)
+          // 1. Primary path: Firestore REST ID-only :runQuery (downloads 0 KB of shard payload, real AbortController, bypasses local cache)
           try {
             const restRes = await fetchStoreSyncIdsViaRest(cursorDocId, pageSize, signal);
             if (restRes.supported) {
@@ -2853,7 +3036,6 @@ class SyncService {
             ) {
               throw restErr;
             }
-            // Transport/CORS/400 issues fall through to minimal limit(1) getDocsFromServer query
             console.warn('REST ID-only store_sync query fallback to SDK limit(1):', restErr?.message || restErr);
           }
 
@@ -2871,29 +3053,36 @@ class SyncService {
           return snap.docs.map((d) => ({ id: d.id }));
         },
         deleteStoreSyncBatch: async (docIds: string[], signal?: AbortSignal) => {
-          const batch = writeBatch(db);
-          docIds.forEach((id) => batch.delete(doc(db, 'store_sync', id)));
-          try {
-            // Bound SDK writeBatch commit so a stalled local persistence queue falls back cleanly to REST :commit
-            await this.withTimeout(
-              batch.commit(),
-              Math.min(opTimeoutMs, 10000),
-              `SDK writeBatch delete (${docIds.length} doc(s))`
-            );
-          } catch (sdkErr: any) {
-            const code = String(sdkErr?.code || '').toLowerCase();
-            if (
-              code === 'permission-denied' ||
-              code === 'unauthenticated' ||
-              code === 'resource-exhausted'
-            ) {
-              throw sdkErr;
-            }
-            const restCommitted = await deleteDocsViaRestCommit('store_sync', docIds, signal);
-            if (!restCommitted) {
-              throw sdkErr;
+          // Primary path: Authenticated REST :commit completely bypasses broken IndexedDB/Firestore local cache
+          if (auth.currentUser && typeof fetch === 'function') {
+            try {
+              const restCommitted = await deleteDocsViaRestCommit('store_sync', docIds, signal);
+              if (restCommitted) return;
+            } catch (restErr: any) {
+              if (signal?.aborted) {
+                const abortErr: any = new Error(`REST delete batch (${docIds.length} doc(s)) aborted on timeout`);
+                abortErr.code = 'timeout';
+                throw abortErr;
+              }
+              const code = String(restErr?.code || '').toLowerCase();
+              if (
+                code === 'permission-denied' ||
+                code === 'unauthenticated' ||
+                code === 'resource-exhausted'
+              ) {
+                throw restErr;
+              }
+              console.warn('REST store_sync delete fallback to SDK writeBatch:', restErr?.message || restErr);
             }
           }
+
+          const batch = writeBatch(db);
+          docIds.forEach((id) => batch.delete(doc(db, 'store_sync', id)));
+          await this.withTimeout(
+            batch.commit(),
+            Math.min(opTimeoutMs, 10000),
+            `SDK writeBatch delete (${docIds.length} doc(s))`
+          );
         },
         verifyStoreSyncEmpty: async (signal?: AbortSignal) => {
           try {
@@ -3029,7 +3218,7 @@ class SyncService {
             throw new Error('Simulated auth_check failure');
           }
 
-          const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine;
+          const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
           const signedInUser = auth.currentUser;
 
           if (!opts.__debugForceCloudActive && (!isOnlineNow || !signedInUser)) {
@@ -3046,16 +3235,31 @@ class SyncService {
                 10000,
                 'Firebase Auth token verification'
               );
-              await this.withTimeout(
-                getDocFromServer(doc(db, 'test', 'connection')).catch((err: any) => {
-                  const msg = String(err?.message || '').toLowerCase();
-                  if (msg.includes('offline') || msg.includes('unavailable') || msg.includes('network')) {
-                    throw err;
+              await this.runCleanResetOpWithRetry(
+                async (signal) => {
+                  try {
+                    const restProbe = await getDocViaRest(['test'], 'connection', signal);
+                    if (restProbe.supported) return restProbe;
+                  } catch (restErr: any) {
+                    const code = String(restErr?.code || '');
+                    if (code === 'permission-denied' || code === 'unauthenticated' || code === 'resource-exhausted') {
+                      throw restErr;
+                    }
                   }
-                  return null;
-                }),
-                10000,
-                'Firestore connectivity probe'
+                  return await getDocFromServer(doc(db, 'test', 'connection')).catch((err: any) => {
+                    const msg = String(err?.message || '').toLowerCase();
+                    if (msg.includes('offline') || msg.includes('unavailable') || msg.includes('network')) {
+                      throw err;
+                    }
+                    return null;
+                  });
+                },
+                {
+                  stage: 'auth_check',
+                  context: 'Firestore server connectivity probe',
+                  timeoutMs: Math.min(opTimeoutMs, 10000),
+                  retryDelaysMs,
+                }
               );
             }
             checkpoint.offlineOrUnauthenticatedSkippedCloud = false;
@@ -3067,7 +3271,7 @@ class SyncService {
           opts.__debugForceCloudActive ||
           (!checkpoint.offlineOrUnauthenticatedSkippedCloud &&
             Boolean(auth.currentUser) &&
-            (typeof navigator === 'undefined' || navigator.onLine));
+            (typeof navigator === 'undefined' || navigator.onLine !== false));
 
         if (canTouchCloud && (auth.currentUser || opts.__debugForceCloudActive)) {
           // STAGE 2: Targeted deletion of store_sync manifests & legacy snapshots (extracts shardIds + shardsMeta[].docId)
@@ -3460,29 +3664,38 @@ class SyncService {
             ): Promise<void> => {
               if (docIds.length === 0) return;
               const prefix = collectionPathSegments.join('/');
+              // Primary path: Authenticated REST :commit (bypasses broken local Firestore IndexedDB cache)
+              if (auth.currentUser && typeof fetch === 'function') {
+                try {
+                  const restCommitted = await deleteRelativeDocPathsViaRestCommit(
+                    docIds.map((id) => `${prefix}/${id}`),
+                    signal
+                  );
+                  if (restCommitted) return;
+                } catch (restErr: any) {
+                  if (signal?.aborted) {
+                    const abortErr: any = new Error(`Deleting ${docIds.length} doc(s) from ${prefix} aborted on timeout`);
+                    abortErr.code = 'timeout';
+                    throw abortErr;
+                  }
+                  const code = String(restErr?.code || '').toLowerCase();
+                  if (
+                    code === 'permission-denied' ||
+                    code === 'unauthenticated' ||
+                    code === 'resource-exhausted'
+                  ) {
+                    throw restErr;
+                  }
+                }
+              }
+
               const batch = writeBatch(db);
               docIds.forEach((id) => batch.delete((doc as any)(db, ...collectionPathSegments, id)));
-              try {
-                await this.withTimeout(
-                  batch.commit(),
-                  Math.min(opTimeoutMs, 10000),
-                  `Deleting ${docIds.length} doc(s) from ${prefix}`
-                );
-              } catch (sdkErr: any) {
-                const code = String(sdkErr?.code || '').toLowerCase();
-                if (
-                  code === 'permission-denied' ||
-                  code === 'unauthenticated' ||
-                  code === 'resource-exhausted'
-                ) {
-                  throw sdkErr;
-                }
-                const restCommitted = await deleteRelativeDocPathsViaRestCommit(
-                  docIds.map((id) => `${prefix}/${id}`),
-                  signal
-                );
-                if (!restCommitted) throw sdkErr;
-              }
+              await this.withTimeout(
+                batch.commit(),
+                Math.min(opTimeoutMs, 10000),
+                `Deleting ${docIds.length} doc(s) from ${prefix}`
+              );
             };
 
             // STAGE 4: Delete ALL public_invoices (cloud list sweep + locally known IDs)
@@ -3885,11 +4098,15 @@ class SyncService {
                   const idsToDelete: string[] = [];
                   for (const uid of userIds) {
                     if (!validFirestoreIdRegex.test(uid)) continue;
-                    const uSnap = await this.runCleanResetOpWithRetry(
-                      async () => {
-                        const s = await getDocFromServer(doc(db, 'users', uid));
+                    const uData = await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        const restDoc = await getDocViaRest(['users'], uid, signal);
                         this.sessionCloudReads += 1;
-                        return s;
+                        if (restDoc.supported) {
+                          return restDoc.exists ? restDoc.data : null;
+                        }
+                        const s = await getDocFromServer(doc(db, 'users', uid));
+                        return s.exists() ? s.data() : null;
                       },
                       {
                         stage: 'users_and_roles_cleanup',
@@ -3898,7 +4115,6 @@ class SyncService {
                         retryDelaysMs,
                       }
                     );
-                    const uData = uSnap.exists() ? uSnap.data() : null;
                     const uEmail = String(uData?.email || '').trim().toLowerCase();
                     if (uEmail === 'gdrasel04@gmail.com') {
                       checkpoint.preservedSuperAdminUsersCount += 1;
@@ -3949,9 +4165,15 @@ class SyncService {
                     const adminDeleteIds: string[] = [];
                     for (const aid of adminIds) {
                       if (!validFirestoreIdRegex.test(aid)) continue;
-                      const aSnap = await getDocFromServer(doc(db, 'admins', aid));
+                      let aData: Record<string, any> | null = null;
+                      const restAdmin = await getDocViaRest(['admins'], aid);
                       this.sessionCloudReads += 1;
-                      const aData = aSnap.exists() ? aSnap.data() : null;
+                      if (restAdmin.supported) {
+                        aData = restAdmin.exists ? restAdmin.data : null;
+                      } else {
+                        const aSnap = await getDocFromServer(doc(db, 'admins', aid));
+                        aData = aSnap.exists() ? aSnap.data() : null;
+                      }
                       const aEmail = String(aData?.email || '').trim().toLowerCase();
                       const isActiveSuperUid =
                         aid === auth.currentUser?.uid && authEmail === 'gdrasel04@gmail.com';
@@ -3979,7 +4201,7 @@ class SyncService {
                 this.saveCleanResetCheckpoint(checkpoint);
               }
 
-              // 7D: Dynamically discover & purge any remaining legacy/extra root collections and nested subcollections
+              // 7D: Dynamically discover, INSPECT & CLASSIFY any remaining root collections before deleting
               if (!checkpoint.extraRootCollectionsSweepDone) {
                 const preservedOrHandledRoots = new Set([
                   'subscription_plans',
@@ -3992,12 +4214,99 @@ class SyncService {
                   'users',
                   'admins',
                 ]);
+                const globalConfigCollectionNames = new Set([
+                  'subscription_plans',
+                  'feature_registry',
+                  'system_config',
+                  'app_config',
+                  'global_config',
+                  'test',
+                ]);
+                const businessOrUserDocKeys = new Set([
+                  'shopId',
+                  'branchId',
+                  'customerId',
+                  'customerName',
+                  'supplierId',
+                  'supplierName',
+                  'saleId',
+                  'purchaseId',
+                  'repairId',
+                  'invoiceNumber',
+                  'ticketNumber',
+                  'imei',
+                  'stock',
+                  'quantity',
+                  'amount',
+                  'grandTotal',
+                  'email',
+                  'role',
+                  'ownerId',
+                  'shardsMeta',
+                  'payload',
+                  'deletedAt',
+                  'userId',
+                ]);
+
+                const classifyRootCollection = async (
+                  rootCol: string
+                ): Promise<{
+                  classification: 'global_system_config_preserved' | 'business_or_legacy_data_deleted';
+                  sampleDocs: number;
+                }> => {
+                  const sampleIds = await fetchCollectionPageIds([rootCol], null, 10);
+                  this.sessionCloudReads += 1;
+                  if (sampleIds.length === 0) {
+                    return {
+                      classification: globalConfigCollectionNames.has(rootCol)
+                        ? 'global_system_config_preserved'
+                        : 'business_or_legacy_data_deleted',
+                      sampleDocs: 0,
+                    };
+                  }
+
+                  let sawGlobalConfigSignature = globalConfigCollectionNames.has(rootCol);
+                  let sawBusinessOrShopSignature = false;
+
+                  for (const sId of sampleIds) {
+                    if (!validFirestoreIdRegex.test(sId)) continue;
+                    const docRes = await getDocViaRest([rootCol], sId);
+                    this.sessionCloudReads += 1;
+                    const d = docRes.exists ? docRes.data : null;
+                    if (!d) continue;
+                    const keys = Object.keys(d);
+                    if (keys.some((k) => businessOrUserDocKeys.has(k))) {
+                      sawBusinessOrShopSignature = true;
+                      break;
+                    }
+                    if (
+                      d.isGlobalSystemConfig === true ||
+                      d.scope === 'global_system' ||
+                      ('tierType' in d && 'featureAccessPercentage' in d && 'features' in d) ||
+                      ('featureKey' in d && 'defaultTier' in d)
+                    ) {
+                      sawGlobalConfigSignature = true;
+                    }
+                  }
+
+                  if (sawGlobalConfigSignature && !sawBusinessOrShopSignature) {
+                    return {
+                      classification: 'global_system_config_preserved',
+                      sampleDocs: sampleIds.length,
+                    };
+                  }
+                  return {
+                    classification: 'business_or_legacy_data_deleted',
+                    sampleDocs: sampleIds.length,
+                  };
+                };
 
                 const deleteCollectionPathRecursively = async (
                   segments: string[],
                   depth: number
-                ): Promise<void> => {
-                  if (depth > 3) return;
+                ): Promise<number> => {
+                  if (depth > 3) return 0;
+                  let deletedInPath = 0;
                   let colCursor: string | null = null;
                   let cPage = 0;
                   while (cPage < 200) {
@@ -4011,31 +4320,50 @@ class SyncService {
                       const docRelPath = [...segments, dId].join('/');
                       const nestedCols = await listChildCollectionsViaRest(docRelPath);
                       for (const nestedCol of nestedCols) {
-                        await deleteCollectionPathRecursively([...segments, dId, nestedCol], depth + 1);
+                        deletedInPath += await deleteCollectionPathRecursively(
+                          [...segments, dId, nestedCol],
+                          depth + 1
+                        );
                       }
                     }
 
                     if (validIds.length > 0) {
                       await deleteCollectionDocIdsBatch(segments, validIds);
                       this.sessionCloudWrites += validIds.length;
+                      deletedInPath += validIds.length;
                       checkpoint!.deletedExtraCollectionDocsCount =
                         (checkpoint!.deletedExtraCollectionDocsCount || 0) + validIds.length;
                     }
                     if (docIds.length < 20) break;
                     colCursor = docIds[docIds.length - 1];
                   }
+                  return deletedInPath;
                 };
 
                 try {
                   const discoveredRoots = await listChildCollectionsViaRest('');
+                  checkpoint.inspectedExtraCollections = checkpoint.inspectedExtraCollections || [];
                   for (const rootCol of discoveredRoots) {
                     if (preservedOrHandledRoots.has(rootCol)) continue;
                     emitProgress(
                       'users_and_roles_cleanup',
-                      `Clearing discovered root collection "${rootCol}"...`,
+                      `Inspecting & classifying discovered root collection "${rootCol}"...`,
                       `${checkpoint.deletedExtraCollectionDocsCount || 0} extra doc(s) deleted`
                     );
-                    await deleteCollectionPathRecursively([rootCol], 0);
+                    const verdict = await classifyRootCollection(rootCol);
+                    let deletedForCol = 0;
+                    if (verdict.classification === 'business_or_legacy_data_deleted') {
+                      deletedForCol = await deleteCollectionPathRecursively([rootCol], 0);
+                    }
+                    checkpoint.inspectedExtraCollections = [
+                      ...checkpoint.inspectedExtraCollections.filter((x) => x.collection !== rootCol),
+                      {
+                        collection: rootCol,
+                        sampleDocs: verdict.sampleDocs,
+                        classification: verdict.classification,
+                        deletedDocs: deletedForCol,
+                      },
+                    ];
                     this.saveCleanResetCheckpoint(checkpoint);
                   }
                 } catch {
@@ -4113,6 +4441,9 @@ class SyncService {
             localStorage.removeItem('quickline_last_sync_time_v1');
           } catch {}
         }
+
+        // Schedule Firestore persistence IDB self-heal on next boot so any corrupted/quota-full local cache is cleanly replaced
+        markFirestoreCacheForRecovery();
 
         await this.withTimeout(
           idbStorage.refreshDiagnostics(),
@@ -4232,21 +4563,40 @@ class SyncService {
               throw new Error('Verification detected remaining /public_invoices document(s) in Firestore. Click Resume to finish deletion.');
             }
 
-            // Verify ONLY gdrasel04@gmail.com exists in /users (if any user doc exists)
+            // Verify ONLY gdrasel04@gmail.com exists in /users (if any user doc exists), REST-first
             try {
-              const userSample = await getDocsFromServer(query(collection(db, 'users'), orderBy(documentId()), limit(10)));
+              const restUsers = await fetchCollectionIdsViaRest('', 'users', null, 15);
               this.sessionCloudReads += 1;
-              const strayUser = userSample.docs.find(
-                (d) => String(d.data()?.email || '').trim().toLowerCase() !== 'gdrasel04@gmail.com'
-              );
-              if (strayUser) {
-                checkpoint.completedStages = checkpoint.completedStages.filter(
-                  (s) => s !== 'users_and_roles_cleanup' && s !== 'verification'
+              if (restUsers.supported) {
+                for (const uid of restUsers.ids) {
+                  const docRes = await getDocViaRest(['users'], uid);
+                  this.sessionCloudReads += 1;
+                  const uEmail = String(docRes.data?.email || '').trim().toLowerCase();
+                  if (docRes.exists && uEmail !== 'gdrasel04@gmail.com') {
+                    checkpoint.completedStages = checkpoint.completedStages.filter(
+                      (s) => s !== 'users_and_roles_cleanup' && s !== 'verification'
+                    );
+                    checkpoint.usersSweepDone = false;
+                    throw new Error(
+                      `Verification detected remaining non-Super-Admin /users document (${docRes.data?.email || uid}). Click Resume to delete it.`
+                    );
+                  }
+                }
+              } else {
+                const userSample = await getDocsFromServer(query(collection(db, 'users'), orderBy(documentId()), limit(10)));
+                this.sessionCloudReads += 1;
+                const strayUser = userSample.docs.find(
+                  (d) => String(d.data()?.email || '').trim().toLowerCase() !== 'gdrasel04@gmail.com'
                 );
-                checkpoint.usersSweepDone = false;
-                throw new Error(
-                  `Verification detected remaining non-Super-Admin /users document (${strayUser.data()?.email || strayUser.id}). Click Resume to delete it.`
-                );
+                if (strayUser) {
+                  checkpoint.completedStages = checkpoint.completedStages.filter(
+                    (s) => s !== 'users_and_roles_cleanup' && s !== 'verification'
+                  );
+                  checkpoint.usersSweepDone = false;
+                  throw new Error(
+                    `Verification detected remaining non-Super-Admin /users document (${strayUser.data()?.email || strayUser.id}). Click Resume to delete it.`
+                  );
+                }
               }
             } catch (uVerErr: any) {
               if (uVerErr?.message?.includes('Verification detected remaining')) {
@@ -4276,9 +4626,11 @@ class SyncService {
             checkpoint.deletedStoreSyncSnapshotCount + checkpoint.deletedStoreSyncShardCount,
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
-          deletedLegacySubDocs:
-            checkpoint.deletedLegacySubDocsCount + (checkpoint.deletedExtraCollectionDocsCount || 0),
+          deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedExtraCollectionDocsCount: checkpoint.deletedExtraCollectionDocsCount || 0,
+          inspectedExtraCollections: [...(checkpoint.inspectedExtraCollections || [])],
           deletedShops: checkpoint.deletedShopsCount,
+          preservedShops: storage.getAllShopsRaw().length,
           deletedUsers: checkpoint.deletedUsersCount,
           deletedCustomRoles: checkpoint.deletedCustomRolesCount,
           deletedAdminDocs: checkpoint.deletedAdminDocsCount,
@@ -4311,9 +4663,11 @@ class SyncService {
             checkpoint.deletedStoreSyncSnapshotCount + checkpoint.deletedStoreSyncShardCount,
           resetSequenceDocs: checkpoint.resetSequenceIds.length,
           deletedPublicInvoices: checkpoint.deletedPublicInvoicesCount,
-          deletedLegacySubDocs:
-            checkpoint.deletedLegacySubDocsCount + (checkpoint.deletedExtraCollectionDocsCount || 0),
+          deletedLegacySubDocs: checkpoint.deletedLegacySubDocsCount,
+          deletedExtraCollectionDocsCount: checkpoint.deletedExtraCollectionDocsCount || 0,
+          inspectedExtraCollections: [...(checkpoint.inspectedExtraCollections || [])],
           deletedShops: checkpoint.deletedShopsCount,
+          preservedShops: storage.getAllShopsRaw().length,
           deletedUsers: checkpoint.deletedUsersCount,
           deletedCustomRoles: checkpoint.deletedCustomRolesCount,
           deletedAdminDocs: checkpoint.deletedAdminDocsCount,

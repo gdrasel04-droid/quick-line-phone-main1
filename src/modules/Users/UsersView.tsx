@@ -357,9 +357,10 @@ export const UsersView: React.FC = () => {
           result.deletedShops +
           result.deletedUsers +
           result.deletedCustomRoles +
-          result.deletedAdminDocs;
+          result.deletedAdminDocs +
+          result.deletedExtraCollectionDocsCount;
         setToast({
-          message: `Factory Fresh Start complete: ${totalCloudDeleted} Firestore doc(s) wiped (${result.deletedShops} shop(s), ${result.deletedUsers} user(s), ${result.deletedCustomRoles} role(s)), 0 pending ops. Only Super Admin gdrasel04@gmail.com remains.`,
+          message: `Factory Fresh Start complete: ${totalCloudDeleted} Firestore doc(s) wiped (${result.deletedShops} shop(s), ${result.deletedUsers} user(s), ${result.deletedCustomRoles} role(s), ${result.deletedExtraCollectionDocsCount} extra doc(s)), 0 pending ops. Only Super Admin gdrasel04@gmail.com remains.`,
           type: 'success',
         });
       } else {
@@ -398,10 +399,20 @@ export const UsersView: React.FC = () => {
   const handleOpenAddModal = () => {
     if (!canManageUsers) return;
     const branches = storage.getShops();
+    if (branches.length === 0) {
+      setToast({
+        message: 'No shop branches registered yet. Please register your first shop in Manage Shops before adding shop staff.',
+        type: 'info',
+      });
+      if (canManageShops) {
+        setActiveTab('shops');
+      }
+      return;
+    }
     const activeShopId = storage.getActiveShopId();
     const defaultShopId =
       activeShopId === 'all'
-        ? branches.find((b) => b.isMain)?.id || branches[0]?.id || 'branch_1'
+        ? branches.find((b) => b.isMain)?.id || branches[0]?.id || ''
         : activeShopId;
     setFormError('');
     setName('');
@@ -462,6 +473,11 @@ export const UsersView: React.FC = () => {
     // Super Admin role is permanently locked to gdrasel04@gmail.com
     if (decodedRole.role === 'super_admin' || cleanEmail === 'gdrasel04@gmail.com') {
       setFormError('The Super Admin role is permanently locked to gdrasel04@gmail.com. No new Super Admin can be created.');
+      return;
+    }
+
+    if (!targetShopId || targetShopId === 'all' || !storage.getAllShopsRaw().some((b) => b.id === targetShopId)) {
+      setFormError('Please register and select a valid shop branch before creating a shop user.');
       return;
     }
 
@@ -612,7 +628,9 @@ export const UsersView: React.FC = () => {
     const isProtectedSuperAdmin = (editingUser.email || '').trim().toLowerCase() === 'gdrasel04@gmail.com';
     const targetShopId = isProtectedSuperAdmin
       ? 'all'
-      : (isSuperAdmin ? (editShopId === 'all' ? 'branch_1' : editShopId) : (editingUser.shopId || storage.getActiveShopId()));
+      : (isSuperAdmin
+          ? (editShopId === 'all' ? (shopBranches[0]?.id || '') : editShopId)
+          : (editingUser.shopId || storage.getActiveShopId()));
     const decodedRole = decodeRoleChoice(editRoleChoice, targetShopId);
 
     if (decodedRole.role === 'super_admin' && !isProtectedSuperAdmin) {
@@ -2333,7 +2351,7 @@ export const UsersView: React.FC = () => {
                     </div>
                   </div>
                   <div className="text-xs text-blue-200 font-medium">
-                    Branch ID: <span className="font-mono text-white font-bold">{currentShop.id}</span>
+                    Branch ID: <span className="font-mono text-white font-bold">{currentShop?.id || '—'}</span>
                   </div>
                 </div>
               ) : (
@@ -2694,6 +2712,29 @@ export const UsersView: React.FC = () => {
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {visibleBranches.length === 0 && isSuperAdmin && (
+                  <div className="md:col-span-2 p-6 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 text-center space-y-3">
+                    <div className="w-12 h-12 rounded-2xl bg-purple-100 text-purple-600 flex items-center justify-center mx-auto">
+                      <Store className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h4 className="font-bold text-sm text-slate-900">No Shop Branches Registered (0 Shops)</h4>
+                      <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                        The system is in a clean factory fresh start state. Register your first shop branch to configure licenses, plans, staff accounts, and store settings.
+                      </p>
+                    </div>
+                    {canManageShops && (
+                      <button
+                        type="button"
+                        onClick={handleOpenAddShop}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Register First Shop</span>
+                      </button>
+                    )}
+                  </div>
+                )}
                 {visibleBranches.map((branch) => {
                   const stats = storage.getShopStats(branch.id);
                   const branchLicInfo = resolveShopLicenseInfo(branch);
@@ -3407,7 +3448,7 @@ export const UsersView: React.FC = () => {
                   <div className="w-full px-3 py-2.5 border border-slate-200 rounded-xl font-semibold bg-slate-50 text-slate-700 flex items-center justify-between text-xs">
                     <div className="flex items-center gap-2">
                       <Store className="w-4 h-4 text-blue-600" />
-                      <span>{shopBranches.find((b) => b.id === (editingUser.shopId || currentShop.id))?.name || currentShop.name}</span>
+                      <span>{shopBranches.find((b) => b.id === (editingUser.shopId || currentShop?.id))?.name || currentShop?.name || 'No Shop Assigned'}</span>
                     </div>
                     <span className="text-[10px] font-bold text-slate-500 bg-slate-200/80 px-2 py-0.5 rounded-full">
                       Shop Admin (Locked to this shop)
@@ -4748,7 +4789,7 @@ export const UsersView: React.FC = () => {
                   </div>
                   <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-purple-100 font-medium">
                     <Building2 className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                    <span>Headquarters: {(state.branches || []).find((b) => b.isMain || b.id === 'branch_1')?.name || 'Primary Store Branch'}</span>
+                    <span>Headquarters: {(state.branches || []).find((b) => b.isMain || b.id === 'branch_1')?.name || 'No Registered Shops'}</span>
                   </div>
                   <div className="flex items-center gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-purple-100 font-medium">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />

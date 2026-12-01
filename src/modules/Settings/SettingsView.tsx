@@ -79,13 +79,31 @@ export const SettingsView: React.FC = () => {
   const activeShopId = storage.getActiveShopId();
   const defaultShopId =
     activeShopId === 'all'
-      ? (shops.find((s) => s.isMain)?.id || shops[0]?.id || 'branch_1')
-      : (activeShopId || 'branch_1');
+      ? (shops.find((s) => s.isMain)?.id || shops[0]?.id || '')
+      : (activeShopId || shops[0]?.id || '');
 
   const [selectedShopId, setSelectedShopId] = useState<string>(defaultShopId);
   const currentShop = shops.find((s) => s.id === selectedShopId) || shops.find((s) => s.isMain) || shops[0];
-  const isMainShop = selectedShopId === 'branch_1';
-  const initialConfig = storage.getShopSettings(defaultShopId);
+  const isMainShop = Boolean(currentShop?.isMain) || selectedShopId === 'branch_1';
+  const initialConfig = storage.getShopSettings(selectedShopId || undefined);
+
+  useEffect(() => {
+    if (shops.length === 0) {
+      if (selectedShopId !== '') {
+        setSelectedShopId('');
+      }
+      return;
+    }
+    if (!shops.some((s) => s.id === selectedShopId)) {
+      const nextDefault =
+        activeShopId === 'all'
+          ? (shops.find((s) => s.isMain)?.id || shops[0]?.id || '')
+          : (shops.find((s) => s.id === activeShopId)?.id || shops[0]?.id || '');
+      if (nextDefault !== selectedShopId) {
+        setSelectedShopId(nextDefault);
+      }
+    }
+  }, [shops, selectedShopId, activeShopId]);
 
   const canUseCtrlVPng = storage.hasFeatureAccess('whatsapp.ctrl_v_png', selectedShopId);
   const canUseWaCustomTemplates = storage.hasFeatureAccess('whatsapp.custom_templates', selectedShopId);
@@ -356,7 +374,7 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSaveShopPasscode = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || !selectedShopId) return;
     setShopPasscodeFeedback(null);
     if (!/^\d{4}$/.test(shopPinInput)) {
       setShopPasscodeFeedback({ type: 'error', msg: 'Shop passcode must be exactly 4 numeric digits (0-9).' });
@@ -370,7 +388,10 @@ export const SettingsView: React.FC = () => {
     if (res.success) {
       setShopPinInput('');
       setShopPinConfirm('');
-      setShopPasscodeFeedback({ type: 'success', msg: `Shop passcode for ${currentShop.name} was successfully saved and enabled!` });
+      setShopPasscodeFeedback({
+        type: 'success',
+        msg: `Shop passcode for ${currentShop?.name || 'selected shop'} was successfully saved and enabled!`,
+      });
       setTimeout(() => setShopPasscodeFeedback(null), 4000);
     } else {
       setShopPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to save shop passcode.' });
@@ -378,12 +399,15 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleDisableShopPasscode = async () => {
-    if (!isAdmin) return;
+    if (!isAdmin || !selectedShopId) return;
     const res = await setShopPasscode(selectedShopId, null);
     if (res.success) {
       setShopPinInput('');
       setShopPinConfirm('');
-      setShopPasscodeFeedback({ type: 'success', msg: `Shop passcode for ${currentShop.name} has been disabled.` });
+      setShopPasscodeFeedback({
+        type: 'success',
+        msg: `Shop passcode for ${currentShop?.name || 'selected shop'} has been disabled.`,
+      });
       setTimeout(() => setShopPasscodeFeedback(null), 4000);
     } else {
       setShopPasscodeFeedback({ type: 'error', msg: res.error || 'Failed to disable shop passcode.' });
@@ -866,6 +890,18 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {shops.length === 0 && (
+        <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl flex items-start gap-2.5 text-xs text-amber-900">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div>
+            <div className="font-bold">No Shop Branches Registered (Fresh Start State)</div>
+            <div className="text-[11px] text-amber-800 mt-0.5">
+              Go to <strong>User Management &rarr; Manage Shops</strong> to register your first shop branch, license, and store branding.
+            </div>
+          </div>
+        </div>
+      )}
 
       {isSuper && shops.length > 1 && (
         <div className="bg-purple-50/80 border border-purple-200 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
@@ -3447,7 +3483,7 @@ export const SettingsView: React.FC = () => {
                 <KeyRound className="w-3.5 h-3.5 text-blue-600" />
                 <span>My Passcode ({activeUser.name})</span>
               </button>
-              {isAdmin && (
+              {isAdmin && Boolean(currentShop) && (
                 <button
                   type="button"
                   onClick={() => setPasscodeScope('shop')}
@@ -3458,7 +3494,7 @@ export const SettingsView: React.FC = () => {
                   }`}
                 >
                   <Store className="w-3.5 h-3.5 text-purple-600" />
-                  <span>Shop Passcode ({currentShop.name})</span>
+                  <span>Shop Passcode ({currentShop?.name || 'Shop'})</span>
                 </button>
               )}
             </div>
@@ -3592,7 +3628,7 @@ export const SettingsView: React.FC = () => {
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Branch: <strong className="text-slate-700">{currentShop.name}</strong> ({selectedShopId})
+                    Branch: <strong className="text-slate-700">{currentShop?.name || 'No Shop Selected'}</strong> ({selectedShopId || '—'})
                   </p>
                 </div>
 

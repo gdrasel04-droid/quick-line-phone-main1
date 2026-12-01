@@ -2406,12 +2406,6 @@ export class StorageRepository {
       });
     }
 
-    if (!seen.has('branch_1')) {
-      partitions.push({
-        ...(this.getShopDataForSync('branch_1') as Record<string, any>),
-        shopId: 'branch_1',
-      });
-    }
     return partitions;
   }
 
@@ -2581,7 +2575,13 @@ export class StorageRepository {
         if (deletedShopIds.size > 0) {
           branchesList = branchesList.filter((b) => !deletedShopIds.has(b.id));
         }
-        if (!branchesList.length) {
+        const hasLegacyBusinessRecords =
+          (Array.isArray(parsed.products) && parsed.products.length > 0) ||
+          (Array.isArray(parsed.sales) && parsed.sales.length > 0) ||
+          (Array.isArray(parsed.customers) && parsed.customers.length > 0) ||
+          (Array.isArray(parsed.purchases) && parsed.purchases.length > 0) ||
+          (Array.isArray(parsed.repairs) && parsed.repairs.length > 0);
+        if (!branchesList.length && parsed.branches === undefined && hasLegacyBusinessRecords) {
           branchesList = [
             {
               id: 'branch_1',
@@ -3543,20 +3543,7 @@ export class StorageRepository {
       godowns: [],
       stock_transfers: [],
       deleted_markers: fallbackMarkers,
-      branches: [
-        {
-          id: 'branch_1',
-          name: '',
-          location: '',
-          phone: '',
-          email: '',
-          crNumber: '',
-          vatNumber: '',
-          isMain: true,
-          active: true,
-          createdAt: '2024-01-01',
-        },
-      ],
+      branches: [],
       subscription_plans: (() => {
         try {
           const rawPlans = localStorage.getItem(SUBSCRIPTION_PLANS_KEY);
@@ -3638,7 +3625,7 @@ export class StorageRepository {
         } catch {}
         return [];
       })(),
-      activeShopId: 'branch_1',
+      activeShopId: 'all',
     };
   }
 
@@ -4817,7 +4804,7 @@ export class StorageRepository {
     const activeUser = this.getActiveUser();
     const isSuper = this.isSuperAdmin(activeUser);
     const shops = this.getAllShopsRaw();
-    const mainShop = shops.find((s) => s.isMain) || shops[0] || { id: 'branch_1' };
+    const mainShop = shops.find((s) => s.isMain) || shops[0] || null;
 
     // Non-super-admins are strictly locked to their assigned shop
     // They can NEVER access or switch to another shop's data
@@ -4844,18 +4831,18 @@ export class StorageRepository {
       if (savedShopId && savedShopId !== 'all') {
         return savedShopId;
       }
-      return mainShop.id;
+      return mainShop ? mainShop.id : '';
     }
 
     // Super Admin:
     const savedShopId = this.state.activeShopId || localStorage.getItem('quickline_active_shop_id_v1');
-    if (savedShopId === 'all') {
+    if (savedShopId === 'all' || shops.length === 0) {
       return 'all';
     }
     if (savedShopId && shops.some((s) => s.id === savedShopId)) {
       return savedShopId;
     }
-    return mainShop.id;
+    return mainShop ? mainShop.id : 'all';
   }
 
   public getActiveShop(): ShopBranch {
@@ -4871,7 +4858,22 @@ export class StorageRepository {
       };
     }
     const found = shops.find((s) => s.id === activeId);
-    return found || shops.find((s) => s.isMain) || shops[0];
+    if (found) return found;
+    const first = shops.find((s) => s.isMain) || shops[0];
+    if (first) return first;
+    // Completely blank transient in-memory shell when 0 shops are registered (never persisted or treated as a real shop)
+    return {
+      id: '',
+      name: '',
+      location: '',
+      phone: '',
+      email: '',
+      crNumber: '',
+      vatNumber: '',
+      active: true,
+      isMain: false,
+      settings: { ...initialStoreSettings },
+    };
   }
 
   public setActiveShop(shopId: string, force: boolean = false): boolean {
@@ -4881,7 +4883,7 @@ export class StorageRepository {
       return false; // Forbidden for non-super-admins to switch away from assigned shop
     }
     const shops = this.getAllShopsRaw();
-    if (shopId !== 'all' && !shops.some((s) => s.id === shopId)) {
+    if (shopId !== 'all' && shopId !== '' && !shops.some((s) => s.id === shopId)) {
       this.state.branches.push({
         id: shopId,
         name: `Shop (${shopId})`,
@@ -4890,9 +4892,9 @@ export class StorageRepository {
         isMain: false,
       });
     }
-    this.state.activeShopId = shopId;
+    this.state.activeShopId = shopId || 'all';
     try {
-      localStorage.setItem('quickline_active_shop_id_v1', shopId);
+      localStorage.setItem('quickline_active_shop_id_v1', this.state.activeShopId);
     } catch {}
     this.persist();
     return true;
@@ -4964,14 +4966,14 @@ export class StorageRepository {
   public getState(): Readonly<DatabaseState> {
     const activeShopId = this.getActiveShopId();
     const shops = this.getShops();
-    const fallbackShop: ShopBranch = {
-      id: 'branch_1',
+    const blankShell: ShopBranch = {
+      id: '',
       name: '',
       location: '',
       active: true,
-      isMain: true,
+      isMain: false,
     };
-    const mainShop: ShopBranch = shops.find((s) => s.isMain) || shops[0] || fallbackShop;
+    const mainShop: ShopBranch = shops.find((s) => s.isMain) || shops[0] || blankShell;
     const mainShopId = mainShop.id;
 
     // Super Admin overview ('all') returns the complete state
@@ -17493,23 +17495,8 @@ export class StorageRepository {
       } catch {}
     }
     if (!Array.isArray(this.state.branches) || this.state.branches.length === 0) {
-      this.state.branches = [
-        {
-          id: 'branch_1',
-          name: this.state.settings.shopName ?? this.state.settings.storeName ?? '',
-          location: this.state.settings.address ?? this.state.settings.location ?? '',
-          phone: this.state.settings.phone ?? '',
-          crNumber: this.state.settings.crNumber ?? '',
-          vatNumber: this.state.settings.vatNumber ?? '',
-          email: this.state.settings.email ?? '',
-          logo: this.state.settings.logoUrl || this.state.settings.logo || '',
-          logoUrl: this.state.settings.logoUrl || this.state.settings.logo || '',
-          adminEmail: 'gdrasel04@gmail.com',
-          isMain: true,
-          active: true,
-          createdAt: '2024-01-01',
-        },
-      ];
+      this.state.branches = [];
+      return [];
     }
     if (deletedIds.size > 0) {
       this.state.branches = this.state.branches.filter((b) => !deletedIds.has(b.id));
@@ -17674,7 +17661,7 @@ export class StorageRepository {
       id: newShopId,
       createdAt: (shop as Partial<ShopBranch>).createdAt || nowIso.split('T')[0],
       updatedAt: nowIso,
-      isMain: (shop as Partial<ShopBranch>).isMain === true && newShopId === 'branch_1', // Newly created shops are always clean branches and never inherit main demo data
+      isMain: current.length === 0 ? true : (shop as Partial<ShopBranch>).isMain === true, // First registered shop becomes Main; additional shops are clean branches
       active: shop.active !== undefined ? shop.active : true,
       settings: {
         storeName: shop.name,
@@ -19047,38 +19034,46 @@ export class StorageRepository {
       }
     }
     const rawTargetShopId = targetShopId || this.getActiveShopId();
-    const shops = this.getAllShopsRaw();
-    const fallbackShop: ShopBranch = {
-      id: 'branch_1',
-      name: '',
-      location: '',
-      phone: '',
-      email: '',
-      crNumber: '',
-      vatNumber: '',
-      active: true,
-      isMain: true,
-    };
-    const mainShop: ShopBranch = shops.find((s) => s.isMain) || shops[0] || fallbackShop;
+    const shops = [...this.getAllShopsRaw()];
+    if (shops.length === 0) {
+      this.state.settings = {
+        ...this.state.settings,
+        ...settings,
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
+        if (settings.whatsappBusinessPhone !== undefined) {
+          safeLocalStorageSet('quickline_whatsapp_test_phone_v1', settings.whatsappBusinessPhone || '');
+        }
+        if (settings.invoiceFooter !== undefined || settings.receiptFooterText !== undefined) {
+          safeLocalStorageSet('quickline_invoice_footer_v1', settings.invoiceFooter ?? settings.receiptFooterText ?? '');
+        }
+        if (settings.invoiceTermsAndConditions !== undefined) {
+          safeLocalStorageSet('quickline_invoice_terms_v1', settings.invoiceTermsAndConditions ?? '');
+        }
+        if (settings.qrCodeUrl !== undefined || settings.qrCode !== undefined) {
+          safeLocalStorageSet('quickline_qr_code_url_v1', settings.qrCodeUrl ?? settings.qrCode ?? '');
+        }
+        if (settings.cardFeeEnabled !== undefined) {
+          safeLocalStorageSet('quickline_card_fee_enabled_v1', String(Boolean(settings.cardFeeEnabled)));
+        }
+        if (settings.cardFeePercentage !== undefined) {
+          safeLocalStorageSet('quickline_card_fee_percentage_v1', String(settings.cardFeePercentage));
+        }
+      } catch (err) {
+        console.warn('Global settings localStorage notice', err);
+      }
+      this.persist();
+      return true;
+    }
+
+    const mainShop: ShopBranch = shops.find((s) => s.isMain) || shops[0];
     const resolvedShopId = (rawTargetShopId === 'all' || !rawTargetShopId) ? mainShop.id : rawTargetShopId;
 
-    let targetShop = shops.find((s) => s.id === resolvedShopId);
-    if (!targetShop) {
-      targetShop = {
-        id: resolvedShopId,
-        name: settings.shopName ?? settings.storeName ?? '',
-        location: settings.address ?? settings.location ?? '',
-        phone: settings.phone || '',
-        email: settings.email || '',
-        crNumber: settings.crNumber || '',
-        vatNumber: settings.vatNumber || '',
-        active: true,
-        isMain: resolvedShopId === 'branch_1',
-      };
-      shops.push(targetShop);
-    }
+    const targetShop = shops.find((s) => s.id === resolvedShopId) || mainShop;
     const shopId = targetShop.id;
-    const isMainShop = shopId === 'branch_1';
+    const isMainShop = Boolean(targetShop.isMain) || shopId === mainShop.id;
 
     // 1. Fetch complete existing settings for this shop (resolves defaults + dedicated localStorage + branch)
     const existingSettings = this.getShopSettings(shopId);
@@ -19994,30 +19989,10 @@ export class StorageRepository {
     };
     const sanitizedUsers: UserStaff[] = [superAdminUser];
 
-    // Wipe ALL shops, old branding, CR/VAT, logos, WhatsApp tokens, custom print overrides & licenses.
-    // Keep only an empty structural baseline branch_1 (never written to Firestore) so the UI shell never crashes.
+    // Wipe ALL shops (including branch_1), old branding, CR/VAT, logos, WhatsApp tokens, custom print overrides & licenses.
+    // Keep zero registered shops (branches: []) so Shop Management shows 0 shops until Super Admin registers new ones.
     const cleanDefaultSettings: StoreSettings = { ...initialStoreSettings };
-    const finalBranches: ShopBranch[] = [
-      {
-        id: 'branch_1',
-        name: '',
-        location: '',
-        phone: '',
-        email: '',
-        crNumber: '',
-        vatNumber: '',
-        logo: '',
-        logoUrl: '',
-        adminEmail: 'gdrasel04@gmail.com',
-        adminName: superAdminUser.name,
-        isMain: true,
-        active: true,
-        subscriptionPlanId: 'silver',
-        featureOverrides: {},
-        createdAt: '2024-01-01',
-        settings: { ...initialStoreSettings },
-      },
-    ];
+    const finalBranches: ShopBranch[] = [];
 
     const preservedActiveUserId = 'usr_1';
     const preservedActiveShopId = 'all';

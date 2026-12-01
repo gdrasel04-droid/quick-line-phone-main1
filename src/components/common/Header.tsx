@@ -383,38 +383,44 @@ export const Header: React.FC<HeaderProps> = ({
                     <div className="my-1 border-t border-slate-100"></div>
 
                     {/* Individual Branches */}
-                    {shops.map((shop) => {
-                      const isSelected = activeShop.id === shop.id;
-                      return (
-                        <button
-                          key={shop.id}
-                          type="button"
-                          onClick={() => {
-                            storage.setActiveShop(shop.id);
-                            setShopDropdownOpen(false);
-                          }}
-                          className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between hover:bg-purple-50 transition-colors cursor-pointer ${
-                            isSelected ? 'bg-purple-50/80 font-bold text-purple-900' : 'text-slate-700 font-medium'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 truncate">
-                            <Store className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                            <div className="truncate">
-                              <div className="truncate flex items-center gap-1.5">
-                                <span>{shop.name || 'Unconfigured Default Shop'}</span>
-                                {shop.isMain && (
-                                  <span className="text-[9px] font-bold px-1 rounded bg-purple-100 text-purple-800">Main</span>
-                                )}
+                    {shops.length === 0 ? (
+                      <div className="px-3.5 py-2.5 text-[11px] text-slate-400 italic text-center">
+                        No shop branches registered yet (0 shops)
+                      </div>
+                    ) : (
+                      shops.map((shop) => {
+                        const isSelected = activeShop.id === shop.id;
+                        return (
+                          <button
+                            key={shop.id}
+                            type="button"
+                            onClick={() => {
+                              storage.setActiveShop(shop.id);
+                              setShopDropdownOpen(false);
+                            }}
+                            className={`w-full px-3.5 py-2 text-left text-xs flex items-center justify-between hover:bg-purple-50 transition-colors cursor-pointer ${
+                              isSelected ? 'bg-purple-50/80 font-bold text-purple-900' : 'text-slate-700 font-medium'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 truncate">
+                              <Store className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                              <div className="truncate">
+                                <div className="truncate flex items-center gap-1.5">
+                                  <span>{shop.name || 'Unconfigured Default Shop'}</span>
+                                  {shop.isMain && (
+                                    <span className="text-[9px] font-bold px-1 rounded bg-purple-100 text-purple-800">Main</span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-400 font-normal truncate">{shop.location || 'No address configured'}</div>
                               </div>
-                              <div className="text-[10px] text-slate-400 font-normal truncate">{shop.location || 'No address configured'}</div>
                             </div>
-                          </div>
-                          {isSelected && (
-                            <span className="w-2 h-2 rounded-full bg-purple-600 shrink-0"></span>
-                          )}
-                        </button>
-                      );
-                    })}
+                            {isSelected && (
+                              <span className="w-2 h-2 rounded-full bg-purple-600 shrink-0"></span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
 
                   <div className="px-3.5 pt-2 border-t border-purple-100">

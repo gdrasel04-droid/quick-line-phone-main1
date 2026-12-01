@@ -184,9 +184,10 @@ export const BackupView: React.FC = () => {
           result.deletedShops +
           result.deletedUsers +
           result.deletedCustomRoles +
-          result.deletedAdminDocs;
+          result.deletedAdminDocs +
+          result.deletedExtraCollectionDocsCount;
         setRestoreMessage(
-          `Complete Fresh Start Factory Cleanup finished${result.resumedFromCheckpoint ? ' (resumed from checkpoint)' : ''}: 0 business records remain, pending sync queue cleared (0 ops), ${totalCloudDeleted} Firestore doc(s) deleted (${result.deletedShops} shop(s), ${result.deletedUsers} user profile(s), ${result.deletedCustomRoles} custom role(s)). Only Super Admin gdrasel04@gmail.com, app features, and global plans remain.`
+          `Complete Fresh Start Factory Cleanup finished${result.resumedFromCheckpoint ? ' (resumed from checkpoint)' : ''}: 0 business records remain, 0 shops remain, pending sync queue cleared (0 ops), ${totalCloudDeleted} Firestore doc(s) deleted (${result.deletedShops} shop(s), ${result.deletedUsers} user profile(s), ${result.deletedCustomRoles} role(s), ${result.deletedExtraCollectionDocsCount} extra doc(s)). Only Super Admin gdrasel04@gmail.com, app features, and global plans remain.`
         );
       } else {
         setErrorMessage(
@@ -768,9 +769,11 @@ export const BackupView: React.FC = () => {
                 <div>Purchases: {cleanResetResult.verificationCounts.purchases}</div>
                 <div>Expenses/Pay: {cleanResetResult.verificationCounts.expenses + cleanResetResult.verificationCounts.payments}</div>
                 <div>Repairs/Warr: {cleanResetResult.verificationCounts.repairs + cleanResetResult.verificationCounts.warrantyReplacements}</div>
+                <div>Shops Remaining: {cleanResetResult.preservedShops}</div>
                 <div>Shops Deleted: {cleanResetResult.deletedShops}</div>
                 <div>Users Deleted: {cleanResetResult.deletedUsers}</div>
                 <div>Roles Deleted: {cleanResetResult.deletedCustomRoles}</div>
+                <div>Extra Docs Wiped: {cleanResetResult.deletedExtraCollectionDocsCount}</div>
                 <div>
                   Firestore Deleted:{' '}
                   {cleanResetResult.deletedStoreSyncDocs +
@@ -780,9 +783,29 @@ export const BackupView: React.FC = () => {
                     cleanResetResult.deletedShops +
                     cleanResetResult.deletedUsers +
                     cleanResetResult.deletedCustomRoles +
-                    cleanResetResult.deletedAdminDocs}
+                    cleanResetResult.deletedAdminDocs +
+                    cleanResetResult.deletedExtraCollectionDocsCount}
                 </div>
               </div>
+              {cleanResetResult.inspectedExtraCollections &&
+                cleanResetResult.inspectedExtraCollections.length > 0 && (
+                  <div className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 space-y-1">
+                    <div className="font-bold text-slate-800">
+                      Extra Root Collections Audit ({cleanResetResult.inspectedExtraCollections.length}):
+                    </div>
+                    <div className="space-y-0.5 text-[10px] font-mono">
+                      {cleanResetResult.inspectedExtraCollections.map((c) => (
+                        <div key={c.collection}>
+                          {c.collection}:{' '}
+                          {c.classification === 'global_system_config_preserved'
+                            ? 'PRESERVED (Global System Config)'
+                            : `DELETED (${c.deletedDocs} doc(s))`}{' '}
+                          ({c.sampleDocs} sampled)
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               {cleanResetResult.deletedUserEmails.length > 0 && (
                 <div className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 space-y-1">
                   <div className="font-bold text-slate-800">
@@ -799,6 +822,21 @@ export const BackupView: React.FC = () => {
               {cleanResetResult.offlineOrUnauthenticatedSkippedCloud && (
                 <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
                   Local IndexedDB &amp; browser storage were wiped, but Firestore cloud wipe was skipped because you are offline or not signed into Firebase Auth. Sign in online as Super Admin and run again to wipe cloud collections.
+                </div>
+              )}
+              {cleanResetResult.success && (
+                <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
+                  <span className="text-[11px] text-emerald-800 font-medium">
+                    Reload once to complete broken Firestore IndexedDB cache recovery and boot into the fresh empty ERP state.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => window.location.reload()}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-xs cursor-pointer flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Reload App Now</span>
+                  </button>
                 </div>
               )}
             </div>
