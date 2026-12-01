@@ -2425,8 +2425,33 @@ export class StorageRepository {
     }
   }
 
+  private isResetLockPresentInLocalStorage(): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    try {
+      const rawLock = localStorage.getItem('quickline_factory_reset_lock_v1');
+      if (rawLock) {
+        const parsedLock = JSON.parse(rawLock);
+        const startedAtMs = Number(parsedLock?.startedAtMs || 0);
+        if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
+          return true;
+        }
+      }
+      const rawCp = localStorage.getItem('quickline_clean_reset_checkpoint_v1');
+      if (rawCp) {
+        const parsedCp = JSON.parse(rawCp);
+        if (parsedCp && parsedCp.resetId && !parsedCp.completed) {
+          return true;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return false;
+  }
+
   private scheduleIdbPersist(immediate: boolean = false) {
     if (!idbStorage.isSupported()) return;
+    if (this.isResetLockPresentInLocalStorage()) return;
     if (immediate) {
       void this.flushIndexedDB();
       return;
@@ -2436,6 +2461,7 @@ export class StorageRepository {
     }
     this.idbPersistTimer = setTimeout(() => {
       this.idbPersistTimer = null;
+      if (this.isResetLockPresentInLocalStorage()) return;
       void this.flushIndexedDB();
     }, 25);
   }
@@ -2444,6 +2470,13 @@ export class StorageRepository {
     try {
       const dbInstance = await idbStorage.openDatabase();
       if (!dbInstance) {
+        this.idbHydrated = true;
+        return;
+      }
+
+      // If an interrupted clean reset checkpoint or reset lock is active, do NOT merge or overwrite
+      // IndexedDB from stale snapshots on boot; wait for clean reset execution/resumption instead.
+      if (this.isResetLockPresentInLocalStorage()) {
         this.idbHydrated = true;
         return;
       }
@@ -2489,7 +2522,9 @@ export class StorageRepository {
       }
 
       this.idbHydrated = true;
-      await this.flushIndexedDB();
+      if (!this.isResetLockPresentInLocalStorage()) {
+        await this.flushIndexedDB();
+      }
     } catch (err) {
       this.idbHydrated = true;
       console.warn('IndexedDB initialization note:', err);

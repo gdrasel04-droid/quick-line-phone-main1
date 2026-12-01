@@ -275,7 +275,7 @@ class SyncService {
     this.init();
   }
 
-  private isResetLockActive(): boolean {
+  public isResetLockActive(): boolean {
     if (this.isResetting || this.externalResetLockActive || this.hasIncompleteCleanResetCheckpoint()) {
       return true;
     }
@@ -293,6 +293,19 @@ class SyncService {
       } catch {}
     }
     return false;
+  }
+
+  public activateResetLock(resetId: string = `lock_${Date.now()}`): void {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.clearRetryTimer();
+    this.cleanupRealtimeListeners();
+    this.hasPendingSyncRequest = false;
+    this.pendingForcePull = false;
+    this.broadcastResetSignal('RESET_STARTED', resetId);
+    this.notify();
   }
 
   private handleRemoteResetSignal(msg: { type?: string; resetId?: string }) {
@@ -402,8 +415,26 @@ class SyncService {
           } else if (this.externalResetLockActive) {
             this.handleRemoteResetSignal({ type: 'RESET_COMPLETED' });
           }
+        } else if (ev.key === CLEAN_RESET_CHECKPOINT_KEY) {
+          if (ev.newValue) {
+            try {
+              const cp = JSON.parse(ev.newValue);
+              if (cp && cp.resetId && !cp.completed) {
+                this.handleRemoteResetSignal({ type: 'RESET_STARTED', resetId: cp.resetId });
+              }
+            } catch {}
+          }
         }
       });
+
+      if (this.isResetLockActive()) {
+        if (this.debounceTimer) {
+          clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        this.clearRetryTimer();
+        this.cleanupRealtimeListeners();
+      }
 
       void this.hydrateQueueStateFromIdb();
 
@@ -448,7 +479,7 @@ class SyncService {
 
     // Listen to local storage modifications
     storage.subscribe(() => {
-      if (this.isMergingFromCloud || storage.isInternalHydrationActive()) return;
+      if (this.isMergingFromCloud || storage.isInternalHydrationActive() || this.isResetLockActive()) return;
       const currentShop = storage.getActiveShopId() || 'branch_1';
       const clean = cleanSyncScopeId(currentShop);
       if (clean !== this.currentListenedShopId) {
@@ -460,11 +491,23 @@ class SyncService {
     // Coordinate startup sync & listeners through Firebase Auth state without duplicate blind boot reads
     try {
       auth.onAuthStateChanged((user) => {
+        if (this.isResetLockActive()) {
+          this.lastBootUid = user?.uid || null;
+          this.cleanupRealtimeListeners();
+          this.clearRetryTimer();
+          if (this.debounceTimer) {
+            clearTimeout(this.debounceTimer);
+            this.debounceTimer = null;
+          }
+          this.notify();
+          return;
+        }
         if (user) {
           const isNewAuthSession = this.lastBootUid !== user.uid;
           this.lastBootUid = user.uid;
           if (this.isOnline) {
             setTimeout(() => {
+              if (this.isResetLockActive()) return;
               this.setupRealtimeListeners();
               if (isNewAuthSession || this.hasPendingChanges || this.pendingQueueCount > 0) {
                 this.triggerSync(350);
@@ -479,7 +522,9 @@ class SyncService {
       });
     } catch {}
 
-    this.setupRealtimeListeners();
+    if (!this.isResetLockActive()) {
+      this.setupRealtimeListeners();
+    }
   }
 
   private persistArchMetaMirror() {
@@ -632,6 +677,9 @@ class SyncService {
     options?: { fromServer?: boolean }
   ): Promise<ShopBranch | null> {
     if (!shopId || shopId === 'all') return null;
+    if (this.isResetLockActive()) {
+      return storage.getAllShopsRaw().find((s) => s.id === shopId) || null;
+    }
     try {
       await this.verifyServerClock();
       const shopRef = doc(db, 'shops', shopId);
@@ -1705,6 +1753,9 @@ class SyncService {
    * Authoritatively deletes a shop and all associated sharded/legacy docs from central Firestore.
    */
   public async deleteShopFromCloud(shopId: string): Promise<{ success: boolean; error?: string }> {
+    if (this.isResetLockActive()) {
+      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    }
     if (!shopId || shopId === 'branch_1') {
       return { success: false, error: 'Main branch cannot be deleted.' };
     }
@@ -1790,6 +1841,9 @@ class SyncService {
    * Authoritatively pushes a newly created or updated shop to central Firestore using sharded v2 sync.
    */
   public async pushShopToCloud(shop: any): Promise<{ success: boolean; error?: string }> {
+    if (this.isResetLockActive()) {
+      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    }
     if (!shop || !shop.id) {
       return { success: false, error: 'Invalid shop data.' };
     }
@@ -1957,6 +2011,9 @@ class SyncService {
   public async pushSubscriptionPlanToCloud(
     plan: SubscriptionPlan
   ): Promise<{ success: boolean; error?: string }> {
+    if (this.isResetLockActive()) {
+      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    }
     if (!plan || !plan.id) {
       return { success: false, error: 'Invalid subscription plan.' };
     }
@@ -1988,6 +2045,9 @@ class SyncService {
   public async deleteSubscriptionPlanFromCloud(
     planId: string
   ): Promise<{ success: boolean; error?: string }> {
+    if (this.isResetLockActive()) {
+      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    }
     if (!planId) return { success: false, error: 'Missing plan ID.' };
     try {
       await deleteDoc(doc(db, 'subscription_plans', planId));
@@ -2577,16 +2637,26 @@ class SyncService {
 
     const runner = async (): Promise<CleanResetResult> => {
       this.isResetting = true;
+      this.hasPendingSyncRequest = false;
+      this.pendingForcePull = false;
       if (this.debounceTimer) {
         clearTimeout(this.debounceTimer);
         this.debounceTimer = null;
       }
       this.clearRetryTimer();
       this.cleanupRealtimeListeners();
+      this.broadcastResetSignal('RESET_STARTED', `lock_${Date.now()}`);
       if (this.activeSyncPromise) {
         await Promise.race([
           this.activeSyncPromise.catch(() => {}),
           new Promise((r) => setTimeout(r, 2500)),
+        ]);
+      }
+
+      if (typeof (auth as any).authStateReady === 'function') {
+        await Promise.race([
+          (auth as any).authStateReady().catch(() => {}),
+          new Promise((r) => setTimeout(r, 3500)),
         ]);
       }
 
@@ -3220,14 +3290,27 @@ class SyncService {
 
           const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine !== false;
           const signedInUser = auth.currentUser;
+          const signedInEmail = (signedInUser?.email || '').trim().toLowerCase();
 
-          if (!opts.__debugForceCloudActive && (!isOnlineNow || !signedInUser)) {
+          if (!opts.__debugForceCloudActive && !isOnlineNow) {
             checkpoint.offlineOrUnauthenticatedSkippedCloud = true;
             markStageCompleted('auth_check');
             emitProgress(
               'auth_check',
-              'Offline or unauthenticated — cloud cleanup skipped; proceeding with local & queue cleanup.'
+              'Offline — cloud cleanup skipped; proceeding with local & queue cleanup.'
             );
+          } else if (!opts.__debugForceCloudActive && !signedInUser) {
+            const authErr: any = new Error(
+              '[unauthenticated] Online Clean Reset requires Firebase Auth sign-in as gdrasel04@gmail.com so Firebase Firestore data (store_sync, shops, users, public_invoices, store_sequences, custom_roles) is also wiped. Sign in to Firebase Auth and click Resume.'
+            );
+            authErr.code = 'unauthenticated';
+            throw authErr;
+          } else if (!opts.__debugForceCloudActive && signedInEmail !== 'gdrasel04@gmail.com') {
+            const permErr: any = new Error(
+              `[permission-denied] Signed in as "${signedInUser?.email || 'unknown'}", but Complete Factory Clean Reset requires Super Admin Firebase Auth account "gdrasel04@gmail.com".`
+            );
+            permErr.code = 'permission-denied';
+            throw permErr;
           } else {
             if (signedInUser) {
               await this.withTimeout(

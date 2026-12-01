@@ -23,7 +23,33 @@ export {
 } from './publicInvoiceReader';
 
 const PENDING_PUBLIC_INVOICES_KEY = 'quickline_pending_public_invoices_v1';
+const CLEAN_RESET_CHECKPOINT_KEY = 'quickline_clean_reset_checkpoint_v1';
+const CLEAN_RESET_LOCK_KEY = 'quickline_factory_reset_lock_v1';
 const MAX_LOGO_DATA_URL_LENGTH = 300000;
+
+function isFactoryResetLockActiveSync(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    const rawLock = localStorage.getItem(CLEAN_RESET_LOCK_KEY);
+    if (rawLock) {
+      const parsedLock = JSON.parse(rawLock);
+      const startedAtMs = Number(parsedLock?.startedAtMs || 0);
+      if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
+        return true;
+      }
+    }
+    const rawCp = localStorage.getItem(CLEAN_RESET_CHECKPOINT_KEY);
+    if (rawCp) {
+      const parsedCp = JSON.parse(rawCp);
+      if (parsedCp && parsedCp.resetId && !parsedCp.completed) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return false;
+}
 
 // In-memory digest & createdAt caches per publicInvoiceId to avoid duplicate reads & writes
 const lastPublishedDigestById = new Map<string, string>();
@@ -308,6 +334,7 @@ function computeContentDigest(receipt: PublicInvoiceReceipt): string {
 }
 
 function enqueuePendingPublicInvoice(receipt: PublicInvoiceReceipt) {
+  if (isFactoryResetLockActiveSync()) return;
   const map = readLocalPendingMap();
   map[receipt.id] = receipt;
   // Bound queue size safely for localStorage mirror while preserving full map in IndexedDB
@@ -400,6 +427,7 @@ export async function publishPublicInvoiceForSale(params: {
   force?: boolean;
 }): Promise<boolean> {
   try {
+    if (isFactoryResetLockActiveSync()) return false;
     const receipt = await buildPublicInvoiceReceiptPayload(params);
     if (!receipt) return false;
 
@@ -437,7 +465,13 @@ export async function publishPublicInvoiceForSale(params: {
  * Flushes any queued public invoice snapshots (from localStorage + IndexedDB) once online and authenticated.
  */
 export async function flushPendingPublicInvoices(): Promise<void> {
-  if (!auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+  if (
+    isFactoryResetLockActiveSync() ||
+    !auth.currentUser ||
+    (typeof navigator !== 'undefined' && !navigator.onLine)
+  ) {
+    return;
+  }
 
   try {
     const lsMap = readLocalPendingMap();
@@ -448,7 +482,13 @@ export async function flushPendingPublicInvoices(): Promise<void> {
     if (items.length === 0) return;
 
     for (const receipt of items) {
-      if (!auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) break;
+      if (
+        isFactoryResetLockActiveSync() ||
+        !auth.currentUser ||
+        (typeof navigator !== 'undefined' && !navigator.onLine)
+      ) {
+        break;
+      }
       await writePublicInvoiceToFirestore(receipt);
     }
   } catch {

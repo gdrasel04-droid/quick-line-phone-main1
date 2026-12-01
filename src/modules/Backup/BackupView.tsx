@@ -18,9 +18,12 @@ import {
   RotateCcw,
   XCircle,
   Clock,
+  Lock,
+  Shield,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
 import { useSyncStatus } from '../../hooks/useSyncStatus';
+import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import {
   syncService,
   CleanResetResult,
@@ -30,10 +33,13 @@ import {
 import { idbStorage, IDBDiagnostics } from '../../services/idbStorage';
 import { pwaService, PWAOfflineStatus } from '../../services/pwaService';
 import { PWAInstallButton } from '../../components/common/PWAInstallButton';
+import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
 
 export const BackupView: React.FC = () => {
   const { state, storage } = useStorage();
   const sync = useSyncStatus();
+  const { user: firebaseUser, isAuthenticated: isFirebaseSignedIn } = useFirebaseAuth();
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const planAllowsJsonBackup = storage.hasFeatureAccess('action.backup_json_export_import');
   const roleAllowsJsonBackup = storage.hasSpecialPermission('exportRestoreBackups');
   const canExportImportJson = planAllowsJsonBackup && roleAllowsJsonBackup;
@@ -59,6 +65,9 @@ export const BackupView: React.FC = () => {
   const verificationCounts = storage.getCleanDataVerificationCounts();
   const existingResetCheckpoint = syncService.getCleanResetCheckpoint();
   const hasPausedCheckpoint = Boolean(existingResetCheckpoint && !existingResetCheckpoint.completed);
+  const resetLockActive = syncService.isResetLockActive();
+  const firebaseAuthEmail = (firebaseUser?.email || '').trim().toLowerCase();
+  const isFirebaseSuperAdminSignedIn = isFirebaseSignedIn && firebaseAuthEmail === 'gdrasel04@gmail.com';
 
   useEffect(() => {
     const unsubIdb = idbStorage.subscribe((diag) => setIdbDiag(diag));
@@ -155,13 +164,14 @@ export const BackupView: React.FC = () => {
       setErrorMessage('Please type RESET to confirm the complete clean data reset.');
       return;
     }
+    syncService.activateResetLock(existingResetCheckpoint?.resetId || `lock_${Date.now()}`);
     setErrorMessage(null);
     setRestoreMessage(null);
     setIsRunningCleanReset(true);
     setCleanResetStep(
       mode === 'resume'
-        ? 'Resuming complete clean data reset from last verified checkpoint...'
-        : 'Starting paginated cloud & offline clean data reset...'
+        ? 'Reset lock active (queue uploads blocked). Resuming from last verified checkpoint...'
+        : 'Reset lock active (queue uploads blocked). Starting paginated cloud & offline clean reset...'
     );
     try {
       const result = await syncService.performCompleteCloudAndLocalReset({
@@ -637,6 +647,11 @@ export const BackupView: React.FC = () => {
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
           {syncStatus ? (
             <span className="text-xs text-blue-700 font-semibold">{syncStatus}</span>
+          ) : resetLockActive ? (
+            <span className="text-xs text-amber-800 font-semibold flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>Factory Reset Lock Active • Background sync &amp; {sync.pendingQueueCount} queued upload(s) blocked until reset completes or checkpoint is discarded.</span>
+            </span>
           ) : sync.error ? (
             <span className="text-xs text-rose-600 font-semibold">Last Sync Notice: {sync.error}</span>
           ) : (
@@ -647,10 +662,11 @@ export const BackupView: React.FC = () => {
 
           <button
             type="button"
+            disabled={resetLockActive}
             onClick={handleTestCloudSync}
-            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-all cursor-pointer shrink-0"
+            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
           >
-            Check Sync Health / Sync Now
+            {resetLockActive ? 'Sync Paused (Reset Lock Active)' : 'Check Sync Health / Sync Now'}
           </button>
         </div>
       </div>
@@ -701,6 +717,48 @@ export const BackupView: React.FC = () => {
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-white border border-rose-200 text-[11px]">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Lock className={`w-3.5 h-3.5 ${resetLockActive ? 'text-amber-600' : 'text-slate-400'}`} />
+                <span className={resetLockActive ? 'text-amber-800' : 'text-slate-600'}>
+                  Reset Lock:{' '}
+                  <strong>
+                    {resetLockActive
+                      ? 'ACTIVE (Background Sync, Queue Uploads & Listeners Blocked)'
+                      : 'Ready'}
+                  </strong>
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Shield
+                  className={`w-3.5 h-3.5 ${
+                    isFirebaseSuperAdminSignedIn ? 'text-emerald-600' : 'text-rose-600'
+                  }`}
+                />
+                <span className={isFirebaseSuperAdminSignedIn ? 'text-emerald-800' : 'text-rose-800'}>
+                  Firebase Auth:{' '}
+                  <strong>
+                    {isFirebaseSuperAdminSignedIn
+                      ? `Connected (${firebaseUser?.email})`
+                      : isFirebaseSignedIn
+                      ? `Signed in as ${firebaseUser?.email} (Must be gdrasel04@gmail.com)`
+                      : 'NOT Signed In (Required for Firestore Wipe)'}
+                  </strong>
+                </span>
+              </span>
+            </div>
+            {!isFirebaseSuperAdminSignedIn && sync.isOnline && (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer shrink-0"
+              >
+                Sign In as gdrasel04@gmail.com
+              </button>
+            )}
+          </div>
+
           {cleanResetProgress && (hasPausedCheckpoint || isRunningCleanReset) && (
             <div className="p-3.5 rounded-xl bg-amber-50/80 border border-amber-200 space-y-2.5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -722,6 +780,21 @@ export const BackupView: React.FC = () => {
               <div className="text-[11px] text-amber-900 break-words">
                 {cleanResetStep || cleanResetProgress.message}
               </div>
+
+              {!isFirebaseSuperAdminSignedIn && sync.isOnline && !isRunningCleanReset && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-900 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Firebase Auth session required before resuming:</strong> Sign in with <code className="bg-rose-100 px-1 rounded">gdrasel04@gmail.com</code> so Firestore collections are wiped before local storage clears.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAuthModalOpen(true)}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Sign In Now
+                  </button>
+                </div>
+              )}
 
               {renderResetTelemetry(cleanResetProgress)}
 
@@ -959,6 +1032,11 @@ export const BackupView: React.FC = () => {
           </div>
         </div>
       )}
+
+      <FirebaseAuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+      />
     </div>
   );
 };
