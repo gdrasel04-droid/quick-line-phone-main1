@@ -26,7 +26,13 @@ export interface PWAOfflineStatus {
 
 type PWAListener = (status: PWAOfflineStatus) => void;
 
-const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v2';
+const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v3';
+const STALE_CACHE_NAMES = [
+  'quickbill-app-shell-v1',
+  'quickbill-app-shell-v2',
+  'quickbill-app-assets-v1',
+  'quickbill-app-assets-v2',
+];
 
 const CORE_STATIC_ASSETS = [
   '/',
@@ -152,6 +158,8 @@ class PWAService {
     }
 
     try {
+      void this.cleanupStaleAppCaches();
+
       this.updateSWFn = registerSW({
         immediate: true,
         onNeedRefresh: () => {
@@ -164,10 +172,12 @@ class PWAService {
         onRegisteredSW: (_swUrl, reg) => {
           if (reg) {
             this.swRegistration = reg;
+            void reg.update().catch(() => {});
             const pendingWorker = reg.installing || reg.waiting;
             if (pendingWorker) {
               pendingWorker.addEventListener('statechange', () => {
                 if (pendingWorker.state === 'activated') {
+                  void this.cleanupStaleAppCaches();
                   void this.warmAndVerifyOfflineCache();
                 } else {
                   void this.checkStatus();
@@ -175,6 +185,7 @@ class PWAService {
               });
             }
           }
+          void this.cleanupStaleAppCaches();
           void this.warmAndVerifyOfflineCache();
         },
         onRegisterError: (err) => {
@@ -187,6 +198,7 @@ class PWAService {
       });
 
       navigator.serviceWorker.addEventListener('controllerchange', () => {
+        void this.cleanupStaleAppCaches();
         void this.warmAndVerifyOfflineCache();
       });
 
@@ -204,6 +216,20 @@ class PWAService {
       this.status.verificationStatus = 'incomplete';
       this.status.lastCheckedAt = new Date().toISOString();
       this.notify();
+    }
+  }
+
+  private async cleanupStaleAppCaches(): Promise<void> {
+    if (typeof window === 'undefined' || !('caches' in window)) return;
+    try {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys
+          .filter((name) => STALE_CACHE_NAMES.includes(name))
+          .map((name) => caches.delete(name))
+      );
+    } catch {
+      // ignore stale cache cleanup errors
     }
   }
 

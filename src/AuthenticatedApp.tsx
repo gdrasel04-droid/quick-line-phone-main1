@@ -103,7 +103,7 @@ export default function AuthenticatedApp() {
 
   // Verify authoritative server shop license & clock on session boot/refresh for non-super-admins
   useEffect(() => {
-    if (!isAuthenticated || isSuperUser || syncService.isResetLockActive()) return;
+    if (!isAuthenticated || isSuperUser || syncService.isResetLockActive() || syncService.isCircuitBreakerOpen()) return;
     const targetShopId = activeUser?.shopId || activeShopId;
     if (targetShopId && targetShopId !== 'all' && (typeof navigator === 'undefined' || navigator.onLine)) {
       void syncService.fetchShopFromCloud(targetShopId, { fromServer: true });

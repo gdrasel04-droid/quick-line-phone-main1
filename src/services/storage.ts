@@ -2346,6 +2346,7 @@ export class StorageRepository {
   private idbPersistTimer: any = null;
   private idbHydrated: boolean = false;
   private internalHydrationActive: boolean = false;
+  private suppressNextSyncEnqueue: boolean = false;
   private invoiceAcquireLocks: Map<string, Promise<void>> = new Map();
 
   constructor() {
@@ -2359,16 +2360,66 @@ export class StorageRepository {
       }
     } catch {}
     this.state = this.loadFromStorage();
-    this.reconcileIMEIInventory();
-    this.reconcileRepairsData();
-    this.reconcileCustomerDues();
+
+    // Prevent startup hydration & no-op reconciliations from bumping localRevision or queuing cloud sync writes
+    this.internalHydrationActive = true;
+    let startupStateMutated = false;
     try {
-      const cleanupDone = localStorage.getItem('quickline_demo_cleanup_done_v1');
-      if (!cleanupDone) {
-        this.purgeConfirmedDemoData();
+      const hasPrimaryLocalStorage = (() => {
+        try {
+          return Boolean(localStorage.getItem(STORAGE_KEY));
+        } catch {
+          return false;
+        }
+      })();
+      const beforeSig = JSON.stringify([
+        this.state.products,
+        this.state.product_imei,
+        this.state.repairs,
+        this.state.payments,
+        this.state.customers,
+        this.state.sales,
+        this.state.invoices,
+        this.state.users,
+        this.state.branches,
+      ]);
+
+      this.reconcileIMEIInventory();
+      this.reconcileRepairsData();
+      this.reconcileCustomerDues();
+      try {
+        const cleanupDone = localStorage.getItem('quickline_demo_cleanup_done_v1');
+        if (!cleanupDone) {
+          this.purgeConfirmedDemoData();
+        }
+      } catch {}
+
+      const afterSig = JSON.stringify([
+        this.state.products,
+        this.state.product_imei,
+        this.state.repairs,
+        this.state.payments,
+        this.state.customers,
+        this.state.sales,
+        this.state.invoices,
+        this.state.users,
+        this.state.branches,
+      ]);
+
+      // Keep compatibility aliases synchronized in memory
+      this.state.imeiPhones = this.state.product_imei;
+      this.state.repairTickets = this.state.repairs;
+      this.state.staff = this.state.users;
+      this.state.held_sales = this.state.heldCarts || [];
+
+      startupStateMutated = !hasPrimaryLocalStorage || beforeSig !== afterSig;
+      if (startupStateMutated && !this.isResetLockPresentInLocalStorage()) {
+        this.persist({ skipRevisionBump: true });
       }
-    } catch {}
-    this.persist();
+    } finally {
+      this.internalHydrationActive = false;
+    }
+
     try {
       localStorage.removeItem('quickline_latest_backup_recovery_v1');
     } catch {
@@ -2385,6 +2436,20 @@ export class StorageRepository {
 
   public isInternalHydrationActive(): boolean {
     return this.internalHydrationActive;
+  }
+
+  public shouldSuppressSyncEnqueue(): boolean {
+    return this.internalHydrationActive || this.suppressNextSyncEnqueue;
+  }
+
+  public runWithInternalHydration<T>(fn: () => T): T {
+    const prev = this.internalHydrationActive;
+    this.internalHydrationActive = true;
+    try {
+      return fn();
+    } finally {
+      this.internalHydrationActive = prev;
+    }
   }
 
   public isIndexedDBHydrated(): boolean {
@@ -2490,11 +2555,16 @@ export class StorageRepository {
         }
       })();
 
+      let didMutateFromIdb = false;
       this.internalHydrationActive = true;
       try {
         // Restore full tombstone set (IndexedDB keeps up to 5000 vs localStorage's 200 cap)
         if (Array.isArray(idbSnapshot.deletedMarkers) && idbSnapshot.deletedMarkers.length > 0) {
+          const prevMarkerCount = (this.state.deleted_markers || []).length;
           this.recordDeletions(idbSnapshot.deletedMarkers);
+          if ((this.state.deleted_markers || []).length !== prevMarkerCount) {
+            didMutateFromIdb = true;
+          }
         }
 
         if (idbSnapshot.state && typeof idbSnapshot.state === 'object') {
@@ -2508,13 +2578,17 @@ export class StorageRepository {
             this.reconcileIMEIInventory();
             this.reconcileRepairsData();
             this.reconcileCustomerDues();
-            this.persist();
+            this.persist({ skipRevisionBump: true, skipSyncEnqueue: true });
+            didMutateFromIdb = true;
           } else {
             // Non-destructively merge any overflow records persisted only in IndexedDB
-            this.mergeFromCloud(idbSnapshot.state, {
+            const mergeRes = this.mergeFromCloud(idbSnapshot.state, {
               protectLocalSettings: true,
               hasPendingLocalChanges: true,
             });
+            if (mergeRes.updated) {
+              didMutateFromIdb = true;
+            }
           }
         }
       } finally {
@@ -2522,7 +2596,7 @@ export class StorageRepository {
       }
 
       this.idbHydrated = true;
-      if (!this.isResetLockPresentInLocalStorage()) {
+      if (didMutateFromIdb && !this.isResetLockPresentInLocalStorage()) {
         await this.flushIndexedDB();
       }
     } catch (err) {
@@ -3664,19 +3738,23 @@ export class StorageRepository {
     };
   }
 
-  private persist() {
+  private persist(options?: { skipRevisionBump?: boolean; skipSyncEnqueue?: boolean }) {
     // Keep compatibility aliases in sync
     this.state.imeiPhones = this.state.product_imei;
     this.state.repairTickets = this.state.repairs;
     this.state.staff = this.state.users;
     this.state.held_sales = this.state.heldCarts || [];
-    this.localRevision += 1;
+    if (!options?.skipRevisionBump) {
+      this.localRevision += 1;
+    }
 
     let primarySaved = false;
     try {
-      try {
-        localStorage.setItem('quickline_local_revision_v1', String(this.localRevision));
-      } catch {}
+      if (!options?.skipRevisionBump) {
+        try {
+          localStorage.setItem('quickline_local_revision_v1', String(this.localRevision));
+        } catch {}
+      }
       primarySaved = safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
       if (this.state.settings) {
         safeLocalStorageSet('quickline_phone_settings_v1', JSON.stringify(this.state.settings));
@@ -3732,8 +3810,10 @@ export class StorageRepository {
     }
 
     // Mirror complete full-fidelity state & isolated shop_partitions into IndexedDB
-    this.scheduleIdbPersist(!primarySaved);
-    this.notify();
+    if (!options?.skipRevisionBump && !this.isResetLockPresentInLocalStorage()) {
+      this.scheduleIdbPersist(!primarySaved);
+    }
+    this.notify({ skipSyncEnqueue: options?.skipSyncEnqueue });
   }
 
   public getDeletedMarkers(): DeletionMarker[] {
@@ -3939,14 +4019,26 @@ export class StorageRepository {
     };
   }
 
-  public notify() {
-    this.listeners.forEach((listener) => {
-      try {
-        listener();
-      } catch (err) {
-        console.error('Listener callback error', err);
-      }
-    });
+  public notifyWithoutSync() {
+    this.notify({ skipSyncEnqueue: true });
+  }
+
+  public notify(options?: { skipSyncEnqueue?: boolean }) {
+    const prevSuppress = this.suppressNextSyncEnqueue;
+    if (options?.skipSyncEnqueue) {
+      this.suppressNextSyncEnqueue = true;
+    }
+    try {
+      this.listeners.forEach((listener) => {
+        try {
+          listener();
+        } catch (err) {
+          console.error('Listener callback error', err);
+        }
+      });
+    } finally {
+      this.suppressNextSyncEnqueue = prevSuppress;
+    }
   }
 
   public getRawState(): Readonly<DatabaseState> {
@@ -4917,21 +5009,42 @@ export class StorageRepository {
     if (!force && !isSuper && activeUser?.shopId && activeUser.shopId !== shopId) {
       return false; // Forbidden for non-super-admins to switch away from assigned shop
     }
+    const nextShopId = shopId || 'all';
     const shops = this.getAllShopsRaw();
-    if (shopId !== 'all' && shopId !== '' && !shops.some((s) => s.id === shopId)) {
+    let createdFallbackShop = false;
+    if (nextShopId !== 'all' && nextShopId !== '' && !shops.some((s) => s.id === nextShopId)) {
       this.state.branches.push({
-        id: shopId,
-        name: `Shop (${shopId})`,
+        id: nextShopId,
+        name: `Shop (${nextShopId})`,
         location: 'Branch Location',
         active: true,
         isMain: false,
       });
+      createdFallbackShop = true;
     }
-    this.state.activeShopId = shopId || 'all';
+    const savedLocalScope = (() => {
+      try {
+        return localStorage.getItem('quickline_active_shop_id_v1');
+      } catch {
+        return null;
+      }
+    })();
+    if (!createdFallbackShop && this.state.activeShopId === nextShopId && savedLocalScope === nextShopId) {
+      return true;
+    }
+    this.state.activeShopId = nextShopId;
     try {
       localStorage.setItem('quickline_active_shop_id_v1', this.state.activeShopId);
     } catch {}
-    this.persist();
+    // Active shop view selection is device-local UI context unless a new branch was created
+    if (createdFallbackShop && !this.internalHydrationActive) {
+      this.persist();
+    } else {
+      try {
+        safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+      } catch {}
+      this.notifyWithoutSync();
+    }
     return true;
   }
 
@@ -5518,6 +5631,13 @@ export class StorageRepository {
         return;
       }
     }
+    const nextShopId =
+      !this.isSuperAdmin(target) && target.shopId && target.shopId !== 'all'
+        ? target.shopId
+        : this.state.activeShopId;
+    if (this.state.activeUserId === nextId && this.state.activeShopId === nextShopId) {
+      return;
+    }
     this.state.activeUserId = nextId;
     if (!this.isSuperAdmin(target) && target.shopId && target.shopId !== 'all') {
       this.state.activeShopId = target.shopId;
@@ -5525,7 +5645,11 @@ export class StorageRepository {
         localStorage.setItem('quickline_active_shop_id_v1', target.shopId);
       } catch {}
     }
-    this.persist();
+    // Selecting active user for local session must NOT bump business revision or enqueue a Firestore cloud sync
+    try {
+      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {}
+    this.notifyWithoutSync();
   }
 
   // ==========================================

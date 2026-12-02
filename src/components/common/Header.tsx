@@ -91,11 +91,15 @@ export const Header: React.FC<HeaderProps> = ({
     if (isRefreshing) return;
     setIsRefreshing(true);
     try {
-      // Safely pull latest cloud documents without duplicating transactions or signing user out
-      await syncService.syncWithFirebase({ forcePull: true });
-      storage.notify();
+      // Safely pull latest cloud documents without duplicating transactions or enqueueing sync writes
+      const res = await syncService.syncWithFirebase({ forcePull: true, manualUserTrigger: true });
+      storage.notifyWithoutSync();
       if (onRefreshData) {
-        onRefreshData('App data safely refreshed from database.');
+        onRefreshData(
+          res.success
+            ? 'App data safely refreshed from database.'
+            : res.error || 'Local app view refreshed (cloud sync currently paused).'
+        );
       }
     } catch (err) {
       console.warn('Manual refresh note:', err);
@@ -270,57 +274,79 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {/* Firebase Authentication & Cloud Sync Status Indicator */}
-          <button
-            type="button"
-            onClick={() => setAuthModalOpen(true)}
-            className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition-colors cursor-pointer border ${
-              !sync.isOnline
-                ? 'bg-amber-50 text-amber-850 border-amber-300 hover:bg-amber-100'
-                : sync.isSyncing
-                ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100 animate-pulse'
-                : sync.pendingQueueCount > 0
-                ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-                : isAuthenticated
-                ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
-            }`}
-            title={
-              !sync.isOnline
-                ? `Offline Mode: Saved in IndexedDB${sync.pendingQueueCount > 0 ? ` (${sync.pendingQueueCount} pending upload)` : ''}. Auto-sync resumes when online.`
-                : sync.isSyncing
-                ? 'Syncing changes with Firebase Firestore...'
-                : sync.pendingQueueCount > 0
-                ? `${sync.pendingQueueCount} pending change(s) queued for Firebase sync`
-                : isAuthenticated
-                ? `Firebase Connected: ${firebaseUser?.email} • Auto-sync active`
-                : 'Firebase Auth: Click to Sign In'
-            }
-          >
-            {!sync.isOnline ? (
-              <WifiOff className="w-3.5 h-3.5 text-amber-600" />
-            ) : sync.isSyncing ? (
-              <Cloud className="w-3.5 h-3.5 text-blue-600 animate-spin" />
-            ) : (
-              <Shield
-                className={`w-3.5 h-3.5 ${
-                  isAuthenticated ? 'text-emerald-600' : 'text-slate-400'
+          {(() => {
+            const resetLockActive = syncService.isResetLockActive();
+            const isSyncPaused = resetLockActive || sync.circuitBreakerOpen || sync.legacyQueueProtected;
+            return (
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(true)}
+                className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition-colors cursor-pointer border ${
+                  !sync.isOnline
+                    ? 'bg-amber-50 text-amber-850 border-amber-300 hover:bg-amber-100'
+                    : isSyncPaused
+                    ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                    : sync.isSyncing
+                    ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100 animate-pulse'
+                    : sync.pendingQueueCount > 0
+                    ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                    : isAuthenticated
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                    : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
                 }`}
-              />
-            )}
-            <span className="font-medium text-[11px]">
-              {!sync.isOnline
-                ? sync.pendingQueueCount > 0
-                  ? `Offline (${sync.pendingQueueCount} Queued)`
-                  : 'Offline (IndexedDB)'
-                : sync.isSyncing
-                ? 'Syncing...'
-                : sync.pendingQueueCount > 0
-                ? `Queued (${sync.pendingQueueCount})`
-                : isAuthenticated
-                ? 'Firebase Active'
-                : 'Firebase Login'}
-            </span>
-          </button>
+                title={
+                  !sync.isOnline
+                    ? `Offline Mode: Saved in IndexedDB${sync.pendingQueueCount > 0 ? ` (${sync.pendingQueueCount} pending upload)` : ''}.`
+                    : resetLockActive
+                    ? `Factory Reset Lock Active: ${sync.pendingQueueCount} queued ops & checkpoint preserved; auto-sync blocked.`
+                    : sync.circuitBreakerOpen
+                    ? `Sync Circuit Breaker OPEN (${sync.circuitBreakerReason}): Auto-sync halted to protect quota.`
+                    : sync.legacyQueueProtected
+                    ? `Preserved Queue Protected (${sync.pendingQueueCount} ops): Auto-upload paused until Phase 2B Fresh Start.`
+                    : sync.isSyncing
+                    ? 'Syncing changes with Firebase Firestore...'
+                    : sync.pendingQueueCount > 0
+                    ? `${sync.pendingQueueCount} pending change(s) queued for Firebase sync`
+                    : isAuthenticated
+                    ? `Firebase Connected: ${firebaseUser?.email} • Sync ready`
+                    : 'Firebase Auth: Click to Sign In'
+                }
+              >
+                {!sync.isOnline ? (
+                  <WifiOff className="w-3.5 h-3.5 text-amber-600" />
+                ) : isSyncPaused ? (
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-600" />
+                ) : sync.isSyncing ? (
+                  <Cloud className="w-3.5 h-3.5 text-blue-600 animate-spin" />
+                ) : (
+                  <Shield
+                    className={`w-3.5 h-3.5 ${
+                      isAuthenticated ? 'text-emerald-600' : 'text-slate-400'
+                    }`}
+                  />
+                )}
+                <span className="font-medium text-[11px]">
+                  {!sync.isOnline
+                    ? sync.pendingQueueCount > 0
+                      ? `Offline (${sync.pendingQueueCount} Queued)`
+                      : 'Offline (IndexedDB)'
+                    : resetLockActive
+                    ? `Sync Locked (${sync.pendingQueueCount})`
+                    : sync.circuitBreakerOpen
+                    ? 'Sync Paused (Breaker)'
+                    : sync.legacyQueueProtected
+                    ? `Queue Protected (${sync.pendingQueueCount})`
+                    : sync.isSyncing
+                    ? 'Syncing...'
+                    : sync.pendingQueueCount > 0
+                    ? `Queued (${sync.pendingQueueCount})`
+                    : isAuthenticated
+                    ? 'Firebase Active'
+                    : 'Firebase Login'}
+                </span>
+              </button>
+            );
+          })()}
 
           {/* Time badge */}
           <div className="hidden lg:flex items-center gap-1 text-xs text-slate-500 font-mono bg-slate-50 px-2 py-1 rounded border border-slate-200">

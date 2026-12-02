@@ -87,7 +87,7 @@ export default defineConfig(() => {
                   /\.(js|mjs|css|tsx|ts|json|svg|png|ico|woff2?|webmanifest)$/i.test(url.pathname)),
               handler: 'StaleWhileRevalidate',
               options: {
-                cacheName: 'quickbill-app-assets-v2',
+                cacheName: 'quickbill-app-assets-v3',
                 expiration: {
                   maxEntries: 250,
                   maxAgeSeconds: 60 * 60 * 24 * 30,

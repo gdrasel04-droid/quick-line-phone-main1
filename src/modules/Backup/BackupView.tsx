@@ -134,15 +134,29 @@ export const BackupView: React.FC = () => {
     }
     setSyncStatus('Checking Firestore connection and syncing...');
     try {
-      const res = await syncService.syncWithFirebase({ forcePull: true });
+      const res = await syncService.syncWithFirebase({ forcePull: true, manualUserTrigger: true });
       await idbStorage.refreshDiagnostics();
       if (res.success) {
         setSyncStatus('Firebase Cloud Sync Complete: Local IndexedDB and Firestore are synchronized.');
       } else {
-        setSyncStatus(`Sync Deferred: Local data safe in ${idbDiag.isAvailable ? 'IndexedDB' : 'localStorage'}. ${res.error || 'Queued for retry.'}`);
+        setSyncStatus(`Sync Paused/Deferred: Local data safe in ${idbDiag.isAvailable ? 'IndexedDB' : 'localStorage'}. ${res.error || 'Queued.'}`);
       }
     } catch (e: any) {
-      setSyncStatus(`Sync Deferred: Local data safe. ${e?.message || 'Queued for automatic retry.'}`);
+      setSyncStatus(`Sync Deferred: Local data safe. ${e?.message || 'Auto-sync paused.'}`);
+    }
+  };
+
+  const handleResetCircuitBreaker = () => {
+    const res = syncService.resetCircuitBreaker();
+    if (res.success) {
+      setSyncStatus(
+        sync.legacyQueueProtected
+          ? `Circuit Breaker cleared. Preserved ${sync.pendingQueueCount} queued ops remain protected until Phase 2B Fresh Start.`
+          : 'Sync Circuit Breaker cleared and real-time listeners re-armed.'
+      );
+      setErrorMessage(null);
+    } else {
+      setErrorMessage(res.error || 'Cannot reset Circuit Breaker while Reset Lock is active.');
     }
   };
 
@@ -239,11 +253,25 @@ export const BackupView: React.FC = () => {
         ? 0
         : null);
     const cursorId = progress.checkpoint?.lastStoreSyncCursorId || null;
+    const activeErrorText = progress.errorDetail || errorMessage || '';
+    const lowerErrText = activeErrorText.toLowerCase();
+    const isQuotaPause =
+      !isRunningCleanReset &&
+      Boolean(activeErrorText) &&
+      (progress.errorCode === 'resource-exhausted' ||
+        lowerErrText.includes('resource-exhausted') ||
+        lowerErrText.includes('quota'));
+    const isDailyFreeTierQuota =
+      isQuotaPause &&
+      (lowerErrText.includes('free daily') ||
+        lowerErrText.includes('free tier database') ||
+        lowerErrText.includes('cannot exceed free quota') ||
+        lowerErrText.includes('per day'));
 
     return (
       <div className="space-y-2">
-        {(progress.errorDetail || errorMessage) && !isRunningCleanReset && (
-          <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-900 space-y-1 break-words">
+        {activeErrorText && !isRunningCleanReset && (
+          <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-300 text-[11px] text-rose-900 space-y-1.5 break-words">
             <div className="font-bold flex items-center gap-1.5">
               <XCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
               <span>
@@ -253,8 +281,44 @@ export const BackupView: React.FC = () => {
               </span>
             </div>
             <div className="font-mono text-[10px] leading-relaxed">
-              {progress.errorDetail || errorMessage}
+              {activeErrorText}
             </div>
+            {isQuotaPause && (
+              <div className="p-2 rounded-md bg-amber-50 border border-amber-300 text-amber-950 text-[10px] space-y-1">
+                <div className="font-bold">
+                  {isDailyFreeTierQuota
+                    ? 'Daily Free-Tier Database Write Quota Reached'
+                    : 'Firestore Write/Read Rate Limit Reached'}
+                </div>
+                <p className="leading-relaxed">
+                  {isDailyFreeTierQuota ? (
+                    <>
+                      Firestore database <code className="bg-amber-100 px-1 rounded">ai-studio-quicklinephonepo-a7240f14-d0ab-47d0-87a5-2dd67366de60</code> (project <code className="bg-amber-100 px-1 rounded">spherical-minutia-pcbh2</code>) is a free-tier database whose daily write cap resets at midnight Pacific Time — Google enforces this cap even if project billing is enabled.
+                    </>
+                  ) : (
+                    <>
+                      Firestore temporarily rate-limited delete batches. Your checkpoint is saved without advancing cursors or deleting local IndexedDB / queued ops prematurely.
+                    </>
+                  )}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <span>
+                    Safe next step: Wait for quota reset and click <strong>Resume from Last Checkpoint</strong>
+                    {isDailyFreeTierQuota ? ', or upgrade the database in Firebase Console:' : '.'}
+                  </span>
+                  {isDailyFreeTierQuota && (
+                    <a
+                      href="https://console.firebase.google.com/project/spherical-minutia-pcbh2/firestore/databases/ai-studio-quicklinephonepo-a7240f14-d0ab-47d0-87a5-2dd67366de60/data?openUpgradeDialog=true"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center px-2 py-1 rounded bg-amber-700 hover:bg-amber-800 text-white font-bold no-underline"
+                    >
+                      Open Firebase Database Upgrade
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
@@ -644,6 +708,76 @@ export const BackupView: React.FC = () => {
           </div>
         </div>
 
+        {/* Sync Circuit Breaker & Queue Protection Diagnostics */}
+        <div
+          className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+            sync.circuitBreakerOpen || resetLockActive || sync.legacyQueueProtected
+              ? 'bg-amber-50/90 border-amber-300 text-amber-950'
+              : 'bg-emerald-50/60 border-emerald-200 text-emerald-950'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold flex items-center gap-1.5">
+              {sync.circuitBreakerOpen || resetLockActive ? (
+                <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              )}
+              <span>
+                Sync Circuit Breaker:{' '}
+                {sync.circuitBreakerOpen
+                  ? `OPEN (${sync.circuitBreakerReason || 'halted'})`
+                  : resetLockActive
+                  ? 'LOCKED BY RESET CHECKPOINT'
+                  : 'CLOSED (Quota Guard Armed)'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono">
+              <span className="px-2 py-0.5 rounded bg-white/80 border border-slate-200 font-bold">
+                Tab Role: {sync.isLeaderTab ? 'Leader Tab' : 'Standby Tab'}
+              </span>
+              {(sync.legacyQueueProtected || sync.pendingQueueCount > 0) && (
+                <span className="px-2 py-0.5 rounded bg-white/80 border border-amber-300 font-bold text-amber-900">
+                  {sync.legacyQueueProtected
+                    ? `${sync.pendingQueueCount} Ops Preserved (Auto-Upload Blocked)`
+                    : `${sync.pendingQueueCount} Queued`}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {sync.circuitBreakerOpen && (
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono text-rose-900 bg-white/80 border border-rose-200 rounded-lg px-2.5 py-1.5 break-words">
+                {sync.circuitBreakerMessage || 'Automatic Firestore sync paused due to previous quota/permission/timeout failure.'}
+                {sync.circuitBreakerCooldownUntil && (
+                  <span className="block text-[10px] text-slate-600 mt-0.5">
+                    Cooldown window until: {new Date(sync.circuitBreakerCooldownUntil).toLocaleString()}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-amber-900">
+                  All background periodic timers, auto-retries, and real-time write cascades are halted.
+                </span>
+                <button
+                  type="button"
+                  disabled={resetLockActive}
+                  onClick={handleResetCircuitBreaker}
+                  className="px-3 py-1.5 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-[11px] font-bold cursor-pointer disabled:cursor-not-allowed shrink-0"
+                  title={
+                    resetLockActive
+                      ? 'Complete or discard the Clean Reset checkpoint first before resetting the Circuit Breaker.'
+                      : 'Manually clear Sync Circuit Breaker after Firestore quota recovers'
+                  }
+                >
+                  Reset Circuit Breaker &amp; Re-Enable Sync
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
           {syncStatus ? (
             <span className="text-xs text-blue-700 font-semibold">{syncStatus}</span>
@@ -652,21 +786,29 @@ export const BackupView: React.FC = () => {
               <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
               <span>Factory Reset Lock Active • Background sync &amp; {sync.pendingQueueCount} queued upload(s) blocked until reset completes or checkpoint is discarded.</span>
             </span>
+          ) : sync.circuitBreakerOpen ? (
+            <span className="text-xs text-rose-700 font-semibold">
+              Sync Circuit Breaker OPEN ({sync.circuitBreakerReason}) • Zero background Firestore writes occurring.
+            </span>
           ) : sync.error ? (
             <span className="text-xs text-rose-600 font-semibold">Last Sync Notice: {sync.error}</span>
           ) : (
             <span className="text-xs text-slate-500">
-              IndexedDB auto-save active • Queued edits automatically upload upon reconnection
+              IndexedDB auto-save active • Queued edits sync only when genuine changes exist
             </span>
           )}
 
           <button
             type="button"
-            disabled={resetLockActive}
+            disabled={resetLockActive || sync.circuitBreakerOpen}
             onClick={handleTestCloudSync}
             className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
           >
-            {resetLockActive ? 'Sync Paused (Reset Lock Active)' : 'Check Sync Health / Sync Now'}
+            {resetLockActive
+              ? 'Sync Paused (Reset Lock Active)'
+              : sync.circuitBreakerOpen
+              ? 'Sync Paused (Circuit Breaker Open)'
+              : 'Check Sync Health / Sync Now'}
           </button>
         </div>
       </div>

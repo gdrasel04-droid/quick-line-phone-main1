@@ -25,16 +25,17 @@ export {
 const PENDING_PUBLIC_INVOICES_KEY = 'quickline_pending_public_invoices_v1';
 const CLEAN_RESET_CHECKPOINT_KEY = 'quickline_clean_reset_checkpoint_v1';
 const CLEAN_RESET_LOCK_KEY = 'quickline_factory_reset_lock_v1';
+const SYNC_CIRCUIT_BREAKER_KEY = 'quickline_sync_circuit_breaker_v1';
 const MAX_LOGO_DATA_URL_LENGTH = 300000;
 
-function isFactoryResetLockActiveSync(): boolean {
+export function isFactoryResetLockActiveSync(): boolean {
   if (typeof localStorage === 'undefined') return false;
   try {
     const rawLock = localStorage.getItem(CLEAN_RESET_LOCK_KEY);
     if (rawLock) {
       const parsedLock = JSON.parse(rawLock);
       const startedAtMs = Number(parsedLock?.startedAtMs || 0);
-      if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
+      if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 86_400_000) {
         return true;
       }
     }
@@ -49,6 +50,55 @@ function isFactoryResetLockActiveSync(): boolean {
     // ignore storage read errors
   }
   return false;
+}
+
+export function isSyncCircuitBreakerOpenSync(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(SYNC_CIRCUIT_BREAKER_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.open) return false;
+    if (parsed.requiresManualReset) return true;
+    return Number(parsed.cooldownUntilMs || 0) > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+export function tripCircuitBreakerForPublicInvoiceError(err: any): void {
+  if (typeof localStorage === 'undefined') return;
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || '').toLowerCase();
+  const isQuota =
+    code.includes('resource-exhausted') ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota');
+  const isPerm =
+    code.includes('permission-denied') ||
+    msg.includes('permission-denied') ||
+    msg.includes('insufficient permissions');
+  const isUnauth =
+    code.includes('unauthenticated') || msg.includes('unauthenticated');
+  if (!isQuota && !isPerm && !isUnauth) return;
+
+  try {
+    const now = Date.now();
+    const cooldownMs = isQuota ? 86_400_000 : isPerm ? 21_600_000 : 3_600_000;
+    const payload = {
+      open: true,
+      reason: isQuota ? 'quota_exceeded' : isPerm ? 'permission_denied' : 'unauthenticated',
+      errorCode: code || (isQuota ? 'resource-exhausted' : isPerm ? 'permission-denied' : 'unauthenticated'),
+      errorMessage: String(err?.message || 'Firestore sync paused by circuit breaker').slice(0, 400),
+      openedAtMs: now,
+      cooldownUntilMs: now + cooldownMs,
+      failureCount: 1,
+      requiresManualReset: true,
+    };
+    localStorage.setItem(SYNC_CIRCUIT_BREAKER_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 // In-memory digest & createdAt caches per publicInvoiceId to avoid duplicate reads & writes
@@ -402,6 +452,7 @@ async function writePublicInvoiceToFirestore(
     lastPublishedDigestById.set(receipt.id, computeContentDigest(receipt));
     return true;
   } catch (err: any) {
+    tripCircuitBreakerForPublicInvoiceError(err);
     const msg = String(err?.message || '');
     if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
       try {
@@ -436,7 +487,11 @@ export async function publishPublicInvoiceForSale(params: {
       return true;
     }
 
-    if (!auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    if (
+      !auth.currentUser ||
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      isSyncCircuitBreakerOpenSync()
+    ) {
       enqueuePendingPublicInvoice(receipt);
       return false;
     }
@@ -462,11 +517,13 @@ export async function publishPublicInvoiceForSale(params: {
 }
 
 /**
- * Flushes any queued public invoice snapshots (from localStorage + IndexedDB) once online and authenticated.
+ * Flushes any queued public invoice snapshots (from localStorage + IndexedDB) once online, authenticated,
+ * and neither Reset Lock nor Sync Circuit Breaker is active.
  */
 export async function flushPendingPublicInvoices(): Promise<void> {
   if (
     isFactoryResetLockActiveSync() ||
+    isSyncCircuitBreakerOpenSync() ||
     !auth.currentUser ||
     (typeof navigator !== 'undefined' && !navigator.onLine)
   ) {
@@ -484,12 +541,16 @@ export async function flushPendingPublicInvoices(): Promise<void> {
     for (const receipt of items) {
       if (
         isFactoryResetLockActiveSync() ||
+        isSyncCircuitBreakerOpenSync() ||
         !auth.currentUser ||
         (typeof navigator !== 'undefined' && !navigator.onLine)
       ) {
         break;
       }
-      await writePublicInvoiceToFirestore(receipt);
+      const ok = await writePublicInvoiceToFirestore(receipt);
+      if (!ok && isSyncCircuitBreakerOpenSync()) {
+        break;
+      }
     }
   } catch {
     // ignore

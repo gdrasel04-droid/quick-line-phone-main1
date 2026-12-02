@@ -52,6 +52,25 @@ import {
   ShardMetaEntry,
 } from './shardedSync';
 
+export type SyncCircuitBreakerReason =
+  | 'quota_exceeded'
+  | 'permission_denied'
+  | 'unauthenticated'
+  | 'timeout'
+  | 'repeated_failures'
+  | 'manual_pause';
+
+export interface SyncCircuitBreakerState {
+  open: boolean;
+  reason: SyncCircuitBreakerReason;
+  errorCode?: string | null;
+  errorMessage: string;
+  openedAtMs: number;
+  cooldownUntilMs: number;
+  failureCount: number;
+  requiresManualReset: boolean;
+}
+
 export interface SyncStatusState {
   isOnline: boolean;
   isSyncing: boolean;
@@ -68,12 +87,23 @@ export interface SyncStatusState {
   activeShardsCount: number;
   largestShardBytes: number;
   migratedLegacySnapshot: boolean;
+  circuitBreakerOpen: boolean;
+  circuitBreakerReason: SyncCircuitBreakerReason | null;
+  circuitBreakerMessage: string | null;
+  circuitBreakerOpenedAt: string | null;
+  circuitBreakerCooldownUntil: string | null;
+  legacyQueueProtected: boolean;
+  isLeaderTab: boolean;
   error: string | null;
 }
 
 export const CLEAN_RESET_CHECKPOINT_KEY = 'quickline_clean_reset_checkpoint_v1';
 export const CLEAN_RESET_LOCK_KEY = 'quickline_factory_reset_lock_v1';
 export const CLEAN_RESET_BROADCAST_CHANNEL = 'quickline_factory_reset_v1';
+export const SYNC_CIRCUIT_BREAKER_KEY = 'quickline_sync_circuit_breaker_v1';
+export const SYNC_LEADER_LEASE_KEY = 'quickline_sync_leader_lease_v1';
+export const SYNC_COORDINATION_CHANNEL = 'quickline_sync_coordination_v1';
+export const SYNCED_SHARD_IDS_KEY = 'quickline_synced_shard_ids_v2';
 
 export type CleanResetStageId =
   | 'auth_check'
@@ -115,6 +145,7 @@ export interface CleanResetCheckpoint {
   completedStages: CleanResetStageId[];
   knownShopScopes: string[];
   checkedSnapshotIds: string[];
+  extractedSnapshotIds?: string[];
   knownShardIds: string[];
   initialKnownShardCount: number;
   deletedStoreSyncSnapshotCount: number;
@@ -190,6 +221,8 @@ export interface CleanResetOptions {
   __debugForceCloudActive?: boolean;
   __debugStoreSyncOps?: Partial<StoreSyncResetOps>;
   __debugRetryDelaysMs?: number[];
+  __debugRateLimitDelaysMs?: number[];
+  __debugPauseDelayMs?: number;
   __debugOpTimeoutMs?: number;
   __debugSkipCloudStages4To6?: boolean;
 }
@@ -222,7 +255,9 @@ export interface CleanResetResult {
 
 type SyncListener = (state: SyncStatusState) => void;
 
-const RETRY_BACKOFF_MS = [5000, 15000, 30000, 60000];
+const RETRY_BACKOFF_MS = [30000, 90000];
+const MAX_TRANSIENT_AUTO_RETRIES = 2;
+const LEADER_LEASE_TTL_MS = 25000;
 const MAX_SAFE_FIRESTORE_DOC_BYTES = FIRESTORE_HARD_DOC_LIMIT_BYTES - 120_000; // ~928 KB hard client guard
 const SHARD_WRITE_CONCURRENCY = 4;
 const SHARD_READ_CONCURRENCY = 4;
@@ -252,6 +287,7 @@ class SyncService {
   private retryTimer: any = null;
   private periodicTimer: any = null;
   private retryAttemptCount: number = 0;
+  private consecutiveFailureCount: number = 0;
   private isMergingFromCloud: boolean = false;
   private clientId: string = `client_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   private unsubscribeSnapshot: Unsubscribe | null = null;
@@ -263,13 +299,20 @@ class SyncService {
   private primedManifestScopes: Set<string> = new Set();
   private cachedOwnerIdByDoc: Map<string, string> = new Map();
   private remoteManifestShardIdsByScope: Map<string, Set<string>> = new Map();
+  private manifestExistsByScope: Map<string, boolean> = new Map();
+  private lastSyncedRevisionByScope: Map<string, number> = new Map();
+  private lastHandledStorageRevision: number = 0;
   private inMemoryShardCache: Map<string, Record<string, any>> = new Map();
   private lastBootUid: string | null = null;
   private isResetting: boolean = false;
   private externalResetLockActive: boolean = false;
   private resetChannel: BroadcastChannel | null = null;
+  private syncCoordChannel: BroadcastChannel | null = null;
   private activeResetPromise: Promise<CleanResetResult> | null = null;
   private activeResetProgress: CleanResetProgress | null = null;
+  private circuitBreakerState: SyncCircuitBreakerState | null = null;
+  private legacyQueueProtected: boolean = false;
+  private isLeaderTab: boolean = false;
 
   constructor() {
     this.init();
@@ -285,7 +328,7 @@ class SyncService {
         if (raw) {
           const parsed = JSON.parse(raw);
           const startedAtMs = Number(parsed?.startedAtMs || 0);
-          if (parsed?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
+          if (parsed?.active && startedAtMs > 0 && Date.now() - startedAtMs < 86_400_000) {
             return true;
           }
           localStorage.removeItem(CLEAN_RESET_LOCK_KEY);
@@ -306,6 +349,294 @@ class SyncService {
     this.pendingForcePull = false;
     this.broadcastResetSignal('RESET_STARTED', resetId);
     this.notify();
+  }
+
+  private loadCircuitBreakerFromStorage(): SyncCircuitBreakerState | null {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem(SYNC_CIRCUIT_BREAKER_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as SyncCircuitBreakerState;
+      if (!parsed || typeof parsed !== 'object' || !parsed.open) {
+        localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+        return null;
+      }
+      if (!parsed.requiresManualReset && Number(parsed.cooldownUntilMs || 0) <= Date.now()) {
+        localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  public getCircuitBreakerState(): SyncCircuitBreakerState | null {
+    const stored = this.loadCircuitBreakerFromStorage();
+    this.circuitBreakerState = stored;
+    return stored ? { ...stored } : null;
+  }
+
+  public isCircuitBreakerOpen(): boolean {
+    const st = this.getCircuitBreakerState();
+    if (!st || !st.open) return false;
+    if (st.requiresManualReset) return true;
+    return Number(st.cooldownUntilMs || 0) > Date.now();
+  }
+
+  public hasProtectedLegacyQueue(): boolean {
+    return this.legacyQueueProtected;
+  }
+
+  private broadcastCoordSignal(msg: { type: string; tabId?: string; reason?: string }) {
+    try {
+      this.syncCoordChannel?.postMessage({ ...msg, tabId: msg.tabId || this.clientId });
+    } catch {}
+  }
+
+  public tripCircuitBreaker(params: {
+    reason: SyncCircuitBreakerReason;
+    errorCode?: string | null;
+    errorMessage: string;
+    cooldownMs?: number;
+    requiresManualReset?: boolean;
+  }): SyncCircuitBreakerState {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    this.clearRetryTimer();
+    this.hasPendingSyncRequest = false;
+    this.pendingForcePull = false;
+    this.cleanupRealtimeListeners();
+
+    const now = Date.now();
+    const defaultCooldown =
+      params.reason === 'quota_exceeded'
+        ? 86_400_000
+        : params.reason === 'permission_denied'
+        ? 21_600_000
+        : params.reason === 'unauthenticated'
+        ? 3_600_000
+        : 1_800_000;
+
+    const prevCount = this.circuitBreakerState?.failureCount || 0;
+    const nextState: SyncCircuitBreakerState = {
+      open: true,
+      reason: params.reason,
+      errorCode: params.errorCode || null,
+      errorMessage: String(params.errorMessage || 'Sync paused by circuit breaker.').slice(0, 400),
+      openedAtMs: now,
+      cooldownUntilMs: now + (params.cooldownMs ?? defaultCooldown),
+      failureCount: prevCount + 1,
+      requiresManualReset: params.requiresManualReset !== false,
+    };
+
+    this.circuitBreakerState = nextState;
+    this.error = `Sync paused (${nextState.reason}): ${nextState.errorMessage}`;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem(SYNC_CIRCUIT_BREAKER_KEY, JSON.stringify(nextState));
+      } catch {}
+    }
+    this.broadcastCoordSignal({ type: 'CIRCUIT_BREAKER_OPENED', reason: nextState.reason });
+    this.notify();
+    return { ...nextState };
+  }
+
+  public resetCircuitBreaker(options?: { triggerSync?: boolean }): { success: boolean; error?: string } {
+    if (this.isResetLockActive()) {
+      return {
+        success: false,
+        error: 'Cannot resume sync while Complete Clean Data Reset lock or checkpoint is active.',
+      };
+    }
+    this.circuitBreakerState = null;
+    this.consecutiveFailureCount = 0;
+    this.retryAttemptCount = 0;
+    this.error = null;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+      } catch {}
+    }
+    this.broadcastCoordSignal({ type: 'CIRCUIT_BREAKER_RESET' });
+    this.setupRealtimeListeners();
+    this.notify();
+
+    if (options?.triggerSync && !this.legacyQueueProtected) {
+      void this.syncWithFirebase({ forcePull: true, manualUserTrigger: true });
+    }
+    return { success: true };
+  }
+
+  private classifySyncFailure(err: any): {
+    immediateTrip: boolean;
+    reason: SyncCircuitBreakerReason;
+    code: string;
+    message: string;
+  } {
+    const code = String(err?.code || '').trim().toLowerCase();
+    const message = String(err?.message || err || 'Unknown sync failure');
+    const lower = `${code} ${message}`.toLowerCase();
+
+    if (
+      code.includes('resource-exhausted') ||
+      lower.includes('resource-exhausted') ||
+      lower.includes('quota') ||
+      lower.includes('429') ||
+      lower.includes('too many requests')
+    ) {
+      return {
+        immediateTrip: true,
+        reason: 'quota_exceeded',
+        code: code || 'resource-exhausted',
+        message,
+      };
+    }
+    if (
+      code.includes('permission-denied') ||
+      lower.includes('permission-denied') ||
+      lower.includes('missing or insufficient permissions')
+    ) {
+      return {
+        immediateTrip: true,
+        reason: 'permission_denied',
+        code: code || 'permission-denied',
+        message,
+      };
+    }
+    if (
+      code.includes('unauthenticated') ||
+      lower.includes('unauthenticated') ||
+      lower.includes('sign in required') ||
+      !auth.currentUser
+    ) {
+      return {
+        immediateTrip: true,
+        reason: 'unauthenticated',
+        code: code || 'unauthenticated',
+        message,
+      };
+    }
+    if (lower.includes('timed out') || code === 'timeout' || code === 'deadline-exceeded') {
+      return {
+        immediateTrip: false,
+        reason: 'timeout',
+        code: code || 'timeout',
+        message,
+      };
+    }
+    return {
+      immediateTrip: false,
+      reason: 'repeated_failures',
+      code: code || 'sync_error',
+      message,
+    };
+  }
+
+  private tryAcquireLeaderLease(): boolean {
+    if (typeof localStorage === 'undefined') {
+      this.isLeaderTab = true;
+      return true;
+    }
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(SYNC_LEADER_LEASE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          parsed.tabId &&
+          parsed.tabId !== this.clientId &&
+          Number(parsed.expiresAtMs || 0) > now
+        ) {
+          this.isLeaderTab = false;
+          return false;
+        }
+      }
+      localStorage.setItem(
+        SYNC_LEADER_LEASE_KEY,
+        JSON.stringify({
+          tabId: this.clientId,
+          acquiredAtMs: now,
+          expiresAtMs: now + LEADER_LEASE_TTL_MS,
+        })
+      );
+      this.isLeaderTab = true;
+      return true;
+    } catch {
+      this.isLeaderTab = true;
+      return true;
+    }
+  }
+
+  private releaseLeaderLease(): void {
+    this.isLeaderTab = false;
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(SYNC_LEADER_LEASE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.tabId === this.clientId) {
+          localStorage.removeItem(SYNC_LEADER_LEASE_KEY);
+        }
+      }
+    } catch {}
+  }
+
+  private persistSyncedShardIds(cleanScope: string, shardIds: Set<string>, manifestExists: boolean, revision?: number) {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(SYNCED_SHARD_IDS_KEY);
+      const map = raw ? JSON.parse(raw) : {};
+      const safeMap = map && typeof map === 'object' ? map : {};
+      safeMap[cleanScope] = {
+        shardIds: Array.from(shardIds),
+        manifestExists,
+        revision: Number(revision ?? this.lastSyncedRevisionByScope.get(cleanScope) ?? 0),
+        updatedAt: new Date().toISOString(),
+      };
+      localStorage.setItem(SYNCED_SHARD_IDS_KEY, JSON.stringify(safeMap));
+    } catch {}
+  }
+
+  private restorePersistedSyncedShardIds() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      const raw = localStorage.getItem(SYNCED_SHARD_IDS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [scope, entry] of Object.entries<any>(parsed)) {
+        if (entry && Array.isArray(entry.shardIds) && entry.shardIds.length > 0) {
+          this.remoteManifestShardIdsByScope.set(scope, new Set(entry.shardIds.filter(Boolean)));
+        }
+        if (entry && typeof entry.manifestExists === 'boolean') {
+          this.manifestExistsByScope.set(scope, entry.manifestExists);
+        }
+        if (entry && typeof entry.revision === 'number' && entry.revision > 0) {
+          this.lastSyncedRevisionByScope.set(scope, entry.revision);
+        }
+      }
+    } catch {}
+  }
+
+  private hasMeaningfulUnsyncedChanges(): boolean {
+    if (this.pendingQueueCount > 0 && !this.legacyQueueProtected) {
+      return true;
+    }
+    if (!this.hasPendingChanges) {
+      return false;
+    }
+    const activeShopId = storage.getActiveShopId() || 'branch_1';
+    const cleanScope = cleanSyncScopeId(activeShopId);
+    const knownRev = this.lastSyncedRevisionByScope.get(cleanScope);
+    const currentRev = storage.getLocalRevision();
+    if (typeof knownRev === 'number' && knownRev === currentRev && this.pendingQueueCount === 0) {
+      return false;
+    }
+    return true;
   }
 
   private handleRemoteResetSignal(msg: { type?: string; resetId?: string }) {
@@ -335,13 +666,18 @@ class SyncService {
       } catch {}
       this.inMemoryShardCache.clear();
       this.remoteManifestShardIdsByScope.clear();
+      this.manifestExistsByScope.clear();
+      this.lastSyncedRevisionByScope.clear();
       this.primedManifestScopes.clear();
       this.cachedOwnerIdByDoc.clear();
       this.hasPendingChanges = false;
       this.hasPendingSyncRequest = false;
       this.pendingForcePull = false;
       this.pendingQueueCount = 0;
+      this.legacyQueueProtected = false;
+      this.consecutiveFailureCount = 0;
       this.retryAttemptCount = 0;
+      this.circuitBreakerState = null;
       this.activeShardsCount = 0;
       this.largestShardBytes = 0;
       this.migratedLegacySnapshot = false;
@@ -349,6 +685,12 @@ class SyncService {
       this.lastSyncTime = null;
       this.lastPullTime = null;
       this.error = null;
+      if (typeof localStorage !== 'undefined') {
+        try {
+          localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+          localStorage.removeItem(SYNCED_SHARD_IDS_KEY);
+        } catch {}
+      }
       this.notify();
     } else if (msg.type === 'RESET_ABORTED') {
       this.externalResetLockActive = false;
@@ -375,6 +717,10 @@ class SyncService {
   }
 
   private init() {
+    this.lastHandledStorageRevision = storage.getLocalRevision();
+    this.circuitBreakerState = this.loadCircuitBreakerFromStorage();
+    this.restorePersistedSyncedShardIds();
+
     // Restore persistent sync metadata synchronously from localStorage mirror
     try {
       const savedPending = localStorage.getItem('quickline_pending_sync_v1');
@@ -399,6 +745,8 @@ class SyncService {
 
     // Hydrate durable pending queue & v2 shard watermarks from IndexedDB
     if (typeof window !== 'undefined') {
+      this.tryAcquireLeaderLease();
+
       if (typeof BroadcastChannel !== 'undefined') {
         try {
           this.resetChannel = new BroadcastChannel(CLEAN_RESET_BROADCAST_CHANNEL);
@@ -406,7 +754,36 @@ class SyncService {
             this.handleRemoteResetSignal(ev?.data || {});
           };
         } catch {}
+        try {
+          this.syncCoordChannel = new BroadcastChannel(SYNC_COORDINATION_CHANNEL);
+          this.syncCoordChannel.onmessage = (ev) => {
+            const msg = ev?.data;
+            if (!msg || msg.tabId === this.clientId) return;
+            if (msg.type === 'CIRCUIT_BREAKER_OPENED') {
+              this.circuitBreakerState = this.loadCircuitBreakerFromStorage();
+              if (this.debounceTimer) {
+                clearTimeout(this.debounceTimer);
+                this.debounceTimer = null;
+              }
+              this.clearRetryTimer();
+              this.cleanupRealtimeListeners();
+              this.notify();
+            } else if (msg.type === 'CIRCUIT_BREAKER_RESET') {
+              this.circuitBreakerState = null;
+              this.consecutiveFailureCount = 0;
+              this.retryAttemptCount = 0;
+              this.error = null;
+              if (!this.isResetLockActive()) {
+                this.setupRealtimeListeners();
+              }
+              this.notify();
+            }
+          };
+        } catch {}
       }
+
+      window.addEventListener('beforeunload', () => this.releaseLeaderLease());
+      window.addEventListener('pagehide', () => this.releaseLeaderLease());
 
       window.addEventListener('storage', (ev) => {
         if (ev.key === CLEAN_RESET_LOCK_KEY) {
@@ -424,10 +801,23 @@ class SyncService {
               }
             } catch {}
           }
+        } else if (ev.key === SYNC_CIRCUIT_BREAKER_KEY) {
+          this.circuitBreakerState = this.loadCircuitBreakerFromStorage();
+          if (this.circuitBreakerState?.open) {
+            if (this.debounceTimer) {
+              clearTimeout(this.debounceTimer);
+              this.debounceTimer = null;
+            }
+            this.clearRetryTimer();
+            this.cleanupRealtimeListeners();
+          }
+          this.notify();
+        } else if (ev.key === SYNC_LEADER_LEASE_KEY) {
+          this.tryAcquireLeaderLease();
         }
       });
 
-      if (this.isResetLockActive()) {
+      if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
         if (this.debounceTimer) {
           clearTimeout(this.debounceTimer);
           this.debounceTimer = null;
@@ -439,15 +829,20 @@ class SyncService {
       void this.hydrateQueueStateFromIdb();
 
       window.addEventListener('online', () => {
-        if (this.isResetLockActive()) return;
         this.isOnline = true;
+        if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+          this.notify();
+          return;
+        }
         this.error = null;
         this.retryAttemptCount = 0;
         this.clearRetryTimer();
         this.notify();
         this.setupRealtimeListeners();
-        this.triggerSync(250);
-        flushPendingPublicInvoices().catch(() => {});
+        if (!this.legacyQueueProtected && this.hasMeaningfulUnsyncedChanges() && this.tryAcquireLeaderLease()) {
+          this.triggerSync(250);
+          flushPendingPublicInvoices().catch(() => {});
+        }
       });
 
       window.addEventListener('offline', () => {
@@ -457,10 +852,15 @@ class SyncService {
 
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-          if (this.isResetLockActive()) return;
+          if (this.isResetLockActive() || this.isCircuitBreakerOpen()) return;
           if (document.visibilityState === 'visible' && navigator.onLine) {
             this.isOnline = true;
-            if (this.hasPendingChanges || this.pendingQueueCount > 0) {
+            if (
+              !this.legacyQueueProtected &&
+              this.consecutiveFailureCount === 0 &&
+              this.hasMeaningfulUnsyncedChanges() &&
+              this.tryAcquireLeaderLease()
+            ) {
               this.triggerSync(200);
               flushPendingPublicInvoices().catch(() => {});
             }
@@ -468,21 +868,55 @@ class SyncService {
         });
       }
 
-      // Safety fallback check: sync every 60s only if online and pending changes exist
+      // Bounded background check: ONLY runs if online, idle leader tab, zero recent failures,
+      // neither Reset Lock nor Circuit Breaker is active, no protected legacy queue, and genuine revision diff exists.
       this.periodicTimer = setInterval(() => {
-        if (this.isResetLockActive()) return;
-        if (this.isOnline && !this.isSyncing && (this.hasPendingChanges || this.pendingQueueCount > 0)) {
-          void this.syncWithFirebase();
+        if (
+          this.isResetLockActive() ||
+          this.isCircuitBreakerOpen() ||
+          this.legacyQueueProtected ||
+          this.consecutiveFailureCount > 0 ||
+          this.isSyncing ||
+          !this.isOnline
+        ) {
+          return;
         }
+        if (!this.tryAcquireLeaderLease()) {
+          return;
+        }
+        if (!this.hasMeaningfulUnsyncedChanges()) {
+          if (this.hasPendingChanges && this.pendingQueueCount === 0) {
+            this.hasPendingChanges = false;
+            try {
+              localStorage.removeItem('quickline_pending_sync_v1');
+            } catch {}
+            this.notify();
+          }
+          return;
+        }
+        void this.syncWithFirebase();
       }, 60000);
     }
 
-    // Listen to local storage modifications
+    // Listen to local storage modifications — ignore hydration, UI-only notify, and no-revision-change callbacks
     storage.subscribe(() => {
-      if (this.isMergingFromCloud || storage.isInternalHydrationActive() || this.isResetLockActive()) return;
+      if (
+        this.isMergingFromCloud ||
+        storage.isInternalHydrationActive() ||
+        storage.shouldSuppressSyncEnqueue() ||
+        this.isResetLockActive()
+      ) {
+        return;
+      }
+      const nextRev = storage.getLocalRevision();
+      if (nextRev === this.lastHandledStorageRevision) {
+        return;
+      }
+      this.lastHandledStorageRevision = nextRev;
+
       const currentShop = storage.getActiveShopId() || 'branch_1';
       const clean = cleanSyncScopeId(currentShop);
-      if (clean !== this.currentListenedShopId) {
+      if (clean !== this.currentListenedShopId && !this.isCircuitBreakerOpen()) {
         this.setupRealtimeListeners();
       }
       this.markPendingChange();
@@ -491,7 +925,7 @@ class SyncService {
     // Coordinate startup sync & listeners through Firebase Auth state without duplicate blind boot reads
     try {
       auth.onAuthStateChanged((user) => {
-        if (this.isResetLockActive()) {
+        if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
           this.lastBootUid = user?.uid || null;
           this.cleanupRealtimeListeners();
           this.clearRetryTimer();
@@ -507,12 +941,18 @@ class SyncService {
           this.lastBootUid = user.uid;
           if (this.isOnline) {
             setTimeout(() => {
-              if (this.isResetLockActive()) return;
+              if (this.isResetLockActive() || this.isCircuitBreakerOpen()) return;
               this.setupRealtimeListeners();
-              if (isNewAuthSession || this.hasPendingChanges || this.pendingQueueCount > 0) {
+              if (
+                !this.legacyQueueProtected &&
+                this.tryAcquireLeaderLease() &&
+                (isNewAuthSession || this.hasMeaningfulUnsyncedChanges())
+              ) {
                 this.triggerSync(350);
               }
-              flushPendingPublicInvoices().catch(() => {});
+              if (!this.legacyQueueProtected) {
+                flushPendingPublicInvoices().catch(() => {});
+              }
             }, 300);
           }
         } else {
@@ -522,7 +962,7 @@ class SyncService {
       });
     } catch {}
 
-    if (!this.isResetLockActive()) {
+    if (!this.isResetLockActive() && !this.isCircuitBreakerOpen()) {
       this.setupRealtimeListeners();
     }
   }
@@ -579,6 +1019,22 @@ class SyncService {
       const pubCount = getPendingPublicInvoiceCountSync();
       this.pendingQueueCount = items.length + pubCount;
 
+      // Seed remote shard IDs & synced revisions across ALL scopes from durable watermarks
+      for (const w of watermarks) {
+        if (!w?.shopId) continue;
+        const wClean = cleanSyncScopeId(w.shopId);
+        if (Array.isArray(w.shardsMeta) && w.shardsMeta.length > 0 && !this.remoteManifestShardIdsByScope.has(wClean)) {
+          const idSet = new Set(w.shardsMeta.map((s) => s.docId).filter(Boolean));
+          if (idSet.size > 0) {
+            this.remoteManifestShardIdsByScope.set(wClean, idSet);
+            this.manifestExistsByScope.set(wClean, true);
+          }
+        }
+        if (typeof w.lastSyncedRevision === 'number' && w.lastSyncedRevision > 0) {
+          this.lastSyncedRevisionByScope.set(wClean, w.lastSyncedRevision);
+        }
+      }
+
       const activeShop = cleanSyncScopeId(storage.getActiveShopId() || 'branch_1');
       const activeWatermark =
         watermarks.find((w) => cleanSyncScopeId(w.shopId) === activeShop) || watermarks[0];
@@ -601,12 +1057,47 @@ class SyncService {
         }
       }
 
+      // Phase 2 Queue Protection:
+      // Detect pre-existing/repeatedly failing queue items (e.g. preserved 641 ops) and protect them
+      // without ever modifying, deleting, duplicating, or auto-uploading them on startup.
+      const hasFailedOrBacklogItems =
+        items.length >= 20 ||
+        items.some((it) => (it.attempts || 0) > 0 || it.status === 'retrying' || Boolean(it.lastError));
+
+      if (hasFailedOrBacklogItems) {
+        this.legacyQueueProtected = true;
+        const quotaFailedItem = items.find((it) =>
+          String(it.lastError || '').toLowerCase().match(/resource-exhausted|quota|429/)
+        );
+        const permFailedItem = items.find((it) =>
+          String(it.lastError || '').toLowerCase().match(/permission-denied|insufficient permissions/)
+        );
+        if ((quotaFailedItem || permFailedItem) && !this.isCircuitBreakerOpen()) {
+          this.tripCircuitBreaker({
+            reason: quotaFailedItem ? 'quota_exceeded' : 'permission_denied',
+            errorCode: quotaFailedItem ? 'resource-exhausted' : 'permission-denied',
+            errorMessage: String(
+              (quotaFailedItem || permFailedItem)?.lastError ||
+                'Preserved queue previously failed on Firestore quota/permission error.'
+            ),
+            requiresManualReset: true,
+          });
+        }
+      }
+
       if (items.length > 0 && !this.isResetLockActive()) {
         this.hasPendingChanges = true;
         try {
           localStorage.setItem('quickline_pending_sync_v1', 'true');
         } catch {}
-        if (this.isOnline && auth.currentUser && !this.isSyncing) {
+        if (
+          !this.isCircuitBreakerOpen() &&
+          !this.legacyQueueProtected &&
+          this.isOnline &&
+          auth.currentUser &&
+          !this.isSyncing &&
+          this.tryAcquireLeaderLease()
+        ) {
           this.triggerSync(500);
         }
       }
@@ -625,14 +1116,27 @@ class SyncService {
 
   private scheduleRetryWithBackoff() {
     this.clearRetryTimer();
-    if (!this.isOnline || this.isResetLockActive()) return;
+    if (!this.isOnline || this.isResetLockActive() || this.isCircuitBreakerOpen() || this.legacyQueueProtected) {
+      return;
+    }
+    if (this.retryAttemptCount >= MAX_TRANSIENT_AUTO_RETRIES) {
+      this.tripCircuitBreaker({
+        reason: 'repeated_failures',
+        errorCode: 'max_retries_exceeded',
+        errorMessage:
+          this.error || `Auto-sync halted after ${MAX_TRANSIENT_AUTO_RETRIES} transient retry attempts.`,
+        requiresManualReset: true,
+      });
+      return;
+    }
     const delayMs =
       RETRY_BACKOFF_MS[Math.min(this.retryAttemptCount, RETRY_BACKOFF_MS.length - 1)];
-    this.retryAttemptCount = Math.min(this.retryAttemptCount + 1, RETRY_BACKOFF_MS.length);
+    this.retryAttemptCount += 1;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      if (this.isResetLockActive()) return;
-      if (this.isOnline && !this.isSyncing && (this.hasPendingChanges || this.pendingQueueCount > 0)) {
+      if (this.isResetLockActive() || this.isCircuitBreakerOpen() || this.legacyQueueProtected) return;
+      if (!this.tryAcquireLeaderLease()) return;
+      if (this.isOnline && !this.isSyncing && this.hasMeaningfulUnsyncedChanges()) {
         void this.syncWithFirebase();
       }
     }, delayMs);
@@ -643,6 +1147,9 @@ class SyncService {
    * so client OS clock tampering cannot bypass shop license expiration.
    */
   public async verifyServerClock(): Promise<number> {
+    if (this.isResetLockActive()) {
+      return getTrustedNowMs();
+    }
     if (typeof window !== 'undefined' && typeof fetch !== 'undefined' && navigator.onLine) {
       try {
         const controller = new AbortController();
@@ -677,7 +1184,7 @@ class SyncService {
     options?: { fromServer?: boolean }
   ): Promise<ShopBranch | null> {
     if (!shopId || shopId === 'all') return null;
-    if (this.isResetLockActive()) {
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
       return storage.getAllShopsRaw().find((s) => s.id === shopId) || null;
     }
     try {
@@ -706,6 +1213,15 @@ class SyncService {
       }
       return storage.getAllShopsRaw().find((s) => s.id === shopId) || null;
     } catch (err) {
+      const classified = this.classifySyncFailure(err);
+      if (classified.immediateTrip) {
+        this.tripCircuitBreaker({
+          reason: classified.reason,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+          requiresManualReset: true,
+        });
+      }
       console.warn(`fetchShopFromCloud note for ${shopId}:`, err);
       return storage.getAllShopsRaw().find((s) => s.id === shopId) || null;
     }
@@ -762,6 +1278,8 @@ class SyncService {
     const shardsMeta: ShardMetaEntry[] = payload.shardsMeta;
     const remoteShardIdSet = new Set(shardsMeta.map((s) => s.docId).filter(Boolean));
     this.remoteManifestShardIdsByScope.set(cleanScope, remoteShardIdSet);
+    this.manifestExistsByScope.set(cleanScope, true);
+    this.persistSyncedShardIds(cleanScope, remoteShardIdSet, true);
 
     if (manifestData.ownerId) {
       this.cachedOwnerIdByDoc.set(getManifestDocId(targetScopeId), manifestData.ownerId);
@@ -888,6 +1406,9 @@ class SyncService {
     userEmail: string;
     nowIso: string;
   }): Promise<{ shardsCount: number; maxShardBytes: number }> {
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      throw new Error('Blocked sharded push: Reset Lock or Sync Circuit Breaker is active.');
+    }
     const { targetShopId, revision, ownerId, userEmail, nowIso } = params;
     const cleanScope = cleanSyncScopeId(targetShopId);
     const manifestDocId = getManifestDocId(targetShopId);
@@ -904,13 +1425,68 @@ class SyncService {
       }
     }
 
-    const previousRemoteShardIds = this.remoteManifestShardIdsByScope.get(cleanScope);
+    let previousRemoteShardIds = this.remoteManifestShardIdsByScope.get(cleanScope);
+    if (!previousRemoteShardIds) {
+      const watermark = await idbStorage.getSyncWatermark(cleanScope).catch(() => null);
+      if (watermark && Array.isArray(watermark.shardsMeta) && watermark.shardsMeta.length > 0) {
+        previousRemoteShardIds = new Set(watermark.shardsMeta.map((s) => s.docId).filter(Boolean));
+        this.remoteManifestShardIdsByScope.set(cleanScope, previousRemoteShardIds);
+        this.manifestExistsByScope.set(cleanScope, true);
+      } else {
+        // One lightweight manifest lookup prevents blind 14-shard rewrites when RAM metadata was cleared
+        try {
+          const existingManifestSnap = await getDoc(doc(db, 'store_sync', manifestDocId));
+          this.sessionCloudReads += 1;
+          if (existingManifestSnap.exists()) {
+            const mPayload = existingManifestSnap.data()?.payload;
+            const ids: string[] = Array.isArray(mPayload?.shardIds)
+              ? mPayload.shardIds
+              : Array.isArray(mPayload?.shardsMeta)
+              ? mPayload.shardsMeta.map((s: any) => s?.docId).filter(Boolean)
+              : [];
+            previousRemoteShardIds = new Set(ids);
+            this.remoteManifestShardIdsByScope.set(cleanScope, previousRemoteShardIds);
+            this.manifestExistsByScope.set(cleanScope, true);
+            this.persistSyncedShardIds(cleanScope, previousRemoteShardIds, true);
+          } else {
+            this.manifestExistsByScope.set(cleanScope, false);
+          }
+        } catch (probeErr) {
+          const classified = this.classifySyncFailure(probeErr);
+          if (classified.immediateTrip) {
+            throw probeErr;
+          }
+        }
+      }
+    }
+
     const shardsToWrite = previousRemoteShardIds
-      ? plan.shards.filter((s) => !previousRemoteShardIds.has(s.docId))
+      ? plan.shards.filter((s) => !previousRemoteShardIds!.has(s.docId))
       : plan.shards;
 
-    // Step 1: Write all new/changed shards BEFORE updating manifest
+    const manifestAlreadyKnown = this.manifestExistsByScope.get(cleanScope) === true;
+    const sameShardsAsRemote =
+      Boolean(previousRemoteShardIds) &&
+      shardsToWrite.length === 0 &&
+      previousRemoteShardIds!.size === plan.shards.length &&
+      plan.shards.every((s) => previousRemoteShardIds!.has(s.docId));
+
+    if (sameShardsAsRemote && manifestAlreadyKnown) {
+      this.lastSyncedRevisionByScope.set(cleanScope, revision);
+      this.persistSyncedShardIds(cleanScope, previousRemoteShardIds!, true, revision);
+      return {
+        shardsCount: plan.totalShards,
+        maxShardBytes: plan.maxShardEstimatedBytes,
+      };
+    }
+
+    const committedShardIds = new Set<string>(previousRemoteShardIds ? Array.from(previousRemoteShardIds) : []);
+
+    // Step 1: Write all new/changed shards BEFORE updating manifest, persisting progress incrementally
     for (let i = 0; i < shardsToWrite.length; i += SHARD_WRITE_CONCURRENCY) {
+      if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+        throw new Error('Aborted sharded push because Reset Lock or Sync Circuit Breaker activated.');
+      }
       const batch = shardsToWrite.slice(i, i + SHARD_WRITE_CONCURRENCY);
       await Promise.all(
         batch.map(async (shard) => {
@@ -942,9 +1518,21 @@ class SyncService {
           try {
             await setDoc(doc(db, 'store_sync', shard.docId), shardDoc);
             this.sessionCloudWrites += 1;
+            committedShardIds.add(shard.docId);
+            this.remoteManifestShardIdsByScope.set(cleanScope, new Set(committedShardIds));
+            this.persistSyncedShardIds(
+              cleanScope,
+              committedShardIds,
+              this.manifestExistsByScope.get(cleanScope) === true,
+              this.lastSyncedRevisionByScope.get(cleanScope)
+            );
             this.inMemoryShardCache.set(shard.docId, shard.collections);
             void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections);
           } catch (err) {
+            const classified = this.classifySyncFailure(err);
+            if (classified.immediateTrip) {
+              throw err;
+            }
             handleFirestoreError(err, OperationType.WRITE, `store_sync/${shard.docId}`);
           }
         })
@@ -995,6 +1583,10 @@ class SyncService {
       await setDoc(doc(db, 'store_sync', manifestDocId), manifestDoc);
       this.sessionCloudWrites += 1;
     } catch (err) {
+      const classified = this.classifySyncFailure(err);
+      if (classified.immediateTrip) {
+        throw err;
+      }
       handleFirestoreError(err, OperationType.WRITE, `store_sync/${manifestDocId}`);
     }
 
@@ -1016,6 +1608,9 @@ class SyncService {
     }
 
     this.remoteManifestShardIdsByScope.set(cleanScope, activeSet);
+    this.manifestExistsByScope.set(cleanScope, true);
+    this.lastSyncedRevisionByScope.set(cleanScope, revision);
+    this.persistSyncedShardIds(cleanScope, activeSet, true, revision);
     void idbStorage.pruneCachedShardsForScope(cleanScope, activeSet);
 
     await idbStorage.saveSyncWatermark({
@@ -1052,7 +1647,7 @@ class SyncService {
    */
   public setupRealtimeListeners() {
     if (typeof window === 'undefined') return;
-    if (this.isResetLockActive()) {
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
       this.cleanupRealtimeListeners();
       return;
     }
@@ -1291,6 +1886,7 @@ class SyncService {
 
   public getState(): SyncStatusState {
     const publicPending = getPendingPublicInvoiceCountSync();
+    const cb = this.getCircuitBreakerState();
     return {
       isOnline: this.isOnline,
       isSyncing: this.isSyncing,
@@ -1307,6 +1903,13 @@ class SyncService {
       activeShardsCount: this.activeShardsCount,
       largestShardBytes: this.largestShardBytes,
       migratedLegacySnapshot: this.migratedLegacySnapshot,
+      circuitBreakerOpen: Boolean(cb?.open),
+      circuitBreakerReason: cb?.reason || null,
+      circuitBreakerMessage: cb?.errorMessage || null,
+      circuitBreakerOpenedAt: cb?.openedAtMs ? new Date(cb.openedAtMs).toISOString() : null,
+      circuitBreakerCooldownUntil: cb?.cooldownUntilMs ? new Date(cb.cooldownUntilMs).toISOString() : null,
+      legacyQueueProtected: this.legacyQueueProtected,
+      isLeaderTab: this.isLeaderTab,
       error: this.error,
     };
   }
@@ -1315,19 +1918,15 @@ class SyncService {
     actionType: 'shop_mutation' | 'settings_update' | 'deletion' | 'full_sync' = 'shop_mutation',
     summary: string = 'Local shop record update'
   ) {
-    if (this.isResetLockActive()) return;
+    if (this.isResetLockActive() || storage.shouldSuppressSyncEnqueue()) return;
     this.hasPendingChanges = true;
     const activeShopId = storage.getActiveShopId() || 'branch_1';
     const revision = storage.getLocalRevision();
     const nowIso = new Date().toISOString();
-    const isCoalescedShopMutation = actionType === 'shop_mutation';
-    const opId = isCoalescedShopMutation
-      ? `pending_shop_mutation_${activeShopId}`
-      : `op_${activeShopId}_${revision}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    // Deterministic per-scope coalescing across ALL action types prevents unbounded queue inflation
+    const opId = `pending_${actionType}_${activeShopId}`;
 
-    this.pendingQueueCount = isCoalescedShopMutation
-      ? Math.max(1, this.pendingQueueCount)
-      : Math.max(1, this.pendingQueueCount + 1);
+    this.pendingQueueCount = Math.max(1, this.pendingQueueCount);
     try {
       localStorage.setItem('quickline_pending_sync_v1', 'true');
     } catch {}
@@ -1352,13 +1951,19 @@ class SyncService {
         this.notify();
       });
 
-    if (this.isOnline) {
+    if (this.isOnline && !this.isCircuitBreakerOpen() && !this.legacyQueueProtected) {
       this.triggerSync(500);
     }
   }
 
-  public triggerSync(delayMs: number = 0, options?: { forcePull?: boolean }) {
+  public triggerSync(
+    delayMs: number = 0,
+    options?: { forcePull?: boolean; manualUserTrigger?: boolean }
+  ) {
     if (this.isResetLockActive()) return;
+    if (!options?.manualUserTrigger && (this.isCircuitBreakerOpen() || this.legacyQueueProtected)) {
+      return;
+    }
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -1366,17 +1971,20 @@ class SyncService {
     if (options?.forcePull) {
       this.pendingForcePull = true;
     }
+    const manualUserTrigger = Boolean(options?.manualUserTrigger);
     if (delayMs > 0) {
       this.debounceTimer = setTimeout(() => {
+        this.debounceTimer = null;
         if (this.isResetLockActive()) return;
+        if (!manualUserTrigger && (this.isCircuitBreakerOpen() || this.legacyQueueProtected)) return;
         const forcePull = this.pendingForcePull;
         this.pendingForcePull = false;
-        void this.syncWithFirebase({ forcePull });
+        void this.syncWithFirebase({ forcePull, manualUserTrigger });
       }, delayMs);
     } else {
       const forcePull = this.pendingForcePull;
       this.pendingForcePull = false;
-      void this.syncWithFirebase({ forcePull });
+      void this.syncWithFirebase({ forcePull, manualUserTrigger });
     }
   }
 
@@ -1437,15 +2045,40 @@ class SyncService {
    */
   public async syncWithFirebase(options?: {
     forcePull?: boolean;
+    manualUserTrigger?: boolean;
   }): Promise<{ success: boolean; error?: string }> {
     if (this.isResetLockActive()) {
       return {
         success: false,
-        error: 'Sync paused while Complete Clean Data Reset is active or waiting to resume from checkpoint.',
+        error: 'Sync paused while Complete Clean Data Reset lock is active or waiting to resume from checkpoint.',
+      };
+    }
+
+    const cbState = this.getCircuitBreakerState();
+    if (cbState?.open) {
+      return {
+        success: false,
+        error: `Sync Circuit Breaker is OPEN (${cbState.reason}). Auto-sync is paused to protect Firestore quota. Reset manually in Backup & Restore after quota recovers.`,
       };
     }
 
     const forcePull = Boolean(options?.forcePull);
+    const manualUserTrigger = Boolean(options?.manualUserTrigger);
+
+    // Strictly preserve any existing pre-reset queue backlog (e.g. 641 ops) without uploading or altering it
+    if (this.legacyQueueProtected && !(forcePull && manualUserTrigger)) {
+      return {
+        success: false,
+        error: `Sync upload paused: ${this.pendingQueueCount} preserved pending queue operation(s) are protected from automatic upload/replay until Phase 2B Fresh Start Reset.`,
+      };
+    }
+
+    if (!manualUserTrigger && !this.tryAcquireLeaderLease()) {
+      return {
+        success: false,
+        error: 'Background sync is currently managed by another active tab.',
+      };
+    }
 
     if (this.isSyncing && this.activeSyncPromise) {
       this.hasPendingSyncRequest = true;
@@ -1479,7 +2112,13 @@ class SyncService {
     this.notify();
 
     const queuedBeforeSync = await idbStorage.getPendingSyncQueue();
-    const hadPendingChanges = this.hasPendingChanges || queuedBeforeSync.length > 0;
+    if (
+      queuedBeforeSync.length >= 20 ||
+      queuedBeforeSync.some((it) => (it.attempts || 0) > 0 || it.status === 'retrying' || Boolean(it.lastError))
+    ) {
+      this.legacyQueueProtected = true;
+    }
+    const hadPendingChanges = !this.legacyQueueProtected && (this.hasPendingChanges || queuedBeforeSync.length > 0);
     let shopManifestExists = false;
     let globalManifestExists = false;
     let pullSuccessful = false;
@@ -1519,17 +2158,23 @@ class SyncService {
 
           if (shopManifestSnap.exists()) {
             shopManifestExists = true;
+            this.manifestExistsByScope.set(cleanShopId, true);
             const mData = shopManifestSnap.data();
             if (mData) {
               existingOwnerId = mData.ownerId || existingOwnerId;
               await this.pullShardsFromManifest(activeShopId, mData, {
-                protectLocalSettings: hadPendingChanges,
-                hasPendingLocalChanges: hadPendingChanges,
+                protectLocalSettings: hadPendingChanges || this.legacyQueueProtected,
+                hasPendingLocalChanges: hadPendingChanges || this.legacyQueueProtected,
               });
             }
           } else {
+            this.manifestExistsByScope.set(cleanShopId, false);
             // Backward compatibility: migrate cleanly from legacy monolithic snapshot_{shopId} if it exists
-            const legacy = await this.tryReadLegacySnapshotFallback(activeShopId, hadPendingChanges, false);
+            const legacy = await this.tryReadLegacySnapshotFallback(
+              activeShopId,
+              hadPendingChanges || this.legacyQueueProtected,
+              false
+            );
             if (legacy.exists && legacy.ownerId && !existingOwnerId) {
               existingOwnerId = legacy.ownerId;
             }
@@ -1556,19 +2201,21 @@ class SyncService {
 
             if (globalManifestSnap.exists()) {
               globalManifestExists = true;
+              this.manifestExistsByScope.set('all', true);
               const gData = globalManifestSnap.data();
               if (gData) {
                 existingGlobalOwnerId = gData.ownerId || existingGlobalOwnerId;
                 await this.pullShardsFromManifest('all', gData, {
                   globalSubsetOnly: cleanShopId !== 'all',
-                  protectLocalSettings: hadPendingChanges,
-                  hasPendingLocalChanges: hadPendingChanges,
+                  protectLocalSettings: hadPendingChanges || this.legacyQueueProtected,
+                  hasPendingLocalChanges: hadPendingChanges || this.legacyQueueProtected,
                 });
               }
             } else {
+              this.manifestExistsByScope.set('all', false);
               const legacyAll = await this.tryReadLegacySnapshotFallback(
                 'all',
-                hadPendingChanges,
+                hadPendingChanges || this.legacyQueueProtected,
                 cleanShopId !== 'all'
               );
               if (legacyAll.exists && legacyAll.ownerId && !existingGlobalOwnerId) {
@@ -1580,20 +2227,25 @@ class SyncService {
       } catch (pullErr: any) {
         pullSuccessful = false;
         console.warn('Sync pull error:', pullErr?.message || pullErr);
-        throw new Error(`Cloud read failed: ${pullErr?.message || 'Unable to verify cloud data'}`);
+        const pullErrWrapped: any = new Error(
+          `Cloud read failed: ${pullErr?.message || 'Unable to verify cloud data'}`
+        );
+        pullErrWrapped.code = pullErr?.code;
+        throw pullErrWrapped;
       }
 
-      if (this.isResetLockActive()) {
-        return { success: false, error: 'Sync aborted because Factory Reset lock is active.' };
+      if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+        return { success: false, error: 'Sync aborted because Reset Lock or Circuit Breaker is active.' };
       }
 
-      // 2. PUSH SHARDED V2 SNAPSHOTS TO FIRESTORE
+      // 2. PUSH SHARDED V2 SNAPSHOTS TO FIRESTORE (NEVER pushes if legacyQueueProtected is true)
       const registeredShops = storage.getAllShopsRaw();
       const hasAnyDataOrChanges =
         hadPendingChanges ||
         registeredShops.length > 0 ||
         storage.getCleanDataVerificationCounts().totalBusinessRecords > 0;
       const shouldPush =
+        !this.legacyQueueProtected &&
         pullSuccessful &&
         hasAnyDataOrChanges &&
         (hadPendingChanges || !shopManifestExists || (isSuper && !globalManifestExists));
@@ -1652,12 +2304,14 @@ class SyncService {
         }
       }
 
-      // Flush any queued offline public QR invoices in the background
-      await flushPendingPublicInvoices();
+      // Flush any queued offline public QR invoices only when legacy queue is not protected
+      if (!this.legacyQueueProtected) {
+        await flushPendingPublicInvoices();
+      }
 
       // Remove queuedBeforeSync items ONLY for scopes whose shard + manifest push succeeded,
-      // while preserving any coalesced entry updated concurrently after pushSnapshotAtIso
-      if (queuedBeforeSync.length > 0 && pushedCleanScopes.size > 0) {
+      // and NEVER mutate protected legacy queue entries.
+      if (!this.legacyQueueProtected && queuedBeforeSync.length > 0 && pushedCleanScopes.size > 0) {
         const currentLiveQueue = await idbStorage.getPendingSyncQueue();
         const liveById = new Map(currentLiveQueue.map((item) => [item.id, item]));
 
@@ -1688,6 +2342,7 @@ class SyncService {
 
       this.lastSyncTime = new Date();
       this.error = null;
+      this.consecutiveFailureCount = 0;
       this.retryAttemptCount = 0;
       this.clearRetryTimer();
 
@@ -1706,20 +2361,26 @@ class SyncService {
     };
 
     const timeoutLimit = new Promise<{ success: boolean; error?: string }>((_, reject) =>
-      setTimeout(() => reject(new Error('Cloud sync request timed out (>45000ms).')), 45000)
+      setTimeout(() => {
+        const err: any = new Error('Cloud sync request timed out (>45000ms).');
+        err.code = 'timeout';
+        reject(err);
+      }, 45000)
     );
 
     const executeSync = async (): Promise<{ success: boolean; error?: string }> => {
       try {
         return await Promise.race([syncWorker(), timeoutLimit]);
       } catch (err: any) {
-        const errMsg = err?.message || 'Sync encountered a temporary cloud error.';
-        console.warn('Firebase sync deferred:', errMsg);
+        const classified = this.classifySyncFailure(err);
+        const errMsg = classified.message || 'Sync encountered a cloud error.';
+        console.warn('Firebase sync halted/deferred:', errMsg);
 
+        this.consecutiveFailureCount += 1;
         this.hasPendingChanges = true;
         this.error = errMsg;
 
-        if (queuedBeforeSync.length > 0) {
+        if (!this.legacyQueueProtected && queuedBeforeSync.length > 0) {
           await idbStorage.markSyncQueueFailed(
             queuedBeforeSync.map((q) => q.id),
             errMsg
@@ -1727,19 +2388,40 @@ class SyncService {
           const refreshedQueue = await idbStorage.getPendingSyncQueue();
           this.pendingQueueCount = refreshedQueue.length + getPendingPublicInvoiceCountSync();
         }
-        if (!this.isResetting && !this.hasIncompleteCleanResetCheckpoint()) {
+
+        if (classified.immediateTrip) {
+          this.tripCircuitBreaker({
+            reason: classified.reason,
+            errorCode: classified.code,
+            errorMessage: errMsg,
+            requiresManualReset: true,
+          });
+        } else if (
+          !this.isResetting &&
+          !this.hasIncompleteCleanResetCheckpoint() &&
+          !this.legacyQueueProtected
+        ) {
           this.scheduleRetryWithBackoff();
         }
         return { success: false, error: errMsg };
       } finally {
         this.isSyncing = false;
         this.activeSyncPromise = null;
-        if (this.hasPendingSyncRequest && !this.isResetting && !this.hasIncompleteCleanResetCheckpoint()) {
+        if (
+          this.hasPendingSyncRequest &&
+          !this.isResetLockActive() &&
+          !this.isCircuitBreakerOpen() &&
+          !this.legacyQueueProtected &&
+          this.consecutiveFailureCount === 0
+        ) {
           this.hasPendingSyncRequest = false;
           this.hasPendingChanges = true;
           const nextForce = this.pendingForcePull;
           this.pendingForcePull = false;
           setTimeout(() => this.triggerSync(150, { forcePull: nextForce }), 1500);
+        } else {
+          this.hasPendingSyncRequest = false;
+          this.pendingForcePull = false;
         }
         this.notify();
       }
@@ -1753,8 +2435,8 @@ class SyncService {
    * Authoritatively deletes a shop and all associated sharded/legacy docs from central Firestore.
    */
   public async deleteShopFromCloud(shopId: string): Promise<{ success: boolean; error?: string }> {
-    if (this.isResetLockActive()) {
-      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
     }
     if (!shopId || shopId === 'branch_1') {
       return { success: false, error: 'Main branch cannot be deleted.' };
@@ -1841,8 +2523,8 @@ class SyncService {
    * Authoritatively pushes a newly created or updated shop to central Firestore using sharded v2 sync.
    */
   public async pushShopToCloud(shop: any): Promise<{ success: boolean; error?: string }> {
-    if (this.isResetLockActive()) {
-      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
     }
     if (!shop || !shop.id) {
       return { success: false, error: 'Invalid shop data.' };
@@ -1983,6 +2665,9 @@ class SyncService {
   }
 
   public async fetchSubscriptionPlansFromCloud(): Promise<SubscriptionPlan[]> {
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      return storage.getSubscriptionPlans();
+    }
     try {
       const snap = await getDocs(collection(db, 'subscription_plans'));
       this.sessionCloudReads += 1;
@@ -2003,6 +2688,15 @@ class SyncService {
       }
       return storage.getSubscriptionPlans();
     } catch (err) {
+      const classified = this.classifySyncFailure(err);
+      if (classified.immediateTrip) {
+        this.tripCircuitBreaker({
+          reason: classified.reason,
+          errorCode: classified.code,
+          errorMessage: classified.message,
+          requiresManualReset: true,
+        });
+      }
       console.warn('fetchSubscriptionPlansFromCloud note:', err);
       return storage.getSubscriptionPlans();
     }
@@ -2011,8 +2705,8 @@ class SyncService {
   public async pushSubscriptionPlanToCloud(
     plan: SubscriptionPlan
   ): Promise<{ success: boolean; error?: string }> {
-    if (this.isResetLockActive()) {
-      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
     }
     if (!plan || !plan.id) {
       return { success: false, error: 'Invalid subscription plan.' };
@@ -2045,8 +2739,8 @@ class SyncService {
   public async deleteSubscriptionPlanFromCloud(
     planId: string
   ): Promise<{ success: boolean; error?: string }> {
-    if (this.isResetLockActive()) {
-      return { success: false, error: 'Blocked because Factory Reset lock is active.' };
+    if (this.isResetLockActive() || this.isCircuitBreakerOpen()) {
+      return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
     }
     if (!planId) return { success: false, error: 'Missing plan ID.' };
     try {
@@ -2193,6 +2887,9 @@ class SyncService {
           completedStages: Array.isArray(parsed.completedStages) ? parsed.completedStages : [],
           knownShopScopes: Array.isArray(parsed.knownShopScopes) ? parsed.knownShopScopes : ['all', 'branch_1'],
           checkedSnapshotIds: Array.isArray(parsed.checkedSnapshotIds) ? parsed.checkedSnapshotIds : [],
+          extractedSnapshotIds: Array.isArray((parsed as any).extractedSnapshotIds)
+            ? (parsed as any).extractedSnapshotIds
+            : [],
           knownShardIds: Array.isArray(parsed.knownShardIds) ? parsed.knownShardIds : [],
           initialKnownShardCount: Number(parsed.initialKnownShardCount) || 0,
           deletedStoreSyncSnapshotCount: Number(parsed.deletedStoreSyncSnapshotCount) || 0,
@@ -2280,6 +2977,7 @@ class SyncService {
     code: string;
     message: string;
     retryable: boolean;
+    isDailyQuotaExhausted?: boolean;
   } {
     const rawCode = String(err?.code || '').trim().toLowerCase();
     const rawMsg = String(err?.message || err || 'Unknown Firestore error');
@@ -2316,10 +3014,28 @@ class SyncService {
       };
     }
     if (resolvedCode === 'resource-exhausted') {
+      const isDailyQuotaExhausted =
+        lowerMsg.includes('free daily') ||
+        lowerMsg.includes('per day') ||
+        lowerMsg.includes('daily') ||
+        lowerMsg.includes('free tier database') ||
+        lowerMsg.includes('cannot exceed free quota');
+
+      if (isDailyQuotaExhausted) {
+        const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+        return {
+          code: resolvedCode,
+          retryable: false,
+          isDailyQuotaExhausted: true,
+          message: `[resource-exhausted] Daily free-tier Firestore database write quota exhausted during ${context} at stage "${stage}". Progress is saved safely at checkpoint and local IndexedDB/pending queue were NOT touched. Because database "${dbId}" is a free-tier database, linking billing alone cannot exceed free daily limits — wait for daily midnight PT quota reset and click Resume, or upgrade/switch the database in Firebase Console. Details: ${rawMsg}`,
+        };
+      }
+
       return {
         code: resolvedCode,
-        retryable: false,
-        message: `[resource-exhausted] Firestore quota/rate limit reached during ${context} at stage "${stage}". Progress is saved at checkpoint; wait for quota reset and Resume. Details: ${rawMsg}`,
+        retryable: true,
+        isDailyQuotaExhausted: false,
+        message: `[resource-exhausted] Firestore write/read rate limit reached during ${context} at stage "${stage}". Retrying with exponential backoff; progress is safely checkpointed. Details: ${rawMsg}`,
       };
     }
     if (resolvedCode === 'failed-precondition') {
@@ -2359,13 +3075,17 @@ class SyncService {
       context: string;
       timeoutMs: number;
       retryDelaysMs?: number[];
+      rateLimitDelaysMs?: number[];
       onRetry?: (attempt: number, maxAttempts: number, code: string, msg: string) => void;
     }
   ): Promise<T> {
-    const delays = options.retryDelaysMs ?? [1500];
-    const maxAttempts = delays.length + 1;
+    const standardDelays = options.retryDelaysMs ?? [1500, 4000];
+    const rateLimitDelays = options.rateLimitDelaysMs ?? [2000, 6000, 15000];
+    const hardAttemptCap = Math.max(standardDelays.length, rateLimitDelays.length) + 1;
+    let nonRateFailures = 0;
+    let rateFailures = 0;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    for (let attempt = 1; attempt <= hardAttemptCap; attempt++) {
       const controller = new AbortController();
       try {
         return await this.withTimeout(op(controller.signal), options.timeoutMs, options.context, controller);
@@ -2374,17 +3094,51 @@ class SyncService {
           controller.abort();
         } catch {}
         const classified = this.classifyCleanResetFirestoreError(err, options.stage, options.context);
-        if (!classified.retryable || attempt >= maxAttempts) {
+        if (!classified.retryable) {
           const finalErr: any = new Error(classified.message);
           finalErr.code = classified.code;
+          if (classified.isDailyQuotaExhausted) {
+            finalErr.isDailyQuotaExhausted = true;
+          }
           throw finalErr;
         }
-        const waitMs = delays[attempt - 1] ?? 1500;
-        options.onRetry?.(attempt, maxAttempts, classified.code, classified.message);
+
+        let waitMs: number;
+        let maxAttemptsForKind: number;
+        if (classified.code === 'resource-exhausted') {
+          rateFailures += 1;
+          maxAttemptsForKind = rateLimitDelays.length + 1;
+          if (rateFailures > rateLimitDelays.length) {
+            const finalErr: any = new Error(classified.message);
+            finalErr.code = classified.code;
+            throw finalErr;
+          }
+          const headerRetryMs =
+            typeof err?.retryAfterMs === 'number' && Number.isFinite(err.retryAfterMs)
+              ? Math.min(Math.max(err.retryAfterMs, 1000), 30000)
+              : null;
+          waitMs = headerRetryMs ?? (rateLimitDelays[rateFailures - 1] ?? 15000);
+        } else {
+          nonRateFailures += 1;
+          maxAttemptsForKind = standardDelays.length + 1;
+          if (nonRateFailures > standardDelays.length) {
+            const finalErr: any = new Error(classified.message);
+            finalErr.code = classified.code;
+            throw finalErr;
+          }
+          waitMs = standardDelays[nonRateFailures - 1] ?? 1500;
+        }
+
+        options.onRetry?.(
+          classified.code === 'resource-exhausted' ? rateFailures : nonRateFailures,
+          maxAttemptsForKind,
+          classified.code,
+          classified.message
+        );
         await new Promise((r) => setTimeout(r, waitMs));
       }
     }
-    throw new Error(`Operation failed after ${maxAttempts} attempts: ${options.context}`);
+    throw new Error(`Operation failed after ${hardAttemptCap} attempts: ${options.context}`);
   }
 
   private buildResetStagesFromCheckpoint(
@@ -2695,6 +3449,7 @@ class SyncService {
           completedStages: [],
           knownShopScopes: Array.from(scopeSet),
           checkedSnapshotIds: [],
+          extractedSnapshotIds: [],
           knownShardIds: [],
           initialKnownShardCount: 0,
           deletedStoreSyncSnapshotCount: 0,
@@ -2734,6 +3489,9 @@ class SyncService {
         checkpoint.failedStage = null;
         checkpoint.lastError = null;
         checkpoint.lastErrorCode = null;
+        if (!Array.isArray(checkpoint.extractedSnapshotIds)) {
+          checkpoint.extractedSnapshotIds = [];
+        }
         if (checkpoint.lastStoreSyncCursorId === undefined) {
           checkpoint.lastStoreSyncCursorId = null;
         }
@@ -2775,6 +3533,11 @@ class SyncService {
 
       const opTimeoutMs = opts.__debugOpTimeoutMs ?? 20000;
       const retryDelaysMs = opts.__debugRetryDelaysMs;
+      const rateLimitDelaysMs = opts.__debugRateLimitDelaysMs;
+      const basePacingMs = opts.__debugPauseDelayMs ?? 260;
+      const pace = async (ms: number = basePacingMs) => {
+        if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+      };
 
       const projectId = firebaseConfig.projectId;
       const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
@@ -2793,6 +3556,19 @@ class SyncService {
         if (st === 'INVALID_ARGUMENT') return 'invalid-argument';
         if (st === 'NOT_FOUND') return 'not-found';
         return st ? st.toLowerCase().replace(/_/g, '-') : 'firestore-error';
+      };
+
+      const parseRetryAfterMs = (headerVal: string | null | undefined): number | undefined => {
+        if (!headerVal) return undefined;
+        const trimmed = String(headerVal).trim();
+        if (/^\d+(\.\d+)?$/.test(trimmed)) {
+          return Math.min(Math.max(Math.round(Number(trimmed) * 1000), 1000), 30000);
+        }
+        const parsedDate = Date.parse(trimmed);
+        if (!Number.isNaN(parsedDate)) {
+          return Math.min(Math.max(parsedDate - Date.now(), 1000), 30000);
+        }
+        return undefined;
       };
 
       const fetchCollectionIdsViaRest = async (
@@ -2859,6 +3635,8 @@ class SyncService {
           ) {
             const restErr: any = new Error(errObj?.message || `Firestore REST HTTP ${resp.status}`);
             restErr.code = mappedCode;
+            const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'));
+            if (retryAfterMs !== undefined) restErr.retryAfterMs = retryAfterMs;
             throw restErr;
           }
           return { supported: false, ids: [] };
@@ -2893,38 +3671,56 @@ class SyncService {
       const listChildCollectionsViaRest = async (
         parentDocPath: string,
         signal?: AbortSignal
-      ): Promise<string[]> => {
-        if (!auth.currentUser || typeof fetch !== 'function') return [];
-        try {
-          const idToken = await auth.currentUser.getIdToken();
-          if (!idToken) return [];
-          const cleanParent = parentDocPath.replace(/^\/+|\/+$/g, '');
-          const endpoint = cleanParent
-            ? `${restDocsBase}/${cleanParent}:listCollectionIds`
-            : `${restDocsBase}:listCollectionIds`;
-          const resp = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${idToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ pageSize: 100 }),
-            signal,
-          });
-          if (!resp.ok) return [];
-          const data = await resp.json();
-          return Array.isArray(data?.collectionIds)
-            ? data.collectionIds.filter((c: any) => typeof c === 'string' && c.trim().length > 0)
-            : [];
-        } catch {
-          return [];
+      ): Promise<{ supported: boolean; collectionIds: string[] }> => {
+        if (!auth.currentUser || typeof fetch !== 'function') {
+          return { supported: false, collectionIds: [] };
         }
+        const idToken = await auth.currentUser.getIdToken();
+        if (!idToken) return { supported: false, collectionIds: [] };
+        const cleanParent = parentDocPath.replace(/^\/+|\/+$/g, '');
+        const endpoint = cleanParent
+          ? `${restDocsBase}/${cleanParent}:listCollectionIds`
+          : `${restDocsBase}:listCollectionIds`;
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ pageSize: 100 }),
+          signal,
+        });
+        if (!resp.ok) {
+          let errPayload: any = null;
+          try {
+            errPayload = await resp.json();
+          } catch {}
+          const errObj = errPayload?.error;
+          const mappedCode = mapRestStatusToCode(resp.status, errObj?.status);
+          if (
+            mappedCode === 'resource-exhausted' ||
+            mappedCode === 'unavailable' ||
+            mappedCode === 'deadline-exceeded'
+          ) {
+            const restErr: any = new Error(errObj?.message || `Firestore REST listCollectionIds HTTP ${resp.status}`);
+            restErr.code = mappedCode;
+            const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'));
+            if (retryAfterMs !== undefined) restErr.retryAfterMs = retryAfterMs;
+            throw restErr;
+          }
+          return { supported: false, collectionIds: [] };
+        }
+        const data = await resp.json();
+        const collectionIds = Array.isArray(data?.collectionIds)
+          ? data.collectionIds.filter((c: any) => typeof c === 'string' && c.trim().length > 0)
+          : [];
+        return { supported: true, collectionIds };
       };
 
       const listShopSubcollectionsViaRest = async (
         shopId: string,
         signal?: AbortSignal
-      ): Promise<string[]> => {
+      ): Promise<{ supported: boolean; collectionIds: string[] }> => {
         return await listChildCollectionsViaRest(`shops/${shopId}`, signal);
       };
 
@@ -2959,6 +3755,8 @@ class SyncService {
           const mappedCode = mapRestStatusToCode(resp.status, errObj?.status);
           const restErr: any = new Error(errObj?.message || `Firestore REST commit HTTP ${resp.status}`);
           restErr.code = mappedCode;
+          const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'));
+          if (retryAfterMs !== undefined) restErr.retryAfterMs = retryAfterMs;
           throw restErr;
         }
         return true;
@@ -3037,6 +3835,8 @@ class SyncService {
           ) {
             const restErr: any = new Error(errObj?.message || `Firestore REST GET HTTP ${resp.status}`);
             restErr.code = mappedCode;
+            const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'));
+            if (retryAfterMs !== undefined) restErr.retryAfterMs = retryAfterMs;
             throw restErr;
           }
           return { supported: false, exists: false, data: null };
@@ -3052,15 +3852,10 @@ class SyncService {
 
       const storeSyncOps: StoreSyncResetOps = {
         getSnapshotDoc: async (docId: string) => {
-          try {
+          if (auth.currentUser && typeof fetch === 'function') {
             const restRes = await getDocViaRest(['store_sync'], docId);
             if (restRes.supported) {
               return { exists: restRes.exists, data: restRes.data };
-            }
-          } catch (restErr: any) {
-            const code = String(restErr?.code || '');
-            if (code === 'permission-denied' || code === 'unauthenticated' || code === 'resource-exhausted') {
-              throw restErr;
             }
           }
           const snap = await getDocFromServer(doc(db, 'store_sync', docId));
@@ -3068,15 +3863,8 @@ class SyncService {
         },
         deleteDocById: async (docId: string) => {
           if (auth.currentUser && typeof fetch === 'function') {
-            try {
-              const committed = await deleteDocsViaRestCommit('store_sync', [docId]);
-              if (committed) return;
-            } catch (restErr: any) {
-              const code = String(restErr?.code || '');
-              if (code === 'permission-denied' || code === 'unauthenticated' || code === 'resource-exhausted') {
-                throw restErr;
-              }
-            }
+            const committed = await deleteDocsViaRestCommit('store_sync', [docId]);
+            if (committed) return;
           }
           await deleteDoc(doc(db, 'store_sync', docId));
         },
@@ -3085,31 +3873,22 @@ class SyncService {
           pageSize: number,
           signal?: AbortSignal
         ) => {
-          // 1. Primary path: Firestore REST ID-only :runQuery (downloads 0 KB of shard payload, real AbortController, bypasses local cache)
-          try {
-            const restRes = await fetchStoreSyncIdsViaRest(cursorDocId, pageSize, signal);
-            if (restRes.supported) {
-              return restRes.ids.map((id) => ({ id }));
-            }
-          } catch (restErr: any) {
-            if (signal?.aborted) {
-              const abortErr: any = new Error('Firestore server page fetch aborted on timeout');
-              abortErr.code = 'timeout';
-              throw abortErr;
-            }
-            const code = String(restErr?.code || '');
-            if (
-              code === 'permission-denied' ||
-              code === 'unauthenticated' ||
-              code === 'resource-exhausted' ||
-              code === 'failed-precondition'
-            ) {
+          if (auth.currentUser && typeof fetch === 'function') {
+            try {
+              const restRes = await fetchStoreSyncIdsViaRest(cursorDocId, pageSize, signal);
+              if (restRes.supported) {
+                return restRes.ids.map((id) => ({ id }));
+              }
+            } catch (restErr: any) {
+              if (signal?.aborted) {
+                const abortErr: any = new Error('Firestore server page fetch aborted on timeout');
+                abortErr.code = 'timeout';
+                throw abortErr;
+              }
               throw restErr;
             }
-            console.warn('REST ID-only store_sync query fallback to SDK limit(1):', restErr?.message || restErr);
           }
 
-          // 2. Fallback path: smallest possible SDK server query (limit(1)) with deterministic orderBy(documentId())
           const sdkLimit = Math.max(1, Math.min(pageSize, 1));
           const q = cursorDocId
             ? query(
@@ -3123,7 +3902,6 @@ class SyncService {
           return snap.docs.map((d) => ({ id: d.id }));
         },
         deleteStoreSyncBatch: async (docIds: string[], signal?: AbortSignal) => {
-          // Primary path: Authenticated REST :commit completely bypasses broken IndexedDB/Firestore local cache
           if (auth.currentUser && typeof fetch === 'function') {
             try {
               const restCommitted = await deleteDocsViaRestCommit('store_sync', docIds, signal);
@@ -3134,15 +3912,7 @@ class SyncService {
                 abortErr.code = 'timeout';
                 throw abortErr;
               }
-              const code = String(restErr?.code || '').toLowerCase();
-              if (
-                code === 'permission-denied' ||
-                code === 'unauthenticated' ||
-                code === 'resource-exhausted'
-              ) {
-                throw restErr;
-              }
-              console.warn('REST store_sync delete fallback to SDK writeBatch:', restErr?.message || restErr);
+              throw restErr;
             }
           }
 
@@ -3342,6 +4112,7 @@ class SyncService {
                   context: 'Firestore server connectivity probe',
                   timeoutMs: Math.min(opTimeoutMs, 10000),
                   retryDelaysMs,
+                  rateLimitDelaysMs,
                 }
               );
             }
@@ -3363,6 +4134,7 @@ class SyncService {
             if (opts.__debugFailAtStage === 'store_sync_snapshots') {
               throw new Error('Simulated store_sync_snapshots failure');
             }
+            checkpoint.extractedSnapshotIds = checkpoint.extractedSnapshotIds || [];
             const candidateIds: string[] = [];
             for (const scope of checkpoint.knownShopScopes) {
               const mId = getManifestDocId(scope);
@@ -3372,57 +4144,69 @@ class SyncService {
             }
             for (const docId of candidateIds) {
               if (checkpoint.checkedSnapshotIds.includes(docId)) continue;
+              const alreadyExtracted = checkpoint.extractedSnapshotIds.includes(docId);
               emitProgress(
                 'store_sync_snapshots',
-                `Checking & clearing snapshot/manifest ${docId} (${checkpoint.checkedSnapshotIds.length}/${candidateIds.length})...`,
+                `${alreadyExtracted ? 'Deleting scanned' : 'Checking & clearing'} snapshot/manifest ${docId} (${checkpoint.checkedSnapshotIds.length}/${candidateIds.length})...`,
                 `${checkpoint.deletedStoreSyncSnapshotCount} deleted`
               );
 
-              const snapRes = await this.runCleanResetOpWithRetry(
-                async () => {
-                  const res = await storeSyncOps.getSnapshotDoc(docId);
-                  this.sessionCloudReads += 1;
-                  return res;
-                },
-                {
-                  stage: 'store_sync_snapshots',
-                  context: `reading store_sync/${docId}`,
-                  timeoutMs: opTimeoutMs,
-                  retryDelaysMs,
-                }
-              );
+              let shouldDeleteSnapshot = alreadyExtracted;
+              if (!alreadyExtracted) {
+                const snapRes = await this.runCleanResetOpWithRetry(
+                  async () => {
+                    const res = await storeSyncOps.getSnapshotDoc(docId);
+                    this.sessionCloudReads += 1;
+                    return res;
+                  },
+                  {
+                    stage: 'store_sync_snapshots',
+                    context: `reading store_sync/${docId}`,
+                    timeoutMs: opTimeoutMs,
+                    retryDelaysMs,
+                    rateLimitDelaysMs,
+                  }
+                );
 
-              if (snapRes.exists && snapRes.data) {
-                const discoveredShardIds: string[] = [];
-                if (Array.isArray(snapRes.data.shardIds)) {
-                  for (const id of snapRes.data.shardIds) {
-                    if (typeof id === 'string') discoveredShardIds.push(id);
+                if (snapRes.exists && snapRes.data) {
+                  const discoveredShardIds: string[] = [];
+                  if (Array.isArray(snapRes.data.shardIds)) {
+                    for (const id of snapRes.data.shardIds) {
+                      if (typeof id === 'string') discoveredShardIds.push(id);
+                    }
                   }
-                }
-                if (Array.isArray(snapRes.data.shardsMeta)) {
-                  for (const sm of snapRes.data.shardsMeta) {
-                    const sId =
-                      typeof sm?.docId === 'string'
-                        ? sm.docId
-                        : typeof sm?.shardId === 'string'
-                        ? sm.shardId
-                        : '';
-                    if (sId) discoveredShardIds.push(sId);
+                  if (Array.isArray(snapRes.data.shardsMeta)) {
+                    for (const sm of snapRes.data.shardsMeta) {
+                      const sId =
+                        typeof sm?.docId === 'string'
+                          ? sm.docId
+                          : typeof sm?.shardId === 'string'
+                          ? sm.shardId
+                          : '';
+                      if (sId) discoveredShardIds.push(sId);
+                    }
                   }
-                }
-                for (const sId of discoveredShardIds) {
-                  if (validFirestoreIdRegex.test(sId) && !checkpoint.knownShardIds.includes(sId)) {
-                    checkpoint.knownShardIds.push(sId);
-                    checkpoint.initialKnownShardCount = Math.max(
-                      checkpoint.initialKnownShardCount,
-                      checkpoint.knownShardIds.length
-                    );
+                  for (const sId of discoveredShardIds) {
+                    if (validFirestoreIdRegex.test(sId) && !checkpoint.knownShardIds.includes(sId)) {
+                      checkpoint.knownShardIds.push(sId);
+                      checkpoint.initialKnownShardCount = Math.max(
+                        checkpoint.initialKnownShardCount,
+                        checkpoint.knownShardIds.length
+                      );
+                    }
                   }
-                }
-                if (discoveredShardIds.length > 0) {
+                  if (!checkpoint.extractedSnapshotIds.includes(docId)) {
+                    checkpoint.extractedSnapshotIds.push(docId);
+                  }
                   this.saveCleanResetCheckpoint(checkpoint);
+                  shouldDeleteSnapshot = true;
+                  await pace(Math.min(basePacingMs, 180));
+                } else {
+                  shouldDeleteSnapshot = false;
                 }
+              }
 
+              if (shouldDeleteSnapshot) {
                 await this.runCleanResetOpWithRetry(
                   async () => {
                     await storeSyncOps.deleteDocById(docId);
@@ -3433,6 +4217,7 @@ class SyncService {
                     context: `deleting store_sync/${docId}`,
                     timeoutMs: opTimeoutMs,
                     retryDelaysMs,
+                    rateLimitDelaysMs,
                   }
                 );
                 checkpoint.deletedStoreSyncSnapshotCount += 1;
@@ -3440,6 +4225,7 @@ class SyncService {
 
               checkpoint.checkedSnapshotIds.push(docId);
               this.saveCleanResetCheckpoint(checkpoint);
+              await pace();
             }
             markStageCompleted('store_sync_snapshots');
           }
@@ -3476,10 +4262,11 @@ class SyncService {
                     context: `committing delete batch (${docIds.length} docs: ${docIds.join(', ')}) on ${pageLabel}`,
                     timeoutMs: opTimeoutMs,
                     retryDelaysMs,
+                    rateLimitDelaysMs,
                     onRetry: (attempt, maxAttempts, code) => {
                       emitProgress(
                         'store_sync_shards',
-                        `${pageLabel}: transient error (${code}), retrying batch (${attempt}/${maxAttempts})...`,
+                        `${pageLabel}: ${code === 'resource-exhausted' ? 'rate limit backoff' : `transient error (${code})`}, retrying batch (${attempt}/${maxAttempts})...`,
                         `Retrying ${docIds.length} doc(s)`
                       );
                     },
@@ -3518,9 +4305,9 @@ class SyncService {
               }
             };
 
-            // 3A: Direct batch deletion of known shard IDs discovered in Stage 2 (no payload download!)
+            // 3A: Direct sequential 2-doc batch deletion of known shard IDs discovered in Stage 2 (no payload download)
             while (checkpoint.knownShardIds.length > 0) {
-              const batchIds = checkpoint.knownShardIds.slice(0, 4);
+              const batchIds = checkpoint.knownShardIds.slice(0, 2);
               checkpoint.lastPageDocsFound = batchIds.length;
               emitProgress(
                 'store_sync_shards',
@@ -3533,7 +4320,7 @@ class SyncService {
               checkpoint.knownShardIds = checkpoint.knownShardIds.slice(batchIds.length);
               checkpoint.deletedStoreSyncShardCount += batchIds.length;
               this.saveCleanResetCheckpoint(checkpoint);
-              await new Promise((r) => setTimeout(r, 15));
+              await pace(Math.max(basePacingMs, 300));
             }
 
             // 3B: Direct server cursor-paginated sweep (REST ID-only primary + getDocsFromServer limit(1) fallback)
@@ -3573,6 +4360,7 @@ class SyncService {
                       context: `fetching store_sync server page ${activePageNumber}${cursorDocId ? ` after ${cursorDocId}` : ''}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                       onRetry: (attempt, maxAttempts, code) => {
                         emitProgress(
                           'store_sync_shards',
@@ -3586,7 +4374,6 @@ class SyncService {
                   );
                 } catch (fetchErr: any) {
                   const errCode = String(fetchErr?.code || '').toLowerCase();
-                  // Deleted or invalid cursor recovery: verify from start so remaining docs are NEVER skipped
                   if (cursorDocId !== null && (errCode === 'not-found' || errCode === 'invalid-argument')) {
                     cursorDocId = null;
                     checkpoint.lastStoreSyncCursorId = null;
@@ -3600,7 +4387,6 @@ class SyncService {
 
                 if (pageDocs.length === 0) {
                   if (cursorDocId !== null) {
-                    // Verify from the beginning of store_sync that no earlier docs remain
                     emitProgress(
                       'store_sync_shards',
                       `Verifying store_sync is completely empty from collection start...`,
@@ -3619,6 +4405,7 @@ class SyncService {
                         context: 'verifying empty store_sync collection from start',
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
 
@@ -3655,7 +4442,6 @@ class SyncService {
 
                 await deleteBatchWithDiagnosis(pageIds, `page ${activePageNumber}`, true);
 
-                // Advance cursor & confirmed page count ONLY AFTER confirmed batch commit success
                 cursorDocId = pageIds[pageIds.length - 1];
                 completedPages = activePageNumber;
                 checkpoint.lastStoreSyncCursorId = cursorDocId;
@@ -3673,7 +4459,7 @@ class SyncService {
                   true,
                   { currentPage: activePageNumber, docsFoundInPage: pageIds.length }
                 );
-                await new Promise((r) => setTimeout(r, 15));
+                await pace(Math.max(basePacingMs, 300));
               }
 
               if (!checkpoint.storeSyncSweepDone) {
@@ -3692,7 +4478,7 @@ class SyncService {
             markStageCompleted('legacy_shop_subcollections');
             markStageCompleted('users_and_roles_cleanup');
           } else {
-            // Generic helper for bounded paginated collection ID listing + batch deletion
+            // Generic helper for bounded paginated collection ID listing + batch deletion (REST-only when available, no duplicate writes)
             const fetchCollectionPageIds = async (
               collectionPathSegments: string[],
               cursorId: string | null,
@@ -3704,30 +4490,24 @@ class SyncService {
                   ? collectionPathSegments.slice(0, -1).join('/')
                   : '';
               const collectionId = collectionPathSegments[collectionPathSegments.length - 1];
-              try {
-                const restRes = await fetchCollectionIdsViaRest(
-                  parentPath,
-                  collectionId,
-                  cursorId,
-                  pageSize,
-                  signal
-                );
-                if (restRes.supported) {
-                  return restRes.ids;
-                }
-              } catch (restErr: any) {
-                if (signal?.aborted) {
-                  const abortErr: any = new Error(`Fetching ${collectionPathSegments.join('/')} aborted on timeout`);
-                  abortErr.code = 'timeout';
-                  throw abortErr;
-                }
-                const code = String(restErr?.code || '');
-                if (
-                  code === 'permission-denied' ||
-                  code === 'unauthenticated' ||
-                  code === 'resource-exhausted' ||
-                  code === 'failed-precondition'
-                ) {
+              if (auth.currentUser && typeof fetch === 'function') {
+                try {
+                  const restRes = await fetchCollectionIdsViaRest(
+                    parentPath,
+                    collectionId,
+                    cursorId,
+                    pageSize,
+                    signal
+                  );
+                  if (restRes.supported) {
+                    return restRes.ids;
+                  }
+                } catch (restErr: any) {
+                  if (signal?.aborted) {
+                    const abortErr: any = new Error(`Fetching ${collectionPathSegments.join('/')} aborted on timeout`);
+                    abortErr.code = 'timeout';
+                    throw abortErr;
+                  }
                   throw restErr;
                 }
               }
@@ -3747,7 +4527,6 @@ class SyncService {
             ): Promise<void> => {
               if (docIds.length === 0) return;
               const prefix = collectionPathSegments.join('/');
-              // Primary path: Authenticated REST :commit (bypasses broken local Firestore IndexedDB cache)
               if (auth.currentUser && typeof fetch === 'function') {
                 try {
                   const restCommitted = await deleteRelativeDocPathsViaRestCommit(
@@ -3761,14 +4540,7 @@ class SyncService {
                     abortErr.code = 'timeout';
                     throw abortErr;
                   }
-                  const code = String(restErr?.code || '').toLowerCase();
-                  if (
-                    code === 'permission-denied' ||
-                    code === 'unauthenticated' ||
-                    code === 'resource-exhausted'
-                  ) {
-                    throw restErr;
-                  }
+                  throw restErr;
                 }
               }
 
@@ -3781,7 +4553,7 @@ class SyncService {
               );
             };
 
-            // STAGE 4: Delete ALL public_invoices (cloud list sweep + locally known IDs)
+            // STAGE 4: Delete ALL public_invoices (bounded 5-doc sweep + remaining known IDs)
             currentStage = 'public_invoices';
             if (!checkpoint.completedStages.includes('public_invoices')) {
               if (opts.__debugFailAtStage === 'public_invoices') {
@@ -3802,7 +4574,7 @@ class SyncService {
                   try {
                     pageIds = await this.runCleanResetOpWithRetry(
                       async (signal) => {
-                        const ids = await fetchCollectionPageIds(['public_invoices'], pubCursor, 10, signal);
+                        const ids = await fetchCollectionPageIds(['public_invoices'], pubCursor, 5, signal);
                         this.sessionCloudReads += 1;
                         return ids;
                       },
@@ -3811,11 +4583,11 @@ class SyncService {
                         context: `listing public_invoices page ${pubPage}`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                   } catch (pubListErr: any) {
                     if (pubListErr?.code === 'permission-denied') {
-                      // Fall back gracefully to known IDs if deployed rules block list
                       break;
                     }
                     throw pubListErr;
@@ -3834,6 +4606,7 @@ class SyncService {
                         context: `deleting ${validBatch.length} public_invoices docs`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                     checkpoint.deletedPublicInvoicesCount += validBatch.length;
@@ -3843,7 +4616,8 @@ class SyncService {
                   }
                   pubCursor = pageIds[pageIds.length - 1];
                   this.saveCleanResetCheckpoint(checkpoint);
-                  if (pageIds.length < 10) break;
+                  if (pageIds.length < 5) break;
+                  await pace();
                 }
                 checkpoint.publicInvoicesSweepDone = true;
                 this.saveCleanResetCheckpoint(checkpoint);
@@ -3851,9 +4625,9 @@ class SyncService {
 
               while (checkpoint.remainingPublicInvoiceIds.length > 0) {
                 const batchIds = checkpoint.remainingPublicInvoiceIds
-                  .slice(0, 5)
+                  .slice(0, 3)
                   .filter((id) => validFirestoreIdRegex.test(id));
-                const rawCount = Math.min(5, checkpoint.remainingPublicInvoiceIds.length);
+                const rawCount = Math.min(3, checkpoint.remainingPublicInvoiceIds.length);
 
                 emitProgress(
                   'public_invoices',
@@ -3873,6 +4647,7 @@ class SyncService {
                       context: `deleting ${batchIds.length} public_invoices doc(s)`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
                 }
@@ -3880,12 +4655,12 @@ class SyncService {
                 checkpoint.remainingPublicInvoiceIds =
                   checkpoint.remainingPublicInvoiceIds.slice(rawCount);
                 this.saveCleanResetCheckpoint(checkpoint);
-                await new Promise((r) => setTimeout(r, 10));
+                await pace();
               }
               markStageCompleted('public_invoices');
             }
 
-            // STAGE 5: Delete ALL store_sequences documents
+            // STAGE 5: Delete ALL store_sequences documents (bounded 5-doc pages)
             currentStage = 'store_sequences';
             if (!checkpoint.completedStages.includes('store_sequences')) {
               if (opts.__debugFailAtStage === 'store_sequences') {
@@ -3895,7 +4670,7 @@ class SyncService {
                 let seqCursor: string | null = null;
                 let pageIdx = 0;
 
-                while (pageIdx < 200) {
+                while (pageIdx < 500) {
                   pageIdx += 1;
                   emitProgress(
                     'store_sequences',
@@ -3905,7 +4680,7 @@ class SyncService {
 
                   const pageIds = await this.runCleanResetOpWithRetry(
                     async (signal) => {
-                      const ids = await fetchCollectionPageIds(['store_sequences'], seqCursor, 20, signal);
+                      const ids = await fetchCollectionPageIds(['store_sequences'], seqCursor, 5, signal);
                       this.sessionCloudReads += 1;
                       return ids;
                     },
@@ -3914,6 +4689,7 @@ class SyncService {
                       context: `listing store_sequences page ${pageIdx}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
 
@@ -3935,6 +4711,7 @@ class SyncService {
                         context: `deleting ${pendingIds.length} store_sequences doc(s)`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                     pendingIds.forEach((id) => {
@@ -3946,17 +4723,18 @@ class SyncService {
 
                   seqCursor = pageIds[pageIds.length - 1];
                   this.saveCleanResetCheckpoint(checkpoint);
-                  if (pageIds.length < 20) {
+                  if (pageIds.length < 5) {
                     checkpoint.sequencesDone = true;
                     this.saveCleanResetCheckpoint(checkpoint);
                     break;
                   }
+                  await pace();
                 }
               }
               markStageCompleted('store_sequences');
             }
 
-            // STAGE 6: Discover ALL Firestore /shops, sweep ALL their subcollections, and delete ALL /shops/{shopId} docs
+            // STAGE 6: Discover ALL Firestore /shops, sweep existing subcollections sequentially, and delete /shops/{shopId}
             currentStage = 'legacy_shop_subcollections';
             if (!checkpoint.completedStages.includes('legacy_shop_subcollections')) {
               if (opts.__debugFailAtStage === 'legacy_shop_subcollections') {
@@ -3975,7 +4753,7 @@ class SyncService {
 
                 let shopCursor: string | null = null;
                 let sPage = 0;
-                while (sPage < 100) {
+                while (sPage < 200) {
                   sPage += 1;
                   emitProgress(
                     'legacy_shop_subcollections',
@@ -3984,7 +4762,7 @@ class SyncService {
                   );
                   const ids = await this.runCleanResetOpWithRetry(
                     async (signal) => {
-                      const found = await fetchCollectionPageIds(['shops'], shopCursor, 25, signal);
+                      const found = await fetchCollectionPageIds(['shops'], shopCursor, 10, signal);
                       this.sessionCloudReads += 1;
                       return found;
                     },
@@ -3993,13 +4771,15 @@ class SyncService {
                       context: `listing /shops page ${sPage}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
                   ids.forEach((id) => {
                     if (id && id !== 'all') shopIdSet.add(id);
                   });
-                  if (ids.length < 25) break;
+                  if (ids.length < 10) break;
                   shopCursor = ids[ids.length - 1];
+                  await pace(Math.min(basePacingMs, 150));
                 }
 
                 checkpoint.discoveredCloudShopIds = Array.from(shopIdSet);
@@ -4009,61 +4789,106 @@ class SyncService {
 
               for (const shopId of checkpoint.discoveredCloudShopIds) {
                 if (!validFirestoreIdRegex.test(shopId)) continue;
-                const discoveredSubcols = await listShopSubcollectionsViaRest(shopId);
-                const subcolsForShop = Array.from(
-                  new Set([...discoveredSubcols, ...allShopSubcollections])
+                const subcolDiscovery = await this.runCleanResetOpWithRetry(
+                  async (signal) => {
+                    const res = await listShopSubcollectionsViaRest(shopId, signal);
+                    this.sessionCloudReads += 1;
+                    return res;
+                  },
+                  {
+                    stage: 'legacy_shop_subcollections',
+                    context: `discovering subcollections under /shops/${shopId}`,
+                    timeoutMs: opTimeoutMs,
+                    retryDelaysMs,
+                    rateLimitDelaysMs,
+                  }
                 );
+
+                // When :listCollectionIds is supported, scan ONLY subcollections that actually exist
+                const subcolsForShop = subcolDiscovery.supported
+                  ? subcolDiscovery.collectionIds
+                  : allShopSubcollections;
 
                 const pendingTasks = subcolsForShop
                   .map((subcol) => ({ shopId, subcol, key: `${shopId}::${subcol}` }))
                   .filter((t) => !checkpoint!.checkedLegacySubcollections.includes(t.key));
 
-                for (let i = 0; i < pendingTasks.length; i += 4) {
-                  const chunk = pendingTasks.slice(i, i + 4);
+                for (const { shopId: targetShopId, subcol, key } of pendingTasks) {
                   emitProgress(
                     'legacy_shop_subcollections',
-                    `Clearing subcollections for shop "${shopId}" (${checkpoint.deletedLegacySubDocsCount} sub-docs deleted)...`,
+                    `Clearing /shops/${targetShopId}/${subcol} (${checkpoint.deletedLegacySubDocsCount} sub-docs deleted)...`,
                     `${checkpoint.deletedLegacySubDocsCount} sub-doc(s) deleted`
                   );
 
-                  await Promise.all(
-                    chunk.map(async ({ shopId: targetShopId, subcol, key }) => {
-                      try {
-                        let subCursor: string | null = null;
-                        let subPage = 0;
-                        while (subPage < 200) {
-                          subPage += 1;
-                          const subIds = await fetchCollectionPageIds(
+                  let subCursor: string | null = null;
+                  let subPage = 0;
+                  let subcolFinishedCleanly = true;
+
+                  while (subPage < 500) {
+                    subPage += 1;
+                    let subIds: string[] = [];
+                    try {
+                      subIds = await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          const ids = await fetchCollectionPageIds(
                             ['shops', targetShopId, subcol],
                             subCursor,
-                            20,
-                            undefined
+                            5,
+                            signal
                           );
                           this.sessionCloudReads += 1;
-                          if (subIds.length === 0) break;
-
-                          const validSubIds = subIds.filter((id) => validFirestoreIdRegex.test(id));
-                          if (validSubIds.length > 0) {
-                            await deleteCollectionDocIdsBatch(
-                              ['shops', targetShopId, subcol],
-                              validSubIds
-                            );
-                            this.sessionCloudWrites += validSubIds.length;
-                            checkpoint!.deletedLegacySubDocsCount += validSubIds.length;
-                          }
-                          if (subIds.length < 20) break;
-                          subCursor = subIds[subIds.length - 1];
+                          return ids;
+                        },
+                        {
+                          stage: 'legacy_shop_subcollections',
+                          context: `listing /shops/${targetShopId}/${subcol} page ${subPage}`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
                         }
-                      } catch {
-                        // Empty or unused subcollections are skipped gracefully
-                      } finally {
-                        if (!checkpoint!.checkedLegacySubcollections.includes(key)) {
-                          checkpoint!.checkedLegacySubcollections.push(key);
-                        }
+                      );
+                    } catch (subReadErr: any) {
+                      if (subReadErr?.code === 'not-found' || subReadErr?.code === 'permission-denied') {
+                        subcolFinishedCleanly = true;
+                        break;
                       }
-                    })
-                  );
-                  this.saveCleanResetCheckpoint(checkpoint);
+                      throw subReadErr;
+                    }
+
+                    if (subIds.length === 0) break;
+
+                    const validSubIds = subIds.filter((id) => validFirestoreIdRegex.test(id));
+                    if (validSubIds.length > 0) {
+                      await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          await deleteCollectionDocIdsBatch(
+                            ['shops', targetShopId, subcol],
+                            validSubIds,
+                            signal
+                          );
+                          this.sessionCloudWrites += validSubIds.length;
+                        },
+                        {
+                          stage: 'legacy_shop_subcollections',
+                          context: `deleting ${validSubIds.length} doc(s) from /shops/${targetShopId}/${subcol}`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
+                        }
+                      );
+                      checkpoint.deletedLegacySubDocsCount += validSubIds.length;
+                      this.saveCleanResetCheckpoint(checkpoint);
+                    }
+                    if (subIds.length < 5) break;
+                    subCursor = subIds[subIds.length - 1];
+                    await pace();
+                  }
+
+                  if (subcolFinishedCleanly && !checkpoint.checkedLegacySubcollections.includes(key)) {
+                    checkpoint.checkedLegacySubcollections.push(key);
+                    this.saveCleanResetCheckpoint(checkpoint);
+                  }
+                  await pace(Math.min(basePacingMs, 180));
                 }
 
                 // Delete the /shops/{shopId} parent document itself
@@ -4083,11 +4908,13 @@ class SyncService {
                       context: `deleting /shops/${shopId}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
                   checkpoint.deletedShopDocIds.push(shopId);
                   checkpoint.deletedShopsCount += 1;
                   this.saveCleanResetCheckpoint(checkpoint);
+                  await pace();
                 }
               }
 
@@ -4101,11 +4928,11 @@ class SyncService {
                 throw new Error('Simulated users_and_roles_cleanup failure');
               }
 
-              // 7A: Clear /custom_roles/*
+              // 7A: Clear /custom_roles/* (5-doc bounded sequential pages)
               if (!checkpoint.customRolesSweepDone) {
                 let roleCursor: string | null = null;
                 let rPage = 0;
-                while (rPage < 100) {
+                while (rPage < 300) {
                   rPage += 1;
                   emitProgress(
                     'users_and_roles_cleanup',
@@ -4114,7 +4941,7 @@ class SyncService {
                   );
                   const roleIds = await this.runCleanResetOpWithRetry(
                     async (signal) => {
-                      const ids = await fetchCollectionPageIds(['custom_roles'], roleCursor, 20, signal);
+                      const ids = await fetchCollectionPageIds(['custom_roles'], roleCursor, 5, signal);
                       this.sessionCloudReads += 1;
                       return ids;
                     },
@@ -4123,6 +4950,7 @@ class SyncService {
                       context: `listing /custom_roles page ${rPage}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
                   if (roleIds.length === 0) break;
@@ -4139,13 +4967,15 @@ class SyncService {
                         context: `deleting ${validRoleIds.length} /custom_roles docs`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                     checkpoint.deletedCustomRolesCount += validRoleIds.length;
                   }
                   roleCursor = roleIds[roleIds.length - 1];
                   this.saveCleanResetCheckpoint(checkpoint);
-                  if (roleIds.length < 20) break;
+                  if (roleIds.length < 5) break;
+                  await pace();
                 }
                 checkpoint.customRolesSweepDone = true;
                 this.saveCleanResetCheckpoint(checkpoint);
@@ -4156,7 +4986,7 @@ class SyncService {
                 let userCursor: string | null = null;
                 let uPage = 0;
                 checkpoint.preservedSuperAdminUsersCount = 0;
-                while (uPage < 200) {
+                while (uPage < 400) {
                   uPage += 1;
                   emitProgress(
                     'users_and_roles_cleanup',
@@ -4165,7 +4995,7 @@ class SyncService {
                   );
                   const userIds = await this.runCleanResetOpWithRetry(
                     async (signal) => {
-                      const ids = await fetchCollectionPageIds(['users'], userCursor, 15, signal);
+                      const ids = await fetchCollectionPageIds(['users'], userCursor, 5, signal);
                       this.sessionCloudReads += 1;
                       return ids;
                     },
@@ -4174,6 +5004,7 @@ class SyncService {
                       context: `listing /users page ${uPage}`,
                       timeoutMs: opTimeoutMs,
                       retryDelaysMs,
+                      rateLimitDelaysMs,
                     }
                   );
                   if (userIds.length === 0) break;
@@ -4183,12 +5014,15 @@ class SyncService {
                     if (!validFirestoreIdRegex.test(uid)) continue;
                     const uData = await this.runCleanResetOpWithRetry(
                       async (signal) => {
-                        const restDoc = await getDocViaRest(['users'], uid, signal);
-                        this.sessionCloudReads += 1;
-                        if (restDoc.supported) {
-                          return restDoc.exists ? restDoc.data : null;
+                        if (auth.currentUser && typeof fetch === 'function') {
+                          const restDoc = await getDocViaRest(['users'], uid, signal);
+                          this.sessionCloudReads += 1;
+                          if (restDoc.supported) {
+                            return restDoc.exists ? restDoc.data : null;
+                          }
                         }
                         const s = await getDocFromServer(doc(db, 'users', uid));
+                        this.sessionCloudReads += 1;
                         return s.exists() ? s.data() : null;
                       },
                       {
@@ -4196,6 +5030,7 @@ class SyncService {
                         context: `reading /users/${uid}`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                     const uEmail = String(uData?.email || '').trim().toLowerCase();
@@ -4221,6 +5056,7 @@ class SyncService {
                         context: `deleting ${idsToDelete.length} non-Super-Admin /users docs`,
                         timeoutMs: opTimeoutMs,
                         retryDelaysMs,
+                        rateLimitDelaysMs,
                       }
                     );
                     checkpoint.deletedUsersCount += idsToDelete.length;
@@ -4228,7 +5064,8 @@ class SyncService {
 
                   userCursor = userIds[userIds.length - 1];
                   this.saveCleanResetCheckpoint(checkpoint);
-                  if (userIds.length < 15) break;
+                  if (userIds.length < 5) break;
+                  await pace();
                 }
                 checkpoint.usersSweepDone = true;
                 this.saveCleanResetCheckpoint(checkpoint);
@@ -4239,24 +5076,48 @@ class SyncService {
                 try {
                   let adminCursor: string | null = null;
                   let aPage = 0;
-                  while (aPage < 50) {
+                  while (aPage < 100) {
                     aPage += 1;
-                    const adminIds = await fetchCollectionPageIds(['admins'], adminCursor, 15);
-                    this.sessionCloudReads += 1;
+                    const adminIds = await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        const ids = await fetchCollectionPageIds(['admins'], adminCursor, 5, signal);
+                        this.sessionCloudReads += 1;
+                        return ids;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `listing /admins page ${aPage}`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                        rateLimitDelaysMs,
+                      }
+                    );
                     if (adminIds.length === 0) break;
 
                     const adminDeleteIds: string[] = [];
                     for (const aid of adminIds) {
                       if (!validFirestoreIdRegex.test(aid)) continue;
-                      let aData: Record<string, any> | null = null;
-                      const restAdmin = await getDocViaRest(['admins'], aid);
-                      this.sessionCloudReads += 1;
-                      if (restAdmin.supported) {
-                        aData = restAdmin.exists ? restAdmin.data : null;
-                      } else {
-                        const aSnap = await getDocFromServer(doc(db, 'admins', aid));
-                        aData = aSnap.exists() ? aSnap.data() : null;
-                      }
+                      const aData = await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          if (auth.currentUser && typeof fetch === 'function') {
+                            const restAdmin = await getDocViaRest(['admins'], aid, signal);
+                            this.sessionCloudReads += 1;
+                            if (restAdmin.supported) {
+                              return restAdmin.exists ? restAdmin.data : null;
+                            }
+                          }
+                          const aSnap = await getDocFromServer(doc(db, 'admins', aid));
+                          this.sessionCloudReads += 1;
+                          return aSnap.exists() ? aSnap.data() : null;
+                        },
+                        {
+                          stage: 'users_and_roles_cleanup',
+                          context: `reading /admins/${aid}`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
+                        }
+                      );
                       const aEmail = String(aData?.email || '').trim().toLowerCase();
                       const isActiveSuperUid =
                         aid === auth.currentUser?.uid && authEmail === 'gdrasel04@gmail.com';
@@ -4270,14 +5131,29 @@ class SyncService {
                     }
 
                     if (adminDeleteIds.length > 0) {
-                      await deleteCollectionDocIdsBatch(['admins'], adminDeleteIds);
-                      this.sessionCloudWrites += adminDeleteIds.length;
+                      await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          await deleteCollectionDocIdsBatch(['admins'], adminDeleteIds, signal);
+                          this.sessionCloudWrites += adminDeleteIds.length;
+                        },
+                        {
+                          stage: 'users_and_roles_cleanup',
+                          context: `deleting ${adminDeleteIds.length} /admins docs`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
+                        }
+                      );
                       checkpoint.deletedAdminDocsCount += adminDeleteIds.length;
                     }
-                    if (adminIds.length < 15) break;
+                    if (adminIds.length < 5) break;
                     adminCursor = adminIds[adminIds.length - 1];
+                    await pace();
                   }
-                } catch {
+                } catch (adminErr: any) {
+                  if (adminErr?.code === 'resource-exhausted') {
+                    throw adminErr;
+                  }
                   // Ignore gracefully if /admins has 0 docs or list rule differs
                 }
                 checkpoint.adminsSweepDone = true;
@@ -4337,8 +5213,20 @@ class SyncService {
                   classification: 'global_system_config_preserved' | 'business_or_legacy_data_deleted';
                   sampleDocs: number;
                 }> => {
-                  const sampleIds = await fetchCollectionPageIds([rootCol], null, 10);
-                  this.sessionCloudReads += 1;
+                  const sampleIds = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const ids = await fetchCollectionPageIds([rootCol], null, 3, signal);
+                      this.sessionCloudReads += 1;
+                      return ids;
+                    },
+                    {
+                      stage: 'users_and_roles_cleanup',
+                      context: `sampling root collection /${rootCol}`,
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                      rateLimitDelaysMs,
+                    }
+                  );
                   if (sampleIds.length === 0) {
                     return {
                       classification: globalConfigCollectionNames.has(rootCol)
@@ -4353,8 +5241,20 @@ class SyncService {
 
                   for (const sId of sampleIds) {
                     if (!validFirestoreIdRegex.test(sId)) continue;
-                    const docRes = await getDocViaRest([rootCol], sId);
-                    this.sessionCloudReads += 1;
+                    const docRes = await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        const res = await getDocViaRest([rootCol], sId, signal);
+                        this.sessionCloudReads += 1;
+                        return res;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `inspecting /${rootCol}/${sId}`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                        rateLimitDelaysMs,
+                      }
+                    );
                     const d = docRes.exists ? docRes.data : null;
                     if (!d) continue;
                     const keys = Object.keys(d);
@@ -4370,6 +5270,7 @@ class SyncService {
                     ) {
                       sawGlobalConfigSignature = true;
                     }
+                    await pace(Math.min(basePacingMs, 120));
                   }
 
                   if (sawGlobalConfigSignature && !sawBusinessOrShopSignature) {
@@ -4392,17 +5293,42 @@ class SyncService {
                   let deletedInPath = 0;
                   let colCursor: string | null = null;
                   let cPage = 0;
-                  while (cPage < 200) {
+                  while (cPage < 500) {
                     cPage += 1;
-                    const docIds = await fetchCollectionPageIds(segments, colCursor, 20);
-                    this.sessionCloudReads += 1;
+                    const docIds = await this.runCleanResetOpWithRetry(
+                      async (signal) => {
+                        const ids = await fetchCollectionPageIds(segments, colCursor, 5, signal);
+                        this.sessionCloudReads += 1;
+                        return ids;
+                      },
+                      {
+                        stage: 'users_and_roles_cleanup',
+                        context: `listing /${segments.join('/')} page ${cPage}`,
+                        timeoutMs: opTimeoutMs,
+                        retryDelaysMs,
+                        rateLimitDelaysMs,
+                      }
+                    );
                     if (docIds.length === 0) break;
 
                     const validIds = docIds.filter((id) => validFirestoreIdRegex.test(id));
                     for (const dId of validIds) {
                       const docRelPath = [...segments, dId].join('/');
-                      const nestedCols = await listChildCollectionsViaRest(docRelPath);
-                      for (const nestedCol of nestedCols) {
+                      const nestedRes = await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          const res = await listChildCollectionsViaRest(docRelPath, signal);
+                          this.sessionCloudReads += 1;
+                          return res;
+                        },
+                        {
+                          stage: 'users_and_roles_cleanup',
+                          context: `listing subcollections of /${docRelPath}`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
+                        }
+                      );
+                      for (const nestedCol of nestedRes.collectionIds) {
                         deletedInPath += await deleteCollectionPathRecursively(
                           [...segments, dId, nestedCol],
                           depth + 1
@@ -4411,20 +5337,47 @@ class SyncService {
                     }
 
                     if (validIds.length > 0) {
-                      await deleteCollectionDocIdsBatch(segments, validIds);
-                      this.sessionCloudWrites += validIds.length;
+                      await this.runCleanResetOpWithRetry(
+                        async (signal) => {
+                          await deleteCollectionDocIdsBatch(segments, validIds, signal);
+                          this.sessionCloudWrites += validIds.length;
+                        },
+                        {
+                          stage: 'users_and_roles_cleanup',
+                          context: `deleting ${validIds.length} doc(s) in /${segments.join('/')}`,
+                          timeoutMs: opTimeoutMs,
+                          retryDelaysMs,
+                          rateLimitDelaysMs,
+                        }
+                      );
                       deletedInPath += validIds.length;
                       checkpoint!.deletedExtraCollectionDocsCount =
                         (checkpoint!.deletedExtraCollectionDocsCount || 0) + validIds.length;
+                      this.saveCleanResetCheckpoint(checkpoint!);
                     }
-                    if (docIds.length < 20) break;
+                    if (docIds.length < 5) break;
                     colCursor = docIds[docIds.length - 1];
+                    await pace();
                   }
                   return deletedInPath;
                 };
 
                 try {
-                  const discoveredRoots = await listChildCollectionsViaRest('');
+                  const rootListRes = await this.runCleanResetOpWithRetry(
+                    async (signal) => {
+                      const res = await listChildCollectionsViaRest('', signal);
+                      this.sessionCloudReads += 1;
+                      return res;
+                    },
+                    {
+                      stage: 'users_and_roles_cleanup',
+                      context: 'discovering Firestore root collections',
+                      timeoutMs: opTimeoutMs,
+                      retryDelaysMs,
+                      rateLimitDelaysMs,
+                    }
+                  );
+                  const discoveredRoots = rootListRes.collectionIds;
                   checkpoint.inspectedExtraCollections = checkpoint.inspectedExtraCollections || [];
                   for (const rootCol of discoveredRoots) {
                     if (preservedOrHandledRoots.has(rootCol)) continue;
@@ -4449,7 +5402,10 @@ class SyncService {
                     ];
                     this.saveCleanResetCheckpoint(checkpoint);
                   }
-                } catch {
+                } catch (extraErr: any) {
+                  if (extraErr?.code === 'resource-exhausted' || extraErr?.code === 'permission-denied') {
+                    throw extraErr;
+                  }
                   // Ignore gracefully if REST :listCollectionIds is unavailable in mock/offline mode
                 }
 
@@ -4501,13 +5457,18 @@ class SyncService {
 
         this.inMemoryShardCache.clear();
         this.remoteManifestShardIdsByScope.clear();
+        this.manifestExistsByScope.clear();
+        this.lastSyncedRevisionByScope.clear();
         this.primedManifestScopes.clear();
         this.cachedOwnerIdByDoc.clear();
         this.hasPendingChanges = false;
         this.hasPendingSyncRequest = false;
         this.pendingForcePull = false;
         this.pendingQueueCount = 0;
+        this.legacyQueueProtected = false;
+        this.consecutiveFailureCount = 0;
         this.retryAttemptCount = 0;
+        this.circuitBreakerState = null;
         this.activeShardsCount = 0;
         this.largestShardBytes = 0;
         this.migratedLegacySnapshot = false;
@@ -4522,6 +5483,8 @@ class SyncService {
             localStorage.removeItem('quickline_sync_arch_meta_v2');
             localStorage.removeItem('quickline_pending_public_invoices_v1');
             localStorage.removeItem('quickline_last_sync_time_v1');
+            localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+            localStorage.removeItem(SYNCED_SHARD_IDS_KEY);
           } catch {}
         }
 
@@ -4584,6 +5547,7 @@ class SyncService {
               context: 'verifying Firestore store_sync is empty',
               timeoutMs: opTimeoutMs,
               retryDelaysMs,
+              rateLimitDelaysMs,
             }
           );
           if (!isStoreSyncEmpty) {
@@ -4599,24 +5563,37 @@ class SyncService {
 
           if (!opts.__debugSkipCloudStages4To6) {
             const verifyEmptyViaRestOrSdk = async (colName: string): Promise<boolean> => {
-              try {
-                const restRes = await fetchCollectionIdsViaRest('', colName, null, 1);
-                this.sessionCloudReads += 1;
-                if (restRes.supported) return restRes.ids.length === 0;
-              } catch (err: any) {
-                if (err?.code === 'permission-denied') return true;
-              }
-              const s = await getDocsFromServer(query(collection(db, colName), orderBy(documentId()), limit(1)));
-              this.sessionCloudReads += 1;
-              return s.empty;
+              return await this.runCleanResetOpWithRetry(
+                async (signal) => {
+                  try {
+                    const restRes = await fetchCollectionIdsViaRest('', colName, null, 1, signal);
+                    this.sessionCloudReads += 1;
+                    if (restRes.supported) return restRes.ids.length === 0;
+                  } catch (err: any) {
+                    if (err?.code === 'permission-denied') return true;
+                    throw err;
+                  }
+                  const s = await getDocsFromServer(query(collection(db, colName), orderBy(documentId()), limit(1)));
+                  this.sessionCloudReads += 1;
+                  return s.empty;
+                },
+                {
+                  stage: 'verification',
+                  context: `verifying empty /${colName}`,
+                  timeoutMs: opTimeoutMs,
+                  retryDelaysMs,
+                  rateLimitDelaysMs,
+                }
+              );
             };
 
-            const [shopsEmpty, rolesEmpty, seqEmpty, publicEmpty] = await Promise.all([
-              verifyEmptyViaRestOrSdk('shops'),
-              verifyEmptyViaRestOrSdk('custom_roles'),
-              verifyEmptyViaRestOrSdk('store_sequences'),
-              verifyEmptyViaRestOrSdk('public_invoices'),
-            ]);
+            const shopsEmpty = await verifyEmptyViaRestOrSdk('shops');
+            await pace(Math.min(basePacingMs, 120));
+            const rolesEmpty = await verifyEmptyViaRestOrSdk('custom_roles');
+            await pace(Math.min(basePacingMs, 120));
+            const seqEmpty = await verifyEmptyViaRestOrSdk('store_sequences');
+            await pace(Math.min(basePacingMs, 120));
+            const publicEmpty = await verifyEmptyViaRestOrSdk('public_invoices');
             if (!shopsEmpty) {
               checkpoint.completedStages = checkpoint.completedStages.filter(
                 (s) => s !== 'legacy_shop_subcollections' && s !== 'verification'

@@ -13,7 +13,7 @@ import { auth, db } from '../firebase';
 import { storage } from './storage';
 import { syncService } from './syncService';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
-import { StaffRolePresetId, UserRole } from '../types';
+import { StaffRolePresetId, UserRole, UserStaff } from '../types';
 import {
   ResolvedShopLicenseInfo,
   resolveShopLicenseInfo,
@@ -184,36 +184,40 @@ export async function loginWithEmailAndPassword(
     const uid = cred.user.uid;
 
     if (isSuper) {
-      const users = storage.getAllUsersRaw();
-      const superAdmin =
-        users.find((u) => isSuperAdminEmail(u.email)) || superAdminStaff;
+      storage.runWithInternalHydration(() => {
+        const users = storage.getAllUsersRaw();
+        const superAdmin =
+          users.find((u) => isSuperAdminEmail(u.email)) || superAdminStaff;
 
-      if (superAdmin) {
-        if (cleanEmail && (superAdmin.email !== cleanEmail || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
-          storage.updateStaff(superAdmin.id, { email: cleanEmail, role: 'super_admin', shopId: 'all' });
+        if (superAdmin) {
+          if (cleanEmail && (superAdmin.email !== cleanEmail || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
+            storage.updateStaff(superAdmin.id, { email: cleanEmail, role: 'super_admin', shopId: 'all' });
+          }
+          storage.setActiveUser(superAdmin.id, true);
+          storage.setActiveShop('all', true);
+        } else {
+          const newSuper = storage.addStaff({
+            id: 'usr_1',
+            name: cred.user.displayName || 'Rasel',
+            username: cleanEmail.split('@')[0],
+            email: cleanEmail,
+            role: 'super_admin',
+            active: true,
+            phone: cred.user.phoneNumber || '',
+            avatarColor: 'bg-purple-600',
+            shopId: 'all',
+          });
+          storage.setActiveUser(newSuper.id, true);
+          storage.setActiveShop('all', true);
         }
-        storage.setActiveUser(superAdmin.id, true);
-        storage.setActiveShop('all', true);
-      } else {
-        const newSuper = storage.addStaff({
-          id: 'usr_1',
-          name: cred.user.displayName || 'Rasel',
-          username: cleanEmail.split('@')[0],
-          email: cleanEmail,
-          role: 'super_admin',
-          active: true,
-          phone: cred.user.phoneNumber || '',
-          avatarColor: 'bg-purple-600',
-          shopId: 'all',
-        });
-        storage.setActiveUser(newSuper.id, true);
-        storage.setActiveShop('all', true);
-      }
+      });
       // Super Admin relies strictly on genuine Firebase Authentication session persistence
       clearLocalSession();
       notifyAuthListeners(cred.user, 'super_admin');
-      // Trigger background sync without blocking the UI
-      syncService.triggerSync(100);
+      // Trigger background sync only if neither Reset Lock, Circuit Breaker, nor Protected Queue blocks it
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+        syncService.triggerSync(100);
+      }
       return { success: true, user: cred.user, uid, role: 'super_admin' };
     }
 
@@ -282,53 +286,57 @@ export async function loginWithEmailAndPassword(
       }
       lastBlockedLicenseInfo = null;
 
-      // Sync or register user in local state with authoritative uid
-      const localUsers = storage.getAllUsersRaw();
-      const existingUser = localUsers.find(
-        (u) => u.id === uid || (u.email && u.email.trim().toLowerCase() === cleanEmail)
-      );
-
+      // Sync or register user in local state with authoritative uid (hydration-safe, no sync enqueue)
       let resolvedUserId = uid;
-      if (existingUser) {
-        resolvedUserId = existingUser.id;
-        storage.updateStaff(existingUser.id, {
-          name: cloudUserDoc?.name || existingUser.name,
-          email: cleanEmail,
-          role: targetRole,
-          rolePresetId: cloudUserDoc?.rolePresetId !== undefined ? (cloudUserDoc.rolePresetId || undefined) : existingUser.rolePresetId,
-          customRoleId: cloudUserDoc?.customRoleId !== undefined ? (cloudUserDoc.customRoleId || undefined) : existingUser.customRoleId,
-          customRoleName: cloudUserDoc?.customRoleName !== undefined ? (cloudUserDoc.customRoleName || undefined) : existingUser.customRoleName,
-          shopId: targetShopId,
-          active: true,
-        });
-      } else {
-        const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-        const newStaff = storage.addStaff(
-          {
-            id: uid,
-            name: cloudUserDoc?.name || cred.user.displayName || (assignedShop ? `${assignedShop.name} Admin` : 'Shop Admin'),
-            username: uname,
+      storage.runWithInternalHydration(() => {
+        const localUsers = storage.getAllUsersRaw();
+        const existingUser = localUsers.find(
+          (u) => u.id === uid || (u.email && u.email.trim().toLowerCase() === cleanEmail)
+        );
+
+        if (existingUser) {
+          resolvedUserId = existingUser.id;
+          storage.updateStaff(existingUser.id, {
+            name: cloudUserDoc?.name || existingUser.name,
             email: cleanEmail,
             role: targetRole,
-            ...(cloudUserDoc?.rolePresetId ? { rolePresetId: cloudUserDoc.rolePresetId } : {}),
-            ...(cloudUserDoc?.customRoleId ? { customRoleId: cloudUserDoc.customRoleId } : {}),
-            ...(cloudUserDoc?.customRoleName ? { customRoleName: cloudUserDoc.customRoleName } : {}),
-            active: true,
-            phone: cloudUserDoc?.phone || cred.user.phoneNumber || '',
-            avatarColor: cloudUserDoc?.avatarColor || 'bg-purple-600',
+            rolePresetId: cloudUserDoc?.rolePresetId !== undefined ? (cloudUserDoc.rolePresetId || undefined) : existingUser.rolePresetId,
+            customRoleId: cloudUserDoc?.customRoleId !== undefined ? (cloudUserDoc.customRoleId || undefined) : existingUser.customRoleId,
+            customRoleName: cloudUserDoc?.customRoleName !== undefined ? (cloudUserDoc.customRoleName || undefined) : existingUser.customRoleName,
             shopId: targetShopId,
-          },
-          { bypassStaffLimit: true }
-        );
-        resolvedUserId = newStaff.id;
-      }
+            active: true,
+          });
+        } else {
+          const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
+          const newStaff = storage.addStaff(
+            {
+              id: uid,
+              name: cloudUserDoc?.name || cred.user.displayName || (assignedShop ? `${assignedShop.name} Admin` : 'Shop Admin'),
+              username: uname,
+              email: cleanEmail,
+              role: targetRole,
+              ...(cloudUserDoc?.rolePresetId ? { rolePresetId: cloudUserDoc.rolePresetId } : {}),
+              ...(cloudUserDoc?.customRoleId ? { customRoleId: cloudUserDoc.customRoleId } : {}),
+              ...(cloudUserDoc?.customRoleName ? { customRoleName: cloudUserDoc.customRoleName } : {}),
+              active: true,
+              phone: cloudUserDoc?.phone || cred.user.phoneNumber || '',
+              avatarColor: cloudUserDoc?.avatarColor || 'bg-purple-600',
+              shopId: targetShopId,
+            },
+            { bypassStaffLimit: true }
+          );
+          resolvedUserId = newStaff.id;
+        }
 
-      storage.setActiveShop(targetShopId, true);
-      storage.setActiveUser(resolvedUserId, true);
+        storage.setActiveShop(targetShopId, true);
+        storage.setActiveUser(resolvedUserId, true);
+      });
       persistLocalSession({ id: resolvedUserId, email: cleanEmail, role: targetRole, shopId: targetShopId });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, targetRole);
-      syncService.triggerSync(100);
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+        syncService.triggerSync(100);
+      }
       return { success: true, user: cred.user, uid, role: targetRole };
     }
 
@@ -390,22 +398,28 @@ export async function loginWithEmailAndPassword(
       }
       lastBlockedLicenseInfo = null;
 
-      // Auto-save user to Firestore `/users/${uid}` so other devices find it immediately
-      saveUserToCloud({
-        id: uid,
-        name: matched.name,
-        email: cleanEmail,
-        role,
-        shopId: assignedShop.id,
-        active: true,
-      }, uid).catch(() => {});
+      // Auto-save user to Firestore `/users/${uid}` only if Reset Lock and Circuit Breaker are closed
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen()) {
+        saveUserToCloud({
+          id: uid,
+          name: matched.name,
+          email: cleanEmail,
+          role,
+          shopId: assignedShop.id,
+          active: true,
+        }, uid).catch(() => {});
+      }
 
-      storage.setActiveUser(matched.id, true);
-      storage.setActiveShop(assignedShop.id, true);
+      storage.runWithInternalHydration(() => {
+        storage.setActiveUser(matched.id, true);
+        storage.setActiveShop(assignedShop.id, true);
+      });
       persistLocalSession({ ...matched, shopId: assignedShop.id, role });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, role);
-      syncService.triggerSync(100);
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+        syncService.triggerSync(100);
+      }
       return { success: true, user: cred.user, uid, role };
     } else if (shopWithAdmin) {
       if (typeof navigator === 'undefined' || navigator.onLine) {
@@ -434,34 +448,41 @@ export async function loginWithEmailAndPassword(
       }
       lastBlockedLicenseInfo = null;
       const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-      const newAdmin = storage.addStaff({
-        id: uid,
-        name: shopWithAdmin.adminName || cred.user.displayName || `${shopWithAdmin.name} Admin`,
-        username: uname,
-        email: cleanEmail,
-        role: 'admin',
-        active: true,
-        phone: cred.user.phoneNumber || shopWithAdmin.phone || '',
-        avatarColor: 'bg-purple-600',
-        shopId: shopWithAdmin.id,
+      let newAdmin: UserStaff;
+      storage.runWithInternalHydration(() => {
+        newAdmin = storage.addStaff({
+          id: uid,
+          name: shopWithAdmin.adminName || cred.user.displayName || `${shopWithAdmin.name} Admin`,
+          username: uname,
+          email: cleanEmail,
+          role: 'admin',
+          active: true,
+          phone: cred.user.phoneNumber || shopWithAdmin.phone || '',
+          avatarColor: 'bg-purple-600',
+          shopId: shopWithAdmin.id,
+        });
+        storage.setActiveUser(newAdmin.id, true);
+        storage.setActiveShop(shopWithAdmin.id, true);
       });
 
       // Auto-save user to Firestore `/users/${uid}`
-      saveUserToCloud({
-        id: uid,
-        name: newAdmin.name,
-        email: cleanEmail,
-        role: 'admin',
-        shopId: shopWithAdmin.id,
-        active: true,
-      }, uid).catch(() => {});
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen()) {
+        saveUserToCloud({
+          id: uid,
+          name: newAdmin!.name,
+          email: cleanEmail,
+          role: 'admin',
+          shopId: shopWithAdmin.id,
+          active: true,
+        }, uid).catch(() => {});
+      }
 
-      storage.setActiveUser(newAdmin.id, true);
-      storage.setActiveShop(shopWithAdmin.id, true);
-      persistLocalSession(newAdmin);
+      persistLocalSession(newAdmin!);
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, 'admin');
-      syncService.triggerSync(100);
+      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+        syncService.triggerSync(100);
+      }
       return { success: true, user: cred.user, uid, role: 'admin' };
     } else {
       await signOut(auth);
@@ -763,6 +784,9 @@ export async function saveUserToCloud(
   },
   uid?: string
 ): Promise<{ success: boolean; error?: string }> {
+  if (syncService.isResetLockActive() || syncService.isCircuitBreakerOpen()) {
+    return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
+  }
   const targetUid = uid || user.id;
   if (!targetUid) {
     return { success: false, error: 'Invalid user ID' };
@@ -935,39 +959,45 @@ export function subscribeToFirebaseAuthState(
       }
 
       if (isSuper) {
-        const users = storage.getAllUsersRaw();
-        const superAdmin = users.find((staff) => isSuperAdminEmail(staff.email));
-        if (superAdmin) {
-          if (email && (superAdmin.email !== email || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
-            storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
+        storage.runWithInternalHydration(() => {
+          const users = storage.getAllUsersRaw();
+          const superAdmin = users.find((staff) => isSuperAdminEmail(staff.email));
+          if (superAdmin) {
+            if (email && (superAdmin.email !== email || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
+              storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
+            }
+            storage.setActiveUser(superAdmin.id, true);
+            storage.setActiveShop('all', true);
+          } else {
+            const newSuper = storage.addStaff({
+              id: 'usr_1',
+              name: u.displayName || 'Rasel',
+              username: email.split('@')[0],
+              email: email,
+              role: 'super_admin',
+              active: true,
+              phone: u.phoneNumber || '',
+              avatarColor: 'bg-purple-600',
+              shopId: 'all',
+            });
+            storage.setActiveUser(newSuper.id, true);
+            storage.setActiveShop('all', true);
           }
-          storage.setActiveUser(superAdmin.id, true);
-          storage.setActiveShop('all', true);
-        } else {
-          const newSuper = storage.addStaff({
-            id: 'usr_1',
-            name: u.displayName || 'Rasel',
-            username: email.split('@')[0],
-            email: email,
-            role: 'super_admin',
-            active: true,
-            phone: u.phoneNumber || '',
-            avatarColor: 'bg-purple-600',
-            shopId: 'all',
-          });
-          storage.setActiveUser(newSuper.id, true);
-          storage.setActiveShop('all', true);
-        }
+        });
         // Super Admin session is governed exclusively by Firebase Authentication persistence
         clearLocalSession();
         callback(u, 'super_admin');
         return;
       }
 
-      // Non-super admins: Fetch cloud user document for cross-browser status & shop assignment
+      // Non-super admins: Fetch cloud user document for cross-browser status & shop assignment (unless locked/tripped)
       let cloudUser: any = null;
       try {
-        if (typeof navigator !== 'undefined' && navigator.onLine) {
+        if (
+          !syncService.isResetLockActive() &&
+          !syncService.isCircuitBreakerOpen() &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
           const uSnap = await getDoc(doc(db, 'users', u.uid));
           if (uSnap.exists()) {
             cloudUser = uSnap.data();
@@ -997,7 +1027,12 @@ export function subscribeToFirebaseAuthState(
       const targetShopId = cloudUser?.shopId || matched?.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
       let assignedShop = allShops.find((s) => s.id === targetShopId);
 
-      if (targetShopId && (typeof navigator === 'undefined' || navigator.onLine)) {
+      if (
+        targetShopId &&
+        !syncService.isResetLockActive() &&
+        !syncService.isCircuitBreakerOpen() &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
         const fetched = await syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
         if (fetched) {
           assignedShop = fetched;
@@ -1027,47 +1062,49 @@ export function subscribeToFirebaseAuthState(
       }
 
       const resolvedStaffId = matched ? matched.id : u.uid;
-      if (matched) {
-        const nextPresetId = cloudUser?.rolePresetId !== undefined ? (cloudUser.rolePresetId || undefined) : matched.rolePresetId;
-        const nextCustomRoleId = cloudUser?.customRoleId !== undefined ? (cloudUser.customRoleId || undefined) : matched.customRoleId;
-        const nextCustomRoleName = cloudUser?.customRoleName !== undefined ? (cloudUser.customRoleName || undefined) : matched.customRoleName;
-        if (
-          matched.role !== role ||
-          matched.shopId !== targetShopId ||
-          matched.rolePresetId !== nextPresetId ||
-          matched.customRoleId !== nextCustomRoleId
-        ) {
-          storage.updateStaff(matched.id, {
-            role,
-            shopId: targetShopId,
-            rolePresetId: nextPresetId,
-            customRoleId: nextCustomRoleId,
-            customRoleName: nextCustomRoleName,
-          });
+      storage.runWithInternalHydration(() => {
+        if (matched) {
+          const nextPresetId = cloudUser?.rolePresetId !== undefined ? (cloudUser.rolePresetId || undefined) : matched.rolePresetId;
+          const nextCustomRoleId = cloudUser?.customRoleId !== undefined ? (cloudUser.customRoleId || undefined) : matched.customRoleId;
+          const nextCustomRoleName = cloudUser?.customRoleName !== undefined ? (cloudUser.customRoleName || undefined) : matched.customRoleName;
+          if (
+            matched.role !== role ||
+            matched.shopId !== targetShopId ||
+            matched.rolePresetId !== nextPresetId ||
+            matched.customRoleId !== nextCustomRoleId
+          ) {
+            storage.updateStaff(matched.id, {
+              role,
+              shopId: targetShopId,
+              rolePresetId: nextPresetId,
+              customRoleId: nextCustomRoleId,
+              customRoleName: nextCustomRoleName,
+            });
+          }
+        } else {
+          const uname = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
+          storage.addStaff(
+            {
+              id: u.uid,
+              name: cloudUser?.name || u.displayName || `${assignedShop.name} Admin`,
+              username: uname,
+              email: email,
+              role,
+              ...(cloudUser?.rolePresetId ? { rolePresetId: cloudUser.rolePresetId } : {}),
+              ...(cloudUser?.customRoleId ? { customRoleId: cloudUser.customRoleId } : {}),
+              ...(cloudUser?.customRoleName ? { customRoleName: cloudUser.customRoleName } : {}),
+              active: true,
+              phone: u.phoneNumber || assignedShop.phone || '',
+              avatarColor: 'bg-purple-600',
+              shopId: targetShopId,
+            },
+            { bypassStaffLimit: true }
+          );
         }
-      } else {
-        const uname = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-        storage.addStaff(
-          {
-            id: u.uid,
-            name: cloudUser?.name || u.displayName || `${assignedShop.name} Admin`,
-            username: uname,
-            email: email,
-            role,
-            ...(cloudUser?.rolePresetId ? { rolePresetId: cloudUser.rolePresetId } : {}),
-            ...(cloudUser?.customRoleId ? { customRoleId: cloudUser.customRoleId } : {}),
-            ...(cloudUser?.customRoleName ? { customRoleName: cloudUser.customRoleName } : {}),
-            active: true,
-            phone: u.phoneNumber || assignedShop.phone || '',
-            avatarColor: 'bg-purple-600',
-            shopId: targetShopId,
-          },
-          { bypassStaffLimit: true }
-        );
-      }
 
-      storage.setActiveUser(resolvedStaffId, true);
-      storage.setActiveShop(assignedShop.id, true);
+        storage.setActiveUser(resolvedStaffId, true);
+        storage.setActiveShop(assignedShop!.id, true);
+      });
       persistLocalSession({ id: resolvedStaffId, email, role, shopId: assignedShop.id });
       simulatedUser = u;
       callback(u, role);
@@ -1096,12 +1133,14 @@ export function subscribeToFirebaseAuthState(
             simulatedUser = createSyntheticUser(activeLocalSession);
           }
           const role: UserRole = activeLocalSession.role || 'admin';
-          if (activeLocalSession.shopId) {
-            storage.setActiveShop(activeLocalSession.shopId, true);
-          }
-          if (activeLocalSession.id) {
-            storage.setActiveUser(activeLocalSession.id, true);
-          }
+          storage.runWithInternalHydration(() => {
+            if (activeLocalSession.shopId) {
+              storage.setActiveShop(activeLocalSession.shopId, true);
+            }
+            if (activeLocalSession.id) {
+              storage.setActiveUser(activeLocalSession.id, true);
+            }
+          });
           callback(simulatedUser, role);
           return;
         }
