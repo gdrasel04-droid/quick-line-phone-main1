@@ -109,6 +109,51 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
 }) => {
   const { state, storage } = useStorage();
 
+  interface QuickSaleTabDraft {
+    id: string;
+    tabNumber: number;
+    cart: SaleItem[];
+    selectedCustomer: Customer | null;
+    customerPhoneInput: string;
+    customerSearch: string;
+    selectedSalesmanId: string;
+    discountAmount: number;
+    discountType: 'fixed' | 'percent';
+    additionalChargesInput: string;
+    additionalChargesLabel: string;
+    paymentMethod: PaymentMethod;
+    isPartialPayment: boolean;
+    partialReceivedMethod: 'cash' | 'benefit_pay' | 'card';
+    paidAmountInput: string;
+    cashTendered: string;
+    orderNotes: string;
+    benefitRef: string;
+    cardAuthRef: string;
+    useAdvance: boolean;
+    advanceAmountToUse: string;
+    advanceRemainderMethod: 'cash' | 'benefit_pay' | 'card' | 'customer_credit';
+    advanceConfirmed: boolean;
+    splitMethod1: 'cash' | 'benefit_pay' | 'card';
+    splitMethod2: 'benefit_pay' | 'card' | 'cash';
+    splitAmount1: string;
+    selectedBankAccountId: string;
+    saleDate: string;
+    saleTime: string;
+    settlementDate: string;
+    userModifiedDateTime: boolean;
+    userModifiedSettlementDate: boolean;
+    lastSavedSale: Sale | null;
+    selectedCartIndex: number;
+    itemSearchQuery: string;
+    selectedCategoryTab: string;
+    showCatalogDrawer: boolean;
+    showFullBreakup: boolean;
+    showOtherPaymentsPanel: boolean;
+    showAdditionalChargesBox: boolean;
+    showBillDiscountBox: boolean;
+    showRemarksBox: boolean;
+  }
+
   const getLocalFormattedDateTime = () => {
     const d = new Date();
     const year = d.getFullYear();
@@ -122,14 +167,87 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     };
   };
 
-  const initialDateTime = getLocalFormattedDateTime();
-  const [saleDate, setSaleDate] = useState<string>(initialDateTime.date);
-  const [saleTime, setSaleTime] = useState<string>(initialDateTime.time);
-  const userModifiedDateTimeRef = useRef(false);
-  const wasMinimizedRef = useRef(false);
+  const createEmptyQuickSaleTabDraft = (
+    tabNumber: number,
+    dt: { date: string; time: string } = getLocalFormattedDateTime(),
+    existingId?: string
+  ): QuickSaleTabDraft => ({
+    id: existingId || `qs_tab_${tabNumber}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    tabNumber,
+    cart: [],
+    selectedCustomer: null,
+    customerPhoneInput: '',
+    customerSearch: '',
+    selectedSalesmanId: '',
+    discountAmount: 0,
+    discountType: 'fixed',
+    additionalChargesInput: '',
+    additionalChargesLabel: '',
+    paymentMethod: 'cash',
+    isPartialPayment: false,
+    partialReceivedMethod: 'cash',
+    paidAmountInput: '',
+    cashTendered: '',
+    orderNotes: '',
+    benefitRef: '',
+    cardAuthRef: '',
+    useAdvance: false,
+    advanceAmountToUse: '',
+    advanceRemainderMethod: 'cash',
+    advanceConfirmed: false,
+    splitMethod1: 'cash',
+    splitMethod2: 'benefit_pay',
+    splitAmount1: '',
+    selectedBankAccountId: '',
+    saleDate: dt.date,
+    saleTime: dt.time,
+    settlementDate: dt.date,
+    userModifiedDateTime: false,
+    userModifiedSettlementDate: false,
+    lastSavedSale: null,
+    selectedCartIndex: 0,
+    itemSearchQuery: '',
+    selectedCategoryTab: 'all',
+    showCatalogDrawer: false,
+    showFullBreakup: false,
+    showOtherPaymentsPanel: false,
+    showAdditionalChargesBox: false,
+    showBillDiscountBox: false,
+    showRemarksBox: false,
+  });
 
-  const [settlementDate, setSettlementDate] = useState<string>(initialDateTime.date);
-  const userModifiedSettlementDateRef = useRef(false);
+  const nextTabNumberRef = useRef<number>(2);
+  const wasMinimizedRef = useRef(false);
+  const [tabs, setTabs] = useState<QuickSaleTabDraft[]>(() => [
+    createEmptyQuickSaleTabDraft(1, getLocalFormattedDateTime(), 'qs_tab_1'),
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>('qs_tab_1');
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.id === activeTabId) || tabs[0],
+    [tabs, activeTabId]
+  );
+
+  const updateTabField = <K extends keyof QuickSaleTabDraft>(
+    key: K,
+    valOrUpdater: React.SetStateAction<QuickSaleTabDraft[K]>,
+    targetTabId?: string
+  ) => {
+    const resolvedId = targetTabId || activeTabIdRef.current;
+    setTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.id !== resolvedId) return tab;
+        const nextVal =
+          typeof valOrUpdater === 'function'
+            ? (valOrUpdater as (prevVal: QuickSaleTabDraft[K]) => QuickSaleTabDraft[K])(tab[key])
+            : valOrUpdater;
+        if (tab[key] === nextVal) return tab;
+        return { ...tab, [key]: nextVal };
+      })
+    );
+  };
 
   useEffect(() => {
     if (isMinimized) {
@@ -137,102 +255,206 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
       return;
     }
     if (isOpen) {
-      if (!userModifiedDateTimeRef.current && !wasMinimizedRef.current) {
+      if (!wasMinimizedRef.current) {
         const current = getLocalFormattedDateTime();
-        setSaleDate(current.date);
-        setSaleTime(current.time);
-        if (!userModifiedSettlementDateRef.current) {
-          setSettlementDate(current.date);
-        }
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.userModifiedDateTime
+              ? tab
+              : {
+                  ...tab,
+                  saleDate: current.date,
+                  saleTime: current.time,
+                  settlementDate: tab.userModifiedSettlementDate
+                    ? tab.settlementDate
+                    : current.date,
+                }
+          )
+        );
       }
       wasMinimizedRef.current = false;
     } else {
-      userModifiedDateTimeRef.current = false;
       wasMinimizedRef.current = false;
     }
   }, [isOpen, isMinimized]);
 
   const handleDateChange = (val: string) => {
-    userModifiedDateTimeRef.current = true;
-    setSaleDate(val);
-    if (!userModifiedSettlementDateRef.current) {
-      setSettlementDate(val);
-    }
+    const targetId = activeTabIdRef.current;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id !== targetId
+          ? tab
+          : {
+              ...tab,
+              userModifiedDateTime: true,
+              saleDate: val,
+              settlementDate: tab.userModifiedSettlementDate ? tab.settlementDate : val,
+            }
+      )
+    );
   };
 
   const handleTimeChange = (val: string) => {
-    userModifiedDateTimeRef.current = true;
-    setSaleTime(val);
+    const targetId = activeTabIdRef.current;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id !== targetId
+          ? tab
+          : {
+              ...tab,
+              userModifiedDateTime: true,
+              saleTime: val,
+            }
+      )
+    );
   };
 
-  const addDaysToDate = (baseDateStr: string, days: number): string => {
-    try {
-      const parts = baseDateStr.split('-');
-      if (parts.length === 3) {
-        const d = new Date(
-          parseInt(parts[0], 10),
-          parseInt(parts[1], 10) - 1,
-          parseInt(parts[2], 10)
-        );
-        d.setDate(d.getDate() + days);
-        const yr = d.getFullYear();
-        const mo = String(d.getMonth() + 1).padStart(2, '0');
-        const da = String(d.getDate()).padStart(2, '0');
-        return `${yr}-${mo}-${da}`;
-      }
-    } catch {
-      // ignore
-    }
-    return baseDateStr;
+  // Per-tab core billing bindings (preserved per tab across tab switches & Minimize / Restore)
+  const saleDate = activeTab.saleDate;
+  const saleTime = activeTab.saleTime;
+  const settlementDate = activeTab.settlementDate;
+  const setSettlementDate = (val: string, modified = true) => {
+    const targetId = activeTabIdRef.current;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id !== targetId
+          ? tab
+          : {
+              ...tab,
+              settlementDate: val,
+              userModifiedSettlementDate: modified,
+            }
+      )
+    );
   };
 
-  // Core Billing State (preserved across Minimize / Restore)
-  const [cart, setCart] = useState<SaleItem[]>([]);
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
-  const [customerPhoneInput, setCustomerPhoneInput] = useState<string>('');
-  const [customerSearch, setCustomerSearch] = useState('');
+  const cart = activeTab.cart;
+  const setCart: React.Dispatch<React.SetStateAction<SaleItem[]>> = (v) =>
+    updateTabField('cart', v);
+
+  const selectedCustomer = activeTab.selectedCustomer;
+  const setSelectedCustomer: React.Dispatch<React.SetStateAction<Customer | null>> = (v) =>
+    updateTabField('selectedCustomer', v);
+
+  const customerPhoneInput = activeTab.customerPhoneInput;
+  const setCustomerPhoneInput: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('customerPhoneInput', v);
+
+  const customerSearch = activeTab.customerSearch;
+  const setCustomerSearch: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('customerSearch', v);
+
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
 
-  const [selectedSalesmanId, setSelectedSalesmanId] = useState<string>('');
+  const selectedSalesmanId = activeTab.selectedSalesmanId;
+  const setSelectedSalesmanId: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('selectedSalesmanId', v);
 
-  const [discountAmount, setDiscountAmount] = useState<number>(0);
-  const [discountType, setDiscountType] = useState<'fixed' | 'percent'>('fixed');
-  const [additionalChargesInput, setAdditionalChargesInput] = useState<string>('');
-  const [additionalChargesLabel, setAdditionalChargesLabel] = useState<string>('');
+  const discountAmount = activeTab.discountAmount;
+  const setDiscountAmount: React.Dispatch<React.SetStateAction<number>> = (v) =>
+    updateTabField('discountAmount', v);
 
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
-  const [isPartialPayment, setIsPartialPayment] = useState<boolean>(false);
-  const [partialReceivedMethod, setPartialReceivedMethod] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
-  const [paidAmountInput, setPaidAmountInput] = useState<string>('');
-  const [cashTendered, setCashTendered] = useState<string>('');
-  const [orderNotes, setOrderNotes] = useState('');
-  const [benefitRef, setBenefitRef] = useState('');
-  const [cardAuthRef, setCardAuthRef] = useState('');
+  const discountType = activeTab.discountType;
+  const setDiscountType: React.Dispatch<React.SetStateAction<'fixed' | 'percent'>> = (v) =>
+    updateTabField('discountType', v);
+
+  const additionalChargesInput = activeTab.additionalChargesInput;
+  const setAdditionalChargesInput: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('additionalChargesInput', v);
+
+  const additionalChargesLabel = activeTab.additionalChargesLabel;
+  const setAdditionalChargesLabel: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('additionalChargesLabel', v);
+
+  const paymentMethod = activeTab.paymentMethod;
+  const setPaymentMethod: React.Dispatch<React.SetStateAction<PaymentMethod>> = (v) =>
+    updateTabField('paymentMethod', v);
+
+  const isPartialPayment = activeTab.isPartialPayment;
+  const setIsPartialPayment: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('isPartialPayment', v);
+
+  const partialReceivedMethod = activeTab.partialReceivedMethod;
+  const setPartialReceivedMethod: React.Dispatch<
+    React.SetStateAction<'cash' | 'benefit_pay' | 'card'>
+  > = (v) => updateTabField('partialReceivedMethod', v);
+
+  const paidAmountInput = activeTab.paidAmountInput;
+  const setPaidAmountInput: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('paidAmountInput', v);
+
+  const cashTendered = activeTab.cashTendered;
+  const setCashTendered: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('cashTendered', v);
+
+  const orderNotes = activeTab.orderNotes;
+  const setOrderNotes: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('orderNotes', v);
+
+  const benefitRef = activeTab.benefitRef;
+  const setBenefitRef: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('benefitRef', v);
+
+  const cardAuthRef = activeTab.cardAuthRef;
+  const setCardAuthRef: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('cardAuthRef', v);
 
   // Customer Advance Balance state
-  const [useAdvance, setUseAdvance] = useState<boolean>(false);
-  const [advanceAmountToUse, setAdvanceAmountToUse] = useState<string>('');
-  const [advanceRemainderMethod, setAdvanceRemainderMethod] = useState<
-    'cash' | 'benefit_pay' | 'card' | 'customer_credit'
-  >('cash');
-  const [advanceConfirmed, setAdvanceConfirmed] = useState<boolean>(false);
+  const useAdvance = activeTab.useAdvance;
+  const setUseAdvance: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('useAdvance', v);
+
+  const advanceAmountToUse = activeTab.advanceAmountToUse;
+  const setAdvanceAmountToUse: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('advanceAmountToUse', v);
+
+  const advanceRemainderMethod = activeTab.advanceRemainderMethod;
+  const setAdvanceRemainderMethod: React.Dispatch<
+    React.SetStateAction<'cash' | 'benefit_pay' | 'card' | 'customer_credit'>
+  > = (v) => updateTabField('advanceRemainderMethod', v);
+
+  const advanceConfirmed = activeTab.advanceConfirmed;
+  const setAdvanceConfirmed: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('advanceConfirmed', v);
 
   // Split payment state
-  const [splitMethod1, setSplitMethod1] = useState<'cash' | 'benefit_pay' | 'card'>('cash');
-  const [splitMethod2, setSplitMethod2] = useState<'benefit_pay' | 'card' | 'cash'>('benefit_pay');
-  const [splitAmount1, setSplitAmount1] = useState<string>('');
+  const splitMethod1 = activeTab.splitMethod1;
+  const setSplitMethod1: React.Dispatch<React.SetStateAction<'cash' | 'benefit_pay' | 'card'>> = (
+    v
+  ) => updateTabField('splitMethod1', v);
+
+  const splitMethod2 = activeTab.splitMethod2;
+  const setSplitMethod2: React.Dispatch<React.SetStateAction<'benefit_pay' | 'card' | 'cash'>> = (
+    v
+  ) => updateTabField('splitMethod2', v);
+
+  const splitAmount1 = activeTab.splitAmount1;
+  const setSplitAmount1: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('splitAmount1', v);
 
   // Multi-Bank Account selection
-  const [selectedBankAccountId, setSelectedBankAccountId] = useState<string>('');
+  const selectedBankAccountId = activeTab.selectedBankAccountId;
+  const setSelectedBankAccountId: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('selectedBankAccountId', v);
+
   const [bankPickerModalOpen, setBankPickerModalOpen] = useState<boolean>(false);
   const [pendingCheckoutAction, setPendingCheckoutAction] = useState<{
     mode: 'save_new' | 'print' | 'whatsapp';
   } | null>(null);
 
   // Item search & sub-modals
-  const [itemSearchQuery, setItemSearchQuery] = useState('');
-  const [selectedCategoryTab, setSelectedCategoryTab] = useState<string>('all');
-  const [showCatalogDrawer, setShowCatalogDrawer] = useState(false);
+  const itemSearchQuery = activeTab.itemSearchQuery;
+  const setItemSearchQuery: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('itemSearchQuery', v);
+
+  const selectedCategoryTab = activeTab.selectedCategoryTab;
+  const setSelectedCategoryTab: React.Dispatch<React.SetStateAction<string>> = (v) =>
+    updateTabField('selectedCategoryTab', v);
+
+  const showCatalogDrawer = activeTab.showCatalogDrawer;
+  const setShowCatalogDrawer: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showCatalogDrawer', v);
+
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const phoneInputRef = useRef<HTMLInputElement>(null);
@@ -243,13 +465,21 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
-  const [lastSavedSale, setLastSavedSale] = useState<Sale | null>(null);
+
+  const lastSavedSale = activeTab.lastSavedSale;
+  const setLastSavedSale = (saleVal: Sale | null, targetTabId?: string) =>
+    updateTabField('lastSavedSale', saleVal, targetTabId);
+
   const notificationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [imeiModalOpen, setImeiModalOpen] = useState(false);
   const [activeProductForImei, setActiveProductForImei] = useState<Product | null>(null);
   const [editingCartItemIndex, setEditingCartItemIndex] = useState<number | null>(null);
-  const [selectedCartIndex, setSelectedCartIndex] = useState<number>(0);
+
+  const selectedCartIndex = activeTab.selectedCartIndex;
+  const setSelectedCartIndex: React.Dispatch<React.SetStateAction<number>> = (v) =>
+    updateTabField('selectedCartIndex', v);
+
   const qtyInputRefs = useRef<(HTMLInputElement | null)[]>([]);
   const itemDiscountRefs = useRef<(HTMLInputElement | null)[]>([]);
   const customerSearchInputRef = useRef<HTMLInputElement>(null);
@@ -270,13 +500,28 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     specificImei?: string;
   } | null>(null);
 
-  // Vyapar-style Quick Sale UI panel toggles
+  // Vyapar-style Quick Sale UI panel toggles (per tab)
   const [isMaximizedWindow, setIsMaximizedWindow] = useState(true);
-  const [showFullBreakup, setShowFullBreakup] = useState(false);
-  const [showOtherPaymentsPanel, setShowOtherPaymentsPanel] = useState(false);
-  const [showAdditionalChargesBox, setShowAdditionalChargesBox] = useState(false);
-  const [showBillDiscountBox, setShowBillDiscountBox] = useState(false);
-  const [showRemarksBox, setShowRemarksBox] = useState(false);
+  const showFullBreakup = activeTab.showFullBreakup;
+  const setShowFullBreakup: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showFullBreakup', v);
+
+  const showOtherPaymentsPanel = activeTab.showOtherPaymentsPanel;
+  const setShowOtherPaymentsPanel: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showOtherPaymentsPanel', v);
+
+  const showAdditionalChargesBox = activeTab.showAdditionalChargesBox;
+  const setShowAdditionalChargesBox: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showAdditionalChargesBox', v);
+
+  const showBillDiscountBox = activeTab.showBillDiscountBox;
+  const setShowBillDiscountBox: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showBillDiscountBox', v);
+
+  const showRemarksBox = activeTab.showRemarksBox;
+  const setShowRemarksBox: React.Dispatch<React.SetStateAction<boolean>> = (v) =>
+    updateTabField('showRemarksBox', v);
+
   const [showShortcutsPopover, setShowShortcutsPopover] = useState(false);
 
   // Sync mobile input whenever customer selection changes
@@ -574,57 +819,82 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     }, 5000);
   };
 
-  const resetQuickSaleSession = (keepNotification: boolean = false) => {
-    setCart([]);
-    setSelectedCustomer(null);
-    setCustomerPhoneInput('');
-    setCustomerSearch('');
+  const resetQuickSaleSession = (
+    keepNotification: boolean = false,
+    targetTabId?: string,
+    preservedLastSavedSale?: Sale | null
+  ) => {
+    const resolvedId = targetTabId || activeTabIdRef.current;
+    const now = getLocalFormattedDateTime();
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id !== resolvedId
+          ? tab
+          : createEmptyQuickSaleTabDraft(tab.tabNumber, now, tab.id)
+      )
+    );
+    if (preservedLastSavedSale !== undefined) {
+      updateTabField('lastSavedSale', preservedLastSavedSale, resolvedId);
+    }
     setCustomerDropdownOpen(false);
-    setSelectedSalesmanId('');
-    setDiscountAmount(0);
-    setDiscountType('fixed');
-    setAdditionalChargesInput('');
-    setAdditionalChargesLabel('');
-    setPaymentMethod('cash');
-    setIsPartialPayment(false);
-    setPartialReceivedMethod('cash');
-    setPaidAmountInput('');
-    setCashTendered('');
-    setOrderNotes('');
-    setBenefitRef('');
-    setCardAuthRef('');
-    setSplitMethod1('cash');
-    setSplitMethod2('benefit_pay');
-    setSplitAmount1('');
-    setUseAdvance(false);
-    setAdvanceAmountToUse('');
-    setAdvanceConfirmed(false);
-    setAdvanceRemainderMethod('cash');
-    setSelectedBankAccountId('');
     setBankPickerModalOpen(false);
     setPendingCheckoutAction(null);
-    setItemSearchQuery('');
     setIsSearchFocused(false);
-    setShowCatalogDrawer(false);
-    setSelectedCartIndex(0);
-    setShowFullBreakup(false);
-    setShowOtherPaymentsPanel(false);
-    setShowAdditionalChargesBox(false);
-    setShowBillDiscountBox(false);
-    setShowRemarksBox(false);
     setShowShortcutsPopover(false);
-    const now = getLocalFormattedDateTime();
-    setSettlementDate(now.date);
-    userModifiedSettlementDateRef.current = false;
     setActiveProductForImei(null);
     setEditingCartItemIndex(null);
     setLocationPickerState(null);
     if (!keepNotification) {
       setNotification(null);
     }
-    userModifiedDateTimeRef.current = false;
-    setSaleDate(now.date);
-    setSaleTime(now.time);
+  };
+
+  const handleCreateNewBillTab = () => {
+    if (isProcessingRef.current || isProcessing) return;
+    const nextNum = nextTabNumberRef.current;
+    nextTabNumberRef.current += 1;
+    const newDraft = createEmptyQuickSaleTabDraft(nextNum, getLocalFormattedDateTime());
+    setTabs((prev) => [...prev, newDraft]);
+    activeTabIdRef.current = newDraft.id;
+    setActiveTabId(newDraft.id);
+    setCustomerDropdownOpen(false);
+    setIsSearchFocused(false);
+    setShowShortcutsPopover(false);
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 40);
+  };
+
+  const handleSwitchTab = (tabId: string) => {
+    if (tabId === activeTabIdRef.current) return;
+    activeTabIdRef.current = tabId;
+    setActiveTabId(tabId);
+    setCustomerDropdownOpen(false);
+    setIsSearchFocused(false);
+    setShowShortcutsPopover(false);
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 40);
+  };
+
+  const handleCloseTab = (tabId: string) => {
+    if (tabs.length <= 1) {
+      handleClose();
+      return;
+    }
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    const remaining = tabs.filter((t) => t.id !== tabId);
+    setTabs(remaining);
+    if (tabId === activeTabIdRef.current) {
+      const nextActive = remaining[Math.min(idx, remaining.length - 1)] || remaining[0];
+      activeTabIdRef.current = nextActive.id;
+      setActiveTabId(nextActive.id);
+    }
+    setCustomerDropdownOpen(false);
+    setIsSearchFocused(false);
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 40);
   };
 
   const handleMinimize = () => {
@@ -632,8 +902,12 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   };
 
   const handleClose = () => {
-    setLastSavedSale(null);
-    resetQuickSaleSession(false);
+    nextTabNumberRef.current = 2;
+    const freshTab = createEmptyQuickSaleTabDraft(1, getLocalFormattedDateTime(), 'qs_tab_1');
+    setTabs([freshTab]);
+    activeTabIdRef.current = freshTab.id;
+    setActiveTabId(freshTab.id);
+    setNotification(null);
     onClose();
   };
 
@@ -1421,24 +1695,44 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
 
   const handleRestoreCart = (held: HeldCart) => {
     storage.deleteHeldSale(held.id);
-    setCart(held.items);
-    if (held.customerId) {
-      const foundCust = state.customers.find((c) => c.id === held.customerId);
-      if (foundCust) {
-        selectCustomerAndSyncPhone(foundCust);
-      } else {
-        selectCustomerAndSyncPhone(null);
-      }
-    } else {
-      selectCustomerAndSyncPhone(null);
+
+    let targetTabId = activeTabIdRef.current;
+    if (cart.length > 0) {
+      const nextNum = nextTabNumberRef.current;
+      nextTabNumberRef.current += 1;
+      const newTab = createEmptyQuickSaleTabDraft(nextNum, getLocalFormattedDateTime());
+      targetTabId = newTab.id;
+      setTabs((prev) => [...prev, newTab]);
+      activeTabIdRef.current = targetTabId;
+      setActiveTabId(targetTabId);
     }
-    if (held.assignmentMode === 'staff' && held.assignedStaffId) {
-      setSelectedSalesmanId(`staff:${held.assignedStaffId}`);
-    } else {
-      setSelectedSalesmanId(held.salesmanId || '');
-    }
-    setDiscountAmount(held.discountAmount || 0);
-    setDiscountType(held.discountType || 'fixed');
+
+    const foundCust = held.customerId
+      ? state.customers.find((c) => c.id === held.customerId) || null
+      : null;
+    const restoredSalesmanId =
+      held.assignmentMode === 'staff' && held.assignedStaffId
+        ? `staff:${held.assignedStaffId}`
+        : held.salesmanId || '';
+
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id !== targetTabId
+          ? tab
+          : {
+              ...tab,
+              cart: held.items,
+              selectedCustomer: foundCust,
+              customerPhoneInput: foundCust?.phone || '',
+              useAdvance: false,
+              advanceConfirmed: false,
+              advanceAmountToUse: '',
+              selectedSalesmanId: restoredSalesmanId,
+              discountAmount: held.discountAmount || 0,
+              discountType: held.discountType || 'fixed',
+            }
+      )
+    );
     setHoldModalOpen(false);
     notify('success', `Restored held bill (${held.items.length} items)`);
   };
@@ -1530,6 +1824,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     setIsProcessing(true);
 
     const chosenBankAcct = explicitBankAccount || selectedBankAccount;
+    const savingTabId = activeTab.id;
 
     try {
       const formattedDate = saleDate.trim();
@@ -1696,9 +1991,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         invoiceNumber,
       });
 
-      // Reset bill immediately for next customer while keeping Quick Sale open
-      resetQuickSaleSession(true);
-      setLastSavedSale(completed);
+      // Reset ONLY the saved tab immediately for next customer while keeping other open tabs intact
+      resetQuickSaleSession(true, savingTabId, completed);
 
       if (mode === 'save_new') {
         const msg = `Saved Invoice ${completed.invoiceNumber} (${formatBHD(completed.grandTotal)}) — Ready for New Quick Sale`;
@@ -2043,10 +2337,17 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           return;
         }
 
+        if (keyLower === 't' || code === 'KeyT') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleCreateNewBillTab();
+          return;
+        }
+
         if (keyLower === 'w' || code === 'KeyW') {
           e.preventDefault();
           e.stopPropagation();
-          handleClose();
+          handleCloseTab(activeTabIdRef.current);
           return;
         }
 
@@ -2071,6 +2372,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   }, [
     isOpen,
     isMinimized,
+    tabs,
     imeiModalOpen,
     fullCustomerModalOpen,
     quickCustomerModalOpen,
@@ -2125,7 +2427,11 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
 
           <div className="min-w-0 flex-1">
             <div className="text-xs font-bold flex items-center gap-2 flex-wrap">
-              <span className="truncate text-slate-900">New Quick Sale</span>
+              <span className="truncate text-slate-900">
+                {tabs.length > 1
+                  ? `Quick Sale #${activeTab.tabNumber} (${tabs.length} tabs)`
+                  : 'New Quick Sale'}
+              </span>
               <span className="text-slate-400">·</span>
               <span className="font-mono tabular-nums text-[11px] font-bold text-blue-700 shrink-0">
                 {cart.length} {cart.length === 1 ? 'item' : 'items'} ({minTotalQty} pcs) ·{' '}
@@ -2170,8 +2476,11 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     cart.length > 0 &&
     cart[Math.min(Math.max(0, selectedCartIndex), cart.length - 1)]?.sellingVatMode === 'inclusive';
 
-  // Active tab label: Always "New Quick Sale" for unsaved bill (never temp ID / #6993)
-  const activeTabTitle = 'New Quick Sale';
+  const getQuickSaleTabTitle = (tab: QuickSaleTabDraft) => {
+    if (tab.selectedCustomer?.name) return tab.selectedCustomer.name;
+    if (tabs.length === 1 && tab.tabNumber === 1) return 'New Quick Sale';
+    return `Quick Sale #${tab.tabNumber}`;
+  };
 
   return (
     <div
@@ -2358,6 +2667,14 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                   <kbd className="font-mono font-bold text-blue-700">Ctrl+N</kbd>
                 </div>
                 <div className="flex justify-between">
+                  <span className="text-slate-600">New Bill Tab</span>
+                  <kbd className="font-mono font-bold text-blue-700">Ctrl+T</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Close Tab</span>
+                  <kbd className="font-mono font-bold text-slate-900">Ctrl+W</kbd>
+                </div>
+                <div className="flex justify-between">
                   <span className="text-slate-600">Save &amp; Print</span>
                   <kbd className="font-mono font-bold text-emerald-700">Ctrl+P</kbd>
                 </div>
@@ -2374,45 +2691,80 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           )}
         </div>
 
-        {/* ROW 2: BILL TAB STRIP (Matches reference "#7012 Ctrl+W x | + New Bill [Ctrl+T]" strip) */}
+        {/* ROW 2: MULTI-BILL TAB STRIP */}
         <div className="px-2.5 pt-1.5 bg-[#F1F5F9] border-b border-slate-300 flex items-end justify-between gap-2 shrink-0 select-none">
-          <div className="flex items-end gap-2 min-w-0">
-            {/* Active Tab */}
-            <div className="bg-white border-t border-l border-r border-slate-300 rounded-t-md px-3.5 py-1.5 -mb-px flex items-center gap-3 text-xs shadow-2xs">
-              <span className="font-bold text-slate-900 whitespace-nowrap">{activeTabTitle}</span>
-              <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">Ctrl+W</span>
-              <button
-                type="button"
-                onClick={handleClose}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                title="Close Quick Sale [Ctrl+W]"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+          <div className="flex items-end gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+            {tabs.map((tab) => {
+              const isTabActive = tab.id === activeTab.id;
+              const tabTitle = getQuickSaleTabTitle(tab);
+              const tabItemCount = tab.cart.length;
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  aria-selected={isTabActive}
+                  data-quick-sale-tab-id={tab.id}
+                  onClick={() => handleSwitchTab(tab.id)}
+                  className={`rounded-t-md px-3 py-1.5 flex items-center gap-2 text-xs transition-colors cursor-pointer shrink-0 max-w-[220px] ${
+                    isTabActive
+                      ? 'bg-white border-t border-l border-r border-slate-300 -mb-px shadow-2xs text-slate-900'
+                      : 'bg-slate-200/75 hover:bg-slate-100 border border-slate-300/80 mb-0.5 text-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`truncate ${isTabActive ? 'font-bold text-slate-900' : 'font-semibold'}`}
+                    title={tabTitle}
+                  >
+                    {tabTitle}
+                  </span>
+                  {tabItemCount > 0 && (
+                    <span
+                      className={`font-mono tabular-nums text-[10.5px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                        isTabActive
+                          ? 'bg-blue-50 text-blue-700'
+                          : 'bg-slate-300/70 text-slate-700'
+                      }`}
+                    >
+                      {tabItemCount}
+                    </span>
+                  )}
+                  {isTabActive && (
+                    <span className="text-[10.5px] text-slate-400 font-medium hidden md:inline shrink-0">
+                      Ctrl+W
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTab(tab.id);
+                    }}
+                    className="text-slate-400 hover:text-rose-600 cursor-pointer shrink-0 p-0.5 -mr-1 rounded"
+                    title={tabs.length > 1 ? `Close ${tabTitle} [Ctrl+W]` : 'Close Quick Sale [Ctrl+W]'}
+                    aria-label={`Close ${tabTitle}`}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
 
-            {/* + New Bill [Ctrl+N] button */}
+            {/* + New Bill [Ctrl+T] button: opens a brand-new independent bill tab */}
             <button
               type="button"
-              onClick={() => {
-                if (cart.length > 0) {
-                  void handleSaveAndNew();
-                } else {
-                  resetQuickSaleSession(false);
-                  searchInputRef.current?.focus();
-                }
-              }}
+              id="btn-quick-sale-new-tab"
+              onClick={handleCreateNewBillTab}
               disabled={isProcessing}
-              className="mb-1 px-3 py-1 bg-white hover:bg-slate-50 border border-slate-300 rounded-md text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              title="Save current bill and prepare a fresh bill [Ctrl+N]"
+              className="mb-1 ml-0.5 px-3 py-1 bg-white hover:bg-sky-50 border border-slate-300 hover:border-blue-400 rounded-md text-xs font-semibold text-slate-700 hover:text-blue-700 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="Open a new Quick Sale bill tab [Ctrl+T]"
             >
               <Plus className="w-3.5 h-3.5 text-slate-600" />
-              <span>New Bill [Ctrl+N]</span>
+              <span>New Bill [Ctrl+T]</span>
             </button>
 
-            {/* Saved Invoice Indicator (displays actual prefixed invoice number once saved) */}
+            {/* Saved Invoice Indicator (displays actual prefixed invoice number once saved on this tab) */}
             {lastSavedSale && (
-              <div className="mb-1 hidden sm:flex items-center gap-2 text-xs text-slate-600 pl-2 border-l border-slate-300 whitespace-nowrap">
+              <div className="mb-1 hidden sm:flex items-center gap-2 text-xs text-slate-600 pl-2 border-l border-slate-300 whitespace-nowrap shrink-0">
                 <span>Saved:</span>
                 <span className="font-mono font-bold text-emerald-700 tabular-nums">
                   {lastSavedSale.invoiceNumber}
@@ -3711,8 +4063,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                       type="date"
                       value={settlementDate}
                       onChange={(e) => {
-                        userModifiedSettlementDateRef.current = true;
-                        setSettlementDate(e.target.value);
+                        setSettlementDate(e.target.value, true);
                       }}
                       className="px-2 py-1 bg-white border border-slate-300 rounded text-xs font-mono"
                       title="Bank Settlement Date"

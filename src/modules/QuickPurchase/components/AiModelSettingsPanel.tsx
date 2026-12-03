@@ -123,16 +123,29 @@ export const AiModelSettingsPanel: React.FC<AiModelSettingsPanelProps> = ({
     setIsCheckingLive(true);
     setCheckNotice(null);
     try {
-      const resp = await fetch('/api/quick-purchase/models/check', {
+      const apiBase = String((import.meta as any).env?.VITE_API_BASE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const resp = await fetch(`${apiBase}/api/quick-purchase/models/check`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ runLiveProbe: true }),
       });
-      const data = await resp.json().catch(() => ({}));
+      const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+      const data = contentType.includes('application/json')
+        ? await resp.json().catch(() => ({}))
+        : {};
       if (!resp.ok || !data?.ok) {
+        const hostHint =
+          resp.status === 405 || resp.status === 404 || !contentType.includes('application/json')
+            ? `AI backend endpoint (/api/quick-purchase/models/check) returned HTTP ${resp.status} on this host.`
+            : null;
         setCheckNotice({
           type: 'error',
-          text: data?.error || 'Could not reach server to check Gemini model availability.',
+          text:
+            data?.error ||
+            hostHint ||
+            'Could not reach server to check Gemini model availability.',
         });
         return;
       }

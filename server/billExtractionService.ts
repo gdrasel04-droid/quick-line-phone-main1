@@ -584,10 +584,13 @@ function parseAndValidateBillJson(
 
 function buildConfigForModel(modelId: AiExtractionModelId | string, allowThinkingConfig = true): Record<string, any> {
   const cfg: Record<string, any> = {
-    temperature: 0,
     responseMimeType: 'application/json',
     responseSchema: BILL_EXTRACTION_SCHEMA,
   };
+  // Do not pass temperature to gemini-4-hydrogen / gemini-4-neon / gemini-4-argon / gemini-4-carbon
+  if (!String(modelId).startsWith('gemini-4-')) {
+    cfg.temperature = 0;
+  }
   // Use LOW thinking level on reasoning-heavy models where default HIGH adds excessive latency;
   // keep gemini-3.1-flash-lite at native default so multi-page structured JSON completes cleanly.
   if (
@@ -637,8 +640,15 @@ export async function extractSupplierBillWithFallback(
     orderedModels,
     apiKey = (process.env.GEMINI_API_KEY || '').trim(),
     generateContentFn,
-    timeoutMsPerModel = 30000,
+    timeoutMsPerModel,
   } = params;
+
+  const resolvedTimeoutMs =
+    typeof timeoutMsPerModel === 'number' && timeoutMsPerModel > 0
+      ? timeoutMsPerModel
+      : orderedModels.length === 1
+      ? 45000
+      : 35000;
 
   if (!inlineParts || inlineParts.length === 0) {
     return {
@@ -687,7 +697,7 @@ export async function extractSupplierBillWithFallback(
   }
 
   const executeSequential = async (): Promise<ExtractBillServiceResult> => {
-    const effectiveTimeout = Math.max(10000, timeoutMsPerModel);
+    const effectiveTimeout = Math.max(10000, resolvedTimeoutMs);
     const ai = generateContentFn
       ? null
       : new GoogleGenAI({
@@ -945,89 +955,84 @@ export async function checkAllConfiguredModelsAvailability(params: {
     };
   }
 
-  const results: LiveModelCheckResult[] = [];
-  for (const slot of defaults.slots) {
-    const inCatalog = listedIds.has(slot.modelId);
-    if (!inCatalog) {
-      results.push({
-        modelId: slot.modelId,
-        displayName: slot.displayName,
-        listedInCatalog: false,
-        availabilityStatus: 'unavailable',
-        latencyMs: null,
-        checkedAt,
-        errorStatus: 404,
-        errorCode: 'NOT_IN_CATALOG',
-        errorMessage: `Model "${slot.modelId}" was not found in the active Gemini API catalog.`,
-      });
-      continue;
-    }
-
-    if (!params.runLiveProbe) {
-      results.push({
-        modelId: slot.modelId,
-        displayName: slot.displayName,
-        listedInCatalog: true,
-        availabilityStatus: 'available',
-        latencyMs: null,
-        checkedAt,
-        errorStatus: null,
-        errorCode: null,
-        errorMessage: null,
-      });
-      continue;
-    }
-
-    const t0 = Date.now();
-    try {
-      const probeCfg: Record<string, any> = {
-        responseMimeType: 'application/json',
-        abortSignal: AbortSignal.timeout(12000),
-      };
-      if (
-        slot.modelId === 'gemini-4-hydrogen' ||
-        slot.modelId === 'gemini-3.8-flash' ||
-        slot.modelId === 'gemini-3.1-flash-lite'
-      ) {
-        probeCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+  const results: LiveModelCheckResult[] = await Promise.all(
+    defaults.slots.map(async (slot): Promise<LiveModelCheckResult> => {
+      const inCatalog = listedIds.has(slot.modelId);
+      if (!inCatalog) {
+        return {
+          modelId: slot.modelId,
+          displayName: slot.displayName,
+          listedInCatalog: false,
+          availabilityStatus: 'unavailable',
+          latencyMs: null,
+          checkedAt,
+          errorStatus: 404,
+          errorCode: 'NOT_IN_CATALOG',
+          errorMessage: `Model "${slot.modelId}" was not found in the active Gemini API catalog.`,
+        };
       }
-      await ai.models.generateContent({
-        model: slot.modelId,
-        contents: [{ text: 'Return JSON {"ok":true}' }],
-        config: probeCfg,
-      });
-      results.push({
-        modelId: slot.modelId,
-        displayName: slot.displayName,
-        listedInCatalog: true,
-        availabilityStatus: 'available',
-        latencyMs: Date.now() - t0,
-        checkedAt,
-        errorStatus: null,
-        errorCode: null,
-        errorMessage: null,
-      });
-    } catch (err: any) {
-      const classified = classifyGeminiError(err);
-      let status: AiModelAvailabilityStatus = 'unavailable';
-      if (classified.category === 'quota_exceeded') status = 'quota_exhausted';
-      else if (classified.category === 'rate_limited' || classified.category === 'timeout')
-        status = 'rate_limited';
-      else if (classified.category === 'unsupported_model') status = 'unavailable';
 
-      results.push({
-        modelId: slot.modelId,
-        displayName: slot.displayName,
-        listedInCatalog: true,
-        availabilityStatus: status,
-        latencyMs: Date.now() - t0,
-        checkedAt,
-        errorStatus: classified.httpStatus,
-        errorCode: classified.errorCode,
-        errorMessage: classified.userMessage,
-      });
-    }
-  }
+      if (!params.runLiveProbe) {
+        return {
+          modelId: slot.modelId,
+          displayName: slot.displayName,
+          listedInCatalog: true,
+          availabilityStatus: 'available',
+          latencyMs: null,
+          checkedAt,
+          errorStatus: null,
+          errorCode: null,
+          errorMessage: null,
+        };
+      }
+
+      const t0 = Date.now();
+      try {
+        const probeCfg: Record<string, any> = {
+          responseMimeType: 'application/json',
+          abortSignal: AbortSignal.timeout(12000),
+        };
+        if (slot.modelId === 'gemini-4-hydrogen' || slot.modelId === 'gemini-3.8-flash') {
+          probeCfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+        await ai.models.generateContent({
+          model: slot.modelId,
+          contents: [{ text: 'Return JSON {"ok":true}' }],
+          config: probeCfg,
+        });
+        return {
+          modelId: slot.modelId,
+          displayName: slot.displayName,
+          listedInCatalog: true,
+          availabilityStatus: 'available',
+          latencyMs: Date.now() - t0,
+          checkedAt,
+          errorStatus: null,
+          errorCode: null,
+          errorMessage: null,
+        };
+      } catch (err: any) {
+        const classified = classifyGeminiError(err);
+        let status: AiModelAvailabilityStatus = 'unavailable';
+        if (classified.category === 'quota_exceeded') status = 'quota_exhausted';
+        else if (classified.category === 'rate_limited' || classified.category === 'timeout')
+          status = 'rate_limited';
+        else if (classified.category === 'unsupported_model') status = 'unavailable';
+
+        return {
+          modelId: slot.modelId,
+          displayName: slot.displayName,
+          listedInCatalog: true,
+          availabilityStatus: status,
+          latencyMs: Date.now() - t0,
+          checkedAt,
+          errorStatus: classified.httpStatus,
+          errorCode: classified.errorCode,
+          errorMessage: classified.userMessage,
+        };
+      }
+    })
+  );
 
   return {
     apiKeyConfigured: true,

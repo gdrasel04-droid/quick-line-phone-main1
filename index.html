@@ -26,6 +26,35 @@
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        try {
+          var isDevEntry = !!document.querySelector('script[src*="/src/main.tsx"]');
+          if (!isDevEntry || !('serviceWorker' in navigator)) return;
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            if (!regs || regs.length === 0) return;
+            Promise.all(
+              regs.map(function (r) {
+                return r.unregister().catch(function () { return false; });
+              })
+            ).then(function () {
+              if ('caches' in window) {
+                caches.keys().then(function (keys) {
+                  return Promise.all(
+                    keys.map(function (k) { return caches.delete(k).catch(function () { return false; }); })
+                  );
+                }).finally(function () {
+                  if (navigator.serviceWorker.controller && !sessionStorage.getItem('qb_dev_sw_cleaned')) {
+                    sessionStorage.setItem('qb_dev_sw_cleaned', '1');
+                    window.location.reload();
+                  }
+                });
+              }
+            });
+          }).catch(function () {});
+        } catch (e) {}
+      })();
+    </script>
   </body>
 </html>
 

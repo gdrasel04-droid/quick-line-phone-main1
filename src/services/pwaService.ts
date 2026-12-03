@@ -159,6 +159,23 @@ class PWAService {
       return;
     }
 
+    if (import.meta.env.DEV) {
+      void this.cleanupDevServiceWorkers();
+      this.status = {
+        ...this.status,
+        supported: true,
+        registered: false,
+        controllerActive: false,
+        offlineCacheReady: false,
+        verificationStatus: 'unverified',
+        registrationState: 'unregistered',
+        lastCheckedAt: new Date().toISOString(),
+        error: 'Service Worker caching is disabled in development preview (active in production builds).',
+      };
+      this.notify();
+      return;
+    }
+
     try {
       void this.cleanupStaleAppCaches();
 
@@ -218,6 +235,30 @@ class PWAService {
       this.status.verificationStatus = 'incomplete';
       this.status.lastCheckedAt = new Date().toISOString();
       this.notify();
+    }
+  }
+
+  private async cleanupDevServiceWorkers(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+      }
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(
+          keys
+            .filter(
+              (name) =>
+                name.startsWith('quickbill-app-') ||
+                name.startsWith('workbox-precache-')
+            )
+            .map((name) => caches.delete(name).catch(() => false))
+        );
+      }
+    } catch {
+      // ignore dev cleanup errors
     }
   }
 
@@ -424,6 +465,10 @@ class PWAService {
   }
 
   public async warmAndVerifyOfflineCache(): Promise<PWAOfflineStatus> {
+    if (import.meta.env.DEV) {
+      await this.cleanupDevServiceWorkers();
+      return await this.checkStatus();
+    }
     if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       try {
         await Promise.race([
@@ -438,6 +483,25 @@ class PWAService {
 
   public async checkStatus(): Promise<PWAOfflineStatus> {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('caches' in window)) {
+      return this.getStatus();
+    }
+
+    if (import.meta.env.DEV) {
+      this.status = {
+        ...this.status,
+        supported: true,
+        registered: false,
+        controllerActive: false,
+        offlineCacheReady: false,
+        verificationStatus: 'unverified',
+        cachedAssetCount: 0,
+        cacheNames: [],
+        missingAssets: [],
+        registrationState: 'unregistered',
+        lastCheckedAt: new Date().toISOString(),
+        error: 'Service Worker caching is disabled in development preview (active in production builds).',
+      };
+      this.notify();
       return this.getStatus();
     }
 
@@ -587,6 +651,10 @@ class PWAService {
   public async refreshOfflineCache(): Promise<PWAOfflineStatus> {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
       return this.getStatus();
+    }
+    if (import.meta.env.DEV) {
+      await this.cleanupDevServiceWorkers();
+      return await this.checkStatus();
     }
     try {
       const reg = this.swRegistration || (await navigator.serviceWorker.getRegistration('/'));

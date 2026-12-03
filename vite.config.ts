@@ -80,11 +80,11 @@ export default defineConfig(() => {
                 !url.pathname.startsWith('/__/') &&
                 !url.pathname.includes('/@vite/client') &&
                 !url.pathname.includes('/@react-refresh') &&
+                !url.pathname.startsWith('/src/') &&
+                !url.pathname.startsWith('/node_modules/') &&
                 !url.pathname.startsWith('/assets/aistudio/') &&
                 (url.pathname.startsWith('/assets/') ||
-                  url.pathname.startsWith('/src/') ||
-                  url.pathname.startsWith('/node_modules/.vite/') ||
-                  /\.(js|mjs|css|tsx|ts|json|svg|png|ico|woff2?|webmanifest)$/i.test(url.pathname)),
+                  /\.(js|mjs|css|json|svg|png|ico|woff2?|webmanifest)$/i.test(url.pathname)),
               handler: 'StaleWhileRevalidate',
               options: {
                 cacheName: 'quickbill-app-assets-v4',
@@ -128,10 +128,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallback: '/index.html',
-          navigateFallbackAllowlist: [/^\/(?!api\/|__\/).*/],
+          enabled: false,
         },
       }),
     ],

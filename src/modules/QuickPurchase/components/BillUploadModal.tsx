@@ -104,10 +104,10 @@ async function prepareFileDataUrlForApi(
   mimeType: string
 ): Promise<{ fileData: string; mimeType: string; fileName: string }> {
   const rawUrl = await readFileAsDataUrl(file);
-  // Optimize oversized mobile camera photos (> 4.2 MB) down to crisp max 2400px JPEG so API latency & limits are clean
+  // Optimize oversized mobile camera photos (> 2.2 MB) down to crisp max 2200px JPEG so API latency & limits are clean
   if (
     mimeType.startsWith('image/') &&
-    file.size > 4.2 * 1024 * 1024 &&
+    file.size > 2.2 * 1024 * 1024 &&
     typeof document !== 'undefined' &&
     typeof Image !== 'undefined'
   ) {
@@ -115,7 +115,7 @@ async function prepareFileDataUrlForApi(
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = 2400;
+          const maxDim = 2200;
           const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
           const canvas = document.createElement('canvas');
           canvas.width = Math.max(1, Math.round(img.width * scale));
@@ -123,7 +123,7 @@ async function prepareFileDataUrlForApi(
           const ctx = canvas.getContext('2d');
           if (!ctx) return resolve(null);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const out = canvas.toDataURL('image/jpeg', 0.86);
+          const out = canvas.toDataURL('image/jpeg', 0.88);
           resolve(out.length < rawUrl.length ? out : null);
         } catch {
           resolve(null);
@@ -350,7 +350,7 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       } catch {
         // ignore
       }
-    }, 140000);
+    }, 165000);
 
     let encodedPayloads: Array<{ fileData: string; mimeType: string; fileName: string }> = [];
     try {
@@ -358,7 +358,10 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
         filesToRead.map(({ file, mimeType }) => prepareFileDataUrlForApi(file, mimeType))
       );
 
-      const resp = await fetch('/api/quick-purchase/extract-bill', {
+      const apiBase = String((import.meta as any).env?.VITE_API_BASE_URL || '')
+        .trim()
+        .replace(/\/+$/, '');
+      const resp = await fetch(`${apiBase}/api/quick-purchase/extract-bill`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -375,7 +378,22 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
       // Clear raw base64 payloads from local closure array immediately after dispatch
       encodedPayloads.length = 0;
 
-      const payload = await resp.json().catch(() => ({}));
+      const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+      let payload: any = {};
+      let nonJsonEndpointIssue: string | null = null;
+      if (contentType.includes('application/json')) {
+        payload = await resp.json().catch(() => ({}));
+      } else {
+        const rawText = await resp.text().catch(() => '');
+        if (
+          resp.status === 405 ||
+          resp.status === 404 ||
+          rawText.trimStart().startsWith('<')
+        ) {
+          nonJsonEndpointIssue = `The AI bill extraction backend (/api/quick-purchase/extract-bill) is not active on this host (HTTP ${resp.status}). Ensure Cloudflare Pages Functions or Express backend and GEMINI_API_KEY are configured, or use Attach File Only (Manual Entry).`;
+        }
+      }
+
       const attempts: AiExtractionAttemptRecord[] = Array.isArray(payload?.attempts)
         ? payload.attempts
         : [];
@@ -385,13 +403,17 @@ export const BillUploadModal: React.FC<BillUploadModalProps> = ({
         onRecordAttempts(attempts);
       }
 
-      if (!resp.ok) {
+      if (!resp.ok || nonJsonEndpointIssue) {
         const failedIds = attempts.map((a) => a.modelId).filter(Boolean);
         setTriedModelsThisFile((prev) => Array.from(new Set([...prev, ...failedIds])));
-        setExtractErrorCategory(payload?.errorCategory || null);
+        setExtractErrorCategory(
+          payload?.errorCategory ||
+            (nonJsonEndpointIssue ? 'server_endpoint_unavailable' : `http_${resp.status}`)
+        );
         setExtractError(
           payload?.error ||
-            'Automatic bill reading failed. You can Retry with Backup Model or use Attach File Only (Manual Entry).'
+            nonJsonEndpointIssue ||
+            `Automatic bill reading failed (HTTP ${resp.status}). You can Retry with Backup Model or use Attach File Only (Manual Entry).`
         );
         return;
       }
