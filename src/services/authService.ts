@@ -19,6 +19,7 @@ import {
   resolveShopLicenseInfo,
 } from '../utils/shopLicense';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { APP_MODE_CONFIG } from '../config/appMode';
 
 export const SUPER_ADMIN_EMAILS = [
   'gdrasel04@gmail.com',
@@ -194,7 +195,7 @@ export async function loginWithEmailAndPassword(
             storage.updateStaff(superAdmin.id, { email: cleanEmail, role: 'super_admin', shopId: 'all' });
           }
           storage.setActiveUser(superAdmin.id, true);
-          storage.setActiveShop('all', true);
+          storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
         } else {
           const newSuper = storage.addStaff({
             id: 'usr_1',
@@ -208,14 +209,14 @@ export async function loginWithEmailAndPassword(
             shopId: 'all',
           });
           storage.setActiveUser(newSuper.id, true);
-          storage.setActiveShop('all', true);
+          storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
         }
       });
       // Super Admin relies strictly on genuine Firebase Authentication session persistence
       clearLocalSession();
       notifyAuthListeners(cred.user, 'super_admin');
-      // Trigger background sync only if neither Reset Lock, Circuit Breaker, nor Protected Queue blocks it
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+      // Trigger background sync only if Sync Circuit Breaker is closed
+      if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
       return { success: true, user: cred.user, uid, role: 'super_admin' };
@@ -334,7 +335,7 @@ export async function loginWithEmailAndPassword(
       persistLocalSession({ id: resolvedUserId, email: cleanEmail, role: targetRole, shopId: targetShopId });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, targetRole);
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+      if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
       return { success: true, user: cred.user, uid, role: targetRole };
@@ -398,8 +399,8 @@ export async function loginWithEmailAndPassword(
       }
       lastBlockedLicenseInfo = null;
 
-      // Auto-save user to Firestore `/users/${uid}` only if Reset Lock and Circuit Breaker are closed
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen()) {
+      // Auto-save user to Firestore `/users/${uid}` only if Circuit Breaker is closed
+      if (!syncService.isCircuitBreakerOpen()) {
         saveUserToCloud({
           id: uid,
           name: matched.name,
@@ -417,7 +418,7 @@ export async function loginWithEmailAndPassword(
       persistLocalSession({ ...matched, shopId: assignedShop.id, role });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, role);
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+      if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
       return { success: true, user: cred.user, uid, role };
@@ -466,7 +467,7 @@ export async function loginWithEmailAndPassword(
       });
 
       // Auto-save user to Firestore `/users/${uid}`
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen()) {
+      if (!syncService.isCircuitBreakerOpen()) {
         saveUserToCloud({
           id: uid,
           name: newAdmin!.name,
@@ -480,7 +481,7 @@ export async function loginWithEmailAndPassword(
       persistLocalSession(newAdmin!);
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, 'admin');
-      if (!syncService.isResetLockActive() && !syncService.isCircuitBreakerOpen() && !syncService.hasProtectedLegacyQueue()) {
+      if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
       return { success: true, user: cred.user, uid, role: 'admin' };
@@ -784,8 +785,8 @@ export async function saveUserToCloud(
   },
   uid?: string
 ): Promise<{ success: boolean; error?: string }> {
-  if (syncService.isResetLockActive() || syncService.isCircuitBreakerOpen()) {
-    return { success: false, error: 'Blocked because Factory Reset lock or Sync Circuit Breaker is active.' };
+  if (syncService.isCircuitBreakerOpen()) {
+    return { success: false, error: 'Blocked because Sync Circuit Breaker is active.' };
   }
   const targetUid = uid || user.id;
   if (!targetUid) {
@@ -967,7 +968,7 @@ export function subscribeToFirebaseAuthState(
               storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
             }
             storage.setActiveUser(superAdmin.id, true);
-            storage.setActiveShop('all', true);
+            storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
           } else {
             const newSuper = storage.addStaff({
               id: 'usr_1',
@@ -981,7 +982,7 @@ export function subscribeToFirebaseAuthState(
               shopId: 'all',
             });
             storage.setActiveUser(newSuper.id, true);
-            storage.setActiveShop('all', true);
+            storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
           }
         });
         // Super Admin session is governed exclusively by Firebase Authentication persistence
@@ -990,11 +991,10 @@ export function subscribeToFirebaseAuthState(
         return;
       }
 
-      // Non-super admins: Fetch cloud user document for cross-browser status & shop assignment (unless locked/tripped)
+      // Non-super admins: Fetch cloud user document for cross-browser status & shop assignment (unless tripped)
       let cloudUser: any = null;
       try {
         if (
-          !syncService.isResetLockActive() &&
           !syncService.isCircuitBreakerOpen() &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
@@ -1029,7 +1029,6 @@ export function subscribeToFirebaseAuthState(
 
       if (
         targetShopId &&
-        !syncService.isResetLockActive() &&
         !syncService.isCircuitBreakerOpen() &&
         (typeof navigator === 'undefined' || navigator.onLine)
       ) {

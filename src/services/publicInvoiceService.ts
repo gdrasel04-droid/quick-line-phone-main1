@@ -23,34 +23,8 @@ export {
 } from './publicInvoiceReader';
 
 const PENDING_PUBLIC_INVOICES_KEY = 'quickline_pending_public_invoices_v1';
-const CLEAN_RESET_CHECKPOINT_KEY = 'quickline_clean_reset_checkpoint_v1';
-const CLEAN_RESET_LOCK_KEY = 'quickline_factory_reset_lock_v1';
 const SYNC_CIRCUIT_BREAKER_KEY = 'quickline_sync_circuit_breaker_v1';
 const MAX_LOGO_DATA_URL_LENGTH = 300000;
-
-export function isFactoryResetLockActiveSync(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  try {
-    const rawLock = localStorage.getItem(CLEAN_RESET_LOCK_KEY);
-    if (rawLock) {
-      const parsedLock = JSON.parse(rawLock);
-      const startedAtMs = Number(parsedLock?.startedAtMs || 0);
-      if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 86_400_000) {
-        return true;
-      }
-    }
-    const rawCp = localStorage.getItem(CLEAN_RESET_CHECKPOINT_KEY);
-    if (rawCp) {
-      const parsedCp = JSON.parse(rawCp);
-      if (parsedCp && parsedCp.resetId && !parsedCp.completed) {
-        return true;
-      }
-    }
-  } catch {
-    // ignore storage read errors
-  }
-  return false;
-}
 
 export function isSyncCircuitBreakerOpenSync(): boolean {
   if (typeof localStorage === 'undefined') return false;
@@ -384,7 +358,6 @@ function computeContentDigest(receipt: PublicInvoiceReceipt): string {
 }
 
 function enqueuePendingPublicInvoice(receipt: PublicInvoiceReceipt) {
-  if (isFactoryResetLockActiveSync()) return;
   const map = readLocalPendingMap();
   map[receipt.id] = receipt;
   // Bound queue size safely for localStorage mirror while preserving full map in IndexedDB
@@ -478,7 +451,6 @@ export async function publishPublicInvoiceForSale(params: {
   force?: boolean;
 }): Promise<boolean> {
   try {
-    if (isFactoryResetLockActiveSync()) return false;
     const receipt = await buildPublicInvoiceReceiptPayload(params);
     if (!receipt) return false;
 
@@ -518,11 +490,10 @@ export async function publishPublicInvoiceForSale(params: {
 
 /**
  * Flushes any queued public invoice snapshots (from localStorage + IndexedDB) once online, authenticated,
- * and neither Reset Lock nor Sync Circuit Breaker is active.
+ * and Sync Circuit Breaker is closed.
  */
 export async function flushPendingPublicInvoices(): Promise<void> {
   if (
-    isFactoryResetLockActiveSync() ||
     isSyncCircuitBreakerOpenSync() ||
     !auth.currentUser ||
     (typeof navigator !== 'undefined' && !navigator.onLine)
@@ -540,7 +511,6 @@ export async function flushPendingPublicInvoices(): Promise<void> {
 
     for (const receipt of items) {
       if (
-        isFactoryResetLockActiveSync() ||
         isSyncCircuitBreakerOpenSync() ||
         !auth.currentUser ||
         (typeof navigator !== 'undefined' && !navigator.onLine)

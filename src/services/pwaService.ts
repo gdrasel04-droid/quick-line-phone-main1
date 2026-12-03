@@ -26,12 +26,14 @@ export interface PWAOfflineStatus {
 
 type PWAListener = (status: PWAOfflineStatus) => void;
 
-const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v3';
+const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v4';
 const STALE_CACHE_NAMES = [
   'quickbill-app-shell-v1',
   'quickbill-app-shell-v2',
+  'quickbill-app-shell-v3',
   'quickbill-app-assets-v1',
   'quickbill-app-assets-v2',
+  'quickbill-app-assets-v3',
 ];
 
 const CORE_STATIC_ASSETS = [

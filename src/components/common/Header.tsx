@@ -33,6 +33,7 @@ import { syncService } from '../../services/syncService';
 import { FirebaseAuthModal } from './FirebaseAuthModal';
 import { PWAInstallButton } from './PWAInstallButton';
 import { getCurrentTime12h } from '../../utils/dateUtils';
+import { APP_MODE_CONFIG } from '../../config/appMode';
 
 interface HeaderProps {
   currentModule: ModuleId;
@@ -275,8 +276,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Firebase Authentication & Cloud Sync Status Indicator */}
           {(() => {
-            const resetLockActive = syncService.isResetLockActive();
-            const isSyncPaused = resetLockActive || sync.circuitBreakerOpen || sync.legacyQueueProtected;
+            const isSyncPaused = sync.circuitBreakerOpen;
             return (
               <button
                 type="button"
@@ -297,12 +297,8 @@ export const Header: React.FC<HeaderProps> = ({
                 title={
                   !sync.isOnline
                     ? `Offline Mode: Saved in IndexedDB${sync.pendingQueueCount > 0 ? ` (${sync.pendingQueueCount} pending upload)` : ''}.`
-                    : resetLockActive
-                    ? `Factory Reset Lock Active: ${sync.pendingQueueCount} queued ops & checkpoint preserved; auto-sync blocked.`
                     : sync.circuitBreakerOpen
                     ? `Sync Circuit Breaker OPEN (${sync.circuitBreakerReason}): Auto-sync halted to protect quota.`
-                    : sync.legacyQueueProtected
-                    ? `Preserved Queue Protected (${sync.pendingQueueCount} ops): Auto-upload paused until Phase 2B Fresh Start.`
                     : sync.isSyncing
                     ? 'Syncing changes with Firebase Firestore...'
                     : sync.pendingQueueCount > 0
@@ -330,12 +326,8 @@ export const Header: React.FC<HeaderProps> = ({
                     ? sync.pendingQueueCount > 0
                       ? `Offline (${sync.pendingQueueCount} Queued)`
                       : 'Offline (IndexedDB)'
-                    : resetLockActive
-                    ? `Sync Locked (${sync.pendingQueueCount})`
                     : sync.circuitBreakerOpen
                     ? 'Sync Paused (Breaker)'
-                    : sync.legacyQueueProtected
-                    ? `Queue Protected (${sync.pendingQueueCount})`
                     : sync.isSyncing
                     ? 'Syncing...'
                     : sync.pendingQueueCount > 0
@@ -354,8 +346,8 @@ export const Header: React.FC<HeaderProps> = ({
             <span>{currentTime}</span>
           </div>
 
-          {/* Multi-Shop Branch Switcher / Assigned Shop Indicator */}
-          {isSuper ? (
+          {/* Single-Shop Indicator OR Multi-Shop Branch Switcher */}
+          {!APP_MODE_CONFIG.singleShopUiConversionEnabled && isSuper ? (
             <div ref={shopDropdownRef} className="relative">
               <button
                 type="button"
@@ -465,9 +457,14 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </div>
           ) : (
-            <div className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold" title="Assigned Shop Branch">
+            <div
+              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold"
+              title={APP_MODE_CONFIG.singleShopUiConversionEnabled ? `${APP_MODE_CONFIG.primaryShopName} (${APP_MODE_CONFIG.primaryShopId})` : 'Assigned Shop Branch'}
+            >
               <Store className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-              <span className="truncate max-w-[130px]">{activeShop.name || 'Unconfigured Shop'}</span>
+              <span className="truncate max-w-[150px]">
+                {activeShop.id === 'all' ? APP_MODE_CONFIG.primaryShopName : (activeShop.name || APP_MODE_CONFIG.primaryShopName)}
+              </span>
             </div>
           )}
 

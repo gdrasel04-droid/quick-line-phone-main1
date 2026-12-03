@@ -163,6 +163,7 @@ import { doc, runTransaction, setDoc } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 import { idbStorage } from './idbStorage';
+import { APP_MODE_CONFIG } from '../config/appMode';
 import {
   formatDateTime12h,
   getBahrainNowDate,
@@ -332,6 +333,7 @@ const CUSTOM_ROLES_KEY = 'quickline_custom_roles_v1';
 const REMINDER_TEMPLATES_KEY = 'quickline_reminder_templates_v1';
 const WARRANTY_REPLACEMENTS_KEY = 'quickline_warranty_replacements_v1';
 const STAFF_ASSIGNMENT_LOGS_KEY = 'quickline_staff_assignment_logs_v1';
+const FRESH_REBUILD_V4_DONE_KEY = 'quickbill_fresh_rebuild_v4_done';
 
 const VALID_REMINDER_CATEGORIES: ReadonlySet<string> = new Set([
   'due_partial',
@@ -2348,8 +2350,18 @@ export class StorageRepository {
   private internalHydrationActive: boolean = false;
   private suppressNextSyncEnqueue: boolean = false;
   private invoiceAcquireLocks: Map<string, Promise<void>> = new Map();
+  private pendingFreshRebuildIdbWipe: boolean = false;
+  private freshRebuildCutoverPerformed: boolean = false;
+  private resolveIdbReady: (() => void) | null = null;
+  private idbReadyPromise: Promise<void>;
 
   constructor() {
+    this.idbReadyPromise = new Promise<void>((resolve) => {
+      this.resolveIdbReady = resolve;
+    });
+
+    this.runFreshRebuildV4Cutover();
+
     try {
       const savedRev = localStorage.getItem('quickline_local_revision_v1');
       if (savedRev) {
@@ -2413,7 +2425,7 @@ export class StorageRepository {
       this.state.held_sales = this.state.heldCarts || [];
 
       startupStateMutated = !hasPrimaryLocalStorage || beforeSig !== afterSig;
-      if (startupStateMutated && !this.isResetLockPresentInLocalStorage()) {
+      if (startupStateMutated) {
         this.persist({ skipRevisionBump: true });
       }
     } finally {
@@ -2427,7 +2439,175 @@ export class StorageRepository {
     }
     if (typeof window !== 'undefined') {
       void this.initIndexedDBPersistence();
+    } else {
+      this.idbHydrated = true;
+      this.resolveIdbReady?.();
     }
+  }
+
+  private buildDefaultMainShopBranch(): ShopBranch {
+    const cleanName = APP_MODE_CONFIG.primaryShopName || 'Quick Line Phone';
+    return {
+      id: APP_MODE_CONFIG.primaryShopId || 'branch_1',
+      name: cleanName,
+      location: '',
+      phone: '',
+      email: '',
+      crNumber: '',
+      vatNumber: '',
+      isMain: true,
+      active: true,
+      createdAt: getBahrainNowDate(),
+      settings: {
+        ...initialStoreSettings,
+        storeName: cleanName,
+        shopName: cleanName,
+      },
+    };
+  }
+
+  private clearLegacyLocalBrowserKeys(): number {
+    let clearedLocalKeys = 0;
+    const staticKeysToRemove = [
+      STORAGE_KEY,
+      DELETED_MARKERS_KEY,
+      CUSTOM_ROLES_KEY,
+      REMINDER_TEMPLATES_KEY,
+      WARRANTY_REPLACEMENTS_KEY,
+      STAFF_ASSIGNMENT_LOGS_KEY,
+      'quickline_clean_reset_checkpoint_v1',
+      'quickline_factory_reset_lock_v1',
+      'quickline_sync_circuit_breaker_v1',
+      'quickline_sync_leader_lease_v1',
+      'quickline_synced_shard_ids_v2',
+      'quickline_users_v1',
+      'quickline_shop_branches_v1',
+      'quickline_shop_status_map_v1',
+      'quickline_active_shop_id_v1',
+      'quickline_staff_auth_session_v1',
+      'quickline_pending_sync_v1',
+      'quickline_sync_arch_meta_v2',
+      'quickline_pending_public_invoices_v1',
+      'quickline_pre_cleanup_backup_v1',
+      'quickline_latest_backup_recovery_v1',
+      'quickline_backup_before_demo_cleanup',
+      'qlp_audit_logs_v1',
+      'qlp_last_whatsapp_dispatch_v1',
+      'quickline_last_sync_time_v1',
+      'quickline_last_cloud_test_v1',
+      'quickline_deleted_shops_v1',
+      'quickline_local_revision_v1',
+      'qlp_vat_recovery_overrides_v1',
+      'qlp_vat_manual_adjustments_v1',
+      'quickline_phone_settings_v1',
+      'quickline_invoice_footer_v1',
+      'quickline_invoice_terms_v1',
+      'quickline_qr_code_url_v1',
+      'quickline_whatsapp_test_phone_v1',
+      'quickline_thermal_printer_v1',
+      'quickline_barcode_printer_v1',
+      'quickline_a4_printer_v1',
+      'quickline_invoice_theme_v1',
+      'quickline_thermal_logo_size_v1',
+      'quickline_barcode_label_size_v1',
+      'quickline_thermal_logo_custom_w_v1',
+      'quickline_thermal_logo_custom_h_v1',
+      'quickline_qr_code_size_v1',
+      'quickline_thermal_qr_custom_size_v1',
+      'quickline_thermal_logo_darkness_v1',
+      'quickline_thermal_qr_darkness_v1',
+      'quickline_thermal_text_darkness_v1',
+      'quickline_card_fee_enabled_v1',
+      'quickline_card_fee_percentage_v1',
+      'qlp_detailed_pdf_fields_v1',
+      'pos_active_cart',
+      'qlp_monotonic_clock_floor_v1',
+    ];
+
+    if (typeof localStorage !== 'undefined') {
+      try {
+        for (const k of staticKeysToRemove) {
+          if (localStorage.getItem(k) !== null) {
+            localStorage.removeItem(k);
+            clearedLocalKeys++;
+          }
+        }
+        const dynamicKeys: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          if (
+            k.startsWith('quickline_shop_settings_') ||
+            k.startsWith('quickline_last_invoice_seq_') ||
+            k.startsWith('purchase_bill_att_') ||
+            k.startsWith('temp_') ||
+            k.startsWith('test_') ||
+            k.includes('_cache_')
+          ) {
+            dynamicKeys.push(k);
+          }
+        }
+        for (const k of dynamicKeys) {
+          localStorage.removeItem(k);
+          clearedLocalKeys++;
+        }
+      } catch {
+        // ignore localStorage cleanup errors
+      }
+    }
+
+    if (typeof sessionStorage !== 'undefined') {
+      try {
+        sessionStorage.removeItem('qlp_last_whatsapp_dispatch_v1');
+        const sessionKeys: string[] = [];
+        for (let i = 0; i < sessionStorage.length; i++) {
+          const k = sessionStorage.key(i);
+          if (
+            k &&
+            (k.startsWith('quickline_passcode_unlocked_v1') ||
+              k.startsWith('temp_') ||
+              k.includes('_cache_'))
+          ) {
+            sessionKeys.push(k);
+          }
+        }
+        sessionKeys.forEach((k) => sessionStorage.removeItem(k));
+      } catch {
+        // ignore sessionStorage cleanup errors
+      }
+    }
+
+    return clearedLocalKeys;
+  }
+
+  /**
+   * One-time browser cutover for the QUICK BILL v4 fresh rebuild:
+   * discards legacy business records, sync queues, tombstones, shard caches, and reset checkpoints
+   * while strictly preserving Firebase Authentication (firebaseLocalStorageDb) and saved subscription plans.
+   */
+  private runFreshRebuildV4Cutover(): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      if (localStorage.getItem(FRESH_REBUILD_V4_DONE_KEY)) {
+        return;
+      }
+      this.clearLegacyLocalBrowserKeys();
+      localStorage.setItem('quickline_local_revision_v1', '0');
+      localStorage.setItem('quickline_demo_cleanup_done_v1', new Date().toISOString());
+      localStorage.setItem(FRESH_REBUILD_V4_DONE_KEY, new Date().toISOString());
+      this.pendingFreshRebuildIdbWipe = true;
+      this.freshRebuildCutoverPerformed = true;
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  public didPerformFreshRebuildCutover(): boolean {
+    return this.freshRebuildCutoverPerformed;
+  }
+
+  public async waitForIdbReady(): Promise<void> {
+    await this.idbReadyPromise;
   }
 
   public getLocalRevision(): number {
@@ -2490,33 +2670,8 @@ export class StorageRepository {
     }
   }
 
-  private isResetLockPresentInLocalStorage(): boolean {
-    if (typeof localStorage === 'undefined') return false;
-    try {
-      const rawLock = localStorage.getItem('quickline_factory_reset_lock_v1');
-      if (rawLock) {
-        const parsedLock = JSON.parse(rawLock);
-        const startedAtMs = Number(parsedLock?.startedAtMs || 0);
-        if (parsedLock?.active && startedAtMs > 0 && Date.now() - startedAtMs < 600_000) {
-          return true;
-        }
-      }
-      const rawCp = localStorage.getItem('quickline_clean_reset_checkpoint_v1');
-      if (rawCp) {
-        const parsedCp = JSON.parse(rawCp);
-        if (parsedCp && parsedCp.resetId && !parsedCp.completed) {
-          return true;
-        }
-      }
-    } catch {
-      // ignore storage errors
-    }
-    return false;
-  }
-
   private scheduleIdbPersist(immediate: boolean = false) {
     if (!idbStorage.isSupported()) return;
-    if (this.isResetLockPresentInLocalStorage()) return;
     if (immediate) {
       void this.flushIndexedDB();
       return;
@@ -2526,7 +2681,6 @@ export class StorageRepository {
     }
     this.idbPersistTimer = setTimeout(() => {
       this.idbPersistTimer = null;
-      if (this.isResetLockPresentInLocalStorage()) return;
       void this.flushIndexedDB();
     }, 25);
   }
@@ -2535,14 +2689,13 @@ export class StorageRepository {
     try {
       const dbInstance = await idbStorage.openDatabase();
       if (!dbInstance) {
-        this.idbHydrated = true;
         return;
       }
 
-      // If an interrupted clean reset checkpoint or reset lock is active, do NOT merge or overwrite
-      // IndexedDB from stale snapshots on boot; wait for clean reset execution/resumption instead.
-      if (this.isResetLockPresentInLocalStorage()) {
-        this.idbHydrated = true;
+      if (this.pendingFreshRebuildIdbWipe) {
+        this.pendingFreshRebuildIdbWipe = false;
+        await idbStorage.clearAllDataForCleanReset();
+        await this.flushIndexedDB();
         return;
       }
 
@@ -2595,13 +2748,14 @@ export class StorageRepository {
         this.internalHydrationActive = false;
       }
 
-      this.idbHydrated = true;
-      if (didMutateFromIdb && !this.isResetLockPresentInLocalStorage()) {
+      if (didMutateFromIdb) {
         await this.flushIndexedDB();
       }
     } catch (err) {
-      this.idbHydrated = true;
       console.warn('IndexedDB initialization note:', err);
+    } finally {
+      this.idbHydrated = true;
+      this.resolveIdbReady?.();
     }
   }
 
@@ -3447,7 +3601,11 @@ export class StorageRepository {
       users: filteredInitialStaff,
       stock_movements: initialStockMovements,
       settings: (() => {
-        let loaded: StoreSettings = { ...initialStoreSettings };
+        let loaded: StoreSettings = {
+          ...initialStoreSettings,
+          storeName: APP_MODE_CONFIG.primaryShopName,
+          shopName: APP_MODE_CONFIG.primaryShopName,
+        };
         try {
           const dedicated = localStorage.getItem('quickline_phone_settings_v1');
           if (dedicated) {
@@ -3456,11 +3614,11 @@ export class StorageRepository {
           }
         } catch (e) {}
         const sName =
-          loaded.shopName !== undefined
+          loaded.shopName !== undefined && loaded.shopName.trim() !== ''
             ? loaded.shopName
-            : loaded.storeName !== undefined
+            : loaded.storeName !== undefined && loaded.storeName.trim() !== ''
             ? loaded.storeName
-            : initialStoreSettings.storeName;
+            : APP_MODE_CONFIG.primaryShopName;
         loaded.storeName = sName;
         loaded.shopName = sName;
         let fText =
@@ -3652,7 +3810,7 @@ export class StorageRepository {
       godowns: [],
       stock_transfers: [],
       deleted_markers: fallbackMarkers,
-      branches: [],
+      branches: [this.buildDefaultMainShopBranch()],
       subscription_plans: (() => {
         try {
           const rawPlans = localStorage.getItem(SUBSCRIPTION_PLANS_KEY);
@@ -3734,7 +3892,7 @@ export class StorageRepository {
         } catch {}
         return [];
       })(),
-      activeShopId: 'all',
+      activeShopId: APP_MODE_CONFIG.primaryShopId,
     };
   }
 
@@ -3810,7 +3968,7 @@ export class StorageRepository {
     }
 
     // Mirror complete full-fidelity state & isolated shop_partitions into IndexedDB
-    if (!options?.skipRevisionBump && !this.isResetLockPresentInLocalStorage()) {
+    if (!options?.skipRevisionBump) {
       this.scheduleIdbPersist(!primarySaved);
     }
     this.notify({ skipSyncEnqueue: options?.skipSyncEnqueue });
@@ -4963,6 +5121,12 @@ export class StorageRepository {
 
     // Super Admin:
     const savedShopId = this.state.activeShopId || localStorage.getItem('quickline_active_shop_id_v1');
+    if (APP_MODE_CONFIG.singleShopUiConversionEnabled) {
+      if (savedShopId && savedShopId !== 'all' && shops.some((s) => s.id === savedShopId)) {
+        return savedShopId;
+      }
+      return mainShop ? mainShop.id : APP_MODE_CONFIG.primaryShopId;
+    }
     if (savedShopId === 'all' || shops.length === 0) {
       return 'all';
     }
@@ -20100,7 +20264,7 @@ export class StorageRepository {
   }
 
   /**
-   * Executes a Complete Fresh Start Factory Cleanup across in-memory state and localStorage/sessionStorage:
+   * Executes a clean local business data reset across in-memory state and localStorage/sessionStorage:
    * - Removes ALL business, demo, test, temporary, tombstone, sequence, and recovery backup data.
    * - Removes ALL other shop branches, ALL non-Super-Admin users/staff, ALL custom roles, and ALL old shop branding/CR/VAT/logos/settings/licenses.
    * - Preserves ONLY the verified Super Admin account (gdrasel04@gmail.com), empty structural branch_1 baseline,
@@ -20148,118 +20312,19 @@ export class StorageRepository {
     };
     const sanitizedUsers: UserStaff[] = [superAdminUser];
 
-    // Wipe ALL shops (including branch_1), old branding, CR/VAT, logos, WhatsApp tokens, custom print overrides & licenses.
-    // Keep zero registered shops (branches: []) so Shop Management shows 0 shops until Super Admin registers new ones.
-    const cleanDefaultSettings: StoreSettings = { ...initialStoreSettings };
-    const finalBranches: ShopBranch[] = [];
+    const defaultMainShop = this.buildDefaultMainShopBranch();
+    const cleanDefaultSettings: StoreSettings = {
+      ...initialStoreSettings,
+      storeName: APP_MODE_CONFIG.primaryShopName,
+      shopName: APP_MODE_CONFIG.primaryShopName,
+    };
+    const finalBranches: ShopBranch[] = [defaultMainShop];
 
     const preservedActiveUserId = 'usr_1';
-    const preservedActiveShopId = 'all';
+    const preservedActiveShopId = APP_MODE_CONFIG.primaryShopId;
 
     // Clear ALL business, shop, user, role, settings, printer, theme, demo, temporary, and tombstone localStorage keys
-    let clearedLocalKeys = 0;
-    const staticKeysToRemove = [
-      STORAGE_KEY,
-      DELETED_MARKERS_KEY,
-      CUSTOM_ROLES_KEY,
-      REMINDER_TEMPLATES_KEY,
-      WARRANTY_REPLACEMENTS_KEY,
-      STAFF_ASSIGNMENT_LOGS_KEY,
-      'quickline_users_v1',
-      'quickline_shop_branches_v1',
-      'quickline_shop_status_map_v1',
-      'quickline_active_shop_id_v1',
-      'quickline_staff_auth_session_v1',
-      'quickline_pending_sync_v1',
-      'quickline_sync_arch_meta_v2',
-      'quickline_pending_public_invoices_v1',
-      'quickline_pre_cleanup_backup_v1',
-      'quickline_latest_backup_recovery_v1',
-      'quickline_backup_before_demo_cleanup',
-      'qlp_audit_logs_v1',
-      'qlp_last_whatsapp_dispatch_v1',
-      'quickline_last_sync_time_v1',
-      'quickline_last_cloud_test_v1',
-      'quickline_deleted_shops_v1',
-      'qlp_vat_recovery_overrides_v1',
-      'qlp_vat_manual_adjustments_v1',
-      'quickline_phone_settings_v1',
-      'quickline_invoice_footer_v1',
-      'quickline_invoice_terms_v1',
-      'quickline_qr_code_url_v1',
-      'quickline_whatsapp_test_phone_v1',
-      'quickline_thermal_printer_v1',
-      'quickline_barcode_printer_v1',
-      'quickline_a4_printer_v1',
-      'quickline_invoice_theme_v1',
-      'quickline_thermal_logo_size_v1',
-      'quickline_barcode_label_size_v1',
-      'quickline_thermal_logo_custom_w_v1',
-      'quickline_thermal_logo_custom_h_v1',
-      'quickline_qr_code_size_v1',
-      'quickline_thermal_qr_custom_size_v1',
-      'quickline_thermal_logo_darkness_v1',
-      'quickline_thermal_qr_darkness_v1',
-      'quickline_thermal_text_darkness_v1',
-      'quickline_card_fee_enabled_v1',
-      'quickline_card_fee_percentage_v1',
-      'qlp_detailed_pdf_fields_v1',
-      'pos_active_cart',
-      'qlp_monotonic_clock_floor_v1',
-    ];
-
-    if (typeof localStorage !== 'undefined') {
-      try {
-        for (const k of staticKeysToRemove) {
-          if (localStorage.getItem(k) !== null) {
-            localStorage.removeItem(k);
-            clearedLocalKeys++;
-          }
-        }
-        const dynamicKeys: string[] = [];
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (!k) continue;
-          if (
-            k.startsWith('quickline_shop_settings_') ||
-            k.startsWith('quickline_last_invoice_seq_') ||
-            k.startsWith('purchase_bill_att_') ||
-            k.startsWith('temp_') ||
-            k.startsWith('test_') ||
-            k.includes('_cache_')
-          ) {
-            dynamicKeys.push(k);
-          }
-        }
-        for (const k of dynamicKeys) {
-          localStorage.removeItem(k);
-          clearedLocalKeys++;
-        }
-      } catch {
-        // ignore localStorage cleanup errors
-      }
-    }
-
-    if (typeof sessionStorage !== 'undefined') {
-      try {
-        sessionStorage.removeItem('qlp_last_whatsapp_dispatch_v1');
-        const sessionKeys: string[] = [];
-        for (let i = 0; i < sessionStorage.length; i++) {
-          const k = sessionStorage.key(i);
-          if (
-            k &&
-            (k.startsWith('quickline_passcode_unlocked_v1') ||
-              k.startsWith('temp_') ||
-              k.includes('_cache_'))
-          ) {
-            sessionKeys.push(k);
-          }
-        }
-        sessionKeys.forEach((k) => sessionStorage.removeItem(k));
-      } catch {
-        // ignore sessionStorage cleanup errors
-      }
-    }
+    const clearedLocalKeys = this.clearLegacyLocalBrowserKeys();
 
     // Build completely clean zero-record fresh-start state
     this.state = {

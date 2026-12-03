@@ -136,7 +136,7 @@ export function cleanSyncScopeId(targetShopId: string): string {
 }
 
 export function getManifestDocId(targetShopId: string): string {
-  return `manifest_${cleanSyncScopeId(targetShopId)}`;
+  return `manifest_v4_${cleanSyncScopeId(targetShopId)}`;
 }
 
 export function getLegacySnapshotDocId(targetShopId: string): string {
@@ -252,11 +252,11 @@ function buildSafeShardDocId(
   checksum: string
 ): string {
   const safeGroup = groupKey.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24);
-  const raw = `shard_${cleanScope}_${safeGroup}_p${partIndex}_${checksum}`;
+  const raw = `shard_v4_${cleanScope}_${safeGroup}_p${partIndex}_${checksum}`;
   if (raw.length <= 120) return raw;
   const trimmedScope = cleanScope.slice(0, 24);
   const trimmedGroup = safeGroup.slice(0, 16);
-  return `shard_${trimmedScope}_${trimmedGroup}_p${partIndex}_${checksum}`;
+  return `shard_v4_${trimmedScope}_${trimmedGroup}_p${partIndex}_${checksum}`;
 }
 
 function makeShardRecord(

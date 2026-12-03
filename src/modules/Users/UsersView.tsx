@@ -48,7 +48,9 @@ import {
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
 import { isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
-import { syncService, CleanResetProgress } from '../../services/syncService';
+import { syncService } from '../../services/syncService';
+import firebaseConfig from '../../../firebase-applet-config.json';
+import { APP_MODE_CONFIG } from '../../config/appMode';
 import { FirebaseAuthModal } from '../../components/common/FirebaseAuthModal';
 import {
   ReadOnlyShopLicenseCard,
@@ -228,12 +230,6 @@ export const UsersView: React.FC = () => {
   const [staffLimitModalShop, setStaffLimitModalShop] = useState<ShopBranch | null>(null);
   const [customRolesModalOpen, setCustomRolesModalOpen] = useState(false);
   const [customRolesModalShopId, setCustomRolesModalShopId] = useState<string | undefined>(undefined);
-  const [factoryResetModalOpen, setFactoryResetModalOpen] = useState(false);
-  const [isResettingFactory, setIsResettingFactory] = useState(() => syncService.isCleanResetRunning());
-  const [factoryResetProgress, setFactoryResetProgress] = useState<CleanResetProgress | null>(() =>
-    syncService.getCleanResetProgressSnapshot()
-  );
-  const [factoryResetError, setFactoryResetError] = useState<string | null>(null);
   const [demoCleanupModalOpen, setDemoCleanupModalOpen] = useState(false);
   const [demoCleanupReport, setDemoCleanupReport] = useState<{
     backupCreated: boolean;
@@ -327,63 +323,6 @@ export const UsersView: React.FC = () => {
       role: fallbackRole,
       rolePresetId: getDefaultPresetIdForLegacyRole(fallbackRole),
     };
-  };
-
-  const handleConfirmFactoryReset = async (restartFresh: boolean = false) => {
-    if (isResettingFactory || syncService.isCleanResetRunning()) return;
-    const currentEmail = (activeUser?.email || firebaseUser?.email || '').trim().toLowerCase();
-    if (!isSuperAdminEmail(currentEmail) && !isSuperAdmin) {
-      setToast({
-        message: 'Unauthorized: Clean Data Reset is available only to Super Admin accounts.',
-        type: 'error',
-      });
-      return;
-    }
-    setIsResettingFactory(true);
-    setFactoryResetError(null);
-    try {
-      const result = await syncService.performCompleteCloudAndLocalReset({
-        restartFresh,
-        onProgress: (prog) => setFactoryResetProgress(prog),
-      });
-      setFactoryResetProgress(syncService.getCleanResetProgressSnapshot());
-      if (result.success) {
-        setFactoryResetModalOpen(false);
-        const totalCloudDeleted =
-          result.deletedStoreSyncDocs +
-          result.deletedPublicInvoices +
-          result.deletedLegacySubDocs +
-          result.resetSequenceDocs +
-          result.deletedShops +
-          result.deletedUsers +
-          result.deletedCustomRoles +
-          result.deletedAdminDocs +
-          result.deletedExtraCollectionDocsCount;
-        setToast({
-          message: `Factory Fresh Start complete: ${totalCloudDeleted} Firestore doc(s) wiped (${result.deletedShops} shop(s), ${result.deletedUsers} user(s), ${result.deletedCustomRoles} role(s), ${result.deletedExtraCollectionDocsCount} extra doc(s)), 0 pending ops. Only Super Admin gdrasel04@gmail.com remains.`,
-          type: 'success',
-        });
-      } else {
-        const msg =
-          result.error ||
-          `Clean Data Reset paused at stage "${result.failedStage || 'unknown'}". Resume from checkpoint to continue.`;
-        setFactoryResetError(msg);
-        setToast({
-          message: msg,
-          type: 'error',
-        });
-      }
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to perform clean data reset.';
-      setFactoryResetError(msg);
-      setFactoryResetProgress(syncService.getCleanResetProgressSnapshot());
-      setToast({
-        message: msg,
-        type: 'error',
-      });
-    } finally {
-      setIsResettingFactory(false);
-    }
   };
 
   const avatarByRole: Record<UserRole, string> = {
@@ -1509,7 +1448,9 @@ export const UsersView: React.FC = () => {
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
             {isSuperAdmin
-              ? 'Multi-shop authority & role-based access control with Firebase Authentication (Super Admin Global Portal)'
+              ? APP_MODE_CONFIG.singleShopUiConversionEnabled
+                ? `Single-shop authority & role-based access control for ${APP_MODE_CONFIG.primaryShopName} (${APP_MODE_CONFIG.primaryShopId})`
+                : 'Multi-shop authority & role-based access control with Firebase Authentication (Super Admin Global Portal)'
               : `Shop Admin Portal: Managing staff and operations strictly for ${currentShop?.name}`}
           </p>
         </div>
@@ -1539,7 +1480,13 @@ export const UsersView: React.FC = () => {
               }`}
             >
               <Building2 className="w-3.5 h-3.5 text-purple-600" />
-              <span>{isSuperAdmin ? 'Manage Shops' : 'Shop Details'}</span>
+              <span>
+                {APP_MODE_CONFIG.singleShopUiConversionEnabled
+                  ? 'Shop & License'
+                  : isSuperAdmin
+                  ? 'Manage Shops'
+                  : 'Shop Details'}
+              </span>
             </button>
             {canManageShops && (
               <button
@@ -1583,7 +1530,7 @@ export const UsersView: React.FC = () => {
             </button>
           )}
 
-          {activeTab === 'shops' && canManageShops && (
+          {!APP_MODE_CONFIG.singleShopUiConversionEnabled && activeTab === 'shops' && canManageShops && (
             <button
               type="button"
               onClick={handleOpenAddShop}
@@ -1645,11 +1592,19 @@ export const UsersView: React.FC = () => {
                       )}
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">
-                      Shop: {activeShop.id === 'all' ? 'All Shops Overview' : activeShop.name} ({activeShop.id})
+                      Shop:{' '}
+                      {activeShop.id === 'all' && !APP_MODE_CONFIG.singleShopUiConversionEnabled
+                        ? 'All Shops Overview'
+                        : activeShop.id === 'all'
+                        ? APP_MODE_CONFIG.primaryShopName
+                        : activeShop.name || APP_MODE_CONFIG.primaryShopName}{' '}
+                      ({activeShop.id === 'all' && APP_MODE_CONFIG.singleShopUiConversionEnabled
+                        ? APP_MODE_CONFIG.primaryShopId
+                        : activeShop.id})
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    Central database sync for <strong className="font-mono text-slate-700">quick-line-phone-main</strong>
+                    Central database sync for <strong className="font-mono text-slate-700">{firebaseConfig.projectId}</strong>
                   </p>
                 </div>
               </div>
@@ -2310,15 +2265,21 @@ export const UsersView: React.FC = () => {
               <div>
                 <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
                   <Store className="w-4 h-4 text-purple-600" />
-                  <span>Active Shop Branches &amp; Locations</span>
+                  <span>
+                    {APP_MODE_CONFIG.singleShopUiConversionEnabled
+                      ? `${APP_MODE_CONFIG.primaryShopName} — Store Configuration`
+                      : 'Active Shop Branches & Locations'}
+                  </span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {isSuperAdmin
-                    ? 'Configure branch locations, contact numbers, and commercial registrations'
+                    ? APP_MODE_CONFIG.singleShopUiConversionEnabled
+                      ? 'Configure store location, contact numbers, CR/VAT registration, subscription plan, license, and staff limits'
+                      : 'Configure branch locations, contact numbers, and commercial registrations'
                     : `View branch configuration and live operational statistics for ${currentShop?.name}`}
                 </p>
               </div>
-                {canManageShops && (
+                {!APP_MODE_CONFIG.singleShopUiConversionEnabled && canManageShops && (
                   <button
                     type="button"
                     onClick={handleOpenAddShop}
@@ -2352,6 +2313,29 @@ export const UsersView: React.FC = () => {
                   </div>
                   <div className="text-xs text-blue-200 font-medium">
                     Branch ID: <span className="font-mono text-white font-bold">{currentShop?.id || '—'}</span>
+                  </div>
+                </div>
+              ) : APP_MODE_CONFIG.singleShopUiConversionEnabled ? (
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-purple-900 to-indigo-900 text-white shadow-md flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center border border-white/20 shrink-0">
+                      <Store className="w-5 h-5 text-purple-200" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h4 className="font-bold text-sm text-white">{APP_MODE_CONFIG.primaryShopName}</h4>
+                        <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
+                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                          Active Single-Shop Mode
+                        </span>
+                      </div>
+                      <p className="text-xs text-purple-200/80 mt-0.5">
+                        Dedicated independent store configuration with full inventory, POS, repairs, accounting, custom roles, and subscription governance.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="text-xs text-purple-200 font-medium shrink-0">
+                    Shop ID: <span className="font-mono text-white font-bold">{APP_MODE_CONFIG.primaryShopId}</span>
                   </div>
                 </div>
               ) : (
@@ -2712,7 +2696,7 @@ export const UsersView: React.FC = () => {
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {visibleBranches.length === 0 && isSuperAdmin && (
+                {!APP_MODE_CONFIG.singleShopUiConversionEnabled && visibleBranches.length === 0 && isSuperAdmin && (
                   <div className="md:col-span-2 p-6 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 text-center space-y-3">
                     <div className="w-12 h-12 rounded-2xl bg-purple-100 text-purple-600 flex items-center justify-center mx-auto">
                       <Store className="w-6 h-6" />
@@ -2986,7 +2970,7 @@ export const UsersView: React.FC = () => {
                             <span className="text-xs font-bold text-purple-700 flex items-center gap-1 px-3 py-1.5 bg-purple-50 rounded-xl">
                               <Check className="w-3.5 h-3.5 text-purple-600" /> Active Context
                             </span>
-                          ) : canManageShops ? (
+                          ) : !APP_MODE_CONFIG.singleShopUiConversionEnabled && canManageShops ? (
                             <button
                               type="button"
                               onClick={() => storage.setActiveShop(branch.id)}
@@ -3003,35 +2987,6 @@ export const UsersView: React.FC = () => {
                 })}
               </div>
             </div>
-
-            {/* Super Admin Danger Zone: Complete Clean Data Reset */}
-            {isSuperAdmin && (
-              <div className="bg-rose-50/60 p-5 rounded-2xl border border-rose-200 shadow-xs space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-rose-800 font-bold text-sm">
-                    <AlertTriangle className="w-4 h-4 text-rose-600" />
-                    <span>Complete Fresh Start Factory Cleanup</span>
-                  </div>
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 uppercase flex items-center gap-1">
-                    <Shield className="w-3 h-3 text-purple-600" />
-                    Super Admin Only
-                  </span>
-                </div>
-                <p className="text-xs text-rose-700 leading-relaxed">
-                  Deletes ALL shops, branding/CR/VAT/logos/settings/licenses, custom roles, non-Super-Admin users, and all business/demo/test records from Firestore, IndexedDB, localStorage, sessionStorage, and the pending sync queue — preserving ONLY Super Admin (gdrasel04@gmail.com), app features/Feature Registry, global subscription plans, license logic, and Firebase config.
-                </p>
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setFactoryResetModalOpen(true)}
-                    className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer flex items-center gap-2 active:scale-98"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span>Factory Fresh Start Cleanup (Zero Data)</span>
-                  </button>
-                </div>
-              </div>
-            )}
         </div>
       )}
 
@@ -3298,7 +3253,7 @@ export const UsersView: React.FC = () => {
                   <div>
                     <span className="font-bold text-slate-800">Provision in Firebase Authentication</span>
                     <p className="text-[11px] text-slate-600 mt-0.5">
-                      Securely handles password encryption and cloud credentials via project <strong className="font-mono text-slate-700">quick-line-phone-main</strong>.
+                      Securely handles password encryption and cloud credentials via project <strong className="font-mono text-slate-700">{firebaseConfig.projectId}</strong>.
                     </p>
                   </div>
                 </label>
@@ -3695,126 +3650,8 @@ export const UsersView: React.FC = () => {
         </div>
       )}
 
-      {/* Super Admin Complete Clean Data Reset Confirmation Modal */}
-      {factoryResetModalOpen && isSuperAdmin && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center border border-rose-200 shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-bold text-base text-slate-900">Factory Fresh Start System Cleanup</h3>
-                <p className="text-xs text-rose-600 font-semibold">
-                  Paginated &amp; Checkpointed • Safe Resume
-                </p>
-              </div>
-            </div>
-
-            <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs mb-4 space-y-2">
-              <p className="text-rose-900 font-bold">
-                Wipe ALL shops, non-Super-Admin users, roles, business records &amp; sync queues?
-              </p>
-              <p className="text-rose-700 leading-relaxed">
-                This deletes ALL Firestore <code>store_sync</code>, <code>public_invoices</code>, <code>store_sequences</code>, <code>shops</code> (and subcollections), <code>custom_roles</code>, and non-Super-Admin <code>users</code>, plus clears IndexedDB, localStorage, sessionStorage &amp; pending sync ops — keeping ONLY Super Admin (<code>gdrasel04@gmail.com</code>), app features, global plans &amp; license logic. Legacy Firebase Auth logins for deleted staff must be removed manually in Firebase Console &gt; Authentication.
-              </p>
-            </div>
-
-            {factoryResetError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-xs text-rose-800 mb-3">
-                {factoryResetError}
-              </div>
-            )}
-
-            {factoryResetProgress && (
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2 mb-4 text-[11px]">
-                <div className="font-semibold text-blue-700 break-words">{factoryResetProgress.message}</div>
-                <div className="grid grid-cols-3 gap-1.5 text-[10px]">
-                  <div className="p-1.5 rounded bg-white border border-slate-200">
-                    <span className="text-slate-500">Page: </span>
-                    <span className="font-mono font-bold text-slate-900">
-                      {factoryResetProgress.currentPage ? `#${factoryResetProgress.currentPage}` : '—'}
-                    </span>
-                  </div>
-                  <div className="p-1.5 rounded bg-white border border-slate-200">
-                    <span className="text-slate-500">Found: </span>
-                    <span className="font-mono font-bold text-slate-900">
-                      {factoryResetProgress.docsFoundInPage ?? 0}
-                    </span>
-                  </div>
-                  <div className="p-1.5 rounded bg-white border border-slate-200">
-                    <span className="text-slate-500">Deleted: </span>
-                    <span className="font-mono font-bold text-emerald-700">
-                      {factoryResetProgress.deletedCount ?? 0}
-                    </span>
-                  </div>
-                </div>
-                <div className="space-y-1 max-h-44 overflow-y-auto">
-                  {factoryResetProgress.stages.map((st) => (
-                    <div
-                      key={st.id}
-                      className="flex items-start justify-between gap-2 px-2 py-1 rounded bg-white border border-slate-200"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium text-slate-700 break-words">{st.label}</div>
-                        {st.error ? (
-                          <div className="text-[10px] text-rose-700 break-words">{st.error}</div>
-                        ) : st.detail ? (
-                          <div className="text-[10px] text-slate-500 break-words">{st.detail}</div>
-                        ) : null}
-                      </div>
-                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
-                        {st.totalUnits !== null ? `${st.completedUnits}/${st.totalUnits}` : st.completedUnits} • {st.status.toUpperCase()}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-wrap justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setFactoryResetModalOpen(false)}
-                className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold text-xs cursor-pointer"
-              >
-                {isResettingFactory ? 'Minimize' : 'Close'}
-              </button>
-              {syncService.hasIncompleteCleanResetCheckpoint() && !isResettingFactory && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    syncService.discardCleanResetCheckpoint();
-                    setFactoryResetProgress(null);
-                    setFactoryResetError(null);
-                  }}
-                  className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs cursor-pointer"
-                >
-                  Discard Checkpoint
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void handleConfirmFactoryReset(false)}
-                disabled={isResettingFactory}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-rose-300 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>
-                  {isResettingFactory
-                    ? 'Running Timed Batches...'
-                    : syncService.hasIncompleteCleanResetCheckpoint()
-                    ? 'Resume Clean Reset'
-                    : 'Confirm Clean Reset'}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Add Shop Branch Modal (Super Admin) */}
-      {addShopModalOpen && canManageShops && (
+      {/* Add Shop Branch Modal (Super Admin — Multi-Shop Only) */}
+      {!APP_MODE_CONFIG.singleShopUiConversionEnabled && addShopModalOpen && canManageShops && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
@@ -4626,7 +4463,7 @@ export const UsersView: React.FC = () => {
                       <Check className="w-3.5 h-3.5 text-purple-600" />
                       <span>Current Active Context</span>
                     </span>
-                  ) : canManageShops ? (
+                  ) : !APP_MODE_CONFIG.singleShopUiConversionEnabled && canManageShops ? (
                     <button
                       type="button"
                       onClick={() => {

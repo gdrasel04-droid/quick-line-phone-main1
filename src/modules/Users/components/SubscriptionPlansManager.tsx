@@ -520,7 +520,7 @@ export const SubscriptionPlansManager: React.FC<SubscriptionPlansManagerProps> =
           <div>
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <Building2 className="w-4 h-4 text-blue-600" />
-              Shop Plan Assignments &amp; Individual Feature Overrides ({shops.length} Shops)
+              Shop Plan Assignments &amp; Individual Feature Overrides ({shops.length} Shop{shops.length === 1 ? '' : 's'})
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               Assign Silver, Gold, Platinum, or Custom Plans per shop. Changing a shop&apos;s plan never deletes its individual Custom Feature Overrides.

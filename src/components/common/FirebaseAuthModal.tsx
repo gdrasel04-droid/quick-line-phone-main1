@@ -25,6 +25,7 @@ import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { syncService } from '../../services/syncService';
 import { formatBHD } from '../../services/storage';
 import firebaseConfig from '../../../firebase-applet-config.json';
+import { APP_MODE_CONFIG } from '../../config/appMode';
 
 interface FirebaseAuthModalProps {
   isOpen: boolean;
@@ -175,9 +176,7 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
     if (res.success) {
       setConnectionMessage({
         type: 'success',
-        text: sync.legacyQueueProtected
-          ? 'Sync Circuit Breaker cleared. Preserved queue remains protected until Phase 2B Fresh Start.'
-          : 'Sync Circuit Breaker cleared and listeners re-armed.',
+        text: 'Sync Circuit Breaker cleared and listeners re-armed.',
       });
     } else {
       setConnectionMessage({
@@ -410,34 +409,26 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
               </div>
             </div>
 
-            {(sync.circuitBreakerOpen || sync.legacyQueueProtected || syncService.isResetLockActive()) && (
+            {sync.circuitBreakerOpen && (
               <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-[11px] text-amber-950 space-y-1.5">
                 <div className="font-bold flex items-center justify-between gap-2">
                   <span>
-                    {syncService.isResetLockActive()
-                      ? 'Factory Reset Lock Active (Auto-Sync Blocked)'
-                      : sync.circuitBreakerOpen
-                      ? `Sync Circuit Breaker OPEN (${sync.circuitBreakerReason})`
-                      : 'Preserved Queue Protected'}
+                    Sync Circuit Breaker OPEN ({sync.circuitBreakerReason})
                   </span>
                   <span className="font-mono text-[10px]">
                     Queue: {sync.pendingQueueCount}
                   </span>
                 </div>
                 <p className="text-[10px] leading-relaxed text-amber-900">
-                  {sync.circuitBreakerOpen && sync.circuitBreakerMessage
-                    ? sync.circuitBreakerMessage
-                    : 'Background writes and automatic retry loops are paused to protect Firestore quota and preserve queued records.'}
+                  {sync.circuitBreakerMessage || 'Background writes and automatic retry loops are paused to protect Firestore quota and preserve queued records.'}
                 </p>
-                {sync.circuitBreakerOpen && !syncService.isResetLockActive() && (
-                  <button
-                    type="button"
-                    onClick={handleResetCircuitBreaker}
-                    className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[10px] font-bold cursor-pointer"
-                  >
-                    Reset Circuit Breaker
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={handleResetCircuitBreaker}
+                  className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[10px] font-bold cursor-pointer"
+                >
+                  Reset Circuit Breaker
+                </button>
               </div>
             )}
           </div>
@@ -467,9 +458,11 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500 font-medium">Active Shop:</span>
                   <span className="font-bold text-slate-800">
-                    {activeShop.id === 'all'
+                    {activeShop.id === 'all' && !APP_MODE_CONFIG.singleShopUiConversionEnabled
                       ? 'All Shops Overview (all)'
-                      : `${activeShop.name} (${activeShop.id})`}
+                      : activeShop.id === 'all'
+                      ? `${APP_MODE_CONFIG.primaryShopName} (${APP_MODE_CONFIG.primaryShopId})`
+                      : `${activeShop.name || APP_MODE_CONFIG.primaryShopName} (${activeShop.id || APP_MODE_CONFIG.primaryShopId})`}
                   </span>
                 </div>
               </div>
@@ -616,9 +609,9 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
               <button
                 type="button"
                 onClick={handleManualSync}
-                disabled={isManualSyncing || testingConnection || sync.circuitBreakerOpen || syncService.isResetLockActive()}
+                disabled={isManualSyncing || testingConnection || sync.circuitBreakerOpen}
                 className="flex-1 sm:flex-none px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                title="Pull latest cloud snapshot safely (respects Circuit Breaker and Reset Lock)"
+                title="Pull latest cloud snapshot safely (respects Circuit Breaker)"
               >
                 <Cloud
                   className={`w-3.5 h-3.5 text-blue-600 ${
@@ -626,9 +619,7 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
                   }`}
                 />
                 <span>
-                  {syncService.isResetLockActive()
-                    ? 'Sync Locked'
-                    : sync.circuitBreakerOpen
+                  {sync.circuitBreakerOpen
                     ? 'Breaker Open'
                     : isManualSyncing
                     ? 'Syncing...'
