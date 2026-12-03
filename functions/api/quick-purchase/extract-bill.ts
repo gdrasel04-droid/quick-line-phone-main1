@@ -15,6 +15,9 @@ interface CfExtractContext {
   request: Request;
   env?: {
     GEMINI_API_KEY?: string;
+    GOOGLE_GEMINI_API_KEY?: string;
+    GOOGLE_API_KEY?: string;
+    API_KEY?: string;
   };
 }
 
@@ -47,12 +50,18 @@ export const onRequestPost = async (context: CfExtractContext): Promise<Response
       );
     }
 
-    const apiKey = String(context.env?.GEMINI_API_KEY || '').trim();
+    const apiKey = String(
+      context.env?.GEMINI_API_KEY ||
+        context.env?.GOOGLE_GEMINI_API_KEY ||
+        context.env?.GOOGLE_API_KEY ||
+        context.env?.API_KEY ||
+        ''
+    ).trim();
     if (!apiKey) {
       return jsonResponse(
         {
           error:
-            'Bill extraction AI is unavailable because GEMINI_API_KEY is not configured in Cloudflare Pages Environment Variables. Set GEMINI_API_KEY in Cloudflare or use Attach File Only (Manual Entry).',
+            'Bill extraction AI is unavailable because GEMINI_API_KEY is not configured in Cloudflare Pages Environment Variables. Set GEMINI_API_KEY in Cloudflare (Production & Preview) and redeploy, or use Attach File Only (Manual Entry).',
           errorCategory: 'invalid_api_key',
           attempts: [],
         },

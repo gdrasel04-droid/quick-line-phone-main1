@@ -2,8 +2,21 @@ import { createDefaultAiExtractionSettings } from '../../../src/utils/aiExtracti
 import { classifyGeminiError } from '../../../src/utils/billExtractionCore.ts';
 import type { AiModelAvailabilityStatus } from '../../../src/types/index.ts';
 
-interface CfEnv {
+export interface CfEnv {
   GEMINI_API_KEY?: string;
+  GOOGLE_GEMINI_API_KEY?: string;
+  GOOGLE_API_KEY?: string;
+  API_KEY?: string;
+}
+
+export function resolveCfGeminiApiKey(env?: CfEnv): string {
+  return String(
+    env?.GEMINI_API_KEY ||
+      env?.GOOGLE_GEMINI_API_KEY ||
+      env?.GOOGLE_API_KEY ||
+      env?.API_KEY ||
+      ''
+  ).trim();
 }
 
 export interface LiveModelCheckResult {
@@ -201,7 +214,7 @@ export const onRequestGet = async (context: { env?: CfEnv }): Promise<Response> 
   try {
     const defaults = createDefaultAiExtractionSettings();
     const check = await runCfModelsCheck({
-      apiKey: context.env?.GEMINI_API_KEY || '',
+      apiKey: resolveCfGeminiApiKey(context.env),
       runLiveProbe: false,
     });
     return new Response(

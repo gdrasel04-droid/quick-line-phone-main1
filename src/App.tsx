@@ -13,6 +13,9 @@ class AppErrorBoundary extends Component<
   { children: React.ReactNode },
   AppErrorBoundaryState
 > {
+  declare props: { children: React.ReactNode };
+  declare state: AppErrorBoundaryState;
+
   constructor(props: { children: React.ReactNode }) {
     super(props);
     this.state = { hasError: false, errorMessage: '' };

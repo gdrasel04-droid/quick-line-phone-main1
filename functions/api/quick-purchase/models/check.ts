@@ -1,10 +1,8 @@
-import { runCfModelsCheck } from '../models.ts';
+import { resolveCfGeminiApiKey, runCfModelsCheck, type CfEnv } from '../models.ts';
 
 interface CfCheckContext {
   request: Request;
-  env?: {
-    GEMINI_API_KEY?: string;
-  };
+  env?: CfEnv;
 }
 
 export const onRequestPost = async (context: CfCheckContext): Promise<Response> => {
@@ -12,7 +10,7 @@ export const onRequestPost = async (context: CfCheckContext): Promise<Response> 
     const body: any = await context.request.json().catch(() => ({}));
     const runLiveProbe = body?.runLiveProbe !== false;
     const check = await runCfModelsCheck({
-      apiKey: context.env?.GEMINI_API_KEY || '',
+      apiKey: resolveCfGeminiApiKey(context.env),
       runLiveProbe,
     });
     return new Response(
