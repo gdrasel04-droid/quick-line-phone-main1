@@ -30,6 +30,7 @@ import {
 import { Sale, SaleItem, RepairTicket, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { ConfirmDeleteModal } from './ConfirmDeleteModal';
+import { SendEmailModal } from './SendEmailModal';
 import {
   formatBHD,
   formatAmountInWords,
@@ -227,6 +228,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     () => getInvoiceThemePalette(invoiceSettings),
     [invoiceSettings.invoiceTheme, invoiceSettings]
   );
+  const [emailModalOpen, setEmailModalOpen] = useState(false);
+
   const thermalLogoDims = useMemo(
     () => getThermalLogoDimensions(invoiceSettings, thermalRollWidth === '58mm'),
     [
@@ -653,10 +656,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         : `80mm Thermal Receipt routed to "${res.printerName}"`
     );
     setTimeout(() => setShareSuccessNotice(null), 4000);
+
+    if (
+      triggerSource === 'ctrl+p' &&
+      invoiceSettings.whatsappAutoSendOnCtrlP &&
+      canSendWhatsApp &&
+      normalizedCustomerWhatsApp.isValid
+    ) {
+      triggerOneClickWhatsApp({ silentBackgroundOnly: true });
+    }
   };
 
   // Dedicated Standard A4 Invoice Print (Kept completely separate from Thermal Print)
-  const handlePrintA4Invoice = () => {
+  const handlePrintA4Invoice = (triggerSource: 'button' | 'ctrl+p' = 'button') => {
     const runA4Print = () => {
       const origTitle = document.title;
       document.title = `A4_Invoice_${docNumber || 'Invoice'}_${shopName}`.replace(/[\s/\\:]+/g, '_');
@@ -667,6 +679,15 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       }, 1000);
       setShareSuccessNotice(`Standard A4 Invoice sent to "${savedA4Printer}"`);
       setTimeout(() => setShareSuccessNotice(null), 4000);
+
+      if (
+        triggerSource === 'ctrl+p' &&
+        invoiceSettings.whatsappAutoSendOnCtrlP &&
+        canSendWhatsApp &&
+        normalizedCustomerWhatsApp.isValid
+      ) {
+        triggerOneClickWhatsApp({ silentBackgroundOnly: true });
+      }
     };
 
     if (format !== 'a4') {
@@ -679,9 +700,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
   const handlePrint = () => {
     if (format === 'a4') {
-      handlePrintA4Invoice();
+      handlePrintA4Invoice('button');
     } else {
-      handlePrintThermal80mm();
+      handlePrintThermal80mm('button');
     }
   };
 
@@ -886,6 +907,14 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   useEffect(() => {
     if (!sale && !repairTicket) return;
     const handleModalKeyDown = (e: KeyboardEvent) => {
+      if (emailModalOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setEmailModalOpen(false);
+        }
+        return;
+      }
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -896,10 +925,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         if (!canPrintThermal80 && !canPrintPdf) return;
         e.preventDefault();
         e.stopPropagation();
-        if (canPrintThermal80) {
+        if (format === 'a4' && canPrintPdf) {
+          handlePrintA4Invoice('ctrl+p');
+        } else if (canPrintThermal80) {
           handlePrintThermal80mm('ctrl+p');
         } else {
-          handlePrintA4Invoice();
+          handlePrintA4Invoice('ctrl+p');
         }
         return;
       }
@@ -1154,14 +1185,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const triggerOneClickWhatsApp = async (options?: {
     overridePhone?: string;
     isTestToShop?: boolean;
+    silentBackgroundOnly?: boolean;
   }) => {
     if (!canSendWhatsApp) {
-      setMissingPhoneWarning('WhatsApp Invoice Sending is disabled on this shop\'s current subscription plan.');
+      if (!options?.silentBackgroundOnly) {
+        setMissingPhoneWarning('WhatsApp Invoice Sending is disabled on this shop\'s current subscription plan.');
+      }
       return;
     }
     if (isSendingWhatsApp) return;
     setIsSendingWhatsApp(true);
-    setMissingPhoneWarning(null);
+    if (!options?.silentBackgroundOnly) {
+      setMissingPhoneWarning(null);
+    }
 
     try {
       const result = await executeOneClickWhatsAppSend({
@@ -1179,6 +1215,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         overridePhone: options?.overridePhone,
         isTestToShop: options?.isTestToShop,
         shopId: invoiceShopId,
+        silentBackgroundOnly: options?.silentBackgroundOnly,
         featureAccess: {
           allowSendInvoice: canSendWhatsApp,
           allowNormalText: canWhatsAppNormalText,
@@ -1189,13 +1226,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         },
       });
 
+      if (result.status === 'skipped_offline_qr') {
+        return;
+      }
+
       if (result.status === 'error') {
-        setMissingPhoneWarning(result.errorMessage || 'WhatsApp dispatch is restricted for this shop.');
+        if (!options?.silentBackgroundOnly) {
+          setMissingPhoneWarning(result.errorMessage || 'WhatsApp dispatch is restricted for this shop.');
+        }
         return;
       }
 
       if (result.status === 'missing_phone') {
-        // Requirement 18: If a customer has no WhatsApp/phone number, show a clear message instead of failing
+        if (options?.silentBackgroundOnly) return;
         const clearMsg =
           result.errorMessage ||
           `No WhatsApp or phone number is saved for "${customerName}". Please enter a valid WhatsApp number below to send this invoice.`;
@@ -1219,7 +1262,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         }
 
         const modeLabel =
-          result.record.deliveryMode === 'cloud_api_direct'
+          result.record.deliveryMode === 'desktop_qr_silent'
+            ? `WhatsApp PNG sent silently in background to ${result.record.recipientDisplay}!`
+            : result.record.deliveryMode === 'cloud_api_direct'
             ? `Sent directly via Official WhatsApp Cloud API to ${result.record.recipientDisplay}`
             : `WhatsApp chat opened for ${result.record.recipientDisplay} • Invoice PDF (${result.record.pdfFilename}) & Image prepared!`;
         setShareSuccessNotice(modeLabel);
@@ -1227,7 +1272,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       }
     } catch (err) {
       console.error('WhatsApp send error:', err);
-      setMissingPhoneWarning('Unable to prepare WhatsApp invoice. Please check the phone number and try again.');
+      if (!options?.silentBackgroundOnly) {
+        setMissingPhoneWarning('Unable to prepare WhatsApp invoice. Please check the phone number and try again.');
+      }
     } finally {
       setIsSendingWhatsApp(false);
     }
@@ -1639,6 +1686,19 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
               )}
             </div>
 
+            {/* Silent Background Email (PDF Attachment) Button */}
+            <button
+              type="button"
+              id="btn-send-invoice-email"
+              onClick={() => setEmailModalOpen(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
+              title="Send A4 PDF via Shop Email (silent background SMTP on Desktop App)"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Email (PDF)</span>
+              <span className="sm:hidden">Email</span>
+            </button>
+
             {/* Save as PDF Button */}
             {canPrintPdf && (
               <button
@@ -1671,7 +1731,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
               <button
                 type="button"
                 id="btn-print-a4-invoice"
-                onClick={handlePrintA4Invoice}
+                onClick={() => handlePrintA4Invoice('button')}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs transition-colors shadow-xs cursor-pointer border border-slate-600"
                 title={`Print Standard A4 Invoice on ${savedA4Printer}`}
               >
@@ -2035,7 +2095,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                     </span>
                   </div>
                   <p className="text-[11px] text-emerald-300/90 mt-0.5 truncate">
-                    {lastWhatsAppDispatch.deliveryMode === 'cloud_api_direct'
+                    {lastWhatsAppDispatch.deliveryMode === 'desktop_qr_silent'
+                      ? `Sent silently in background (PNG + message) via Desktop WhatsApp QR Linked Device (ID: ${lastWhatsAppDispatch.cloudApiMessageId || 'OK'}).`
+                      : lastWhatsAppDispatch.deliveryMode === 'cloud_api_direct'
                       ? `Sent directly via Official WhatsApp Business API (Message ID: ${lastWhatsAppDispatch.cloudApiMessageId}).`
                       : `Direct customer chat opened with pre-filled invoice message. PDF downloaded (${Math.max(1, Math.round(lastWhatsAppDispatch.pdfSizeBytes / 1024))} KB)${
                           lastWhatsAppDispatch.imageCopiedToClipboard
@@ -4251,6 +4313,38 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         isDeleting={isRemovingItem}
         onCancel={() => setItemIndexToRemove(null)}
         onConfirm={handleConfirmRemoveInvoiceItem}
+      />
+
+      <SendEmailModal
+        isOpen={emailModalOpen}
+        onClose={() => setEmailModalOpen(false)}
+        shopId={invoiceShopId || 'branch_1'}
+        shopName={shopName || 'QUICK BILL'}
+        shopEmail={shopEmail}
+        defaultToEmail={customerInfo?.email || ''}
+        recipientLabel="Customer"
+        subject={`${isSale ? (isVatEnabled ? 'Tax Invoice' : 'Sales Invoice') : 'Repair Ticket'} ${docNumber} — ${shopName || 'QUICK BILL'}`}
+        bodyText={`Dear ${customerName},\n\nPlease find attached your ${isSale ? 'Invoice' : 'Repair Ticket'} (${docNumber}).\n\nThank you for your business!\nRegards,\n${shopName || 'QUICK BILL'}`}
+        pdfFilename={`${isSale ? 'Invoice' : 'Repair'}_${docNumber || 'Document'}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+        generatePdf={() =>
+          generateInvoicePdfBlob({
+            sale,
+            repairTicket,
+            settings: invoiceSettings,
+            customerInfo,
+            customers: state.customers,
+            sales: state.sales,
+            salesmen: state.salesmen,
+            format: 'a4',
+            thermalRollWidth,
+            invoiceDateTime,
+            paymentInfo,
+          })
+        }
+        onSentSuccess={(toEmail) => {
+          setShareSuccessNotice(`Document PDF sent silently to ${toEmail}!`);
+          setTimeout(() => setShareSuccessNotice(null), 5000);
+        }}
       />
       </div>
     </div>,

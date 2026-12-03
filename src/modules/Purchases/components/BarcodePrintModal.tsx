@@ -24,6 +24,7 @@ import {
   getSavedBarcodeLabelSize,
   saveBarcodeLabelSizeToStorage,
   getSavedBarcodePrinter,
+  hasDirectDesktopPrintBridge,
 } from '../../../utils/thermalPrintService';
 
 export interface BarcodePrintItem {
@@ -370,8 +371,7 @@ export function printMasterBarcodeStickers(params: {
     `;
   });
 
-  doc.open();
-  doc.write(`
+  const fullHtml = `
     <!DOCTYPE html>
     <html>
     <head>
@@ -464,7 +464,7 @@ export function printMasterBarcodeStickers(params: {
         .barcode-wrapper svg {
           max-width: 100%;
           max-height: 100%;
-          object-contain: fit;
+          object-fit: contain;
         }
         .barcode-digits {
           font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -495,7 +495,41 @@ export function printMasterBarcodeStickers(params: {
       </script>
     </body>
     </html>
-  `);
+  `;
+
+  // Silent Direct Desktop Print inside Electron App (routes strictly to Barcode Label Printer)
+  const w = typeof window !== 'undefined' ? (window as any) : undefined;
+  const barcodePrinter = getSavedBarcodePrinter();
+  if (w && hasDirectDesktopPrintBridge() && typeof w.electronAPI?.printBarcode === 'function') {
+    const cleanDesktopHtml = fullHtml.replace(/<script>[\s\S]*?<\/script>/gi, '');
+    if (printIframe.parentNode) {
+      printIframe.parentNode.removeChild(printIframe);
+    }
+    void w.electronAPI
+      .printBarcode({
+        silent: true,
+        printBackground: true,
+        deviceName: barcodePrinter,
+        printerName: barcodePrinter,
+        printerType: 'barcode_label',
+        labelWidthMm: activeWidth,
+        labelHeightMm: activeHeight,
+        pageSize: {
+          width: Math.round(activeWidth * 1000),
+          height: Math.round(activeHeight * 1000),
+        },
+        margins: { marginType: 'none' },
+        htmlContent: cleanDesktopHtml,
+        jobTitle: jobTitle || `Barcode_Labels_${stickers.length}`,
+      })
+      .finally(() => {
+        onComplete?.();
+      });
+    return;
+  }
+
+  doc.open();
+  doc.write(fullHtml);
   doc.close();
 
   setTimeout(() => {

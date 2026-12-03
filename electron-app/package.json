@@ -1,0 +1,90 @@
+{
+  "name": "quick-bill-desktop",
+  "version": "1.0.0",
+  "description": "QUICK BILL Desktop POS — Silent Dual Printing, WhatsApp QR & Background Email",
+  "main": "main.cjs",
+  "author": "QUICK BILL",
+  "license": "PRIVATE",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win --publish never",
+    "build:portable": "electron-builder --win portable --publish never",
+    "build:setup": "electron-builder --win nsis --publish never"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "dotenv": "^17.2.3",
+    "electron-updater": "^6.3.9",
+    "express": "^4.21.2",
+    "nodemailer": "^6.10.0",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.quicklinephone.quickbill",
+    "productName": "QUICK BILL",
+    "copyright": "Copyright © QUICK BILL",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "whatsappBridge.cjs",
+      "emailBridge.cjs",
+      "desktop-release.config.json",
+      "assets/**/*",
+      "app-dist/**/*"
+    ],
+    "extraMetadata": {
+      "main": "main.cjs"
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "QUICK BILL",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico",
+      "artifactName": "QUICK-BILL-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "QUICK-BILL-Portable-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "YOUR_GITHUB_USERNAME",
+        "repo": "YOUR_GITHUB_REPO",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

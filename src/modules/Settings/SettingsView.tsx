@@ -29,8 +29,35 @@ import {
   Copy,
   HelpCircle,
   Sparkles,
+  Laptop,
+  Wifi,
+  LogOut,
+  Loader2,
+  Globe,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
+import {
+  isDesktopApp,
+  getDesktopInfo,
+  setDesktopRuntimePrefs,
+  checkDesktopUpdates,
+  installDesktopUpdate,
+  subscribeDesktopUpdates,
+  startDesktopWhatsAppQr,
+  getDesktopWhatsAppStatus,
+  disconnectDesktopWhatsApp,
+  subscribeDesktopWhatsAppEvents,
+  getDesktopEmailConfig,
+  saveDesktopEmailConfig,
+  testDesktopEmailConnection,
+  DesktopWhatsAppStatus,
+  DesktopUpdateStatus,
+  DesktopRuntimeInfo,
+} from '../../services/desktopBridgeService';
+import {
+  getConfiguredGithubRepo,
+  saveConfiguredGithubRepo,
+} from '../../config/desktopRelease';
 import { setUserPasscode, setShopPasscode } from '../../services/passcodeService';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 import { ReadOnlyShopLicenseCard } from '../../components/common/ReadOnlyShopLicenseCard';
@@ -326,6 +353,42 @@ export const SettingsView: React.FC = () => {
   });
   const [customMsgSavedNotice, setCustomMsgSavedNotice] = useState<boolean>(false);
 
+  // Desktop PC Auto-Send WhatsApp PNG on Ctrl+P & Live QR Session State
+  const desktopMode = isDesktopApp();
+  const [whatsappAutoSendOnCtrlP, setWhatsappAutoSendOnCtrlP] = useState<boolean>(
+    Boolean(initialConfig.whatsappAutoSendOnCtrlP)
+  );
+  const [desktopWaStatus, setDesktopWaStatus] = useState<DesktopWhatsAppStatus | null>(null);
+  const [desktopWaBusy, setDesktopWaBusy] = useState<boolean>(false);
+
+  // Shop Details Silent Background Email (SMTP / Gmail App Password stored locally on PC)
+  const [smtpEnabled, setSmtpEnabled] = useState<boolean>(Boolean(initialConfig.smtpEnabled));
+  const [smtpProvider, setSmtpProvider] = useState<'gmail' | 'custom'>(
+    initialConfig.smtpProvider || 'gmail'
+  );
+  const [smtpEmail, setSmtpEmail] = useState<string>(
+    initialConfig.smtpEmail || initialConfig.email || currentShop?.email || ''
+  );
+  const [smtpHost, setSmtpHost] = useState<string>(initialConfig.smtpHost || 'smtp.gmail.com');
+  const [smtpPort, setSmtpPort] = useState<string>(String(initialConfig.smtpPort || 465));
+  const [smtpSecure, setSmtpSecure] = useState<boolean>(initialConfig.smtpSecure !== false);
+  const [smtpFromName, setSmtpFromName] = useState<string>(
+    initialConfig.smtpFromName || initialConfig.shopName || currentShop?.name || 'QUICK BILL'
+  );
+  const [smtpPassword, setSmtpPassword] = useState<string>('');
+  const [desktopHasSavedSmtpPass, setDesktopHasSavedSmtpPass] = useState<boolean>(false);
+  const [smtpFeedback, setSmtpFeedback] = useState<{ type: 'success' | 'error'; msg: string } | null>(null);
+  const [smtpBusy, setSmtpBusy] = useState<boolean>(false);
+
+  // Desktop Release Repo & GitHub Auto-Update State
+  const [desktopReleaseRepo, setDesktopReleaseRepo] = useState<string>(
+    () => initialConfig.desktopReleaseRepo || getConfiguredGithubRepo() || ''
+  );
+  const [desktopLiveWebUrl, setDesktopLiveWebUrl] = useState<string>('');
+  const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
+  const [desktopUpdateStatus, setDesktopUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [desktopUpdateFeedback, setDesktopUpdateFeedback] = useState<string | null>(null);
+
   // Feedback State
   const [savedSuccess, setSavedSuccess] = useState(false);
 
@@ -426,7 +489,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}_${currentSettings.whatsappAutoSendOnCtrlP}_${currentSettings.smtpEmail || ''}_${currentSettings.desktopReleaseRepo || ''}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -501,8 +564,198 @@ export const SettingsView: React.FC = () => {
       setWhatsappInstagram(parsed.instaInputValue);
       setWhatsappLocation(parsed.locInputValue);
     }
+    setWhatsappAutoSendOnCtrlP(Boolean(config.whatsappAutoSendOnCtrlP));
+    setSmtpEnabled(Boolean(config.smtpEnabled));
+    setSmtpProvider(config.smtpProvider || 'gmail');
+    setSmtpEmail(config.smtpEmail || config.email || branch?.email || '');
+    setSmtpHost(config.smtpHost || 'smtp.gmail.com');
+    setSmtpPort(String(config.smtpPort || 465));
+    setSmtpSecure(config.smtpSecure !== false);
+    setSmtpFromName(config.smtpFromName || config.shopName || branch?.name || 'QUICK BILL');
+    if (config.desktopReleaseRepo) {
+      setDesktopReleaseRepo(config.desktopReleaseRepo);
+      saveConfiguredGithubRepo(config.desktopReleaseRepo);
+    }
     setAiExtractionConfig(normalizeAiExtractionSettings(config.aiExtractionConfig));
   }, [selectedShopId, settingsVersion]);
+
+  // Desktop WhatsApp QR status subscription (PC Only)
+  useEffect(() => {
+    if (!desktopMode) return;
+    const targetShop = selectedShopId || 'branch_1';
+    getDesktopWhatsAppStatus(targetShop).then((st) => {
+      if (st) setDesktopWaStatus(st);
+    });
+    const unsubWa = subscribeDesktopWhatsAppEvents((st) => {
+      if (!st?.shopId || st.shopId === targetShop) {
+        setDesktopWaStatus(st);
+        setDesktopWaBusy(false);
+      }
+    });
+    return () => unsubWa();
+  }, [desktopMode, selectedShopId]);
+
+  // Desktop Email config & Runtime Update Info loader (PC Only)
+  useEffect(() => {
+    if (!desktopMode) return;
+    const targetShop = selectedShopId || 'branch_1';
+    getDesktopEmailConfig(targetShop).then((cfg) => {
+      if (!cfg) return;
+      setDesktopHasSavedSmtpPass(Boolean(cfg.hasPassword));
+      if (cfg.user) setSmtpEmail((prev) => prev || cfg.user);
+      if (cfg.host) setSmtpHost(cfg.host);
+      if (cfg.port) setSmtpPort(String(cfg.port));
+      setSmtpSecure(cfg.secure !== false);
+      setSmtpProvider(cfg.provider || 'gmail');
+      if (cfg.fromName) setSmtpFromName(cfg.fromName);
+    });
+    getDesktopInfo().then((info) => {
+      if (!info) return;
+      setDesktopInfo(info);
+      setDesktopUpdateStatus(info.updateStatus);
+      setDesktopLiveWebUrl(info.liveWebUrl || '');
+      if (info.githubOwner && info.githubRepo && !info.githubOwner.includes('YOUR_GITHUB')) {
+        const fullRepo = `${info.githubOwner}/${info.githubRepo}`;
+        setDesktopReleaseRepo((prev) => prev || fullRepo);
+      }
+    });
+    const unsubUpd = subscribeDesktopUpdates((st) => {
+      setDesktopUpdateStatus(st);
+    });
+    return () => unsubUpd();
+  }, [desktopMode, selectedShopId]);
+
+  const handleConnectDesktopWhatsApp = async () => {
+    if (!desktopMode) return;
+    setDesktopWaBusy(true);
+    try {
+      const st = await startDesktopWhatsAppQr(selectedShopId || 'branch_1');
+      if (st) setDesktopWaStatus(st);
+    } finally {
+      setDesktopWaBusy(false);
+    }
+  };
+
+  const handleDisconnectDesktopWhatsApp = async () => {
+    if (!desktopMode) return;
+    setDesktopWaBusy(true);
+    try {
+      const st = await disconnectDesktopWhatsApp(selectedShopId || 'branch_1');
+      if (st) setDesktopWaStatus(st);
+    } finally {
+      setDesktopWaBusy(false);
+    }
+  };
+
+  const handleSaveAndTestSmtp = async (runTest: boolean) => {
+    setSmtpFeedback(null);
+    const cleanSender = (smtpEmail || email).trim();
+    if (!cleanSender) {
+      setSmtpFeedback({ type: 'error', msg: 'Please enter the shop Gmail / SMTP sender email address.' });
+      return;
+    }
+
+    const host = smtpProvider === 'gmail' ? 'smtp.gmail.com' : (smtpHost.trim() || 'smtp.gmail.com');
+    const port = smtpProvider === 'gmail' ? 465 : (parseInt(smtpPort, 10) || 465);
+    const secure = smtpProvider === 'gmail' ? true : smtpSecure;
+    const fromName = (smtpFromName || shopName || 'QUICK BILL').trim();
+
+    storage.updateSettings(
+      {
+        smtpEnabled: true,
+        smtpProvider,
+        smtpEmail: cleanSender,
+        smtpHost: host,
+        smtpPort: port,
+        smtpSecure: secure,
+        smtpFromName: fromName,
+      },
+      selectedShopId
+    );
+    setSmtpEnabled(true);
+
+    if (!desktopMode) {
+      setSmtpFeedback({
+        type: 'success',
+        msg: 'Sender SMTP address & host saved for this shop. Enter the Gmail App Password inside the QUICK BILL Windows Desktop App to enable silent background PDF emailing.',
+      });
+      return;
+    }
+
+    if (!smtpPassword.trim() && !desktopHasSavedSmtpPass) {
+      setSmtpFeedback({
+        type: 'error',
+        msg: 'Please enter your Gmail App Password / SMTP password (stored encrypted on this PC only).',
+      });
+      return;
+    }
+
+    setSmtpBusy(true);
+    try {
+      const saved = await saveDesktopEmailConfig({
+        shopId: selectedShopId || 'branch_1',
+        provider: smtpProvider,
+        host,
+        port,
+        secure,
+        user: cleanSender,
+        password: smtpPassword.trim() || undefined,
+        fromName,
+      });
+      if (saved?.hasPassword) setDesktopHasSavedSmtpPass(true);
+      setSmtpPassword('');
+
+      if (runTest) {
+        const testRes = await testDesktopEmailConnection({ shopId: selectedShopId || 'branch_1' });
+        if (!testRes.success) {
+          setSmtpFeedback({
+            type: 'error',
+            msg: `SMTP Connection Failed: ${testRes.error || 'Check email and App Password.'}`,
+          });
+          return;
+        }
+        setSmtpFeedback({
+          type: 'success',
+          msg: `SMTP verified & encrypted locally on this PC! Silent PDF emails will send from ${cleanSender}.`,
+        });
+      } else {
+        setSmtpFeedback({
+          type: 'success',
+          msg: `Email settings encrypted & saved on this PC for ${cleanSender}.`,
+        });
+      }
+    } finally {
+      setSmtpBusy(false);
+    }
+  };
+
+  const handleSaveDesktopRepoConfig = async () => {
+    const cleanRepo = saveConfiguredGithubRepo(desktopReleaseRepo);
+    setDesktopReleaseRepo(cleanRepo);
+    storage.updateSettings({ desktopReleaseRepo: cleanRepo }, selectedShopId);
+    if (desktopMode) {
+      const [owner = '', repo = ''] = cleanRepo.split('/');
+      await setDesktopRuntimePrefs({
+        githubOwner: owner,
+        githubRepo: repo,
+        liveWebUrl: desktopLiveWebUrl.trim(),
+      });
+    }
+    setDesktopUpdateFeedback('GitHub Release & Desktop App preferences saved!');
+    setTimeout(() => setDesktopUpdateFeedback(null), 4000);
+  };
+
+  const handleCheckDesktopUpdates = async () => {
+    setDesktopUpdateFeedback(null);
+    const res = await checkDesktopUpdates();
+    if (!res.ok) {
+      setDesktopUpdateFeedback(res.error || 'Could not check updates.');
+    } else if (res.status?.error) {
+      setDesktopUpdateFeedback(res.status.error);
+    } else {
+      setDesktopUpdateFeedback('Checking GitHub Releases for newer Windows installer...');
+    }
+  };
 
   // Handle Logo File Upload with safe canvas resizing for optimal storage footprint
   const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -837,6 +1090,15 @@ export const SettingsView: React.FC = () => {
       whatsappCustomMessage: whatsappCustomMessage.trim(),
       whatsappInstagram: whatsappInstagram.trim(),
       whatsappLocation: whatsappLocation.trim(),
+      whatsappAutoSendOnCtrlP,
+      smtpEnabled,
+      smtpProvider,
+      smtpEmail: (smtpEmail || email).trim(),
+      smtpHost: smtpProvider === 'gmail' ? 'smtp.gmail.com' : smtpHost.trim(),
+      smtpPort: smtpProvider === 'gmail' ? 465 : (parseInt(smtpPort, 10) || 465),
+      smtpSecure: smtpProvider === 'gmail' ? true : smtpSecure,
+      smtpFromName: (smtpFromName || cleanShopName).trim(),
+      desktopReleaseRepo: saveConfiguredGithubRepo(desktopReleaseRepo),
       aiExtractionConfig: isAdmin
         ? normalizeAiExtractionSettings(aiExtractionConfig)
         : (currentConfig.aiExtractionConfig || normalizeAiExtractionSettings(aiExtractionConfig)),
@@ -1325,6 +1587,263 @@ export const SettingsView: React.FC = () => {
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono font-bold text-slate-900 focus:outline-hidden focus:border-blue-500"
               />
             </div>
+          </div>
+        </div>
+
+        {/* 3. Silent Background Email Setup (Shop SMTP / Gmail App Password) */}
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Mail className="w-4 h-4 text-sky-600" />
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Silent Background Email Setup (PDF Attachments)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Send Sale Invoices, Tax Invoices, Repair Tickets &amp; Purchase Orders as PDF attachments directly from your Shop Email with zero popup window.
+                </p>
+              </div>
+            </div>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                desktopMode && desktopHasSavedSmtpPass
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              {desktopMode
+                ? desktopHasSavedSmtpPass
+                  ? 'Desktop SMTP Connected'
+                  : 'Password Needed on PC'
+                : 'Desktop App Required for Silent Send'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Email Provider</label>
+              <select
+                value={smtpProvider}
+                onChange={(e) => {
+                  const val = e.target.value as 'gmail' | 'custom';
+                  setSmtpProvider(val);
+                  if (val === 'gmail') {
+                    setSmtpHost('smtp.gmail.com');
+                    setSmtpPort('465');
+                    setSmtpSecure(true);
+                  }
+                }}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl bg-white font-semibold text-slate-900"
+              >
+                <option value="gmail">Gmail (Google App Password — Recommended)</option>
+                <option value="custom">Custom SMTP Server</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Sender Shop Email Address *
+              </label>
+              <input
+                type="email"
+                value={smtpEmail}
+                onChange={(e) => setSmtpEmail(e.target.value)}
+                placeholder={email || 'quickline@gmail.com'}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-medium text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">Sender Display Name</label>
+              <input
+                type="text"
+                value={smtpFromName}
+                onChange={(e) => setSmtpFromName(e.target.value)}
+                placeholder={shopName || 'QUICK BILL'}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                {smtpProvider === 'gmail' ? 'Gmail 16-Character App Password' : 'SMTP Password'}
+                {desktopHasSavedSmtpPass && ' (Saved Encrypted — Leave blank to keep)'}
+              </label>
+              <input
+                type="password"
+                value={smtpPassword}
+                onChange={(e) => setSmtpPassword(e.target.value)}
+                placeholder={desktopHasSavedSmtpPass ? '••••••••••••••••' : 'xxxx xxxx xxxx xxxx'}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+              />
+            </div>
+
+            {smtpProvider === 'custom' && (
+              <>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">SMTP Host</label>
+                  <input
+                    type="text"
+                    value={smtpHost}
+                    onChange={(e) => setSmtpHost(e.target.value)}
+                    placeholder="smtp.yourdomain.com"
+                    className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+                  />
+                </div>
+                <div className="flex items-end gap-3">
+                  <div className="flex-1">
+                    <label className="block font-semibold text-slate-700 mb-1">Port</label>
+                    <input
+                      type="number"
+                      value={smtpPort}
+                      onChange={(e) => setSmtpPort(e.target.value)}
+                      className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 pb-2.5 font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={smtpSecure}
+                      onChange={(e) => setSmtpSecure(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-sky-600"
+                    />
+                    <span>SSL/TLS</span>
+                  </label>
+                </div>
+              </>
+            )}
+          </div>
+
+          {smtpFeedback && (
+            <div
+              className={`p-3 rounded-xl text-xs font-semibold flex items-start gap-2 border ${
+                smtpFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              {smtpFeedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              )}
+              <span>{smtpFeedback.msg}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+            <span className="text-[11px] text-slate-500">
+              Security: Passwords are encrypted locally via Windows DPAPI &amp; never uploaded to Firestore.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={smtpBusy || !canModifySettings}
+                onClick={() => handleSaveAndTestSmtp(true)}
+                className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                {smtpBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                <span>{desktopMode ? 'Save & Test Email Connection' : 'Save Sender Email'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 4. Windows Desktop App & GitHub Auto-Update */}
+        <div className="bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex items-center gap-2">
+              <Laptop className="w-4 h-4 text-indigo-600" />
+              <div>
+                <h3 className="font-bold text-sm text-slate-900">
+                  Windows Desktop App (.exe) &amp; GitHub Auto-Update
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Link your GitHub repository so the Login Page Download Button &amp; Desktop App Auto-Updater pull official releases directly.
+                </p>
+              </div>
+            </div>
+            {desktopInfo && (
+              <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 font-mono text-[11px] font-bold">
+                Desktop v{desktopInfo.version}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                GitHub Releases Repository (owner/repo)
+              </label>
+              <input
+                type="text"
+                value={desktopReleaseRepo}
+                onChange={(e) => setDesktopReleaseRepo(e.target.value)}
+                placeholder="e.g. yourname/quick-bill-pos"
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+              />
+            </div>
+
+            {desktopMode && (
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Live Cloudflare Web URL (Optional Auto-Sync)
+                </label>
+                <div className="relative">
+                  <input
+                    type="url"
+                    value={desktopLiveWebUrl}
+                    onChange={(e) => setDesktopLiveWebUrl(e.target.value)}
+                    placeholder="https://your-site.pages.dev"
+                    className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+                  />
+                  <Globe className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {desktopUpdateFeedback && (
+            <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-semibold">
+              {desktopUpdateFeedback}
+            </div>
+          )}
+
+          {desktopMode && desktopUpdateStatus?.downloaded && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center justify-between gap-2">
+              <span className="font-bold">
+                Update v{desktopUpdateStatus.latestVersion} downloaded and ready to install!
+              </span>
+              <button
+                type="button"
+                onClick={() => installDesktopUpdate()}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+              >
+                Restart &amp; Install
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 text-xs">
+            {desktopMode && (
+              <button
+                type="button"
+                onClick={handleCheckDesktopUpdates}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${desktopUpdateStatus?.checking ? 'animate-spin' : ''}`} />
+                <span>{desktopUpdateStatus?.checking ? 'Checking...' : 'Check for Desktop Updates'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!canModifySettings}
+              onClick={handleSaveDesktopRepoConfig}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>Save Desktop Update Settings</span>
+            </button>
           </div>
         </div>
       </div>
@@ -2836,12 +3355,145 @@ export const SettingsView: React.FC = () => {
               <MessageCircle className="w-4 h-4 text-emerald-600 fill-current" />
               <div>
                 <h3 className="font-bold text-sm text-slate-900">
-                  One-Click WhatsApp Invoice Workflow &amp; Official Business API
+                  One-Click WhatsApp Invoice Workflow &amp; Desktop QR Auto-Send
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Automatically uses each customer&apos;s saved WhatsApp number with generated Invoice PDF &amp; clear Invoice Image.
+                  Connect WhatsApp via QR scan in the Windows Desktop App for silent background PNG delivery on Ctrl+P. Web &amp; Mobile keep Ctrl+V PNG / Share.
                 </p>
               </div>
+            </div>
+          </div>
+
+          {/* Desktop PC WhatsApp QR Linked Device + Ctrl+P Silent Background PNG Card */}
+          <div className="p-4 rounded-2xl bg-slate-900 text-white border border-slate-800 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/30 shrink-0">
+                  <QrCode className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="font-bold text-sm flex items-center gap-2 flex-wrap">
+                    <span>PC Desktop WhatsApp Linked Device (QR Scan)</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        desktopMode && desktopWaStatus?.connected
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                          : 'bg-slate-800 text-slate-300 border border-slate-700'
+                      }`}
+                    >
+                      {desktopMode
+                        ? desktopWaStatus?.connected
+                          ? `Connected${desktopWaStatus.phone ? `: +${desktopWaStatus.phone}` : ''}`
+                          : desktopWaStatus?.state === 'qr_ready'
+                          ? 'Scan QR Below'
+                          : desktopWaStatus?.state === 'connecting'
+                          ? 'Connecting...'
+                          : 'Disconnected'
+                        : 'Browser Mode (Use Ctrl+V PNG)'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {desktopMode
+                      ? 'Scan QR once from WhatsApp Mobile → Linked Devices → Link a Device. Session stays saved on this PC.'
+                      : 'Silent background QR WhatsApp runs inside the QUICK BILL Windows Desktop App (.exe). Mobile & Web browsers safely continue using Ctrl+V PNG & direct chat.'}
+                  </p>
+                </div>
+              </div>
+
+              {desktopMode && (
+                <div className="flex items-center gap-2">
+                  {desktopWaStatus?.connected ? (
+                    <button
+                      type="button"
+                      disabled={desktopWaBusy}
+                      onClick={handleDisconnectDesktopWhatsApp}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Disconnect</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={desktopWaBusy}
+                      onClick={handleConnectDesktopWhatsApp}
+                      className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
+                    >
+                      {desktopWaBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <QrCode className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {desktopWaStatus?.qrDataUrl ? 'Refresh QR Code' : 'Generate WhatsApp QR'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {desktopMode && desktopWaStatus?.lastError && (
+              <div className="p-2.5 rounded-xl bg-rose-950/70 border border-rose-800 text-rose-200 text-[11px] font-semibold">
+                {desktopWaStatus.lastError}
+              </div>
+            )}
+
+            {desktopMode && !desktopWaStatus?.connected && desktopWaStatus?.qrDataUrl && (
+              <div className="p-4 rounded-xl bg-white text-slate-900 flex flex-col sm:flex-row items-center gap-4">
+                <img
+                  src={desktopWaStatus.qrDataUrl}
+                  alt="Scan WhatsApp Linked Device QR"
+                  className="w-44 h-44 rounded-lg border border-slate-200 shrink-0"
+                />
+                <div className="space-y-1.5">
+                  <div className="font-bold text-sm text-slate-900">
+                    Scan with WhatsApp on Your Phone
+                  </div>
+                  <ol className="list-decimal list-inside text-[11.5px] text-slate-600 space-y-1">
+                    <li>Open WhatsApp on your mobile phone.</li>
+                    <li>Tap <strong>Settings / Menu (⋮) → Linked Devices → Link a Device</strong>.</li>
+                    <li>Point your camera at this QR code.</li>
+                  </ol>
+                </div>
+              </div>
+            )}
+
+            {desktopMode && desktopWaStatus?.connected && (
+              <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-700/60 flex items-center justify-between gap-2 text-emerald-100">
+                <div className="flex items-center gap-2">
+                  <Wifi className="w-4 h-4 text-emerald-400" />
+                  <span>
+                    Active Session: <strong>{desktopWaStatus.pushName || 'Shop WhatsApp'}</strong>{' '}
+                    {desktopWaStatus.phone && `(+${desktopWaStatus.phone})`}
+                  </span>
+                </div>
+                <span className="text-[10px] font-bold uppercase text-emerald-300">
+                  Ready for Silent Background PNG
+                </span>
+              </div>
+            )}
+
+            {/* Auto-send WhatsApp PNG on Ctrl+P Toggle */}
+            <div className="p-3.5 rounded-xl bg-slate-800/80 border border-slate-700 flex items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-white flex items-center gap-1.5">
+                  <span>Auto-Send WhatsApp PNG on Ctrl+P (Desktop PC)</span>
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  When pressing <strong>Ctrl+P</strong> on Sale Invoice, Tax Invoice, Repair Ticket, or Purchase Order (with customer/supplier phone saved), automatically sends the invoice PNG &amp; message silently in the background via connected WhatsApp QR.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={whatsappAutoSendOnCtrlP}
+                onChange={(e) => {
+                  const nextVal = e.target.checked;
+                  setWhatsappAutoSendOnCtrlP(nextVal);
+                  storage.updateSettings({ whatsappAutoSendOnCtrlP: nextVal }, selectedShopId);
+                }}
+                className="h-4 w-4 rounded border-slate-500 text-emerald-500 focus:ring-emerald-500 shrink-0 cursor-pointer"
+              />
             </div>
           </div>
 

@@ -1,8 +1,9 @@
-import { Sale, PurchaseOrder, RepairTicket, StoreSettings, Customer, Salesman } from '../types';
+import { Sale, PurchaseOrder, RepairTicket, StoreSettings, Customer, Salesman, Supplier } from '../types';
 import { storage, formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
 import { formatTime12h, getCurrentTime12h, sanitizeCustomerNotes } from './dateUtils';
 import {
   generateInvoicePdfBlob,
+  generatePurchasePdfBlob,
   downloadPdfBlob,
   openExternalUrlSafely,
   resolveInvoiceStaffName,
@@ -19,6 +20,12 @@ import {
   resolveSaleVatPresentation,
 } from './invoiceDiscountSummary';
 import { normalizeVatRatePercent } from './consignmentVat';
+import {
+  isDesktopApp,
+  getDesktopWhatsAppStatus,
+  sendDesktopWhatsAppPng,
+  blobToBase64DataUrl,
+} from '../services/desktopBridgeService';
 
 /**
  * Official Shop Test WhatsApp Number (Requirements 14 & 15):
@@ -44,7 +51,7 @@ export interface WhatsAppDispatchRecord {
   recipientDisplay: string;
   recipientDigits: string;
   isTestToShop: boolean;
-  deliveryMode: 'cloud_api_direct' | 'one_click_chat_with_pdf' | 'web_share_files';
+  deliveryMode: 'desktop_qr_silent' | 'cloud_api_direct' | 'one_click_chat_with_pdf' | 'web_share_files';
   pdfFilename: string;
   pdfSizeBytes: number;
   imagePrepared: boolean;
@@ -154,6 +161,31 @@ export function resolveCustomerWhatsAppPhone(
   }
 
   return directPhone || '';
+}
+
+export function resolveSupplierWhatsAppPhone(
+  purchase?: PurchaseOrder | null,
+  supplierInfo?: Supplier | null,
+  suppliersList?: Supplier[]
+): string {
+  if (supplierInfo?.phone && supplierInfo.phone.replace(/\D/g, '').length >= 7) {
+    return supplierInfo.phone.trim();
+  }
+  if (purchase && suppliersList && suppliersList.length > 0) {
+    const targetId = purchase.supplierId;
+    const targetName = (purchase.supplierName || purchase.supplier || '').trim().toLowerCase();
+    const matched = suppliersList.find(
+      (s) =>
+        (targetId && s.id === targetId) ||
+        (targetName &&
+          ((s.companyName || '').trim().toLowerCase() === targetName ||
+            (s.name || '').trim().toLowerCase() === targetName))
+    );
+    if (matched?.phone && matched.phone.replace(/\D/g, '').length >= 7) {
+      return matched.phone.trim();
+    }
+  }
+  return '';
 }
 
 export interface WhatsAppCustomMessageParts {
@@ -848,9 +880,11 @@ function drawCanvasShieldCheckIcon(
  */
 export async function generateInvoiceImageBlob(params: {
   sale?: Sale | null;
+  purchase?: PurchaseOrder | null;
   repairTicket?: RepairTicket | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
+  supplierInfo?: Supplier | null;
   customersList?: Customer[];
   salesList?: Sale[];
   salesmenList?: Salesman[];
@@ -862,9 +896,11 @@ export async function generateInvoiceImageBlob(params: {
   try {
     const {
       sale,
+      purchase,
       repairTicket,
       settings,
       customerInfo,
+      supplierInfo,
       customersList,
       salesList,
       salesmenList,
@@ -872,6 +908,7 @@ export async function generateInvoiceImageBlob(params: {
       paymentInfo,
     } = params;
     const isSale = !!sale;
+    const isPurchase = !sale && !repairTicket && !!purchase;
     const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customersList, salesList);
     const isRepairSale = Boolean(isSale && sale && sale.invoiceType === 'repair');
     const staffName = isSale ? resolveInvoiceStaffName(sale, salesmenList) : '';
@@ -884,6 +921,8 @@ export async function generateInvoiceImageBlob(params: {
     const saleVatPresentation = resolveSaleVatPresentation(sale, settings);
     const isVatEnabled = isSale
       ? saleVatPresentation.isVatApplied
+      : isPurchase
+      ? Number(purchase?.taxAmount || 0) > 0 || settings?.vatEnabled !== false
       : settings?.vatEnabled !== false && settings?.enableVat !== false;
     const shopVatNumber = isVatEnabled ? (settings?.vatNumber || '').trim() : '';
     const baseConfiguredTaxRate = normalizeVatRatePercent(settings?.taxRate ?? 10) || 10;
@@ -892,10 +931,24 @@ export async function generateInvoiceImageBlob(params: {
       : isVatEnabled
       ? baseConfiguredTaxRate
       : 0;
-    const docNumber = (isSale ? sale?.invoiceNumber : repairTicket?.ticketNumber) || 'INV-000';
+    const docNumber =
+      (isSale
+        ? sale?.invoiceNumber
+        : isPurchase
+        ? purchase?.purchaseNumber
+        : repairTicket?.ticketNumber) || 'INV-000';
     const customerName =
-      (isSale ? sale?.customerName : repairTicket?.customerName) || 'Walk-in Customer';
-    const customerPhone = (isSale ? sale?.customerPhone : repairTicket?.customerPhone) || '';
+      (isSale
+        ? sale?.customerName
+        : isPurchase
+        ? purchase?.supplierName || supplierInfo?.companyName || supplierInfo?.name || 'Supplier'
+        : repairTicket?.customerName) || 'Walk-in Customer';
+    const customerPhone =
+      (isSale
+        ? sale?.customerPhone
+        : isPurchase
+        ? supplierInfo?.phone || ''
+        : repairTicket?.customerPhone) || '';
 
     // Only the text entered in the existing Terms & Conditions and Footer/Return Policy boxes
     const shopFooterText = (
@@ -1174,6 +1227,8 @@ export async function generateInvoiceImageBlob(params: {
           : isVatEnabled
           ? 'TAX INVOICE / فاتورة ضريبية'
           : 'SALES INVOICE / فاتورة مبيعات'
+        : isPurchase
+        ? 'PURCHASE ORDER / فاتورة مشتريات'
         : 'REPAIR JOB INVOICE / سند صيانة';
 
       if (!dryRun) {
@@ -1208,12 +1263,15 @@ export async function generateInvoiceImageBlob(params: {
         ry += 19;
       };
 
-      drawHeaderMetaLine('Invoice Number:', docNumber, true);
+      drawHeaderMetaLine(isPurchase ? 'Purchase No:' : 'Invoice Number:', docNumber, true);
+      if (isPurchase && purchase?.supplierInvoiceNo) {
+        drawHeaderMetaLine('Supplier Inv #:', purchase.supplierInvoiceNo, true);
+      }
       if (isRepairSale && sale?.repairTicketNumber) {
         drawHeaderMetaLine('Repair Ticket ID:', sale.repairTicketNumber, true);
       }
-      drawHeaderMetaLine('Invoice Date:', invoiceDateTime.date);
-      drawHeaderMetaLine('Invoice Time:', formatTime12h(invoiceDateTime.time, invoiceDateTime.time));
+      drawHeaderMetaLine(isPurchase ? 'Purchase Date:' : 'Invoice Date:', invoiceDateTime.date);
+      drawHeaderMetaLine(isPurchase ? 'Time:' : 'Invoice Time:', formatTime12h(invoiceDateTime.time, invoiceDateTime.time));
       if (isSale && sale) {
         drawHeaderMetaLine('Staff / Salesman:', staffName, true);
       }
@@ -1229,8 +1287,9 @@ export async function generateInvoiceImageBlob(params: {
       ctx.font = '700 14px Inter, system-ui, sans-serif';
       const custNameLines = wrapCanvasMultilineText(ctx, customerName, cardW - 28);
       ctx.font = '400 11.5px Inter, system-ui, sans-serif';
-      const custAddrLines = customerInfo?.address
-        ? wrapCanvasMultilineText(ctx, `Address: ${customerInfo.address}`, cardW - 28)
+      const resolvedLeftAddr = isPurchase ? supplierInfo?.address : customerInfo?.address;
+      const custAddrLines = resolvedLeftAddr
+        ? wrapCanvasMultilineText(ctx, `Address: ${resolvedLeftAddr}`, cardW - 28)
         : [];
       ctx.font = '600 11.5px Inter, system-ui, sans-serif';
       const payChannelLines = wrapCanvasMultilineText(ctx, paymentInfo.label, cardW - 125);
@@ -1258,7 +1317,13 @@ export async function generateInvoiceImageBlob(params: {
         drawCanvasUserIcon(ctx, leftCardX + 19, y + 18, 6, theme.primaryTextHex);
         ctx.fillStyle = theme.primaryTextHex;
         ctx.font = '700 10.5px Inter, system-ui, sans-serif';
-        ctx.fillText('BILLED TO / CUSTOMER INFORMATION (بيانات العميل)', leftCardX + 31, y + 22);
+        ctx.fillText(
+          isPurchase
+            ? 'SUPPLIER INFORMATION (بيانات المورد)'
+            : 'BILLED TO / CUSTOMER INFORMATION (بيانات العميل)',
+          leftCardX + 31,
+          y + 22
+        );
 
         let cy = y + 43;
         ctx.fillStyle = '#0f172a';
@@ -1271,14 +1336,18 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillStyle = '#334155';
         ctx.font = '500 11.5px monospace';
         ctx.fillText(
-          `Phone: ${customerPhone || 'N/A (Walk-in Counter)'}`,
+          `Phone: ${customerPhone || (isPurchase ? 'Not Provided' : 'N/A (Walk-in Counter)')}`,
           leftCardX + 14,
           cy
         );
         cy += 17;
 
-        if (customerInfo?.cprNumber) {
+        if (!isPurchase && customerInfo?.cprNumber) {
           ctx.fillText(`CPR No: ${customerInfo.cprNumber}`, leftCardX + 14, cy);
+          cy += 17;
+        }
+        if (isPurchase && purchase?.supplierInvoiceNo) {
+          ctx.fillText(`Supplier Inv #: ${purchase.supplierInvoiceNo}`, leftCardX + 14, cy);
           cy += 17;
         }
         if (custAddrLines.length > 0) {
@@ -1299,7 +1368,9 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillStyle = '#64748b';
         ctx.font = '500 11px Inter, system-ui, sans-serif';
         ctx.fillText(
-          `Customer Account: ${customerInfo ? 'Registered Customer' : 'Retail Walk-in (Bahrain)'}`,
+          isPurchase
+            ? `Supplier Account: ${supplierInfo ? 'Registered Supplier' : 'Purchase Order'}`
+            : `Customer Account: ${customerInfo ? 'Registered Customer' : 'Retail Walk-in (Bahrain)'}`,
           leftCardX + 14,
           y + overviewCardH - 9
         );
@@ -1320,7 +1391,7 @@ export async function generateInvoiceImageBlob(params: {
         let rcy = y + 43;
         ctx.fillStyle = '#64748b';
         ctx.font = '400 11.5px Inter, system-ui, sans-serif';
-        ctx.fillText('Invoice Status:', rightCardX + 14, rcy);
+        ctx.fillText(isPurchase ? 'Voucher Status:' : 'Invoice Status:', rightCardX + 14, rcy);
 
         const statusText =
           isSale && sale
@@ -1329,6 +1400,12 @@ export async function generateInvoiceImageBlob(params: {
               : sale.dueAmount > 0
               ? 'PARTIAL DUE / رصيد متبقي'
               : 'FULLY SETTLED / مدفوع بالكامل'
+            : isPurchase && purchase
+            ? purchase.paymentStatus === 'paid'
+              ? 'PAID IN FULL / مدفوع بالكامل'
+              : purchase.paymentStatus === 'partial'
+              ? 'PARTIAL DUE / رصيد متبقي'
+              : 'CREDIT DUE / آجل'
             : repairTicket && repairTicket.balanceDue > 0
             ? 'ADVANCE PAID / عربون'
             : 'SETTLED / مدفوع';
@@ -1340,6 +1417,7 @@ export async function generateInvoiceImageBlob(params: {
           ctx.fillStyle = '#ffe4e6';
         } else if (
           (isSale && sale && sale.dueAmount > 0) ||
+          (isPurchase && purchase && purchase.dueAmount > 0) ||
           (repairTicket && repairTicket.balanceDue > 0)
         ) {
           ctx.fillStyle = '#fef3c7';
@@ -1352,6 +1430,7 @@ export async function generateInvoiceImageBlob(params: {
           isSale && sale?.status === 'refunded'
             ? '#9f1239'
             : (isSale && sale && sale.dueAmount > 0) ||
+              (isPurchase && purchase && purchase.dueAmount > 0) ||
               (repairTicket && repairTicket.balanceDue > 0)
             ? '#92400e'
             : '#065f46';
@@ -2085,6 +2164,131 @@ export async function generateInvoiceImageBlob(params: {
           );
         }
         y += boxH + 16;
+      } else if (isPurchase && purchase) {
+        const colNumW = Math.round(contentW * 0.06);
+        const colDescW = Math.round(contentW * 0.44);
+        const colCatW = Math.round(contentW * 0.14);
+        const colQtyW = Math.round(contentW * 0.08);
+        const colRateW = Math.round(contentW * 0.14);
+        const colTotW = contentW - colNumW - colDescW - colCatW - colQtyW - colRateW;
+
+        const xNum = padX;
+        const xDesc = xNum + colNumW;
+        const xCat = xDesc + colDescW;
+        const xQty = xCat + colCatW;
+        const xRate = xQty + colQtyW;
+        const xTot = xRate + colRateW;
+
+        const thH = 36;
+        if (!dryRun) {
+          ctx.fillStyle = theme.tableHeaderBgHex;
+          ctx.strokeStyle = theme.tableHeaderBorderHex;
+          ctx.lineWidth = 1;
+          ctx.fillRect(padX, y, contentW, thH);
+          ctx.strokeRect(padX, y, contentW, thH);
+
+          ctx.fillStyle = theme.tableHeaderTextHex;
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('#', xNum + colNumW / 2, y + 22);
+          ctx.textAlign = 'left';
+          ctx.fillText('ITEM DESCRIPTION & DETAILS', xDesc + 10, y + 22);
+          ctx.fillText('CATEGORY', xCat + 8, y + 22);
+          ctx.textAlign = 'center';
+          ctx.fillText('QTY', xQty + colQtyW / 2, y + 22);
+          ctx.textAlign = 'right';
+          ctx.fillText('UNIT COST', xRate + colRateW - 10, y + 22);
+          ctx.fillText('TOTAL BHD', xTot + colTotW - 10, y + 22);
+          ctx.textAlign = 'left';
+        }
+        y += thH;
+
+        (purchase.items || []).forEach((item, idx) => {
+          ctx.font = '700 12px Inter, system-ui, sans-serif';
+          const nameLines = wrapCanvasMultilineText(ctx, item.name || item.productName || 'Item', colDescW - 20);
+          const hasImei = Boolean(item.imeis && item.imeis.length > 0);
+          const imeiLines = hasImei
+            ? wrapCanvasMultilineText(ctx, `IMEIs: ${item.imeis!.join(', ')}`, colDescW - 24)
+            : [];
+          const rowH = Math.max(36, 16 + nameLines.length * 16 + (imeiLines.length > 0 ? imeiLines.length * 14 + 6 : 0));
+
+          if (!dryRun) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(padX, y, contentW, rowH);
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.strokeRect(padX, y, contentW, rowH);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '500 12px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(idx + 1), xNum + colNumW / 2, y + 21);
+
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 12px Inter, system-ui, sans-serif';
+            let iy = y + 20;
+            nameLines.forEach((ln) => {
+              ctx.fillText(ln, xDesc + 10, iy);
+              iy += 16;
+            });
+            if (imeiLines.length > 0) {
+              ctx.font = '600 10px monospace';
+              ctx.fillStyle = '#6b21a8';
+              imeiLines.forEach((ln) => {
+                ctx.fillText(ln, xDesc + 10, iy);
+                iy += 14;
+              });
+            }
+
+            ctx.fillStyle = '#475569';
+            ctx.font = '500 11px Inter, system-ui, sans-serif';
+            ctx.fillText(String(item.category || '').slice(0, 14), xCat + 8, y + 21);
+
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 12px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(item.quantity), xQty + colQtyW / 2, y + 21);
+
+            ctx.textAlign = 'right';
+            ctx.font = '400 12px monospace';
+            ctx.fillText(formatBHD(item.costPrice), xRate + colRateW - 10, y + 21);
+
+            ctx.font = '700 12px monospace';
+            ctx.fillText(formatBHD(item.total), xTot + colTotW - 10, y + 21);
+            ctx.textAlign = 'left';
+          }
+          y += rowH;
+        });
+
+        y += 14;
+        const poTotalsH = 148;
+        if (!dryRun) {
+          ctx.fillStyle = theme.cardBgHex;
+          ctx.strokeStyle = theme.cardBorderHex;
+          drawRoundedRectPath(ctx, rightCardX, y, cardW, poTotalsH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          let py = y + 24;
+          const drawPoRow = (lbl: string, val: string, bold = false, valHex = '#0f172a') => {
+            ctx.fillStyle = bold ? '#0f172a' : '#475569';
+            ctx.font = `${bold ? '800 13.5px' : '500 12px'} Inter, system-ui, sans-serif`;
+            ctx.fillText(lbl, rightCardX + 14, py);
+            ctx.fillStyle = valHex;
+            ctx.font = `${bold ? '800 14px' : '600 12px'} monospace`;
+            ctx.textAlign = 'right';
+            ctx.fillText(val, rightCardX + cardW - 14, py);
+            ctx.textAlign = 'left';
+            py += 24;
+          };
+
+          drawPoRow('Subtotal Excl. Tax:', formatBHD(purchase.subtotal));
+          drawPoRow('VAT Amount:', formatBHD(purchase.taxAmount));
+          drawPoRow('Grand Total:', formatBHD(purchase.grandTotal), true, theme.primaryHex);
+          drawPoRow('Paid Amount:', formatBHD(purchase.paidAmount), false, '#047857');
+          drawPoRow('Balance Due:', formatBHD(purchase.dueAmount), true, '#b45309');
+        }
+        y += poTotalsH + 16;
       }
 
       // --- 5. TERMS & EXCHANGE CONDITIONS (FOOTER / RETURN POLICY) ---
@@ -2201,6 +2405,8 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillText(
           isSale
             ? 'AUTHORIZED SIGNATORY & STAMP / ختم وتوقيع المحل'
+            : isPurchase
+            ? 'RECEIVED BY / STOREKEEPER'
             : 'AUTHORIZED WORKSHOP SIGNATORY',
           padX,
           y + 18
@@ -2209,6 +2415,8 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillText(
           isSale
             ? 'CUSTOMER ACCEPTANCE SIGNATURE / توقيع المستلم'
+            : isPurchase
+            ? 'SUPPLIER REPRESENTATIVE'
             : 'CUSTOMER SIGNATURE',
           padX + contentW,
           y + 18
@@ -2433,7 +2641,9 @@ export async function executeOneClickWhatsAppSend(params: {
   repairTicket?: RepairTicket | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
+  supplierInfo?: Supplier | null;
   customersList?: Customer[];
+  suppliersList?: Supplier[];
   salesList?: Sale[];
   salesmenList?: Salesman[];
   format?: 'a4' | 'thermal';
@@ -2443,9 +2653,10 @@ export async function executeOneClickWhatsAppSend(params: {
   overridePhone?: string;
   isTestToShop?: boolean;
   shopId?: string;
+  silentBackgroundOnly?: boolean;
   featureAccess?: WhatsAppFeatureAccessFlags;
 }): Promise<{
-  status: 'sent' | 'missing_phone' | 'error';
+  status: 'sent' | 'missing_phone' | 'error' | 'skipped_offline_qr';
   record?: WhatsAppDispatchRecord;
   pdfBlob?: Blob | null;
   imageBlob?: Blob | null;
@@ -2457,7 +2668,9 @@ export async function executeOneClickWhatsAppSend(params: {
     repairTicket,
     settings,
     customerInfo,
+    supplierInfo,
     customersList,
+    suppliersList,
     salesList,
     salesmenList,
     format = 'a4',
@@ -2467,11 +2680,12 @@ export async function executeOneClickWhatsAppSend(params: {
     overridePhone,
     isTestToShop = false,
     shopId,
+    silentBackgroundOnly = false,
     featureAccess,
   } = params;
 
   const resolvedShopId =
-    shopId || sale?.shopId || purchase?.shopId || repairTicket?.shopId;
+    shopId || sale?.shopId || purchase?.shopId || repairTicket?.shopId || 'branch_1';
 
   const checkAccess = (
     overrideFlag: boolean | undefined,
@@ -2509,28 +2723,41 @@ export async function executeOneClickWhatsAppSend(params: {
   const isPurchase = !!purchase;
   const docNumber = (isSale ? sale?.invoiceNumber : isPurchase ? (purchase?.supplierInvoiceNo || purchase?.purchaseNumber) : repairTicket?.ticketNumber) || 'INV-000';
   const customerName =
-    (isSale ? sale?.customerName : isPurchase ? (purchase?.supplierName || 'Valued Supplier') : repairTicket?.customerName) || 'Walk-in Customer';
+    (isSale ? sale?.customerName : isPurchase ? (purchase?.supplierName || supplierInfo?.companyName || 'Valued Supplier') : repairTicket?.customerName) || 'Walk-in Customer';
+
+  const resolvedSupplierObj =
+    supplierInfo ||
+    (isPurchase && suppliersList
+      ? suppliersList.find(
+          (s) =>
+            (purchase?.supplierId && s.id === purchase.supplierId) ||
+            (purchase?.supplierName &&
+              ((s.companyName || '').trim().toLowerCase() === purchase.supplierName.trim().toLowerCase() ||
+                (s.name || '').trim().toLowerCase() === purchase.supplierName.trim().toLowerCase()))
+        ) || null
+      : null);
 
   // Requirements 14 & 15: When testing, strictly send ONLY to the saved WhatsApp Test Number in Settings.
-  // If deleted/empty, never fall back to any old number.
-  // Requirement 1 & 17: For normal customer invoices, use the customer's own saved WhatsApp number automatically.
+  // Requirement 1 & 17: For normal invoices, use the customer's or supplier's own saved WhatsApp number automatically.
   const savedShopTestPhone = (settings?.whatsappBusinessPhone ?? '').trim();
   const targetRawPhone = isTestToShop
     ? savedShopTestPhone
     : overridePhone !== undefined
     ? overridePhone
+    : isPurchase
+    ? resolveSupplierWhatsAppPhone(purchase, resolvedSupplierObj, suppliersList)
     : resolveCustomerWhatsAppPhone(sale, repairTicket, customerInfo, customersList);
 
   const normalized = normalizeWhatsAppNumber(targetRawPhone);
 
-  // Requirement 18: If a customer (or shop test number) has no WhatsApp/phone number, show a clear message instead of failing
+  // Requirement 18: If a customer/supplier has no WhatsApp/phone number, show a clear message instead of failing
   if (!normalized.isValid) {
     return {
       status: 'missing_phone',
       errorMessage: isTestToShop
         ? 'No WhatsApp Test Number is saved in Settings. Please save a WhatsApp Test Number first.'
         : normalized.errorMessage ||
-          `No valid WhatsApp/phone number is saved for ${customerName}. Please enter a WhatsApp number to send this invoice.`,
+          `No valid WhatsApp/phone number is saved for ${customerName}. Please enter a WhatsApp number to send this document.`,
     };
   }
 
@@ -2560,48 +2787,111 @@ export async function executeOneClickWhatsAppSend(params: {
 
   const cleanMessage = (whatsappMessage || '').trim();
 
-  // Prepare A4 Invoice PDF attachment (when whatsapp.pdf_image_attachment or Cloud API is permitted)
+  // Prepare A4 PDF attachment (when whatsapp.pdf_image_attachment or Cloud API is permitted)
   let pdfBlob: Blob | null = null;
   if (allowPdfImageAttachment || (allowCloudApi && settings.whatsappApiEnabled)) {
     try {
-      pdfBlob = await generateInvoicePdfBlob({
-        sale,
-        repairTicket,
-        settings,
-        customerInfo,
-        customers: customersList,
-        sales: salesList,
-        salesmen: salesmenList,
-        format: 'a4',
-        thermalRollWidth,
-        invoiceDateTime,
-        paymentInfo,
-      });
-    } catch (err) {
-      console.error('Failed to generate A4 invoice PDF for WhatsApp:', err);
-    }
-  }
-
-  // Prepare clear Invoice PNG Image only if Ctrl+V PNG clipboard OR PNG/PDF attachments are enabled
-  const imageBlob =
-    allowCtrlVPng || allowPdfImageAttachment
-      ? await generateInvoiceImageBlob({
+      if (isPurchase && purchase) {
+        pdfBlob = await generatePurchasePdfBlob({
+          purchase,
+          settings,
+          supplier: resolvedSupplierObj,
+          format: 'a4',
+          thermalRollWidth,
+        });
+      } else {
+        pdfBlob = await generateInvoicePdfBlob({
           sale,
           repairTicket,
           settings,
           customerInfo,
-          customersList,
-          salesList,
-          salesmenList,
+          customers: customersList,
+          sales: salesList,
+          salesmen: salesmenList,
+          format: 'a4',
+          thermalRollWidth,
           invoiceDateTime,
           paymentInfo,
-        })
-      : null;
+        });
+      }
+    } catch (err) {
+      console.error('Failed to generate A4 PDF for WhatsApp:', err);
+    }
+  }
+
+  // Prepare clear PNG Image for Desktop QR Silent Send, Ctrl+V clipboard, or attachment preview
+  const shouldGeneratePng =
+    allowCtrlVPng || allowPdfImageAttachment || isDesktopApp() || silentBackgroundOnly;
+  const imageBlob = shouldGeneratePng
+    ? await generateInvoiceImageBlob({
+        sale,
+        purchase,
+        repairTicket,
+        settings,
+        customerInfo,
+        supplierInfo: resolvedSupplierObj,
+        customersList,
+        salesList,
+        salesmenList,
+        invoiceDateTime,
+        paymentInfo,
+      })
+    : null;
+
+  const whatsappUrl = normalized.normalizedPhone
+    ? cleanMessage
+      ? `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(cleanMessage)}`
+      : `whatsapp://send?phone=${normalized.normalizedPhone}`
+    : '';
+
+  // PC Desktop App ONLY: If Baileys WhatsApp QR Linked Device session is connected, send PNG + caption silently in background!
+  if (isDesktopApp() && imageBlob) {
+    try {
+      const desktopWaStatus = await getDesktopWhatsAppStatus(resolvedShopId);
+      if (desktopWaStatus?.connected) {
+        const pngBase64 = await blobToBase64DataUrl(imageBlob);
+        const desktopRes = await sendDesktopWhatsAppPng({
+          shopId: resolvedShopId,
+          recipientDigits: normalized.normalizedPhone,
+          pngBase64,
+          caption: cleanMessage,
+        });
+        if (desktopRes.success) {
+          const record: WhatsAppDispatchRecord = {
+            id: `wa_${Date.now()}`,
+            timestamp: getCurrentTime12h(true),
+            docNumber,
+            customerName: isTestToShop ? `Shop Test (${customerName})` : customerName,
+            recipientDisplay: normalized.displayPhone,
+            recipientDigits: normalized.normalizedPhone,
+            isTestToShop,
+            deliveryMode: 'desktop_qr_silent',
+            pdfFilename,
+            pdfSizeBytes: pdfBlob?.size || imageBlob.size,
+            imagePrepared: true,
+            imageCopiedToClipboard: false,
+            messagePreview: cleanMessage || '(WhatsApp Text Muted — PNG Photo Only)',
+            whatsappUrl,
+            cloudApiMessageId: desktopRes.messageId,
+          };
+          saveWhatsAppDispatchLog(record);
+          return {
+            status: 'sent',
+            record,
+            pdfBlob,
+            imageBlob,
+          };
+        }
+      }
+    } catch (desktopWaErr) {
+      console.warn('Desktop QR silent WhatsApp send skipped:', desktopWaErr);
+    }
+  }
 
   // Copy clear Invoice PNG image to system clipboard ONLY when whatsapp.ctrl_v_png is enabled!
-  // Disabling Ctrl+V MUST NEVER affect normal WhatsApp text or invoice PDF/printing.
   let imageCopiedToClipboard = false;
   if (
+    !silentBackgroundOnly &&
     allowCtrlVPng &&
     imageBlob &&
     settings.whatsappCopyImageToClipboard !== false &&
@@ -2620,13 +2910,6 @@ export async function executeOneClickWhatsAppSend(params: {
       // Clipboard image write may require user gesture or HTTPS permission; fallback gracefully
     }
   }
-
-  // When Disabled: send only the phone target (no text in URL)
-  const whatsappUrl = normalized.normalizedPhone
-    ? cleanMessage
-      ? `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(cleanMessage)}`
-      : `whatsapp://send?phone=${normalized.normalizedPhone}`
-    : '';
 
   // Check if Official Meta WhatsApp Business Cloud API direct-send is authorized & enabled
   if (
@@ -2671,6 +2954,16 @@ export async function executeOneClickWhatsAppSend(params: {
         imageBlob,
       };
     }
+  }
+
+  // When called purely for silent background Ctrl+P auto-send, never hijack focus with whatsapp:// if QR isn't linked
+  if (silentBackgroundOnly) {
+    return {
+      status: 'skipped_offline_qr',
+      pdfBlob,
+      imageBlob,
+      errorMessage: 'WhatsApp QR Linked Device is not connected on this Desktop PC.',
+    };
   }
 
   // Auto-download A4 PDF only if attachment permission is enabled (normal WhatsApp chat link still opens!)

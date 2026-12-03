@@ -8,3 +8,6 @@ coverage/
 !.env.example
 bun.lock
 bun.lockb
+electron-app/node_modules/
+electron-app/release/
+electron-app/app-dist/

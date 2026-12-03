@@ -1490,6 +1490,15 @@ export interface StoreSettings {
   whatsappDeviceLabel?: string; // e.g. "QUICK BILL PC Workstation"
   whatsappSessionId?: string; // Secure per-shop pairing session ID / hash
   whatsappLastActiveAt?: string; // ISO timestamp of last activity
+  whatsappAutoSendOnCtrlP?: boolean; // Automatically send WhatsApp PNG silently on Ctrl+P when desktop QR session is connected
+  desktopReleaseRepo?: string; // GitHub owner/repo for Windows Desktop .exe download & auto-update
+  smtpEnabled?: boolean; // Enable background PDF email sending (Desktop App local SMTP)
+  smtpProvider?: 'gmail' | 'custom'; // Email SMTP provider
+  smtpEmail?: string; // Sender email address (defaults to Shop email)
+  smtpHost?: string; // SMTP server hostname
+  smtpPort?: number; // SMTP port (e.g. 465 or 587)
+  smtpSecure?: boolean; // TLS/SSL flag
+  smtpFromName?: string; // Display sender name on emailed PDFs
   autoPrintReceipt: boolean;
   lowStockAlertThreshold: number;
   enableSound: boolean;

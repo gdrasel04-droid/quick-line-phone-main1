@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Truck,
   Plus,
@@ -23,12 +23,22 @@ import {
   Barcode,
   Download,
   FileSpreadsheet,
+  MessageCircle,
+  Mail,
 } from 'lucide-react';
 import { PurchaseOrder, PurchaseItem, ProductCategory, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
-import { formatDateTime12h } from '../../utils/dateUtils';
+import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
+import { generatePurchasePdfBlob } from '../../utils/invoicePdfGenerator';
+import {
+  executeOneClickWhatsAppSend,
+  normalizeWhatsAppNumber,
+  resolveSupplierWhatsAppPhone,
+} from '../../utils/whatsappInvoiceService';
+import { executeThermal80mmPrint } from '../../utils/thermalPrintService';
+import { SendEmailModal } from '../../components/common/SendEmailModal';
 import { NewPurchaseModal } from './components/NewPurchaseModal';
 import { BarcodePrintModal, BarcodePrintItem } from './components/BarcodePrintModal';
 
@@ -49,6 +59,119 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   const [printPO, setPrintPO] = useState<PurchaseOrder | null>(null);
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('a4');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [poShareNotice, setPoShareNotice] = useState<string | null>(null);
+  const [poEmailOpen, setPoEmailOpen] = useState(false);
+  const [poManualPhonePrompt, setPoManualPhonePrompt] = useState(false);
+  const [poManualPhoneInput, setPoManualPhoneInput] = useState('');
+  const [isSendingPoWa, setIsSendingPoWa] = useState(false);
+
+  const getPoSupplierObj = (po: PurchaseOrder | null) => {
+    if (!po) return null;
+    const lowerName = (po.supplierName || po.supplier || '').trim().toLowerCase();
+    return (
+      state.suppliers.find(
+        (s) =>
+          (po.supplierId && s.id === po.supplierId) ||
+          (lowerName &&
+            ((s.companyName || '').trim().toLowerCase() === lowerName ||
+              (s.name || '').trim().toLowerCase() === lowerName))
+      ) || null
+    );
+  };
+
+  const triggerPurchaseWhatsApp = async (
+    po: PurchaseOrder,
+    opts?: { overridePhone?: string; silentBackgroundOnly?: boolean }
+  ) => {
+    if (isSendingPoWa) return;
+    setIsSendingPoWa(true);
+    try {
+      const supObj = getPoSupplierObj(po);
+      const splitDt = splitDateTime12h(po.date || po.createdAt || '');
+      const payLabel = (po.paymentMethod || 'bank transfer').replace(/_/g, ' ').toUpperCase();
+      const res = await executeOneClickWhatsAppSend({
+        purchase: po,
+        settings: state.settings,
+        supplierInfo: supObj,
+        suppliersList: state.suppliers,
+        format: printFormat,
+        invoiceDateTime: {
+          date: splitDt.date || '',
+          time: splitDt.time || '',
+          full: formatDateTime12h(po.date || po.createdAt),
+        },
+        paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+        overridePhone: opts?.overridePhone,
+        shopId: po.shopId || state.settings.id || 'branch_1',
+        silentBackgroundOnly: opts?.silentBackgroundOnly,
+      });
+
+      if (res.status === 'missing_phone') {
+        if (!opts?.silentBackgroundOnly) {
+          setPoManualPhoneInput('');
+          setPoManualPhonePrompt(true);
+        }
+        return;
+      }
+
+      if (res.status === 'sent' && res.record) {
+        setPoManualPhonePrompt(false);
+        setPoShareNotice(
+          res.record.deliveryMode === 'desktop_qr_silent'
+            ? `WhatsApp PNG sent silently to ${res.record.recipientDisplay}!`
+            : `WhatsApp opened for ${res.record.recipientDisplay} (PNG ready)!`
+        );
+        setTimeout(() => setPoShareNotice(null), 5000);
+      }
+    } finally {
+      setIsSendingPoWa(false);
+    }
+  };
+
+  const handlePrintPurchaseOrder = async (triggerSource: 'button' | 'ctrl+p' = 'button') => {
+    if (!printPO) return;
+    if (printFormat === 'thermal') {
+      const res = await executeThermal80mmPrint({
+        docNumber: printPO.purchaseNumber,
+        shopName: state.settings.shopName || state.settings.storeName || 'QUICK BILL',
+        settings: state.settings,
+        trigger: triggerSource,
+      });
+      setPoShareNotice(`Thermal receipt printed to "${res.printerName}"`);
+      setTimeout(() => setPoShareNotice(null), 4000);
+    } else {
+      window.focus();
+      window.print();
+    }
+
+    if (
+      triggerSource === 'ctrl+p' &&
+      state.settings.whatsappAutoSendOnCtrlP
+    ) {
+      const supObj = getPoSupplierObj(printPO);
+      const rawPhone = resolveSupplierWhatsAppPhone(printPO, supObj, state.suppliers);
+      const normalized = normalizeWhatsAppNumber(rawPhone);
+      if (normalized.isValid) {
+        triggerPurchaseWhatsApp(printPO, { silentBackgroundOnly: true });
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!printPO || poEmailOpen || poManualPhonePrompt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P' || e.code === 'KeyP')) {
+        e.preventDefault();
+        e.stopPropagation();
+        handlePrintPurchaseOrder('ctrl+p');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setPrintPO(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, [printPO, printFormat, poEmailOpen, poManualPhonePrompt, state.settings.whatsappAutoSendOnCtrlP]);
 
   // Pay Due Modal State
   const [payModalOpen, setPayModalOpen] = useState(false);
@@ -871,12 +994,12 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                 <span className="font-bold text-sm">Goods Receiving Note &amp; Purchase Voucher</span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="bg-slate-800 p-1 rounded-lg flex items-center text-xs">
                   <button
                     type="button"
                     onClick={() => setPrintFormat('thermal')}
-                    className={`px-3 py-1 rounded-md font-medium transition-all ${
+                    className={`px-3 py-1 rounded-md font-medium transition-all cursor-pointer ${
                       printFormat === 'thermal' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-300 hover:text-white'
                     }`}
                   >
@@ -885,7 +1008,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   <button
                     type="button"
                     onClick={() => setPrintFormat('a4')}
-                    className={`px-3 py-1 rounded-md font-medium transition-all ${
+                    className={`px-3 py-1 rounded-md font-medium transition-all cursor-pointer ${
                       printFormat === 'a4' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-300 hover:text-white'
                     }`}
                   >
@@ -895,25 +1018,98 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
 
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs"
+                  onClick={() => triggerPurchaseWhatsApp(printPO)}
+                  disabled={isSendingPoWa}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs cursor-pointer"
+                  title="Send Purchase Order PNG on WhatsApp"
                 >
-                  <Printer className="w-4 h-4" />
-                  <span>Print Document</span>
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>{isSendingPoWa ? 'Sending...' : 'WhatsApp (PNG)'}</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setPrintPO(null)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                  onClick={() => setPoEmailOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-xs cursor-pointer"
+                  title="Send Purchase Order PDF via Shop Email"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Email (PDF)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handlePrintPurchaseOrder('button')}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-xs cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Print (Ctrl+P)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrintPO(null);
+                    setPoShareNotice(null);
+                    setPoManualPhonePrompt(false);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
+            {poShareNotice && (
+              <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2 text-xs font-bold text-emerald-800 flex items-center gap-2 print:hidden">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{poShareNotice}</span>
+              </div>
+            )}
+
+            {poManualPhonePrompt && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!poManualPhoneInput.trim()) return;
+                  triggerPurchaseWhatsApp(printPO, { overridePhone: poManualPhoneInput.trim() });
+                }}
+                className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 flex flex-wrap items-center gap-2 text-xs print:hidden"
+              >
+                <span className="font-bold text-amber-900">Enter Supplier WhatsApp Number:</span>
+                <input
+                  type="text"
+                  value={poManualPhoneInput}
+                  onChange={(e) => setPoManualPhoneInput(e.target.value)}
+                  placeholder="e.g. 34586629 or +973..."
+                  className="px-2.5 py-1 border border-amber-300 rounded-lg bg-white text-slate-900 font-mono text-xs"
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                >
+                  Send PNG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPoManualPhonePrompt(false)}
+                  className="px-2 py-1 text-slate-600 hover:text-slate-900 font-semibold"
+                >
+                  Cancel
+                </button>
+              </form>
+            )}
+
             {/* Printable Content */}
-            <div className="p-8 bg-white text-slate-900 text-xs print:p-0 print:m-0">
+            <div
+              id="printable-receipt"
+              className={
+                printFormat === 'thermal'
+                  ? 'thermal-format roll-80mm p-4 bg-white text-slate-900 text-xs mx-auto max-w-[80mm] print:p-0 print:m-0'
+                  : 'a4-format p-8 bg-white text-slate-900 text-xs print:p-0 print:m-0'
+              }
+            >
               {/* Header */}
               <div className="border-b-2 border-slate-900 pb-4 mb-4 flex justify-between items-start">
                 <div>
@@ -1061,6 +1257,31 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
               </div>
             </div>
           </div>
+
+          <SendEmailModal
+            isOpen={poEmailOpen}
+            onClose={() => setPoEmailOpen(false)}
+            shopId={printPO.shopId || state.settings.id || 'branch_1'}
+            shopName={state.settings.shopName || state.settings.storeName || 'QUICK BILL'}
+            shopEmail={state.settings.email}
+            defaultToEmail={getPoSupplierObj(printPO)?.email || ''}
+            recipientLabel="Supplier"
+            subject={`Purchase Order ${printPO.purchaseNumber} — ${state.settings.shopName || state.settings.storeName || 'QUICK BILL'}`}
+            bodyText={`Dear ${printPO.supplierName},\n\nPlease find attached Purchase Order / Goods Receipt Note ${printPO.purchaseNumber} (Total: ${formatBHD(printPO.grandTotal)}).\n\nRegards,\n${state.settings.shopName || state.settings.storeName || 'QUICK BILL'}`}
+            pdfFilename={`Purchase_${printPO.purchaseNumber}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+            generatePdf={() =>
+              generatePurchasePdfBlob({
+                purchase: printPO,
+                settings: state.settings,
+                supplier: getPoSupplierObj(printPO),
+                format: 'a4',
+              })
+            }
+            onSentSuccess={(toEmail) => {
+              setPoShareNotice(`Purchase PDF sent silently to ${toEmail}!`);
+              setTimeout(() => setPoShareNotice(null), 5000);
+            }}
+          />
         </div>
       )}
 

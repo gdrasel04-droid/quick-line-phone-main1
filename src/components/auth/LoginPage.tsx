@@ -5,13 +5,14 @@ import {
   Lock,
   Eye,
   EyeOff,
-  Store,
   ShieldCheck,
   AlertCircle,
   CheckCircle2,
   ArrowLeft,
   Loader2,
   WifiOff,
+  Download,
+  Laptop,
 } from 'lucide-react';
 import {
   loginWithEmailAndPassword,
@@ -22,6 +23,12 @@ import {
 } from '../../services/authService';
 import { ResolvedShopLicenseInfo } from '../../utils/shopLicense';
 import { LicenseExpiredScreen } from './LicenseExpiredScreen';
+import { isDesktopApp } from '../../services/desktopBridgeService';
+import {
+  DEFAULT_DESKTOP_VERSION,
+  fetchLatestDesktopReleaseAsset,
+  getConfiguredGithubRepo,
+} from '../../config/desktopRelease';
 
 interface LoginPageProps {
   onLoginSuccess?: () => void;
@@ -37,6 +44,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [blockedLicense, setBlockedLicense] = useState<ResolvedShopLicenseInfo | null>(
     () => getLastBlockedLicenseInfo()
   );
+
+  // Desktop App (.exe) download state (only shown in web browsers, hidden inside Electron)
+  const inDesktopApp = isDesktopApp();
+  const [desktopRepo] = useState<string>(() => getConfiguredGithubRepo());
+  const [releaseInfo, setReleaseInfo] = useState<{
+    version: string;
+    downloadUrl: string;
+    releasePageUrl: string;
+    fileName: string;
+  } | null>(null);
+  const [isFetchingRelease, setIsFetchingRelease] = useState(false);
+  const [downloadNotice, setDownloadNotice] = useState('');
 
   // Password reset mode
   const [viewMode, setViewMode] = useState<'login' | 'forgot_password'>('login');
@@ -57,6 +76,58 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       window.removeEventListener('offline', onOffline);
     };
   }, []);
+
+  useEffect(() => {
+    if (inDesktopApp || !desktopRepo || !navigator.onLine) return;
+    let active = true;
+    setIsFetchingRelease(true);
+    fetchLatestDesktopReleaseAsset(desktopRepo)
+      .then((res) => {
+        if (active && res) {
+          setReleaseInfo(res);
+        }
+      })
+      .finally(() => {
+        if (active) setIsFetchingRelease(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [inDesktopApp, desktopRepo]);
+
+  const handleDownloadDesktopApp = async () => {
+    setDownloadNotice('');
+    const configuredRepo = getConfiguredGithubRepo() || desktopRepo;
+    if (!configuredRepo) {
+      setDownloadNotice(
+        'GitHub Releases repository is not configured yet. Sign in, open Settings → Shop Details → Windows Desktop App, save your GitHub repo (owner/repo), or set VITE_GITHUB_REPO before building.'
+      );
+      return;
+    }
+
+    let target = releaseInfo;
+    if (!target) {
+      setIsFetchingRelease(true);
+      target = await fetchLatestDesktopReleaseAsset(configuredRepo);
+      setIsFetchingRelease(false);
+      if (target) setReleaseInfo(target);
+    }
+
+    if (target?.downloadUrl) {
+      const a = document.createElement('a');
+      a.href = target.downloadUrl;
+      a.download = target.fileName || `QUICK-BILL-Setup-${DEFAULT_DESKTOP_VERSION}.exe`;
+      a.rel = 'noopener noreferrer';
+      a.target = '_blank';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } else {
+      setDownloadNotice(
+        'Could not locate a published .exe release yet. Push a release via GitHub Releases first.'
+      );
+    }
+  };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,24 +207,68 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     );
   }
 
+  const displayVersion = releaseInfo?.version || DEFAULT_DESKTOP_VERSION;
+
   return (
-    <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-12 sm:px-6 lg:px-8 selection:bg-blue-600 selection:text-white relative overflow-hidden">
+    <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-8 sm:px-6 lg:px-8 selection:bg-blue-600 selection:text-white relative overflow-hidden">
       {/* Background ambient lighting */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-10 right-10 w-80 h-80 bg-indigo-600/10 rounded-full blur-3xl pointer-events-none" />
 
+      {/* Top Desktop App Download Bar (Web Browser Only) */}
+      {!inDesktopApp && (
+        <div className="sm:mx-auto sm:w-full sm:max-w-md relative z-10 px-4 mb-5">
+          <div className="bg-slate-800/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 shadow-lg backdrop-blur-sm">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center shrink-0 text-blue-400">
+                <Laptop className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-white truncate">
+                  QUICK BILL Desktop App (v{displayVersion})
+                </p>
+                <p className="text-[11px] text-slate-400 truncate">
+                  Silent Thermal/Barcode Print, WhatsApp QR &amp; Email PDF
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleDownloadDesktopApp}
+              disabled={isFetchingRelease}
+              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
+            >
+              {isFetchingRelease ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>Download .exe</span>
+            </button>
+          </div>
+          {downloadNotice && (
+            <div className="mt-2 p-2.5 rounded-xl bg-amber-950/90 border border-amber-700/60 text-[11px] text-amber-200 leading-relaxed flex items-start gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>{downloadNotice}</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Container */}
       <div className="sm:mx-auto sm:w-full sm:max-w-md relative z-10 px-4">
         {/* Brand Header */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 shadow-xl shadow-blue-500/20 mb-4 ring-4 ring-blue-500/10">
-            <Store className="w-8 h-8 text-white" />
-          </div>
+        <div className="text-center mb-7">
+          <img
+            src="/quick-bill-logo.png"
+            alt="QUICK BILL"
+            className="w-20 h-20 rounded-2xl object-contain mx-auto mb-3.5 shadow-xl shadow-blue-500/20 ring-4 ring-blue-500/15"
+          />
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
             QUICK BILL
           </h1>
           <p className="mt-1.5 text-xs sm:text-sm text-slate-400 font-medium">
-            Point of Sale & Shop Management System
+            Point of Sale &amp; Shop Management System
           </p>
         </div>
 
