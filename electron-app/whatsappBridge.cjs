@@ -11,12 +11,36 @@ async function loadBaileys() {
   return baileysModule;
 }
 
+function createMemoryCacheStore(maxSize = 2000) {
+  const map = new Map();
+  return {
+    get(key) {
+      return map.get(key);
+    },
+    set(key, value) {
+      if (map.size >= maxSize) {
+        const firstKey = map.keys().next().value;
+        if (firstKey !== undefined) map.delete(firstKey);
+      }
+      map.set(key, value);
+    },
+    del(key) {
+      map.delete(key);
+    },
+    flushAll() {
+      map.clear();
+    },
+  };
+}
+
 class DesktopWhatsAppBridge {
   constructor(userDataDir, emitEvent) {
     this.authRoot = path.join(userDataDir, 'whatsapp-sessions');
     fs.mkdirSync(this.authRoot, { recursive: true });
     this.emitEvent = typeof emitEvent === 'function' ? emitEvent : () => {};
     this.sessions = new Map();
+    // Stores recent outgoing messages per shopId so Baileys getMessage() fulfills Signal retry receipts cleanly
+    this.sentMessages = new Map();
   }
 
   sanitizeShopId(shopId) {
@@ -28,6 +52,54 @@ class DesktopWhatsAppBridge {
     const dir = path.join(this.authRoot, clean);
     fs.mkdirSync(dir, { recursive: true });
     return dir;
+  }
+
+  getMessageCacheFile(shopId) {
+    return path.join(this.getSessionDir(shopId), 'sent-messages-cache.json');
+  }
+
+  loadShopSentCache(shopId) {
+    const clean = this.sanitizeShopId(shopId);
+    if (this.sentMessages.has(clean)) {
+      return this.sentMessages.get(clean);
+    }
+    const cacheMap = new Map();
+    try {
+      const file = this.getMessageCacheFile(clean);
+      if (fs.existsSync(file)) {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (Array.isArray(raw)) {
+          for (const item of raw.slice(-250)) {
+            if (item?.id && item?.message) {
+              cacheMap.set(item.id, item.message);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt cache file
+    }
+    this.sentMessages.set(clean, cacheMap);
+    return cacheMap;
+  }
+
+  rememberSentMessage(shopId, msgId, messageObj) {
+    if (!msgId || !messageObj) return;
+    const clean = this.sanitizeShopId(shopId);
+    const cacheMap = this.loadShopSentCache(clean);
+    if (cacheMap.size >= 250) {
+      const oldestKey = cacheMap.keys().next().value;
+      if (oldestKey !== undefined) cacheMap.delete(oldestKey);
+    }
+    cacheMap.set(msgId, messageObj);
+    try {
+      const serialized = Array.from(cacheMap.entries())
+        .slice(-200)
+        .map(([id, message]) => ({ id, message }));
+      fs.writeFileSync(this.getMessageCacheFile(clean), JSON.stringify(serialized), 'utf8');
+    } catch {
+      // ignore disk write issues
+    }
   }
 
   hasSavedAuthFiles(shopId) {
@@ -90,10 +162,12 @@ class DesktopWhatsAppBridge {
   async startSession(shopId, options = {}) {
     const cleanId = this.sanitizeShopId(shopId);
     const existing = this.sessions.get(cleanId);
-    if (existing && (existing.state === 'connected' || existing.state === 'connecting' || existing.state === 'qr_ready')) {
-      if (existing.sock) {
-        return this.getStatus(cleanId);
-      }
+    if (
+      existing &&
+      (existing.state === 'connected' || existing.state === 'connecting' || existing.state === 'qr_ready') &&
+      existing.sock
+    ) {
+      return this.getStatus(cleanId);
     }
 
     if (options.autoRestoreOnly && !this.hasSavedAuthFiles(cleanId)) {
@@ -105,10 +179,14 @@ class DesktopWhatsAppBridge {
       useMultiFileAuthState,
       DisconnectReason,
       fetchLatestBaileysVersion,
+      makeCacheableSignalKeyStore,
+      Browsers,
     } = await loadBaileys();
 
+    const silentLogger = pino({ level: 'silent' });
     const sessionDir = this.getSessionDir(cleanId);
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    this.loadShopSentCache(cleanId);
 
     let version;
     try {
@@ -117,6 +195,8 @@ class DesktopWhatsAppBridge {
     } catch {
       version = undefined;
     }
+
+    const msgRetryCounterCache = createMemoryCacheStore(2000);
 
     const entry = {
       shopId: cleanId,
@@ -127,23 +207,59 @@ class DesktopWhatsAppBridge {
       qrDataUrl: '',
       lastError: '',
       manualStop: false,
+      connectedAtMs: 0,
       updatedAt: new Date().toISOString(),
     };
     this.sessions.set(cleanId, entry);
     this.emitStatus(cleanId);
 
+    const cachedKeys =
+      typeof makeCacheableSignalKeyStore === 'function'
+        ? makeCacheableSignalKeyStore(state.keys, silentLogger)
+        : state.keys;
+
+    const browserTuple =
+      Browsers && typeof Browsers.windows === 'function'
+        ? Browsers.windows('Desktop')
+        : ['QUICK BILL Desktop', 'Chrome', '1.0.0'];
+
     const sock = makeWASocket({
       ...(version ? { version } : {}),
-      auth: state,
+      auth: {
+        creds: state.creds,
+        keys: cachedKeys,
+      },
+      msgRetryCounterCache,
+      getMessage: async (key) => {
+        if (!key?.id) return undefined;
+        const cacheMap = this.loadShopSentCache(cleanId);
+        return cacheMap.get(key.id);
+      },
       printQRInTerminal: false,
-      browser: ['QUICK BILL Desktop', 'Chrome', '1.0.0'],
-      logger: pino({ level: 'silent' }),
+      browser: browserTuple,
+      logger: silentLogger,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      defaultQueryTimeoutMs: 25000,
     });
     entry.sock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      try {
+        await saveCreds();
+      } catch {}
+    });
+
+    sock.ev.on('messages.upsert', (upsert) => {
+      try {
+        const msgs = Array.isArray(upsert?.messages) ? upsert.messages : [];
+        for (const m of msgs) {
+          if (m?.key?.fromMe && m?.key?.id && m?.message) {
+            this.rememberSentMessage(cleanId, m.key.id, m.message);
+          }
+        }
+      } catch {}
+    });
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
@@ -173,6 +289,7 @@ class DesktopWhatsAppBridge {
         entry.pushName = sock?.user?.name || 'WhatsApp Linked Device';
         entry.qrDataUrl = '';
         entry.lastError = '';
+        entry.connectedAtMs = Date.now();
         entry.updatedAt = new Date().toISOString();
         this.emitStatus(cleanId);
       } else if (connection === 'close') {
@@ -207,11 +324,39 @@ class DesktopWhatsAppBridge {
           if (cur && !cur.manualStop && cur.state === 'connecting') {
             void this.startSession(cleanId, { autoRestoreOnly: true }).catch(() => {});
           }
-        }, 2500);
+        }, 2000);
       }
     });
 
     return this.getStatus(cleanId);
+  }
+
+  async waitForConnectedEntry(shopId, timeoutMs = 9000) {
+    const cleanId = this.sanitizeShopId(shopId);
+    const start = Date.now();
+    let entry = this.sessions.get(cleanId);
+
+    if (!entry && this.hasSavedAuthFiles(cleanId)) {
+      await this.startSession(cleanId, { autoRestoreOnly: true });
+      entry = this.sessions.get(cleanId);
+    }
+
+    while (Date.now() - start < timeoutMs) {
+      entry = this.sessions.get(cleanId);
+      if (entry && entry.state === 'connected' && entry.sock) {
+        // Give initial pre-key / app-state handshake 400ms to settle right after open
+        const elapsedSinceOpen = Date.now() - (entry.connectedAtMs || 0);
+        if (elapsedSinceOpen < 450) {
+          await new Promise((r) => setTimeout(r, 450 - elapsedSinceOpen));
+        }
+        return entry;
+      }
+      if (!entry || entry.state === 'disconnected' || entry.state === 'qr_ready') {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return this.sessions.get(cleanId);
   }
 
   async disconnect(shopId) {
@@ -230,6 +375,7 @@ class DesktopWhatsAppBridge {
       }
       this.sessions.delete(cleanId);
     }
+    this.sentMessages.delete(cleanId);
     try {
       fs.rmSync(this.getSessionDir(cleanId), { recursive: true, force: true });
     } catch {}
@@ -238,12 +384,7 @@ class DesktopWhatsAppBridge {
 
   async sendPng({ shopId, recipientDigits, pngBase64, caption }) {
     const cleanId = this.sanitizeShopId(shopId);
-    let entry = this.sessions.get(cleanId);
-    if ((!entry || entry.state !== 'connected' || !entry.sock) && this.hasSavedAuthFiles(cleanId)) {
-      await this.startSession(cleanId, { autoRestoreOnly: true });
-      await new Promise((r) => setTimeout(r, 1500));
-      entry = this.sessions.get(cleanId);
-    }
+    const entry = await this.waitForConnectedEntry(cleanId, 9000);
 
     if (!entry || entry.state !== 'connected' || !entry.sock) {
       return {
@@ -269,12 +410,32 @@ class DesktopWhatsAppBridge {
     }
 
     try {
-      const jid = `${digits}@s.whatsapp.net`;
+      let targetJid = `${digits}@s.whatsapp.net`;
+      try {
+        if (typeof entry.sock.onWhatsApp === 'function') {
+          const check = await entry.sock.onWhatsApp(digits);
+          const found = Array.isArray(check) ? check.find((r) => r?.exists) : null;
+          if (found?.jid) {
+            targetJid = found.jid;
+          }
+        }
+        if (typeof entry.sock.assertSessions === 'function') {
+          await entry.sock.assertSessions([targetJid], false).catch(() => {});
+        }
+      } catch {
+        // fallback cleanly to canonical JID
+      }
+
       const buffer = Buffer.from(rawB64, 'base64');
-      const sent = await entry.sock.sendMessage(jid, {
+      const sent = await entry.sock.sendMessage(targetJid, {
         image: buffer,
         caption: String(caption || '').trim() || undefined,
       });
+
+      if (sent?.key?.id && sent?.message) {
+        this.rememberSentMessage(cleanId, sent.key.id, sent.message);
+      }
+
       entry.updatedAt = new Date().toISOString();
       this.emitStatus(cleanId);
       return {

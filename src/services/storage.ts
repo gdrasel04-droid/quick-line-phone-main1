@@ -19250,6 +19250,16 @@ export class StorageRepository {
     const thermalLogoDarkness = typeof bSettings.thermalLogoDarkness === 'number' ? bSettings.thermalLogoDarkness : 100;
     const thermalQrDarkness = typeof bSettings.thermalQrDarkness === 'number' ? bSettings.thermalQrDarkness : 100;
     const thermalTextDarkness = typeof bSettings.thermalTextDarkness === 'number' ? bSettings.thermalTextDarkness : 100;
+    const thermalExtraEndLines =
+      typeof bSettings.thermalExtraEndLines === 'number' && !isNaN(bSettings.thermalExtraEndLines)
+        ? Math.max(0, Math.min(25, Math.round(bSettings.thermalExtraEndLines)))
+        : 1;
+    const vatQrEnabled =
+      typeof bSettings.vatQrEnabled === 'boolean'
+        ? bSettings.vatQrEnabled
+        : typeof bSettings.enableVatQr === 'boolean'
+        ? bSettings.enableVatQr
+        : true;
     const thermalPrinterName = bSettings.thermalPrinterName || 'Gainscha GA-E200I';
     const barcodePrinterName = bSettings.barcodePrinterName || 'Zebra ZD220 / GK420t Label Printer';
     const a4PrinterName = bSettings.a4PrinterName || 'Standard A4 Laser / Inkjet Printer';
@@ -19268,6 +19278,14 @@ export class StorageRepository {
     const lowStockAlertThreshold = typeof bSettings.lowStockAlertThreshold === 'number' ? bSettings.lowStockAlertThreshold : 5;
     const enableSound = bSettings.enableSound ?? true;
     const tagline = bSettings.tagline !== undefined ? bSettings.tagline : '';
+    const desktopReleaseRepo =
+      bSettings.desktopReleaseRepo && String(bSettings.desktopReleaseRepo).trim()
+        ? String(bSettings.desktopReleaseRepo).trim()
+        : 'gdrasel04-droid/quick-line-phone-main1';
+    const desktopLiveWebUrl =
+      bSettings.desktopLiveWebUrl && String(bSettings.desktopLiveWebUrl).trim()
+        ? String(bSettings.desktopLiveWebUrl).trim()
+        : 'https://quick-line-phone-main1.pages.dev/';
 
     return {
       ...initialStoreSettings,
@@ -19294,6 +19312,8 @@ export class StorageRepository {
       vatNumber,
       vatEnabled,
       enableVat: vatEnabled,
+      vatQrEnabled,
+      enableVatQr: vatQrEnabled,
       logoUrl,
       logo: logoUrl,
       qrCodeUrl,
@@ -19307,6 +19327,7 @@ export class StorageRepository {
       thermalLogoDarkness,
       thermalQrDarkness,
       thermalTextDarkness,
+      thermalExtraEndLines,
       taxRate,
       pricesIncludeTax,
       receiptFooterText: invoiceFooter,
@@ -19332,6 +19353,8 @@ export class StorageRepository {
       appPasscodeHash: bSettings.appPasscodeHash || '',
       appPasscodeSalt: bSettings.appPasscodeSalt || '',
       appPasscodeUpdatedAt: bSettings.appPasscodeUpdatedAt || '',
+      desktopReleaseRepo,
+      desktopLiveWebUrl,
       aiExtractionConfig: normalizeAiExtractionSettings(bSettings.aiExtractionConfig),
     };
   }

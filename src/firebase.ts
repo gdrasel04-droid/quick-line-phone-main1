@@ -130,11 +130,15 @@ try {
   firestoreInstance = initializeFirestore(
     firebaseApp,
     shouldUseMemoryCache
-      ? { localCache: memoryLocalCache() }
+      ? {
+          localCache: memoryLocalCache(),
+          experimentalAutoDetectLongPolling: true,
+        }
       : {
           localCache: persistentLocalCache({
             tabManager: persistentMultipleTabManager(),
           }),
+          experimentalAutoDetectLongPolling: true,
         },
     firestoreDbId
   );
@@ -142,7 +146,10 @@ try {
   try {
     firestoreInstance = initializeFirestore(
       firebaseApp,
-      { localCache: memoryLocalCache() },
+      {
+        localCache: memoryLocalCache(),
+        experimentalAutoDetectLongPolling: true,
+      },
       firestoreDbId
     );
   } catch {

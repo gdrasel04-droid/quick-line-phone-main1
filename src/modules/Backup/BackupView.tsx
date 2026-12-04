@@ -111,9 +111,9 @@ export const BackupView: React.FC = () => {
   };
 
   const handleResetCircuitBreaker = () => {
-    const res = syncService.resetCircuitBreaker();
+    const res = syncService.resetCircuitBreaker({ triggerSync: true });
     if (res.success) {
-      setSyncStatus('Sync Circuit Breaker cleared and real-time listeners re-armed.');
+      setSyncStatus('Sync Circuit Breaker cleared — flushing pending queue to Firestore...');
       setErrorMessage(null);
     } else {
       setErrorMessage(res.error || 'Unable to reset Sync Circuit Breaker.');
@@ -505,16 +505,26 @@ export const BackupView: React.FC = () => {
             </span>
           )}
 
-          <button
-            type="button"
-            disabled={sync.circuitBreakerOpen}
-            onClick={handleTestCloudSync}
-            className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
-          >
-            {sync.circuitBreakerOpen
-              ? 'Sync Paused (Circuit Breaker Open)'
-              : 'Check Sync Health / Sync Now'}
-          </button>
+          {(() => {
+            const isHardBreakerLock =
+              sync.circuitBreakerOpen &&
+              sync.circuitBreakerReason !== 'timeout' &&
+              sync.circuitBreakerReason !== 'repeated_failures';
+            return (
+              <button
+                type="button"
+                disabled={isHardBreakerLock}
+                onClick={handleTestCloudSync}
+                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
+              >
+                {isHardBreakerLock
+                  ? 'Sync Paused (Circuit Breaker Open)'
+                  : sync.circuitBreakerOpen
+                  ? 'Retry Sync Now'
+                  : 'Check Sync Health / Sync Now'}
+              </button>
+            );
+          })()}
         </div>
       </div>
 

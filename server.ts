@@ -29,6 +29,131 @@ export function createApp() {
     });
   });
 
+  app.get('/api/desktop/latest', async (req: Request, res: Response) => {
+    const rawRepo = String(
+      req.query?.repo ||
+        process.env.GITHUB_RELEASE_REPO ||
+        process.env.VITE_GITHUB_REPO ||
+        'gdrasel04-droid/quick-line-phone-main1'
+    )
+      .trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    const parts = rawRepo.split('/').filter(Boolean);
+    const repo = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : '';
+
+    if (!repo) {
+      return res.status(400).json({ ok: false, error: 'GitHub repository is not configured.' });
+    }
+
+    const pickSetup = (
+      assets: Array<{ name?: string; browser_download_url?: string; url?: string }>
+    ) =>
+      assets.find((a) => /^QUICK-BILL-Setup-.*\.exe$/i.test(String(a?.name || ''))) ||
+      assets.find((a) => /setup.*\.exe$/i.test(String(a?.name || ''))) ||
+      assets.find((a) => /\.exe$/i.test(String(a?.name || '')) && !/portable/i.test(String(a?.name || ''))) ||
+      assets.find((a) => /\.exe$/i.test(String(a?.name || '')));
+
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'QuickBill-Release-Resolver/1.0',
+    };
+    const token = String(process.env.GITHUB_TOKEN || '').trim();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    try {
+      const apiResp = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
+      if (apiResp.ok) {
+        const data: any = await apiResp.json();
+        const tag = String(data?.tag_name || '').replace(/^v/i, '');
+        const assets: any[] = Array.isArray(data?.assets) ? data.assets : [];
+        const setup = pickSetup(assets);
+        const portable = assets.find((a) => /portable.*\.exe$/i.test(String(a?.name || '')));
+        let downloadUrl = String(setup?.browser_download_url || '');
+        if (token && setup?.url) {
+          try {
+            const signedResp = await fetch(String(setup.url), {
+              redirect: 'manual',
+              headers: {
+                Accept: 'application/octet-stream',
+                Authorization: `Bearer ${token}`,
+                'User-Agent': 'QuickBill-Release-Resolver/1.0',
+              },
+            });
+            const loc = signedResp.headers.get('location');
+            if (loc) downloadUrl = loc;
+          } catch {}
+        }
+        if (downloadUrl) {
+          return res.json({
+            ok: true,
+            version: tag || '1.0.0',
+            fileName: setup?.name || `QUICK-BILL-Setup-${tag || '1.0.0'}.exe`,
+            downloadUrl,
+            portableDownloadUrl: portable?.browser_download_url || '',
+            releasePageUrl: data?.html_url || `https://github.com/${repo}/releases/latest`,
+            isDirectAsset: true,
+          });
+        }
+      }
+
+      // Fallback: GitHub HTML redirect + expanded_assets (no API rate limit)
+      const latestResp = await fetch(`https://github.com/${repo}/releases/latest`, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'QuickBill-Release-Resolver/1.0' },
+      });
+      if (latestResp.ok) {
+        const finalUrl = latestResp.url || `https://github.com/${repo}/releases/latest`;
+        const tagMatch = finalUrl.match(/\/releases\/tag\/([^/?#]+)/i);
+        const tagName = tagMatch ? decodeURIComponent(tagMatch[1]) : '';
+        if (tagName) {
+          const expResp = await fetch(
+            `https://github.com/${repo}/releases/expanded_assets/${encodeURIComponent(tagName)}`,
+            { headers: { 'User-Agent': 'QuickBill-Release-Resolver/1.0' } }
+          );
+          if (expResp.ok) {
+            const html = await expResp.text();
+            const hrefMatches = Array.from(
+              html.matchAll(/href="(\/[^"]+\/releases\/download\/[^"]+\.exe)"/gi)
+            );
+            const assets = hrefMatches.map((m) => ({
+              name: decodeURIComponent(m[1].split('/').pop() || ''),
+              browser_download_url: `https://github.com${m[1]}`,
+            }));
+            const setup = pickSetup(assets);
+            const portable = assets.find((a) => /portable.*\.exe$/i.test(a.name));
+            if (setup?.browser_download_url) {
+              return res.json({
+                ok: true,
+                version: tagName.replace(/^v/i, ''),
+                fileName: setup.name,
+                downloadUrl: setup.browser_download_url,
+                portableDownloadUrl: portable?.browser_download_url || '',
+                releasePageUrl: finalUrl,
+                isDirectAsset: true,
+              });
+            }
+          }
+        }
+      }
+
+      return res.status(404).json({
+        ok: false,
+        error: 'No published public GitHub Release (.exe) found yet, or the repository is private.',
+        releasePageUrl: `https://github.com/${repo}/releases/latest`,
+        isDirectAsset: false,
+      });
+    } catch (err: any) {
+      return res.status(502).json({
+        ok: false,
+        error: err?.message || 'Failed to resolve GitHub Release asset.',
+        releasePageUrl: `https://github.com/${repo}/releases/latest`,
+        isDirectAsset: false,
+      });
+    }
+  });
+
   app.get('/api/quick-purchase/models', async (_req: Request, res: Response) => {
     try {
       const defaults = createDefaultAiExtractionSettings();

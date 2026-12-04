@@ -86,12 +86,14 @@ import {
   formatOriginalInvoiceRemarkLines,
 } from '../../utils/warrantyReplacementService';
 import { publishPublicInvoiceForSale } from '../../services/publicInvoiceService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
 
 interface PrintInvoiceModalProps {
   sale?: Sale | null;
   repairTicket?: RepairTicket | null;
   autoPrintThermal?: boolean;
   autoSendWhatsApp?: boolean;
+  silentExecution?: boolean;
   initialFormat?: 'thermal' | 'a4';
   onClose: () => void;
 }
@@ -101,6 +103,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   repairTicket,
   autoPrintThermal = false,
   autoSendWhatsApp = false,
+  silentExecution = false,
   initialFormat,
   onClose,
 }) => {
@@ -295,16 +298,26 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
 
   const dynamicPrintStyles = useMemo(() => {
     if (format === 'thermal') {
-      const rollSize = thermalRollWidth === '58mm' ? '58mm auto' : '80mm auto';
-      const printableRollMm = thermalRollWidth === '58mm' ? 52 : 72;
+      const is58 = thermalRollWidth === '58mm';
+      const rollSize = is58 ? '58mm auto' : '80mm auto';
+      const safeContentMm = is58 ? '48mm' : '70mm';
+      const printableRollMm = is58 ? 45 : 67;
       const maxLogoW = shopQrCode
         ? Math.max(12, Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm - qrCodeDims.printSizeMm - 3))
-        : thermalLogoDims.printMaxWidthMm;
+        : Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm);
       return `
         @media print {
           @page {
             size: ${rollSize};
             margin: 0mm !important;
+          }
+          #printable-receipt.thermal-format {
+            width: ${safeContentMm} !important;
+            max-width: ${safeContentMm} !important;
+            min-width: ${safeContentMm} !important;
+            padding: 1mm ${is58 ? '1mm' : '1.5mm'} !important;
+            box-sizing: border-box !important;
+            overflow: hidden !important;
           }
           #printable-receipt.thermal-format,
           #printable-receipt.thermal-format * {
@@ -327,7 +340,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
             -webkit-text-stroke: ${thermalDarkness.boldStroke} !important;
           }
           #printable-receipt img.thermal-shop-logo {
-            height: ${thermalLogoDims.printMaxHeightMm}mm !important;
+            height: auto !important;
             max-height: ${thermalLogoDims.printMaxHeightMm}mm !important;
             max-width: ${maxLogoW}mm !important;
             width: auto !important;
@@ -346,10 +359,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
             image-rendering: pixelated !important;
           }
           #printable-receipt img.thermal-vat-qr {
-            width: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
-            height: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
-            max-width: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
-            max-height: ${thermalRollWidth === '58mm' ? 32 : 36}mm !important;
+            width: ${is58 ? 32 : 36}mm !important;
+            height: ${is58 ? 32 : 36}mm !important;
+            max-width: ${is58 ? 32 : 36}mm !important;
+            max-height: ${is58 ? 32 : 36}mm !important;
             background: #ffffff !important;
             border: none !important;
             object-fit: contain !important;
@@ -658,6 +671,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     setTimeout(() => setShareSuccessNotice(null), 4000);
 
     if (
+      !silentExecution &&
       triggerSource === 'ctrl+p' &&
       invoiceSettings.whatsappAutoSendOnCtrlP &&
       canSendWhatsApp &&
@@ -709,26 +723,37 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   // Requirement E: For the existing "Save & Print" / "Sale & Print" workflow:
   // 1. First save the sale (completed before modal opens).
   // 2. Print the invoice directly to the saved thermal printer.
-  // 3. After printing, if the customer has a saved phone number, open the existing WhatsApp Message/send workflow.
-  // 4. If there is NO customer phone number, only print/save the invoice and do NOT open WhatsApp.
-  // 5. Do not ask for a phone number manually if no number is saved.
-  // 6. Do not duplicate the invoice, sale, payment or WhatsApp message.
+  // 3. After printing, if the customer has a saved phone number, dispatch WhatsApp seamlessly.
+  // 4. When silentExecution is true (Desktop Ctrl+P), run invisibly offscreen and auto-close without opening a popup.
   useEffect(() => {
     const targetId = sale?.id || repairTicket?.id || docNumber;
-    if (autoPrintThermal && targetId && autoPrintTriggeredRef.current !== targetId) {
+    if ((autoPrintThermal || silentExecution) && targetId && autoPrintTriggeredRef.current !== targetId) {
       autoPrintTriggeredRef.current = targetId;
       setFormat('thermal');
       setThermalRollWidth('80mm');
+      const delayMs = silentExecution ? 240 : 150;
       const timer = setTimeout(async () => {
-        await handlePrintThermal80mm('auto-sale-print');
-        if (normalizedCustomerWhatsApp.isValid && autoWhatsAppTriggeredRef.current !== targetId) {
-          autoWhatsAppTriggeredRef.current = targetId;
-          triggerOneClickWhatsApp();
+        try {
+          if (autoPrintThermal) {
+            await handlePrintThermal80mm(silentExecution ? 'ctrl+p' : 'auto-sale-print');
+          }
+          if (normalizedCustomerWhatsApp.isValid && autoWhatsAppTriggeredRef.current !== targetId) {
+            autoWhatsAppTriggeredRef.current = targetId;
+            await triggerOneClickWhatsApp(
+              silentExecution ? { silentBackgroundOnly: true } : undefined
+            );
+          } else if (silentExecution && autoSendWhatsApp && !normalizedCustomerWhatsApp.isValid) {
+            emitWhatsAppToast('error', 'WhatsApp Send Failed');
+          }
+        } finally {
+          if (silentExecution) {
+            onClose();
+          }
         }
-      }, 150);
+      }, delayMs);
       return () => clearTimeout(timer);
     }
-  }, [autoPrintThermal, sale?.id, repairTicket?.id, docNumber, normalizedCustomerWhatsApp.isValid]);
+  }, [autoPrintThermal, autoSendWhatsApp, silentExecution, sale?.id, repairTicket?.id, docNumber, normalizedCustomerWhatsApp.isValid]);
 
   // Invoice Edit Mode Handlers (Requirements B.25 & B.26: F2 edits quantity, F4 removes item & returns stock)
   const handleUpdateInvoiceItemQty = (idx: number, newQty: number) => {
@@ -1227,18 +1252,26 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       });
 
       if (result.status === 'skipped_offline_qr') {
+        if (options?.silentBackgroundOnly) {
+          emitWhatsAppToast('error', 'WhatsApp Send Failed');
+        }
         return;
       }
 
       if (result.status === 'error') {
-        if (!options?.silentBackgroundOnly) {
+        if (options?.silentBackgroundOnly) {
+          emitWhatsAppToast('error', 'WhatsApp Send Failed');
+        } else {
           setMissingPhoneWarning(result.errorMessage || 'WhatsApp dispatch is restricted for this shop.');
         }
         return;
       }
 
       if (result.status === 'missing_phone') {
-        if (options?.silentBackgroundOnly) return;
+        if (options?.silentBackgroundOnly) {
+          emitWhatsAppToast('error', 'WhatsApp Send Failed');
+          return;
+        }
         const clearMsg =
           result.errorMessage ||
           `No WhatsApp or phone number is saved for "${customerName}". Please enter a valid WhatsApp number below to send this invoice.`;
@@ -1261,6 +1294,14 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
           setPreparedImageUrl(null);
         }
 
+        if (
+          options?.silentBackgroundOnly ||
+          result.record.deliveryMode === 'desktop_qr_silent' ||
+          result.record.deliveryMode === 'cloud_api_direct'
+        ) {
+          emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+        }
+
         const modeLabel =
           result.record.deliveryMode === 'desktop_qr_silent'
             ? `WhatsApp PNG sent silently in background to ${result.record.recipientDisplay}!`
@@ -1272,7 +1313,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       }
     } catch (err) {
       console.error('WhatsApp send error:', err);
-      if (!options?.silentBackgroundOnly) {
+      if (options?.silentBackgroundOnly) {
+        emitWhatsAppToast('error', 'WhatsApp Send Failed');
+      } else {
         setMissingPhoneWarning('Unable to prepare WhatsApp invoice. Please check the phone number and try again.');
       }
     } finally {
@@ -1435,7 +1478,13 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   };
 
   return createPortal(
-    <div className="print-portal-root">
+    <div
+      className={
+        silentExecution
+          ? 'print-portal-root fixed -left-[9999px] top-0 opacity-0 pointer-events-none w-[90mm] overflow-visible print:static print:opacity-100 print:w-full'
+          : 'print-portal-root'
+      }
+    >
       <div className="print-modal-overlay fixed inset-0 z-[80] flex items-center justify-center p-2 sm:p-4 bg-slate-900/70 backdrop-blur-xs overflow-y-auto print:static print:block print:p-0 print:m-0 print:overflow-visible print:bg-transparent print:h-auto print:max-h-none print:w-full">
         <style dangerouslySetInnerHTML={{ __html: dynamicPrintStyles }} />
         <div
@@ -2440,13 +2489,13 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                             alt={shopName}
                             className="thermal-shop-logo object-contain"
                             style={{
-                              height: `${thermalLogoDims.screenHeightPx}px`,
+                              height: 'auto',
                               maxHeight: `${thermalLogoDims.screenHeightPx}px`,
                               maxWidth: `${Math.max(
                                 44,
                                 Math.min(
                                   thermalLogoDims.screenMaxWidthPx,
-                                  (thermalRollWidth === '58mm' ? 195 : 270) - qrCodeDims.screenSizePx - 10
+                                  (thermalRollWidth === '58mm' ? 180 : 250) - qrCodeDims.screenSizePx - 10
                                 )
                               )}px`,
                               width: 'auto',
@@ -2482,9 +2531,12 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                           alt={shopName}
                           className="thermal-shop-logo object-contain mx-auto"
                           style={{
-                            height: `${thermalLogoDims.screenHeightPx}px`,
+                            height: 'auto',
                             maxHeight: `${thermalLogoDims.screenHeightPx}px`,
-                            maxWidth: `${thermalLogoDims.screenMaxWidthPx}px`,
+                            maxWidth: `${Math.min(
+                              thermalLogoDims.screenMaxWidthPx,
+                              thermalRollWidth === '58mm' ? 175 : 250
+                            )}px`,
                             width: 'auto',
                             filter: thermalDarkness.logoFilter,
                           }}
@@ -3075,6 +3127,29 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                     Thank you for shopping with us! • شكراً لتسوقكم معنا
                   </div>
                 </div>
+
+                {/* Configured Extra Feed Lines Before Thermal Auto-Cut */}
+                {(() => {
+                  const extraEndLines = Math.max(
+                    0,
+                    Math.min(25, Math.round(Number(invoiceSettings.thermalExtraEndLines ?? 1) || 0))
+                  );
+                  if (extraEndLines <= 0) return null;
+                  return (
+                    <div
+                      data-thermal-extra-lines={extraEndLines}
+                      aria-hidden="true"
+                      style={{
+                        paddingTop: `${extraEndLines * 4.2}mm`,
+                        lineHeight: '1px',
+                        fontSize: '1px',
+                        color: '#000000',
+                      }}
+                    >
+                      .
+                    </div>
+                  );
+                })()}
               </div>
             );
           })()}

@@ -38,6 +38,7 @@ import {
   resolveSupplierWhatsAppPhone,
 } from '../../utils/whatsappInvoiceService';
 import { executeThermal80mmPrint } from '../../utils/thermalPrintService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
 import { SendEmailModal } from '../../components/common/SendEmailModal';
 import { NewPurchaseModal } from './components/NewPurchaseModal';
 import { BarcodePrintModal, BarcodePrintItem } from './components/BarcodePrintModal';
@@ -107,21 +108,41 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
       });
 
       if (res.status === 'missing_phone') {
-        if (!opts?.silentBackgroundOnly) {
+        if (opts?.silentBackgroundOnly) {
+          emitWhatsAppToast('error', 'WhatsApp Send Failed');
+        } else {
           setPoManualPhoneInput('');
           setPoManualPhonePrompt(true);
         }
         return;
       }
 
+      if (res.status === 'skipped_offline_qr' || res.status === 'error') {
+        if (opts?.silentBackgroundOnly) {
+          emitWhatsAppToast('error', 'WhatsApp Send Failed');
+        }
+        return;
+      }
+
       if (res.status === 'sent' && res.record) {
         setPoManualPhonePrompt(false);
+        if (
+          opts?.silentBackgroundOnly ||
+          res.record.deliveryMode === 'desktop_qr_silent' ||
+          res.record.deliveryMode === 'cloud_api_direct'
+        ) {
+          emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+        }
         setPoShareNotice(
           res.record.deliveryMode === 'desktop_qr_silent'
             ? `WhatsApp PNG sent silently to ${res.record.recipientDisplay}!`
             : `WhatsApp opened for ${res.record.recipientDisplay} (PNG ready)!`
         );
         setTimeout(() => setPoShareNotice(null), 5000);
+      }
+    } catch {
+      if (opts?.silentBackgroundOnly) {
+        emitWhatsAppToast('error', 'WhatsApp Send Failed');
       }
     } finally {
       setIsSendingPoWa(false);
@@ -1106,7 +1127,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
               id="printable-receipt"
               className={
                 printFormat === 'thermal'
-                  ? 'thermal-format roll-80mm p-4 bg-white text-slate-900 text-xs mx-auto max-w-[80mm] print:p-0 print:m-0'
+                  ? 'thermal-format roll-80mm p-3 bg-white text-slate-900 text-xs mx-auto w-[70mm] max-w-[70mm] box-border overflow-x-hidden print:px-[1.5mm] print:py-[1mm] print:m-0'
                   : 'a4-format p-8 bg-white text-slate-900 text-xs print:p-0 print:m-0'
               }
             >
@@ -1255,6 +1276,28 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   <div className="text-[10px] text-slate-500">Stamp &amp; Signature</div>
                 </div>
               </div>
+              {printFormat === 'thermal' &&
+                (() => {
+                  const extraEndLines = Math.max(
+                    0,
+                    Math.min(25, Math.round(Number(state.settings.thermalExtraEndLines ?? 1) || 0))
+                  );
+                  if (extraEndLines <= 0) return null;
+                  return (
+                    <div
+                      data-thermal-extra-lines={extraEndLines}
+                      aria-hidden="true"
+                      style={{
+                        paddingTop: `${extraEndLines * 4.2}mm`,
+                        lineHeight: '1px',
+                        fontSize: '1px',
+                        color: '#000000',
+                      }}
+                    >
+                      .
+                    </div>
+                  );
+                })()}
             </div>
           </div>
 

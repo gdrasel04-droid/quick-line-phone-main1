@@ -1465,6 +1465,7 @@ export interface StoreSettings {
   thermalLogoDarkness?: number; // Adjustable Logo Darkness for Thermal Print only (20 - 200, default 100)
   thermalQrDarkness?: number; // Adjustable QR Darkness for Thermal Print only (20 - 200, default 100)
   thermalTextDarkness?: number; // Adjustable Text Darkness for Thermal Print only (20 - 200, default 100)
+  thermalExtraEndLines?: number; // Extra blank lines at the bottom before thermal auto-cut (0 - 25)
   barcodeLabelPresetId?: string; // Saved Barcode Label Size Preset ID
   barcodeLabelWidthMm?: number; // Saved Barcode Label Width in mm
   barcodeLabelHeightMm?: number; // Saved Barcode Label Height in mm
@@ -1492,6 +1493,7 @@ export interface StoreSettings {
   whatsappLastActiveAt?: string; // ISO timestamp of last activity
   whatsappAutoSendOnCtrlP?: boolean; // Automatically send WhatsApp PNG silently on Ctrl+P when desktop QR session is connected
   desktopReleaseRepo?: string; // GitHub owner/repo for Windows Desktop .exe download & auto-update
+  desktopLiveWebUrl?: string; // Live Cloudflare web URL loaded by Electron Desktop App when online
   smtpEnabled?: boolean; // Enable background PDF email sending (Desktop App local SMTP)
   smtpProvider?: 'gmail' | 'custom'; // Email SMTP provider
   smtpEmail?: string; // Sender email address (defaults to Shop email)

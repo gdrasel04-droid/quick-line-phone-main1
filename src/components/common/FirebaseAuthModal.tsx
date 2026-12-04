@@ -172,11 +172,11 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
   };
 
   const handleResetCircuitBreaker = () => {
-    const res = syncService.resetCircuitBreaker();
+    const res = syncService.resetCircuitBreaker({ triggerSync: true });
     if (res.success) {
       setConnectionMessage({
         type: 'success',
-        text: 'Sync Circuit Breaker cleared and listeners re-armed.',
+        text: 'Sync Circuit Breaker cleared and cloud sync started.',
       });
     } else {
       setConnectionMessage({
@@ -606,26 +606,36 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
               </button>
 
               {/* Instant Sync Now Button */}
-              <button
-                type="button"
-                onClick={handleManualSync}
-                disabled={isManualSyncing || testingConnection || sync.circuitBreakerOpen}
-                className="flex-1 sm:flex-none px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                title="Pull latest cloud snapshot safely (respects Circuit Breaker)"
-              >
-                <Cloud
-                  className={`w-3.5 h-3.5 text-blue-600 ${
-                    isManualSyncing ? 'animate-spin' : ''
-                  }`}
-                />
-                <span>
-                  {sync.circuitBreakerOpen
-                    ? 'Breaker Open'
-                    : isManualSyncing
-                    ? 'Syncing...'
-                    : 'Sync Now'}
-                </span>
-              </button>
+              {(() => {
+                const isHardBreakerLock =
+                  sync.circuitBreakerOpen &&
+                  sync.circuitBreakerReason !== 'timeout' &&
+                  sync.circuitBreakerReason !== 'repeated_failures';
+                return (
+                  <button
+                    type="button"
+                    onClick={handleManualSync}
+                    disabled={isManualSyncing || testingConnection || isHardBreakerLock}
+                    className="flex-1 sm:flex-none px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                    title="Pull latest cloud snapshot safely (auto-recovers transient pauses)"
+                  >
+                    <Cloud
+                      className={`w-3.5 h-3.5 text-blue-600 ${
+                        isManualSyncing ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>
+                      {isHardBreakerLock
+                        ? 'Breaker Open'
+                        : isManualSyncing
+                        ? 'Syncing...'
+                        : sync.circuitBreakerOpen
+                        ? 'Retry Sync'
+                        : 'Sync Now'}
+                    </span>
+                  </button>
+                );
+              })()}
             </div>
 
             {/* Got It Button */}

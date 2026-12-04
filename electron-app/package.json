@@ -81,8 +81,8 @@
     "publish": [
       {
         "provider": "github",
-        "owner": "YOUR_GITHUB_USERNAME",
-        "repo": "YOUR_GITHUB_REPO",
+        "owner": "gdrasel04-droid",
+        "repo": "quick-line-phone-main1",
         "releaseType": "release"
       }
     ]

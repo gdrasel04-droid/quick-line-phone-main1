@@ -200,12 +200,19 @@ export const MobileNav: React.FC<MobileNavProps> = ({
           {/* Drawer content */}
           <div className="relative w-4/5 max-w-sm bg-slate-900 text-white h-full flex flex-col z-10 shadow-2xl">
             <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-              <div>
-                <div className="font-extrabold text-base tracking-tight text-white">
-                  QUICK BILL
-                </div>
-                <div className="text-xs text-slate-400">
-                  {state.settings.storeName} • {permissions.roleLabel}
+              <div className="flex items-center gap-2.5">
+                <img
+                  src="/quick-bill-logo.png"
+                  alt="QUICK BILL"
+                  className="w-9 h-9 rounded-xl object-contain shrink-0"
+                />
+                <div>
+                  <div className="font-extrabold text-base tracking-tight text-white">
+                    QUICK BILL
+                  </div>
+                  <div className="text-xs text-slate-400">
+                    {state.settings.storeName} • {permissions.roleLabel}
+                  </div>
                 </div>
               </div>
               <button

@@ -93,7 +93,12 @@ export default function App() {
       <Suspense
         fallback={
           <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
-            <div className="w-10 h-10 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-4" />
+            <img
+              src="/quick-bill-logo.png"
+              alt="QUICK BILL"
+              className="w-16 h-16 rounded-2xl object-contain mb-4 shadow-xl shadow-blue-500/20"
+            />
+            <div className="w-8 h-8 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-3" />
             <div className="text-white text-sm font-semibold tracking-wide">QUICK BILL</div>
             <div className="text-slate-400 text-xs mt-1">Loading application...</div>
           </div>

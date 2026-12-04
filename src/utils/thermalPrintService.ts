@@ -634,14 +634,15 @@ function enforceThermalPageRule(
   if (typeof document === 'undefined') return () => {};
   const is58mm = paperWidth === '58mm';
   const rollMm = is58mm ? '58mm' : '80mm';
-  const printableRollMm = is58mm ? 52 : 72;
+  const safeContentMm = is58mm ? '48mm' : '70mm';
+  const printableRollMm = is58mm ? 45 : 67;
   const logoDims = getThermalLogoDimensions(settings as StoreSettings | undefined, is58mm);
   const qrDims = getQrCodeDimensions(settings as StoreSettings | undefined, is58mm);
   const darkness = getThermalDarknessConfig(settings);
   const hasQr = Boolean(settings?.qrCodeUrl || settings?.qrCode);
   const effectiveLogoMaxWidthMm = hasQr
-    ? Math.max(12, Math.min(logoDims.printMaxWidthMm, printableRollMm - qrDims.printSizeMm - 3))
-    : logoDims.printMaxWidthMm;
+    ? Math.max(12, Math.min(logoDims.printMaxWidthMm, printableRollMm - qrDims.printSizeMm - 4))
+    : Math.min(logoDims.printMaxWidthMm, printableRollMm - 2);
   const styleId = 'gainscha-ga-e200i-80mm-print-rule';
   let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
   if (!styleEl) {
@@ -656,8 +657,8 @@ function enforceThermalPageRule(
         margin: 0mm !important;
       }
       html, body {
-        width: ${rollMm} !important;
-        max-width: ${rollMm} !important;
+        width: ${safeContentMm} !important;
+        max-width: ${safeContentMm} !important;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
@@ -668,13 +669,16 @@ function enforceThermalPageRule(
         overflow: visible !important;
       }
       #printable-receipt.thermal-format {
-        width: ${rollMm} !important;
-        max-width: ${rollMm} !important;
-        min-width: ${rollMm} !important;
+        width: ${safeContentMm} !important;
+        max-width: ${safeContentMm} !important;
+        min-width: ${safeContentMm} !important;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
         margin: 0mm !important;
+        padding: 1mm ${is58mm ? '1mm' : '1.5mm'} !important;
+        box-sizing: border-box !important;
+        overflow: hidden !important;
       }
       #printable-receipt.thermal-format,
       #printable-receipt.thermal-format * {
@@ -697,7 +701,7 @@ function enforceThermalPageRule(
         -webkit-text-stroke: ${darkness.boldStroke} !important;
       }
       #printable-receipt img.thermal-shop-logo {
-        height: ${logoDims.printMaxHeightMm}mm !important;
+        height: auto !important;
         max-height: ${logoDims.printMaxHeightMm}mm !important;
         max-width: ${effectiveLogoMaxWidthMm}mm !important;
         width: auto !important;

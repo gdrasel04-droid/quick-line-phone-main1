@@ -12,7 +12,6 @@ import {
   Loader2,
   WifiOff,
   Download,
-  Laptop,
 } from 'lucide-react';
 import {
   loginWithEmailAndPassword,
@@ -28,6 +27,7 @@ import {
   DEFAULT_DESKTOP_VERSION,
   fetchLatestDesktopReleaseAsset,
   getConfiguredGithubRepo,
+  ResolvedDesktopReleaseAsset,
 } from '../../config/desktopRelease';
 
 interface LoginPageProps {
@@ -48,14 +48,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   // Desktop App (.exe) download state (only shown in web browsers, hidden inside Electron)
   const inDesktopApp = isDesktopApp();
   const [desktopRepo] = useState<string>(() => getConfiguredGithubRepo());
-  const [releaseInfo, setReleaseInfo] = useState<{
-    version: string;
-    downloadUrl: string;
-    releasePageUrl: string;
-    fileName: string;
-  } | null>(null);
+  const [releaseInfo, setReleaseInfo] = useState<ResolvedDesktopReleaseAsset | null>(null);
   const [isFetchingRelease, setIsFetchingRelease] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState('');
+  const [fallbackReleasePageUrl, setFallbackReleasePageUrl] = useState('');
 
   // Password reset mode
   const [viewMode, setViewMode] = useState<'login' | 'forgot_password'>('login');
@@ -78,10 +74,10 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   }, []);
 
   useEffect(() => {
-    if (inDesktopApp || !desktopRepo || !navigator.onLine) return;
+    if (inDesktopApp || !navigator.onLine) return;
     let active = true;
     setIsFetchingRelease(true);
-    fetchLatestDesktopReleaseAsset(desktopRepo)
+    fetchLatestDesktopReleaseAsset(desktopRepo || undefined)
       .then((res) => {
         if (active && res) {
           setReleaseInfo(res);
@@ -97,36 +93,40 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
   const handleDownloadDesktopApp = async () => {
     setDownloadNotice('');
+    setFallbackReleasePageUrl('');
     const configuredRepo = getConfiguredGithubRepo() || desktopRepo;
-    if (!configuredRepo) {
-      setDownloadNotice(
-        'GitHub Releases repository is not configured yet. Sign in, open Settings → Shop Details → Windows Desktop App, save your GitHub repo (owner/repo), or set VITE_GITHUB_REPO before building.'
-      );
-      return;
-    }
 
     let target = releaseInfo;
-    if (!target) {
+    if (!target || !target.isDirectAsset) {
       setIsFetchingRelease(true);
-      target = await fetchLatestDesktopReleaseAsset(configuredRepo);
+      target = await fetchLatestDesktopReleaseAsset(configuredRepo || undefined);
       setIsFetchingRelease(false);
       if (target) setReleaseInfo(target);
     }
 
-    if (target?.downloadUrl) {
+    if (target?.isDirectAsset && target.downloadUrl) {
       const a = document.createElement('a');
       a.href = target.downloadUrl;
       a.download = target.fileName || `QUICK-BILL-Setup-${DEFAULT_DESKTOP_VERSION}.exe`;
       a.rel = 'noopener noreferrer';
-      a.target = '_blank';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-    } else {
-      setDownloadNotice(
-        'Could not locate a published .exe release yet. Push a release via GitHub Releases first.'
-      );
+      return;
     }
+
+    if (!configuredRepo && !target) {
+      setDownloadNotice(
+        'GitHub Releases repository is not configured yet. Sign in, open Settings → Shop Details → Windows Desktop App, save your GitHub repo (owner/repo), or set GITHUB_RELEASE_REPO / VITE_GITHUB_REPO.'
+      );
+      return;
+    }
+
+    setFallbackReleasePageUrl(target?.releasePageUrl || '');
+    setDownloadNotice(
+      target?.error ||
+        'Direct .exe download is currently unavailable (the repository may be private or no public release .exe is attached yet).'
+    );
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -207,49 +207,44 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     );
   }
 
-  const displayVersion = releaseInfo?.version || DEFAULT_DESKTOP_VERSION;
-
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-8 sm:px-6 lg:px-8 selection:bg-blue-600 selection:text-white relative overflow-hidden">
       {/* Background ambient lighting */}
       <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute bottom-10 right-10 w-80 h-80 bg-indigo-600/10 rounded-full blur-3xl pointer-events-none" />
 
-      {/* Top Desktop App Download Bar (Web Browser Only) */}
+      {/* Top-Left Desktop App Download Button (Web Browser Only, No Version) */}
       {!inDesktopApp && (
-        <div className="sm:mx-auto sm:w-full sm:max-w-md relative z-10 px-4 mb-5">
-          <div className="bg-slate-800/90 border border-slate-700/80 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 shadow-lg backdrop-blur-sm">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center shrink-0 text-blue-400">
-                <Laptop className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs font-bold text-white truncate">
-                  QUICK BILL Desktop App (v{displayVersion})
-                </p>
-                <p className="text-[11px] text-slate-400 truncate">
-                  Silent Thermal/Barcode Print, WhatsApp QR &amp; Email PDF
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleDownloadDesktopApp}
-              disabled={isFetchingRelease}
-              className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-sm transition-all cursor-pointer disabled:opacity-60"
-            >
-              {isFetchingRelease ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Download className="w-3.5 h-3.5" />
-              )}
-              <span>Download .exe</span>
-            </button>
-          </div>
+        <div className="fixed top-4 left-4 z-20 max-w-xs">
+          <button
+            type="button"
+            onClick={handleDownloadDesktopApp}
+            disabled={isFetchingRelease}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-lg shadow-blue-950/40 border border-blue-400/30 transition-all cursor-pointer disabled:opacity-60"
+          >
+            {isFetchingRelease ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            <span>Download PC App</span>
+          </button>
           {downloadNotice && (
-            <div className="mt-2 p-2.5 rounded-xl bg-amber-950/90 border border-amber-700/60 text-[11px] text-amber-200 leading-relaxed flex items-start gap-2">
+            <div className="mt-2 p-2.5 rounded-xl bg-amber-950/95 border border-amber-700/70 text-[11px] text-amber-200 leading-relaxed flex items-start gap-2 shadow-xl">
               <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-              <span>{downloadNotice}</span>
+              <div className="space-y-1">
+                <div>{downloadNotice}</div>
+                {fallbackReleasePageUrl && (
+                  <a
+                    href={fallbackReleasePageUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-block text-blue-300 hover:text-blue-200 underline font-semibold"
+                  >
+                    Open GitHub Releases Page
+                  </a>
+                )}
+              </div>
             </div>
           )}
         </div>

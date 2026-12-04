@@ -14,6 +14,7 @@ import {
   roundBHD,
 } from '../../../utils/consignmentVat';
 import { POSImeiModal } from './POSImeiModal';
+import { isDesktopApp } from '../../../services/desktopBridgeService';
 import { POSNewCustomerModal } from './POSNewCustomerModal';
 import { POSQuickCustomerModal } from './POSQuickCustomerModal';
 import { POSHoldModal } from './POSHoldModal';
@@ -1771,7 +1772,8 @@ export const NewSaleModal: React.FC<NewSaleModalProps> = ({
         `Invoice ${completed.invoiceNumber} (${formatBHD(completed.grandTotal)}) completed & saved! Ready for next sale.`
       );
 
-      onSaleCompleted(completed, andPrint, andWhatsApp, Boolean(andPrint || andWhatsApp));
+      const shouldOpenModal = Boolean(andWhatsApp || (andPrint && !isDesktopApp()));
+      onSaleCompleted(completed, andPrint, andWhatsApp, shouldOpenModal);
       if (!andPrint && !andWhatsApp) {
         setTimeout(() => {
           searchInputRef.current?.focus();

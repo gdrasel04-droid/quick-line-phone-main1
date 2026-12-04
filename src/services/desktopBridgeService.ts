@@ -26,6 +26,7 @@ export interface DesktopUpdateStatus {
   checking: boolean;
   available: boolean;
   downloaded: boolean;
+  upToDate?: boolean;
   version: string;
   latestVersion: string;
   progressPercent: number;

@@ -55,7 +55,9 @@ import { VATReportView } from './modules/VATReport/VATReportView';
 import { OwnerHandoverView } from './modules/OwnerHandover/OwnerHandoverView';
 import { ReminderMessageHubView } from './modules/ReminderHub/ReminderMessageHubView';
 
-import { CheckCircle2, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, X } from 'lucide-react';
+import { isDesktopApp } from './services/desktopBridgeService';
+import { WHATSAPP_TOAST_EVENT, WhatsAppToastDetail } from './utils/whatsappToast';
 
 export default function AuthenticatedApp() {
   const [currentModule, setCurrentModule] = useState<ModuleId>('dashboard');
@@ -69,6 +71,7 @@ export default function AuthenticatedApp() {
   const [pendingOpenInvoiceId, setPendingOpenInvoiceId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [waToast, setWaToast] = useState<WhatsAppToastDetail | null>(null);
   const [globalNewSaleOpen, setGlobalNewSaleOpen] = useState(false);
   const [globalNewSaleMinimized, setGlobalNewSaleMinimized] = useState(false);
   const [restoredHeldCart, setRestoredHeldCart] = useState<HeldCart | null>(null);
@@ -204,6 +207,7 @@ export default function AuthenticatedApp() {
     repairTicket?: RepairTicket | null;
     autoPrintThermal?: boolean;
     autoSendWhatsApp?: boolean;
+    silentExecution?: boolean;
   } | null>(null);
   const [lastCompletedSale, setLastCompletedSale] = useState<Sale | null>(null);
 
@@ -302,6 +306,7 @@ export default function AuthenticatedApp() {
           setPrintModalData({
             sale: targetSale,
             autoPrintThermal: true,
+            silentExecution: isDesktopApp(),
           });
         }
       }
@@ -327,6 +332,24 @@ export default function AuthenticatedApp() {
     return () => clearTimeout(timer);
   }, [toastMessage]);
 
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<WhatsAppToastDetail>).detail;
+      if (!detail) return;
+      setWaToast(detail);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setWaToast(null);
+      }, detail.durationMs ?? 1800);
+    };
+    window.addEventListener(WHATSAPP_TOAST_EVENT, handler);
+    return () => {
+      window.removeEventListener(WHATSAPP_TOAST_EVENT, handler);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
   };
@@ -344,13 +367,16 @@ export default function AuthenticatedApp() {
         sale,
         autoPrintThermal: Boolean(andPrint),
         autoSendWhatsApp: Boolean(andWhatsApp),
+        silentExecution: isDesktopApp() && !openInvoiceModal,
       });
     }
     showToast(
       andWhatsApp
         ? `Sale ${sale.invoiceNumber} completed — sending invoice & PDF on WhatsApp!`
         : andPrint
-        ? `Sale ${sale.invoiceNumber} completed — printing 80mm thermal receipt!`
+        ? isDesktopApp() && !openInvoiceModal
+          ? `Sale ${sale.invoiceNumber} saved — printing silently!`
+          : `Sale ${sale.invoiceNumber} completed — printing 80mm thermal receipt!`
         : `Sale ${sale.invoiceNumber} recorded successfully!`
     );
   };
@@ -568,7 +594,12 @@ export default function AuthenticatedApp() {
   if (loading) {
     return (
       <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
-        <div className="w-10 h-10 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-4" />
+        <img
+          src="/quick-bill-logo.png"
+          alt="QUICK BILL"
+          className="w-16 h-16 rounded-2xl object-contain mb-4 shadow-xl shadow-blue-500/20"
+        />
+        <div className="w-8 h-8 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-3" />
         <div className="text-white text-sm font-semibold tracking-wide">QUICK BILL</div>
         <div className="text-slate-400 text-xs mt-1">Initializing secure session...</div>
       </div>
@@ -704,12 +735,17 @@ export default function AuthenticatedApp() {
               sale,
               autoPrintThermal: Boolean(andPrint),
               autoSendWhatsApp: Boolean(andWhatsApp),
+              silentExecution: isDesktopApp() && !openInvoiceModal,
             });
           }
           if (andWhatsApp) {
             showToast(`Quick Sale ${sale.invoiceNumber} saved — opening WhatsApp invoice!`);
           } else if (andPrint) {
-            showToast(`Quick Sale ${sale.invoiceNumber} saved — opening Print Bill!`);
+            showToast(
+              isDesktopApp() && !openInvoiceModal
+                ? `Quick Sale ${sale.invoiceNumber} saved — printing silently!`
+                : `Quick Sale ${sale.invoiceNumber} saved — opening Print Bill!`
+            );
           } else {
             showToast(`Quick Sale ${sale.invoiceNumber} saved!`);
           }
@@ -758,6 +794,7 @@ export default function AuthenticatedApp() {
           repairTicket={printModalData.repairTicket}
           autoPrintThermal={printModalData.autoPrintThermal}
           autoSendWhatsApp={printModalData.autoSendWhatsApp}
+          silentExecution={Boolean(printModalData.silentExecution)}
           onClose={() => {
             setPrintModalData(null);
             if (!globalNewSaleMinimized && !globalNewSaleOpen) {
@@ -765,6 +802,23 @@ export default function AuthenticatedApp() {
             }
           }}
         />
+      )}
+
+      {waToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-4 left-1/2 -translate-x-1/2 z-[10000] px-5 py-2.5 rounded-xl shadow-2xl text-white font-bold text-sm flex items-center gap-2 pointer-events-none animate-in fade-in slide-in-from-top-3 ${
+            waToast.type === 'success' ? 'bg-emerald-600' : 'bg-rose-600'
+          }`}
+        >
+          {waToast.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-white shrink-0" />
+          )}
+          <span>{waToast.message}</span>
+        </div>
       )}
 
       {toastMessage && (

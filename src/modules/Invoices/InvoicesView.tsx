@@ -52,6 +52,9 @@ import {
   normalizeVatRatePercent,
 } from '../../utils/consignmentVat';
 import { buildOriginalInvoiceWarrantyRemarks } from '../../utils/warrantyReplacementService';
+import { executeOneClickWhatsAppSend } from '../../utils/whatsappInvoiceService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
+import { isDesktopApp } from '../../services/desktopBridgeService';
 
 interface InvoicesViewProps {
   onPrintInvoice: (sale: Sale, options?: { autoSendWhatsApp?: boolean }) => void;
@@ -138,6 +141,52 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   // User Notifications
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
+  const [quickSendingSaleId, setQuickSendingSaleId] = useState<string | null>(null);
+
+  const handleQuickSentWhatsApp = async (sale: Sale) => {
+    if (quickSendingSaleId) return;
+    setQuickSendingSaleId(sale.id);
+    try {
+      const resolvedShopId = sale.shopId || state.activeShopId || 'branch_1';
+      const settings = storage.getShopSettings(resolvedShopId);
+      const customerInfo =
+        state.customers.find(
+          (c) =>
+            (sale.customerId && c.id === sale.customerId) ||
+            (sale.customerPhone && c.phone === sale.customerPhone)
+        ) || null;
+      const splitDt = splitDateTime12h(sale.date || sale.createdAt || '');
+      const invoiceDateTime = {
+        date: splitDt.date || '',
+        time: splitDt.time || '',
+        full: formatDateTime12h(sale.date || sale.createdAt),
+      };
+      const payLabel = (sale.paymentMethod || 'cash').replace(/_/g, ' ').toUpperCase();
+      const res = await executeOneClickWhatsAppSend({
+        sale,
+        settings,
+        customerInfo,
+        customersList: state.customers,
+        salesList: state.sales,
+        salesmenList: state.salesmen,
+        format: settings.thermalWidth === 'a4' ? 'a4' : 'thermal',
+        thermalRollWidth: settings.thermalWidth === '58mm' ? '58mm' : '80mm',
+        invoiceDateTime,
+        paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+        shopId: resolvedShopId,
+        silentBackgroundOnly: isDesktopApp(),
+      });
+      if (res.status === 'sent') {
+        emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+      } else {
+        emitWhatsAppToast('error', 'WhatsApp Send Failed');
+      }
+    } catch {
+      emitWhatsAppToast('error', 'WhatsApp Send Failed');
+    } finally {
+      setQuickSendingSaleId(null);
+    }
+  };
 
   const perms = storage.getUserPermissions(activeUser);
   const canViewProfitAndCost = perms.canViewProfitAndCost;
@@ -1530,18 +1579,20 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           <span>Print</span>
                         </button>
 
-                        {/* WhatsApp Quick Button */}
+                        {/* Dedicated Backend Quick Sent Button outside 3-dot menu */}
                         <button
                           type="button"
-                          onClick={() => onPrintInvoice(sale, { autoSendWhatsApp: true })}
-                          className="p-1.5 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg cursor-pointer transition-colors"
+                          onClick={() => void handleQuickSentWhatsApp(sale)}
+                          disabled={quickSendingSaleId === sale.id}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
                           title={
                             sale.customerPhone
-                              ? `Send Invoice on WhatsApp to ${sale.customerPhone}`
-                              : 'Send Invoice on WhatsApp'
+                              ? `Send Invoice ${sale.invoiceNumber} via WhatsApp in background to ${sale.customerPhone}`
+                              : `Send Invoice ${sale.invoiceNumber} via WhatsApp in background`
                           }
                         >
-                          <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                          <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                          <span>{quickSendingSaleId === sale.id ? 'Sending...' : 'Quick Sent'}</span>
                         </button>
 
                         {/* Three-Dot Menu */}
@@ -1584,8 +1635,25 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                                 </span>
                               </div>
 
-                              {/* Group 1: Edit & View/Download PDF */}
+                              {/* Group 1: View, Edit & Download PDF */}
                               <div className="py-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveActionMenuSaleId(null);
+                                    onPrintInvoice(sale);
+                                  }}
+                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 transition-colors cursor-pointer"
+                                >
+                                  <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
+                                    <Eye className="w-3.5 h-3.5" />
+                                  </div>
+                                  <div>
+                                    <div className="font-bold text-slate-800">View Invoice</div>
+                                    <div className="text-[10px] text-slate-400">Open full popup, print &amp; share</div>
+                                  </div>
+                                </button>
+
                                 {storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice && (
                                 <button
                                   type="button"

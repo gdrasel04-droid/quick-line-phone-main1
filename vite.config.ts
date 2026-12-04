@@ -15,7 +15,7 @@ export default defineConfig(() => {
         manifestFilename: 'manifest.json',
         includeAssets: [
           'favicon.ico',
-          'icon.svg',
+          'quick-bill-logo.png',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -27,8 +27,8 @@ export default defineConfig(() => {
           short_name: 'QUICK BILL',
           description:
             'Offline-first Mobile Phone Sales, Accessories, Repair Management and Inventory POS System.',
-          theme_color: '#2563eb',
-          background_color: '#0f172a',
+          theme_color: '#0b1a3d',
+          background_color: '#0b1a3d',
           display: 'standalone',
           start_url: '/',
           scope: '/',
@@ -87,7 +87,7 @@ export default defineConfig(() => {
                   /\.(js|mjs|css|json|svg|png|ico|woff2?|webmanifest)$/i.test(url.pathname)),
               handler: 'StaleWhileRevalidate',
               options: {
-                cacheName: 'quickbill-app-assets-v4',
+                cacheName: 'quickbill-app-assets-v5',
                 expiration: {
                   maxEntries: 250,
                   maxAgeSeconds: 60 * 60 * 24 * 30,

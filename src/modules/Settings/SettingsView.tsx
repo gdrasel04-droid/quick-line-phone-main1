@@ -55,8 +55,13 @@ import {
   DesktopRuntimeInfo,
 } from '../../services/desktopBridgeService';
 import {
+  DEFAULT_GITHUB_REPO,
+  DEFAULT_LIVE_WEB_URL,
+  formatFriendlyDesktopUpdateError,
   getConfiguredGithubRepo,
+  getConfiguredLiveWebUrl,
   saveConfiguredGithubRepo,
+  saveConfiguredLiveWebUrl,
 } from '../../config/desktopRelease';
 import { setUserPasscode, setShopPasscode } from '../../services/passcodeService';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
@@ -275,6 +280,13 @@ export const SettingsView: React.FC = () => {
   const [thermalTextDarkness, setThermalTextDarkness] = useState<number>(
     typeof initialConfig.thermalTextDarkness === 'number' ? initialConfig.thermalTextDarkness : 100
   );
+  const [thermalExtraEndLines, setThermalExtraEndLines] = useState<string>(
+    String(
+      typeof initialConfig.thermalExtraEndLines === 'number'
+        ? Math.max(0, Math.min(25, Math.round(initialConfig.thermalExtraEndLines)))
+        : 1
+    )
+  );
   const [themeSavedFeedback, setThemeSavedFeedback] = useState<string | null>(null);
 
   // Dedicated Printer Settings State (Thermal Receipt vs Barcode Label vs A4 stored separately)
@@ -382,12 +394,17 @@ export const SettingsView: React.FC = () => {
 
   // Desktop Release Repo & GitHub Auto-Update State
   const [desktopReleaseRepo, setDesktopReleaseRepo] = useState<string>(
-    () => initialConfig.desktopReleaseRepo || getConfiguredGithubRepo() || ''
+    () => initialConfig.desktopReleaseRepo || getConfiguredGithubRepo() || DEFAULT_GITHUB_REPO
   );
-  const [desktopLiveWebUrl, setDesktopLiveWebUrl] = useState<string>('');
+  const [desktopLiveWebUrl, setDesktopLiveWebUrl] = useState<string>(
+    () => initialConfig.desktopLiveWebUrl || getConfiguredLiveWebUrl() || DEFAULT_LIVE_WEB_URL
+  );
   const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
   const [desktopUpdateStatus, setDesktopUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
-  const [desktopUpdateFeedback, setDesktopUpdateFeedback] = useState<string | null>(null);
+  const [desktopUpdateFeedback, setDesktopUpdateFeedback] = useState<{
+    type: 'info' | 'success' | 'error';
+    msg: string;
+  } | null>(null);
 
   // Feedback State
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -489,7 +506,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}_${currentSettings.whatsappAutoSendOnCtrlP}_${currentSettings.smtpEmail || ''}_${currentSettings.desktopReleaseRepo || ''}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.thermalExtraEndLines ?? 1}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}_${currentSettings.whatsappAutoSendOnCtrlP}_${currentSettings.smtpEmail || ''}_${currentSettings.desktopReleaseRepo || ''}_${currentSettings.desktopLiveWebUrl || ''}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -517,7 +534,13 @@ export const SettingsView: React.FC = () => {
     setVatNumber(config.vatNumber !== undefined ? config.vatNumber : (branch?.vatNumber || ''));
     setTaxRate((config.taxRate ?? 10).toString());
     setPricesIncludeTax(config.pricesIncludeTax ?? true);
-    setVatQrEnabled(Boolean(config.vatQrEnabled ?? config.enableVatQr));
+    setVatQrEnabled(
+      typeof config.vatQrEnabled === 'boolean'
+        ? config.vatQrEnabled
+        : typeof config.enableVatQr === 'boolean'
+        ? config.enableVatQr
+        : config.vatEnabled !== false
+    );
     setPublicInvoiceBaseUrl(config.publicInvoiceBaseUrl || '');
     setCardFeeEnabled(Boolean(config.cardFeeEnabled));
     setCardFeePercentage((config.cardFeePercentage ?? 2.5).toString());
@@ -536,6 +559,13 @@ export const SettingsView: React.FC = () => {
     setThermalLogoDarkness(typeof config.thermalLogoDarkness === 'number' ? config.thermalLogoDarkness : 100);
     setThermalQrDarkness(typeof config.thermalQrDarkness === 'number' ? config.thermalQrDarkness : 100);
     setThermalTextDarkness(typeof config.thermalTextDarkness === 'number' ? config.thermalTextDarkness : 100);
+    setThermalExtraEndLines(
+      String(
+        typeof config.thermalExtraEndLines === 'number'
+          ? Math.max(0, Math.min(25, Math.round(config.thermalExtraEndLines)))
+          : 1
+      )
+    );
     setThermalPrinterName(getSavedThermalPrinter(config));
     setBarcodePrinterName(getSavedBarcodePrinter(config));
     setA4PrinterName(config.a4PrinterName || DEFAULT_A4_PRINTER);
@@ -572,10 +602,12 @@ export const SettingsView: React.FC = () => {
     setSmtpPort(String(config.smtpPort || 465));
     setSmtpSecure(config.smtpSecure !== false);
     setSmtpFromName(config.smtpFromName || config.shopName || branch?.name || 'QUICK BILL');
-    if (config.desktopReleaseRepo) {
-      setDesktopReleaseRepo(config.desktopReleaseRepo);
-      saveConfiguredGithubRepo(config.desktopReleaseRepo);
-    }
+    const resolvedRepo = config.desktopReleaseRepo || getConfiguredGithubRepo() || DEFAULT_GITHUB_REPO;
+    setDesktopReleaseRepo(resolvedRepo);
+    saveConfiguredGithubRepo(resolvedRepo);
+    const resolvedLiveUrl = config.desktopLiveWebUrl || getConfiguredLiveWebUrl() || DEFAULT_LIVE_WEB_URL;
+    setDesktopLiveWebUrl(resolvedLiveUrl);
+    saveConfiguredLiveWebUrl(resolvedLiveUrl);
     setAiExtractionConfig(normalizeAiExtractionSettings(config.aiExtractionConfig));
   }, [selectedShopId, settingsVersion]);
 
@@ -613,7 +645,7 @@ export const SettingsView: React.FC = () => {
       if (!info) return;
       setDesktopInfo(info);
       setDesktopUpdateStatus(info.updateStatus);
-      setDesktopLiveWebUrl(info.liveWebUrl || '');
+      setDesktopLiveWebUrl((prev) => info.liveWebUrl || prev || DEFAULT_LIVE_WEB_URL);
       if (info.githubOwner && info.githubRepo && !info.githubOwner.includes('YOUR_GITHUB')) {
         const fullRepo = `${info.githubOwner}/${info.githubRepo}`;
         setDesktopReleaseRepo((prev) => prev || fullRepo);
@@ -621,6 +653,27 @@ export const SettingsView: React.FC = () => {
     });
     const unsubUpd = subscribeDesktopUpdates((st) => {
       setDesktopUpdateStatus(st);
+      if (st?.error) {
+        setDesktopUpdateFeedback({
+          type: 'error',
+          msg: formatFriendlyDesktopUpdateError(st.error),
+        });
+      } else if (st?.downloaded) {
+        setDesktopUpdateFeedback({
+          type: 'success',
+          msg: `Update v${st.latestVersion || ''} downloaded and ready to install!`,
+        });
+      } else if (st?.available && !st.checking) {
+        setDesktopUpdateFeedback({
+          type: 'info',
+          msg: `New version v${st.latestVersion || ''} found — downloading (${st.progressPercent || 0}%)...`,
+        });
+      } else if (st?.upToDate && !st.checking) {
+        setDesktopUpdateFeedback({
+          type: 'success',
+          msg: `You are already on the latest desktop version (v${st.version || st.latestVersion || ''}).`,
+        });
+      }
     });
     return () => unsubUpd();
   }, [desktopMode, selectedShopId]);
@@ -731,29 +784,62 @@ export const SettingsView: React.FC = () => {
 
   const handleSaveDesktopRepoConfig = async () => {
     const cleanRepo = saveConfiguredGithubRepo(desktopReleaseRepo);
+    const cleanLiveUrl = saveConfiguredLiveWebUrl(desktopLiveWebUrl);
     setDesktopReleaseRepo(cleanRepo);
-    storage.updateSettings({ desktopReleaseRepo: cleanRepo }, selectedShopId);
+    setDesktopLiveWebUrl(cleanLiveUrl);
+    storage.updateSettings(
+      {
+        desktopReleaseRepo: cleanRepo,
+        desktopLiveWebUrl: cleanLiveUrl,
+      },
+      selectedShopId
+    );
     if (desktopMode) {
       const [owner = '', repo = ''] = cleanRepo.split('/');
       await setDesktopRuntimePrefs({
         githubOwner: owner,
         githubRepo: repo,
-        liveWebUrl: desktopLiveWebUrl.trim(),
+        liveWebUrl: cleanLiveUrl,
       });
     }
-    setDesktopUpdateFeedback('GitHub Release & Desktop App preferences saved!');
+    setDesktopUpdateFeedback({
+      type: 'success',
+      msg: 'GitHub Release repository & Live Cloudflare Web URL saved!',
+    });
     setTimeout(() => setDesktopUpdateFeedback(null), 4000);
   };
 
   const handleCheckDesktopUpdates = async () => {
-    setDesktopUpdateFeedback(null);
+    setDesktopUpdateFeedback({
+      type: 'info',
+      msg: 'Checking GitHub Releases for a newer Windows installer...',
+    });
     const res = await checkDesktopUpdates();
     if (!res.ok) {
-      setDesktopUpdateFeedback(res.error || 'Could not check updates.');
+      setDesktopUpdateFeedback({
+        type: 'error',
+        msg: formatFriendlyDesktopUpdateError(res.error) || 'Could not check for updates right now.',
+      });
     } else if (res.status?.error) {
-      setDesktopUpdateFeedback(res.status.error);
-    } else {
-      setDesktopUpdateFeedback('Checking GitHub Releases for newer Windows installer...');
+      setDesktopUpdateFeedback({
+        type: 'error',
+        msg: formatFriendlyDesktopUpdateError(res.status.error),
+      });
+    } else if (res.status?.downloaded) {
+      setDesktopUpdateFeedback({
+        type: 'success',
+        msg: `Update v${res.status.latestVersion || ''} downloaded and ready to install!`,
+      });
+    } else if (res.status?.available) {
+      setDesktopUpdateFeedback({
+        type: 'info',
+        msg: `New version v${res.status.latestVersion || ''} available — downloading in background...`,
+      });
+    } else if (res.status?.upToDate) {
+      setDesktopUpdateFeedback({
+        type: 'success',
+        msg: `You are already on the latest desktop version (v${res.status.version || desktopInfo?.version || ''}).`,
+      });
     }
   };
 
@@ -1073,6 +1159,9 @@ export const SettingsView: React.FC = () => {
       thermalLogoDarkness,
       thermalQrDarkness,
       thermalTextDarkness,
+      thermalExtraEndLines: isAdmin
+        ? Math.max(0, Math.min(25, Math.round(Number(thermalExtraEndLines) || 0)))
+        : (typeof currentConfig.thermalExtraEndLines === 'number' ? currentConfig.thermalExtraEndLines : 1),
       thermalPrinterName: cleanThermalPrinter,
       barcodePrinterName: cleanBarcodePrinter,
       a4PrinterName: cleanA4Printer,
@@ -1099,6 +1188,7 @@ export const SettingsView: React.FC = () => {
       smtpSecure: smtpProvider === 'gmail' ? true : smtpSecure,
       smtpFromName: (smtpFromName || cleanShopName).trim(),
       desktopReleaseRepo: saveConfiguredGithubRepo(desktopReleaseRepo),
+      desktopLiveWebUrl: saveConfiguredLiveWebUrl(desktopLiveWebUrl),
       aiExtractionConfig: isAdmin
         ? normalizeAiExtractionSettings(aiExtractionConfig)
         : (currentConfig.aiExtractionConfig || normalizeAiExtractionSettings(aiExtractionConfig)),
@@ -1779,33 +1869,46 @@ export const SettingsView: React.FC = () => {
                 type="text"
                 value={desktopReleaseRepo}
                 onChange={(e) => setDesktopReleaseRepo(e.target.value)}
-                placeholder="e.g. yourname/quick-bill-pos"
+                placeholder={DEFAULT_GITHUB_REPO}
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
               />
             </div>
 
-            {desktopMode && (
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Live Cloudflare Web URL (Optional Auto-Sync)
-                </label>
-                <div className="relative">
-                  <input
-                    type="url"
-                    value={desktopLiveWebUrl}
-                    onChange={(e) => setDesktopLiveWebUrl(e.target.value)}
-                    placeholder="https://your-site.pages.dev"
-                    className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
-                  />
-                  <Globe className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
-                </div>
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Live Cloudflare Web URL (Auto-Sync)
+              </label>
+              <div className="relative">
+                <input
+                  type="url"
+                  value={desktopLiveWebUrl}
+                  onChange={(e) => setDesktopLiveWebUrl(e.target.value)}
+                  placeholder={DEFAULT_LIVE_WEB_URL}
+                  className="w-full pl-8 pr-3 py-2.5 border border-slate-300 rounded-xl font-mono text-slate-900"
+                />
+                <Globe className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
               </div>
-            )}
+            </div>
           </div>
 
           {desktopUpdateFeedback && (
-            <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-semibold">
-              {desktopUpdateFeedback}
+            <div
+              className={`p-2.5 rounded-xl border text-xs font-semibold flex items-start gap-2 ${
+                desktopUpdateFeedback.type === 'error'
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : desktopUpdateFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+              }`}
+            >
+              {desktopUpdateFeedback.type === 'error' ? (
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              ) : desktopUpdateFeedback.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              ) : (
+                <RefreshCw className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+              )}
+              <span>{desktopUpdateFeedback.msg}</span>
             </div>
           )}
 
@@ -1914,10 +2017,14 @@ export const SettingsView: React.FC = () => {
                 onChange={(e) => {
                   const nextVal = e.target.checked;
                   setVatEnabled(nextVal);
+                  if (nextVal) {
+                    setVatQrEnabled(true);
+                  }
                   storage.updateSettings(
                     {
                       vatEnabled: nextVal,
                       enableVat: nextVal,
+                      ...(nextVal ? { vatQrEnabled: true, enableVatQr: true } : {}),
                     },
                     selectedShopId
                   );
@@ -3284,6 +3391,39 @@ export const SettingsView: React.FC = () => {
                 <option value="58mm">Compact 58mm Mobile Thermal Paper</option>
                 <option value="a4">Full Page A4 Laser / Inkjet Sheet</option>
               </select>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Extra Lines at the End (Before Auto-Cut)
+              </label>
+              <input
+                id="input-thermal-extra-end-lines"
+                type="number"
+                min={0}
+                max={25}
+                step={1}
+                value={thermalExtraEndLines}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setThermalExtraEndLines(raw);
+                  if (isAdmin && raw !== '') {
+                    const clamped = Math.max(0, Math.min(25, Math.round(Number(raw) || 0)));
+                    storage.updateSettings({ thermalExtraEndLines: clamped }, selectedShopId);
+                  }
+                }}
+                onBlur={() => {
+                  const clamped = Math.max(0, Math.min(25, Math.round(Number(thermalExtraEndLines) || 0)));
+                  setThermalExtraEndLines(String(clamped));
+                  if (isAdmin) {
+                    storage.updateSettings({ thermalExtraEndLines: clamped }, selectedShopId);
+                  }
+                }}
+                className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono font-bold text-slate-800 bg-white focus:outline-hidden focus:border-blue-500"
+              />
+              <p className="text-[10px] text-slate-500 mt-1">
+                Number of blank lines to feed at the bottom of thermal receipts before auto-cut (0–25).
+              </p>
             </div>
 
             <div className="sm:col-span-2">

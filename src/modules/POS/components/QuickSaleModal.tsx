@@ -24,6 +24,7 @@ import {
   roundBHD,
 } from '../../../utils/consignmentVat';
 import { normalizeWhatsAppNumber } from '../../../utils/whatsappInvoiceService';
+import { isDesktopApp } from '../../../services/desktopBridgeService';
 import { POSImeiModal } from './POSImeiModal';
 import { POSNewCustomerModal } from './POSNewCustomerModal';
 import { POSQuickCustomerModal } from './POSQuickCustomerModal';
@@ -557,6 +558,15 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   const currentShopId = storage.isSuperAdmin()
     ? storage.resolveNewItemShopId()
     : storage.getActiveShopId();
+
+  const nextPreviewInvoiceNumber = storage.peekNextInvoiceNumber(currentShopId);
+  const getTabPreviewInvoiceNumber = (tabIdx: number): string => {
+    const match = nextPreviewInvoiceNumber.match(/^(.*?)(\d+)$/);
+    if (!match) return `${nextPreviewInvoiceNumber}${tabIdx > 0 ? `-${tabIdx + 1}` : ''}`;
+    const [, prefix, numStr] = match;
+    const nextNum = parseInt(numStr, 10) + tabIdx;
+    return `${prefix}${String(nextNum).padStart(numStr.length, '0')}`;
+  };
 
   const shopGodowns = useMemo(
     () => (state.godowns || []).filter((g) => !g.shopId || g.shopId === currentShopId),
@@ -2005,8 +2015,14 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           searchInputRef.current?.focus();
         }, 50);
       } else if (mode === 'print') {
-        notify('success', `Saved Invoice ${completed.invoiceNumber} — Opening Print Bill.`);
-        onSaleCompleted(completed, true, false, true);
+        const desktopSilent = isDesktopApp();
+        notify(
+          'success',
+          desktopSilent
+            ? `Saved Invoice ${completed.invoiceNumber} — Printing silently...`
+            : `Saved Invoice ${completed.invoiceNumber} — Opening Print Bill.`
+        );
+        onSaleCompleted(completed, true, false, !desktopSilent);
       } else if (mode === 'whatsapp') {
         notify('success', `Saved Invoice ${completed.invoiceNumber} — Preparing WhatsApp Invoice.`);
         onSaleCompleted(completed, false, true, true);
@@ -2038,7 +2054,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
   const handleSaveAndPrint = async () => {
     if (isProcessingRef.current || isProcessing) return;
     if (cart.length === 0 && lastSavedSale) {
-      onSaleCompleted(lastSavedSale, true, false, true);
+      onSaleCompleted(lastSavedSale, true, false, !isDesktopApp());
       return;
     }
     if (!validateBeforeSave()) return;
@@ -2428,9 +2444,11 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
           <div className="min-w-0 flex-1">
             <div className="text-xs font-bold flex items-center gap-2 flex-wrap">
               <span className="truncate text-slate-900">
-                {tabs.length > 1
-                  ? `Quick Sale #${activeTab.tabNumber} (${tabs.length} tabs)`
-                  : 'New Quick Sale'}
+                {(() => {
+                  const activeTabIdx = Math.max(0, tabs.findIndex((t) => t.id === activeTab.id));
+                  const activeInvNo = getTabPreviewInvoiceNumber(activeTabIdx);
+                  return tabs.length > 1 ? `${activeInvNo} (${tabs.length} tabs)` : activeInvNo;
+                })()}
               </span>
               <span className="text-slate-400">·</span>
               <span className="font-mono tabular-nums text-[11px] font-bold text-blue-700 shrink-0">
@@ -2476,10 +2494,10 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     cart.length > 0 &&
     cart[Math.min(Math.max(0, selectedCartIndex), cart.length - 1)]?.sellingVatMode === 'inclusive';
 
-  const getQuickSaleTabTitle = (tab: QuickSaleTabDraft) => {
-    if (tab.selectedCustomer?.name) return tab.selectedCustomer.name;
-    if (tabs.length === 1 && tab.tabNumber === 1) return 'New Quick Sale';
-    return `Quick Sale #${tab.tabNumber}`;
+  const getQuickSaleTabTitle = (tab: QuickSaleTabDraft, tabIndex: number) => {
+    const invLabel = getTabPreviewInvoiceNumber(tabIndex);
+    if (tab.selectedCustomer?.name) return `${invLabel} · ${tab.selectedCustomer.name}`;
+    return invLabel;
   };
 
   return (
@@ -2501,9 +2519,11 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         <div className="px-3 py-1 bg-white border-b border-slate-200 flex items-center justify-between gap-4 shrink-0 text-xs text-slate-700 select-none relative">
           <div className="flex items-center gap-4 min-w-0">
             <div className="flex items-center gap-1.5 font-bold text-slate-900 whitespace-nowrap shrink-0">
-              <span className="w-5 h-5 rounded bg-blue-600 text-white flex items-center justify-center">
-                <Zap className="w-3.5 h-3.5" />
-              </span>
+              <img
+                src="/quick-bill-logo.png"
+                alt="Quick Bill"
+                className="w-5 h-5 rounded object-contain shrink-0"
+              />
               <span>Quick Bill</span>
             </div>
 
@@ -2694,9 +2714,9 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         {/* ROW 2: MULTI-BILL TAB STRIP */}
         <div className="px-2.5 pt-1.5 bg-[#F1F5F9] border-b border-slate-300 flex items-end justify-between gap-2 shrink-0 select-none">
           <div className="flex items-end gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
-            {tabs.map((tab) => {
+            {tabs.map((tab, tabIndex) => {
               const isTabActive = tab.id === activeTab.id;
-              const tabTitle = getQuickSaleTabTitle(tab);
+              const tabTitle = getQuickSaleTabTitle(tab, tabIndex);
               const tabItemCount = tab.cart.length;
               return (
                 <div

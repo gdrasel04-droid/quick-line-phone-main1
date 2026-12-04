@@ -52,6 +52,11 @@
   body.has-active-barcode-print:not(.has-active-print-modal) > .barcode-print-portal-root {
     display: block !important;
     position: static !important;
+    left: auto !important;
+    top: auto !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
     width: 100% !important;
     height: auto !important;
     min-height: 0 !important;
@@ -154,18 +159,18 @@
     color: #0f172a !important;
   }
 
-  /* 80mm & 58mm Thermal Receipt physical roll boundary (Gainscha GA-E200I 203 DPI Optimization) */
+  /* 80mm & 58mm Thermal Receipt physical printable boundary (70mm safe content inside 72mm head on 80mm roll) */
   #printable-receipt.thermal-format {
-    min-width: 80mm !important;
+    min-width: 70mm !important;
     margin: 0 !important;
-    padding: 2mm 3mm !important;
+    padding: 1mm 1.5mm !important;
     box-sizing: border-box !important;
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
-    width: 80mm !important;
-    max-width: 80mm !important;
-    overflow: visible !important;
+    width: 70mm !important;
+    max-width: 70mm !important;
+    overflow: hidden !important;
     color: #000000 !important;
     background: #ffffff !important;
     opacity: 1 !important;
@@ -224,25 +229,29 @@
   }
 
   #printable-receipt.thermal-format.roll-80mm {
-    width: 80mm !important;
-    max-width: 80mm !important;
-    min-width: 80mm !important;
-    height: auto !important;
-    min-height: 0 !important;
-    max-height: none !important;
-    padding: 1mm 2.5mm !important;
-    box-sizing: border-box !important;
-  }
-
-  #printable-receipt.thermal-format.roll-58mm {
-    width: 58mm !important;
-    max-width: 58mm !important;
-    min-width: 58mm !important;
+    width: 70mm !important;
+    max-width: 70mm !important;
+    min-width: 70mm !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
     padding: 1mm 1.5mm !important;
+    margin: 0 !important;
     box-sizing: border-box !important;
+    overflow: hidden !important;
+  }
+
+  #printable-receipt.thermal-format.roll-58mm {
+    width: 48mm !important;
+    max-width: 48mm !important;
+    min-width: 48mm !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    padding: 1mm 1mm !important;
+    margin: 0 !important;
+    box-sizing: border-box !important;
+    overflow: hidden !important;
   }
 
   /* Standard A4 invoice full-page boundaries */

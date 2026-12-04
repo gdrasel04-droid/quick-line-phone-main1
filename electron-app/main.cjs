@@ -12,10 +12,15 @@ let localServer = null;
 let localServerUrl = '';
 let whatsappBridge = null;
 let emailBridge = null;
+const DEFAULT_GITHUB_OWNER = 'gdrasel04-droid';
+const DEFAULT_GITHUB_REPO = 'quick-line-phone-main1';
+const DEFAULT_LIVE_WEB_URL = 'https://quick-line-phone-main1.pages.dev/';
+
 let updateStatusState = {
   checking: false,
   available: false,
   downloaded: false,
+  upToDate: false,
   version: app.getVersion(),
   latestVersion: '',
   progressPercent: 0,
@@ -26,17 +31,34 @@ const CONFIG_PATH = path.join(__dirname, 'desktop-release.config.json');
 
 function readReleaseConfig() {
   try {
-    return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    return {
+      version: parsed.version || app.getVersion(),
+      productName: parsed.productName || 'QUICK BILL',
+      githubOwner: String(parsed.githubOwner || DEFAULT_GITHUB_OWNER).trim(),
+      githubRepo: String(parsed.githubRepo || DEFAULT_GITHUB_REPO).trim(),
+      liveWebUrl: String(parsed.liveWebUrl || DEFAULT_LIVE_WEB_URL).trim(),
+      loadLiveWebWhenOnline: parsed.loadLiveWebWhenOnline ?? true,
+    };
   } catch {
     return {
       version: app.getVersion(),
       productName: 'QUICK BILL',
-      githubOwner: '',
-      githubRepo: '',
-      liveWebUrl: '',
+      githubOwner: DEFAULT_GITHUB_OWNER,
+      githubRepo: DEFAULT_GITHUB_REPO,
+      liveWebUrl: DEFAULT_LIVE_WEB_URL,
       loadLiveWebWhenOnline: true,
     };
   }
+}
+
+function resolveRuntimeUpdateConfig() {
+  const cfg = readReleaseConfig();
+  const prefs = readUserPrefs();
+  const owner = String(prefs.githubOwner || cfg.githubOwner || DEFAULT_GITHUB_OWNER).trim();
+  const repo = String(prefs.githubRepo || cfg.githubRepo || DEFAULT_GITHUB_REPO).trim();
+  const liveWebUrl = String(prefs.liveWebUrl || cfg.liveWebUrl || DEFAULT_LIVE_WEB_URL).trim();
+  return { cfg, prefs, owner, repo, liveWebUrl };
 }
 
 function getPrefsPath() {
@@ -210,15 +232,45 @@ function sendUpdateEvent(patch) {
   }
 }
 
-function setupAutoUpdater() {
-  const cfg = readReleaseConfig();
-  const prefs = readUserPrefs();
-  const owner = (prefs.githubOwner || cfg.githubOwner || '').trim();
-  const repo = (prefs.githubRepo || cfg.githubRepo || '').trim();
+function formatFriendlyUpdaterError(err) {
+  const raw = String(err?.message || err || '').trim();
+  const lower = raw.toLowerCase();
 
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  if (
+    lower.includes('404') ||
+    lower.includes('releases.atom') ||
+    lower.includes('latest.yml') ||
+    lower.includes('no published versions') ||
+    lower.includes('cannot find latest') ||
+    lower.includes('unable to find latest')
+  ) {
+    return 'No desktop release is published on GitHub Releases yet. Build with BUILD-PORTABLE-EXE.bat and publish Setup .exe + latest.yml on GitHub Releases first.';
+  }
 
+  if (
+    lower.includes('enotfound') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('err_network')
+  ) {
+    return 'Unable to reach GitHub Releases right now. Please check your internet connection and try again.';
+  }
+
+  if (lower.includes('401') || lower.includes('403') || lower.includes('unauthorized')) {
+    return 'GitHub Releases returned an access error. Make sure the repository is public.';
+  }
+
+  const firstLine = raw.split(/\r?\n/)[0].replace(/<[^>]*>/g, '').trim();
+  if (!firstLine || firstLine.length > 160 || firstLine.includes('<!DOCTYPE') || firstLine.includes('<?xml')) {
+    return 'Unable to check for desktop updates right now.';
+  }
+  return firstLine;
+}
+
+function applyAutoUpdaterFeed() {
+  const { owner, repo } = resolveRuntimeUpdateConfig();
   if (owner && repo && owner !== 'YOUR_GITHUB_USERNAME' && repo !== 'YOUR_GITHUB_REPO') {
     try {
       autoUpdater.setFeedURL({
@@ -228,19 +280,33 @@ function setupAutoUpdater() {
       });
     } catch {}
   }
+}
+
+function setupAutoUpdater() {
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+  applyAutoUpdaterFeed();
 
   autoUpdater.on('checking-for-update', () => {
-    sendUpdateEvent({ checking: true, error: '' });
+    sendUpdateEvent({ checking: true, available: false, upToDate: false, error: '' });
   });
   autoUpdater.on('update-available', (info) => {
     sendUpdateEvent({
       checking: false,
       available: true,
+      upToDate: false,
+      error: '',
       latestVersion: info?.version || '',
     });
   });
-  autoUpdater.on('update-not-available', () => {
-    sendUpdateEvent({ checking: false, available: false });
+  autoUpdater.on('update-not-available', (info) => {
+    sendUpdateEvent({
+      checking: false,
+      available: false,
+      upToDate: true,
+      error: '',
+      latestVersion: info?.version || app.getVersion(),
+    });
   });
   autoUpdater.on('download-progress', (p) => {
     sendUpdateEvent({
@@ -252,6 +318,8 @@ function setupAutoUpdater() {
       checking: false,
       available: true,
       downloaded: true,
+      upToDate: false,
+      error: '',
       latestVersion: info?.version || '',
       progressPercent: 100,
     });
@@ -259,7 +327,8 @@ function setupAutoUpdater() {
   autoUpdater.on('error', (err) => {
     sendUpdateEvent({
       checking: false,
-      error: err?.message || 'Update check error',
+      upToDate: false,
+      error: formatFriendlyUpdaterError(err),
     });
   });
 }
@@ -289,9 +358,8 @@ async function createMainWindow() {
     return { action: 'deny' };
   });
 
-  const cfg = readReleaseConfig();
-  const prefs = readUserPrefs();
-  const liveUrl = String(prefs.liveWebUrl || cfg.liveWebUrl || '').trim();
+  const { cfg, prefs, liveWebUrl } = resolveRuntimeUpdateConfig();
+  const liveUrl = liveWebUrl;
   const shouldLoadLive =
     liveUrl.startsWith('https://') &&
     (prefs.loadLiveWebWhenOnline ?? cfg.loadLiveWebWhenOnline ?? true);
@@ -336,16 +404,15 @@ if (!gotSingleLock) {
 
     // Desktop Info & Auto-Updater IPC
     ipcMain.handle('desktop:get-info', () => {
-      const cfg = readReleaseConfig();
-      const prefs = readUserPrefs();
+      const { cfg, prefs, owner, repo, liveWebUrl } = resolveRuntimeUpdateConfig();
       return {
         isDesktop: true,
         version: app.getVersion(),
         productName: cfg.productName || 'QUICK BILL',
         localServerUrl,
-        githubOwner: prefs.githubOwner || cfg.githubOwner || '',
-        githubRepo: prefs.githubRepo || cfg.githubRepo || '',
-        liveWebUrl: prefs.liveWebUrl || cfg.liveWebUrl || '',
+        githubOwner: owner,
+        githubRepo: repo,
+        liveWebUrl,
         loadLiveWebWhenOnline: prefs.loadLiveWebWhenOnline ?? cfg.loadLiveWebWhenOnline ?? true,
         updateStatus: updateStatusState,
       };
@@ -353,15 +420,19 @@ if (!gotSingleLock) {
 
     ipcMain.handle('desktop:set-prefs', (_event, prefs) => {
       const updated = writeUserPrefs(prefs || {});
+      applyAutoUpdaterFeed();
       return { ok: true, prefs: updated };
     });
 
     ipcMain.handle('desktop:check-updates', async () => {
       try {
+        applyAutoUpdaterFeed();
         await autoUpdater.checkForUpdates();
         return { ok: true, status: updateStatusState };
       } catch (err) {
-        return { ok: false, error: err?.message || 'Unable to check for updates.' };
+        const friendly = formatFriendlyUpdaterError(err);
+        sendUpdateEvent({ checking: false, upToDate: false, error: friendly });
+        return { ok: false, error: friendly, status: updateStatusState };
       }
     });
 

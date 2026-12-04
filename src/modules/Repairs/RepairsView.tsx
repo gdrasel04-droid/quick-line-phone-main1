@@ -2400,13 +2400,14 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
               }, 1000);
             };
 
+            const safeRepairMm = is58mmRoll ? '48mm' : '70mm';
             const repairPrintCss =
               printSlipFormat === 'thermal'
                 ? `@media print {
                     @page { size: ${rollMm} auto !important; margin: 0mm !important; }
                     html, body {
-                      width: ${rollMm} !important;
-                      max-width: ${rollMm} !important;
+                      width: ${safeRepairMm} !important;
+                      max-width: ${safeRepairMm} !important;
                       height: auto !important;
                       min-height: 0 !important;
                       max-height: none !important;
@@ -2416,16 +2417,19 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       background: #ffffff !important;
                     }
                     #printable-receipt.thermal-format {
-                      width: ${rollMm} !important;
-                      max-width: ${rollMm} !important;
-                      min-width: ${rollMm} !important;
+                      width: ${safeRepairMm} !important;
+                      max-width: ${safeRepairMm} !important;
+                      min-width: ${safeRepairMm} !important;
                       height: auto !important;
                       min-height: 0 !important;
                       max-height: none !important;
                       margin: 0mm !important;
+                      padding: 1mm ${is58mmRoll ? '1mm' : '1.5mm'} !important;
+                      box-sizing: border-box !important;
+                      overflow: hidden !important;
                     }
                     #printable-receipt.thermal-format img.thermal-shop-logo {
-                      height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
+                      height: auto !important;
                       max-height: ${Math.min(thermalLogoDims.printMaxHeightMm, is58mmRoll ? 11 : 14)}mm !important;
                       max-width: ${Math.min(thermalLogoDims.printMaxWidthMm, is58mmRoll ? 42 : 58)}mm !important;
                       width: auto !important;
@@ -2783,6 +2787,27 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                               </div>
                             </div>
                           </div>
+                          {(() => {
+                            const extraEndLines = Math.max(
+                              0,
+                              Math.min(25, Math.round(Number(repairSettings.thermalExtraEndLines ?? 1) || 0))
+                            );
+                            if (extraEndLines <= 0) return null;
+                            return (
+                              <div
+                                data-thermal-extra-lines={extraEndLines}
+                                aria-hidden="true"
+                                style={{
+                                  paddingTop: `${extraEndLines * 4.2}mm`,
+                                  lineHeight: '1px',
+                                  fontSize: '1px',
+                                  color: '#000000',
+                                }}
+                              >
+                                .
+                              </div>
+                            );
+                          })()}
                         </div>
                       ) : (
                         <div

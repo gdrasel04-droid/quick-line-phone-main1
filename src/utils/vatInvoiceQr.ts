@@ -86,7 +86,13 @@ export function isVatEnabledForShop(settings?: StoreSettings | null): boolean {
  */
 export function isVatQrOptionEnabledForShop(settings?: StoreSettings | null): boolean {
   if (!settings) return false;
-  return isVatEnabledForShop(settings) && Boolean(settings.vatQrEnabled ?? settings.enableVatQr);
+  if (!isVatEnabledForShop(settings)) return false;
+  // Active unless explicitly disabled by user
+  if (settings.vatQrEnabled === false && settings.enableVatQr === false) return false;
+  if (settings.vatQrEnabled !== undefined || settings.enableVatQr !== undefined) {
+    return Boolean(settings.vatQrEnabled ?? settings.enableVatQr);
+  }
+  return true;
 }
 
 /**
@@ -99,9 +105,6 @@ export function validateVatInvoiceQrParams(
 
   if (!cleanSingleLine(params.sellerName)) {
     missingFields.push('Shop / Seller Name');
-  }
-  if (!cleanSingleLine(params.vatNumber)) {
-    missingFields.push('Bahrain VAT Registration Number (TRN)');
   }
   if (!cleanSingleLine(params.invoiceNumber)) {
     missingFields.push('Invoice Number');

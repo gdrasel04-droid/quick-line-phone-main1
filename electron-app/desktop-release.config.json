@@ -1,9 +1,9 @@
 {
   "version": "1.0.0",
   "productName": "QUICK BILL",
-  "githubOwner": "",
-  "githubRepo": "",
-  "liveWebUrl": "",
+  "githubOwner": "gdrasel04-droid",
+  "githubRepo": "quick-line-phone-main1",
+  "liveWebUrl": "https://quick-line-phone-main1.pages.dev/",
   "loadLiveWebWhenOnline": true,
   "setupFileNamePattern": "QUICK-BILL-Setup-{version}.exe",
   "portableFileNamePattern": "QUICK-BILL-Portable-{version}.exe"

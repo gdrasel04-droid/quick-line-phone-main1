@@ -175,9 +175,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
     <aside className="hidden lg:flex flex-col w-64 bg-slate-900 text-slate-300 border-r border-slate-800 h-screen sticky top-0 shrink-0 select-none">
       {/* Brand Header */}
       <div className="p-4 border-b border-slate-800/80 flex items-center gap-3">
-        <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white font-black shadow-md shadow-blue-500/20">
-          <Smartphone className="w-5 h-5" />
-        </div>
+        <img
+          src="/quick-bill-logo.png"
+          alt="QUICK BILL"
+          className="w-10 h-10 rounded-xl object-contain shadow-md shadow-blue-500/20 shrink-0"
+        />
         <div>
           <h1 className="font-extrabold text-white text-base tracking-tight leading-none">
             QUICK BILL

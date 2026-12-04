@@ -26,15 +26,40 @@ const PENDING_PUBLIC_INVOICES_KEY = 'quickline_pending_public_invoices_v1';
 const SYNC_CIRCUIT_BREAKER_KEY = 'quickline_sync_circuit_breaker_v1';
 const MAX_LOGO_DATA_URL_LENGTH = 300000;
 
+const TRANSIENT_BREAKER_MAX_AGE_MS = 3 * 60 * 1000;
+
 export function isSyncCircuitBreakerOpenSync(): boolean {
   if (typeof localStorage === 'undefined') return false;
   try {
     const raw = localStorage.getItem(SYNC_CIRCUIT_BREAKER_KEY);
     if (!raw) return false;
     const parsed = JSON.parse(raw);
-    if (!parsed?.open) return false;
-    if (parsed.requiresManualReset) return true;
-    return Number(parsed.cooldownUntilMs || 0) > Date.now();
+    if (!parsed?.open) {
+      localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+      return false;
+    }
+    const now = Date.now();
+    const isTransient =
+      parsed.reason === 'timeout' || parsed.reason === 'repeated_failures';
+    // Transient network/timeout pauses ALWAYS auto-expire — never permanently lock across days/restarts
+    if (isTransient) {
+      const openedAt = Number(parsed.openedAtMs || 0);
+      const cooldownUntil = Number(parsed.cooldownUntilMs || 0);
+      if (
+        parsed.requiresManualReset ||
+        cooldownUntil <= now ||
+        (openedAt > 0 && now - openedAt > TRANSIENT_BREAKER_MAX_AGE_MS)
+      ) {
+        localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+        return false;
+      }
+      return true;
+    }
+    if (!parsed.requiresManualReset && Number(parsed.cooldownUntilMs || 0) <= now) {
+      localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -67,7 +92,7 @@ export function tripCircuitBreakerForPublicInvoiceError(err: any): void {
       openedAtMs: now,
       cooldownUntilMs: now + cooldownMs,
       failureCount: 1,
-      requiresManualReset: true,
+      requiresManualReset: isQuota || isPerm,
     };
     localStorage.setItem(SYNC_CIRCUIT_BREAKER_KEY, JSON.stringify(payload));
   } catch {
@@ -390,6 +415,26 @@ function removePendingPublicInvoice(publicInvoiceId: string) {
   }
 }
 
+function withPublicInvoiceTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err: any = new Error(`${label} timed out (>${ms}ms).`);
+      err.code = 'timeout';
+      reject(err);
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function writePublicInvoiceToFirestore(
   receipt: PublicInvoiceReceipt,
   options?: { isKnownNewSale?: boolean }
@@ -404,7 +449,11 @@ async function writePublicInvoiceToFirestore(
     payloadToWrite.createdAt = cachedCreatedAt;
   } else if (!options?.isKnownNewSale) {
     try {
-      const existingSnap = await getDoc(docRef);
+      const existingSnap = await withPublicInvoiceTimeout(
+        getDoc(docRef),
+        10000,
+        'Public invoice read'
+      );
       if (existingSnap.exists()) {
         const existingData = existingSnap.data();
         if (existingData?.createdAt && typeof existingData.createdAt === 'string') {
@@ -419,7 +468,11 @@ async function writePublicInvoiceToFirestore(
 
   const cleanDoc = sanitizeForFirestore(payloadToWrite);
   try {
-    await setDoc(docRef, cleanDoc, { merge: false });
+    await withPublicInvoiceTimeout(
+      setDoc(docRef, cleanDoc, { merge: false }),
+      15000,
+      'Public invoice publish'
+    );
     publishedCreatedAtById.set(receipt.id, payloadToWrite.createdAt);
     removePendingPublicInvoice(receipt.id);
     lastPublishedDigestById.set(receipt.id, computeContentDigest(receipt));

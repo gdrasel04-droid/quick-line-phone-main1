@@ -34,8 +34,8 @@ export const initialStoreSettings: StoreSettings = {
   vatNumber: '',
   vatEnabled: true,
   enableVat: true,
-  vatQrEnabled: false,
-  enableVatQr: false,
+  vatQrEnabled: true,
+  enableVatQr: true,
   logoUrl: '',
   logo: '',
   qrCodeUrl: '',
@@ -49,6 +49,7 @@ export const initialStoreSettings: StoreSettings = {
   thermalLogoDarkness: 100,
   thermalQrDarkness: 100,
   thermalTextDarkness: 100,
+  thermalExtraEndLines: 1,
   invoiceTheme: 'green',
   currency: 'BHD',
   currencySymbol: 'BD',
@@ -85,6 +86,8 @@ export const initialStoreSettings: StoreSettings = {
   enableSound: true,
   cardFeeEnabled: false,
   cardFeePercentage: 2.5,
+  desktopReleaseRepo: 'gdrasel04-droid/quick-line-phone-main1',
+  desktopLiveWebUrl: 'https://quick-line-phone-main1.pages.dev/',
 };
 
 export const initialStaff: UserStaff[] = [

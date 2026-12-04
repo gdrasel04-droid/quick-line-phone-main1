@@ -92,9 +92,13 @@ export const SYNCED_SHARD_IDS_KEY = 'quickline_synced_shard_ids_v2';
 
 type SyncListener = (state: SyncStatusState) => void;
 
-const RETRY_BACKOFF_MS = [30000, 90000];
-const MAX_TRANSIENT_AUTO_RETRIES = 2;
-const LEADER_LEASE_TTL_MS = 25000;
+const RETRY_BACKOFF_MS = [12000, 30000, 60000];
+const MAX_TRANSIENT_AUTO_RETRIES = 3;
+const TRANSIENT_BREAKER_COOLDOWN_MS = 120_000; // 2 minutes auto-cooldown (never locks permanently)
+const TRANSIENT_BREAKER_MAX_AGE_MS = 3 * 60 * 1000;
+const LEADER_LEASE_TTL_MS = 18000;
+const LEADER_HEARTBEAT_INTERVAL_MS = 8000;
+const FIRESTORE_OP_TIMEOUT_MS = 20000;
 const MAX_SAFE_FIRESTORE_DOC_BYTES = FIRESTORE_HARD_DOC_LIMIT_BYTES - 120_000; // ~928 KB hard client guard
 const SHARD_WRITE_CONCURRENCY = 4;
 const SHARD_READ_CONCURRENCY = 4;
@@ -123,6 +127,11 @@ class SyncService {
   private debounceTimer: any = null;
   private retryTimer: any = null;
   private periodicTimer: any = null;
+  private leaderHeartbeatTimer: any = null;
+  private breakerRecoveryTimer: any = null;
+  private leaderPingTimer: any = null;
+  private sawRemoteLeaderPong: boolean = false;
+  private consecutiveTimeoutCount: number = 0;
   private retryAttemptCount: number = 0;
   private consecutiveFailureCount: number = 0;
   private isMergingFromCloud: boolean = false;
@@ -149,6 +158,30 @@ class SyncService {
     this.init();
   }
 
+  private withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const err: any = new Error(`${label} timed out (>${ms}ms).`);
+        err.code = 'timeout';
+        reject(err);
+      }, ms);
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  private isTransientBreakerReason(reason?: SyncCircuitBreakerReason | null): boolean {
+    return reason === 'timeout' || reason === 'repeated_failures';
+  }
+
   private loadCircuitBreakerFromStorage(): SyncCircuitBreakerState | null {
     if (typeof localStorage === 'undefined') return null;
     try {
@@ -159,7 +192,30 @@ class SyncService {
         localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
         return null;
       }
-      if (!parsed.requiresManualReset && Number(parsed.cooldownUntilMs || 0) <= Date.now()) {
+      const now = Date.now();
+      const openedAt = Number(parsed.openedAtMs || 0);
+      const cooldownUntil = Number(parsed.cooldownUntilMs || 0);
+
+      // Auto-heal transient timeout / repeated_failures pauses (including legacy stuck entries)
+      if (this.isTransientBreakerReason(parsed.reason)) {
+        if (
+          parsed.requiresManualReset ||
+          cooldownUntil <= now ||
+          (openedAt > 0 && now - openedAt > TRANSIENT_BREAKER_MAX_AGE_MS)
+        ) {
+          localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+          return null;
+        }
+        return parsed;
+      }
+
+      // If auth was restored, auto-clear 'unauthenticated' breaker
+      if (parsed.reason === 'unauthenticated' && auth.currentUser) {
+        localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
+        return null;
+      }
+
+      if (!parsed.requiresManualReset && cooldownUntil <= now) {
         localStorage.removeItem(SYNC_CIRCUIT_BREAKER_KEY);
         return null;
       }
@@ -178,8 +234,39 @@ class SyncService {
   public isCircuitBreakerOpen(): boolean {
     const st = this.getCircuitBreakerState();
     if (!st || !st.open) return false;
+    if (this.isTransientBreakerReason(st.reason)) {
+      return Number(st.cooldownUntilMs || 0) > Date.now();
+    }
     if (st.requiresManualReset) return true;
     return Number(st.cooldownUntilMs || 0) > Date.now();
+  }
+
+  private scheduleBreakerAutoRecovery(delayMs: number) {
+    if (this.breakerRecoveryTimer) {
+      clearTimeout(this.breakerRecoveryTimer);
+      this.breakerRecoveryTimer = null;
+    }
+    const safeDelay = Math.max(2000, Math.min(delayMs + 500, 10 * 60 * 1000));
+    this.breakerRecoveryTimer = setTimeout(() => {
+      this.breakerRecoveryTimer = null;
+      const st = this.getCircuitBreakerState();
+      if (!st || !st.open) {
+        this.consecutiveFailureCount = 0;
+        this.retryAttemptCount = 0;
+        this.error = null;
+        this.setupRealtimeListeners();
+        this.notify();
+        if (
+          this.isOnline &&
+          auth.currentUser &&
+          !this.isSyncing &&
+          this.hasMeaningfulUnsyncedChanges() &&
+          this.tryAcquireLeaderLease()
+        ) {
+          void this.syncWithFirebase();
+        }
+      }
+    }, safeDelay);
   }
 
   private broadcastCoordSignal(msg: { type: string; tabId?: string; reason?: string }) {
@@ -204,6 +291,7 @@ class SyncService {
     this.pendingForcePull = false;
     this.cleanupRealtimeListeners();
 
+    const isTransient = this.isTransientBreakerReason(params.reason);
     const now = Date.now();
     const defaultCooldown =
       params.reason === 'quota_exceeded'
@@ -212,7 +300,10 @@ class SyncService {
         ? 21_600_000
         : params.reason === 'unauthenticated'
         ? 3_600_000
-        : 1_800_000;
+        : TRANSIENT_BREAKER_COOLDOWN_MS;
+
+    const cooldownMs = params.cooldownMs ?? defaultCooldown;
+    const requiresManualReset = isTransient ? false : params.requiresManualReset !== false;
 
     const prevCount = this.circuitBreakerState?.failureCount || 0;
     const nextState: SyncCircuitBreakerState = {
@@ -221,9 +312,9 @@ class SyncService {
       errorCode: params.errorCode || null,
       errorMessage: String(params.errorMessage || 'Sync paused by circuit breaker.').slice(0, 400),
       openedAtMs: now,
-      cooldownUntilMs: now + (params.cooldownMs ?? defaultCooldown),
+      cooldownUntilMs: now + cooldownMs,
       failureCount: prevCount + 1,
-      requiresManualReset: params.requiresManualReset !== false,
+      requiresManualReset,
     };
 
     this.circuitBreakerState = nextState;
@@ -233,14 +324,22 @@ class SyncService {
         localStorage.setItem(SYNC_CIRCUIT_BREAKER_KEY, JSON.stringify(nextState));
       } catch {}
     }
+    if (!requiresManualReset) {
+      this.scheduleBreakerAutoRecovery(cooldownMs);
+    }
     this.broadcastCoordSignal({ type: 'CIRCUIT_BREAKER_OPENED', reason: nextState.reason });
     this.notify();
     return { ...nextState };
   }
 
   public resetCircuitBreaker(options?: { triggerSync?: boolean }): { success: boolean; error?: string } {
+    if (this.breakerRecoveryTimer) {
+      clearTimeout(this.breakerRecoveryTimer);
+      this.breakerRecoveryTimer = null;
+    }
     this.circuitBreakerState = null;
     this.consecutiveFailureCount = 0;
+    this.consecutiveTimeoutCount = 0;
     this.retryAttemptCount = 0;
     this.error = null;
     if (typeof localStorage !== 'undefined') {
@@ -323,26 +422,13 @@ class SyncService {
     };
   }
 
-  private tryAcquireLeaderLease(): boolean {
+  private forceClaimLeaderLease(): boolean {
     if (typeof localStorage === 'undefined') {
       this.isLeaderTab = true;
       return true;
     }
     try {
       const now = Date.now();
-      const raw = localStorage.getItem(SYNC_LEADER_LEASE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (
-          parsed &&
-          parsed.tabId &&
-          parsed.tabId !== this.clientId &&
-          Number(parsed.expiresAtMs || 0) > now
-        ) {
-          this.isLeaderTab = false;
-          return false;
-        }
-      }
       localStorage.setItem(
         SYNC_LEADER_LEASE_KEY,
         JSON.stringify({
@@ -357,6 +443,72 @@ class SyncService {
       this.isLeaderTab = true;
       return true;
     }
+  }
+
+  private tryAcquireLeaderLease(): boolean {
+    if (typeof localStorage === 'undefined') {
+      this.isLeaderTab = true;
+      return true;
+    }
+    const prevLeader = this.isLeaderTab;
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(SYNC_LEADER_LEASE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          parsed.tabId &&
+          parsed.tabId !== this.clientId &&
+          Number(parsed.expiresAtMs || 0) > now
+        ) {
+          this.isLeaderTab = false;
+          if (prevLeader !== this.isLeaderTab) {
+            this.notify();
+          }
+          return false;
+        }
+      }
+      this.forceClaimLeaderLease();
+      if (prevLeader !== this.isLeaderTab) {
+        this.notify();
+      }
+      return true;
+    } catch {
+      this.isLeaderTab = true;
+      return true;
+    }
+  }
+
+  private verifyOrReclaimLeaderLease(): void {
+    if (this.tryAcquireLeaderLease()) {
+      return;
+    }
+    if (!this.syncCoordChannel) {
+      return;
+    }
+    this.sawRemoteLeaderPong = false;
+    this.broadcastCoordSignal({ type: 'PING_LEADER' });
+    if (this.leaderPingTimer) {
+      clearTimeout(this.leaderPingTimer);
+    }
+    // If no active browser tab / window responds within 600ms, previous holder exited/reloaded
+    this.leaderPingTimer = setTimeout(() => {
+      this.leaderPingTimer = null;
+      if (!this.sawRemoteLeaderPong && !this.isLeaderTab) {
+        this.forceClaimLeaderLease();
+        this.notify();
+        if (
+          !this.isCircuitBreakerOpen() &&
+          this.isOnline &&
+          auth.currentUser &&
+          !this.isSyncing &&
+          this.hasMeaningfulUnsyncedChanges()
+        ) {
+          this.triggerSync(250);
+        }
+      }
+    }, 600);
   }
 
   private releaseLeaderLease(): void {
@@ -472,15 +624,19 @@ class SyncService {
 
     // Hydrate durable pending queue & v2 shard watermarks from IndexedDB
     if (typeof window !== 'undefined') {
-      this.tryAcquireLeaderLease();
-
       if (typeof BroadcastChannel !== 'undefined') {
         try {
           this.syncCoordChannel = new BroadcastChannel(SYNC_COORDINATION_CHANNEL);
           this.syncCoordChannel.onmessage = (ev) => {
             const msg = ev?.data;
             if (!msg || msg.tabId === this.clientId) return;
-            if (msg.type === 'CIRCUIT_BREAKER_OPENED') {
+            if (msg.type === 'PING_LEADER') {
+              if (this.isLeaderTab) {
+                this.broadcastCoordSignal({ type: 'PONG_LEADER' });
+              }
+            } else if (msg.type === 'PONG_LEADER') {
+              this.sawRemoteLeaderPong = true;
+            } else if (msg.type === 'CIRCUIT_BREAKER_OPENED') {
               this.circuitBreakerState = this.loadCircuitBreakerFromStorage();
               if (this.debounceTimer) {
                 clearTimeout(this.debounceTimer);
@@ -492,6 +648,7 @@ class SyncService {
             } else if (msg.type === 'CIRCUIT_BREAKER_RESET') {
               this.circuitBreakerState = null;
               this.consecutiveFailureCount = 0;
+              this.consecutiveTimeoutCount = 0;
               this.retryAttemptCount = 0;
               this.error = null;
               this.setupRealtimeListeners();
@@ -500,6 +657,13 @@ class SyncService {
           };
         } catch {}
       }
+
+      this.verifyOrReclaimLeaderLease();
+
+      // Keep leader lease alive & detect crashed/closed sibling tabs immediately
+      this.leaderHeartbeatTimer = setInterval(() => {
+        this.verifyOrReclaimLeaderLease();
+      }, LEADER_HEARTBEAT_INTERVAL_MS);
 
       window.addEventListener('beforeunload', () => this.releaseLeaderLease());
       window.addEventListener('pagehide', () => this.releaseLeaderLease());
@@ -521,25 +685,36 @@ class SyncService {
         }
       });
 
-      if (this.isCircuitBreakerOpen()) {
+      const initialBreaker = this.getCircuitBreakerState();
+      if (initialBreaker?.open) {
         if (this.debounceTimer) {
           clearTimeout(this.debounceTimer);
           this.debounceTimer = null;
         }
         this.clearRetryTimer();
         this.cleanupRealtimeListeners();
+        if (!initialBreaker.requiresManualReset) {
+          this.scheduleBreakerAutoRecovery(
+            Math.max(1500, Number(initialBreaker.cooldownUntilMs || 0) - Date.now())
+          );
+        }
       }
 
       void this.hydrateQueueStateFromIdb();
 
       window.addEventListener('online', () => {
         this.isOnline = true;
-        if (this.isCircuitBreakerOpen()) {
+        const cb = this.getCircuitBreakerState();
+        if (cb?.open && this.isTransientBreakerReason(cb.reason)) {
+          // Network just came back online — auto-clear transient timeout pause and sync queued items
+          this.resetCircuitBreaker({ triggerSync: false });
+        } else if (this.isCircuitBreakerOpen()) {
           this.notify();
           return;
         }
         this.error = null;
         this.retryAttemptCount = 0;
+        this.consecutiveFailureCount = 0;
         this.clearRetryTimer();
         this.notify();
         this.setupRealtimeListeners();
@@ -556,12 +731,13 @@ class SyncService {
 
       if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-          if (this.isCircuitBreakerOpen()) return;
           if (document.visibilityState === 'visible' && navigator.onLine) {
             this.isOnline = true;
+            this.verifyOrReclaimLeaderLease();
+            if (this.isCircuitBreakerOpen()) return;
             if (
-              this.consecutiveFailureCount === 0 &&
               this.hasMeaningfulUnsyncedChanges() &&
+              !this.isSyncing &&
               this.tryAcquireLeaderLease()
             ) {
               this.triggerSync(200);
@@ -571,18 +747,23 @@ class SyncService {
         });
       }
 
-      // Bounded background check: ONLY runs if online, idle leader tab, zero recent failures,
-      // Circuit Breaker is closed, and genuine revision diff exists.
+      // Bounded background check: maintains leader role, auto-recovers expired transient breakers,
+      // and flushes pending queue whenever online & idle.
       this.periodicTimer = setInterval(() => {
-        if (
-          this.isCircuitBreakerOpen() ||
-          this.consecutiveFailureCount > 0 ||
-          this.isSyncing ||
-          !this.isOnline
-        ) {
+        this.verifyOrReclaimLeaderLease();
+        const hadOpenFlag = Boolean(this.circuitBreakerState?.open);
+        const stillOpen = this.isCircuitBreakerOpen();
+        if (hadOpenFlag && !stillOpen) {
+          this.consecutiveFailureCount = 0;
+          this.retryAttemptCount = 0;
+          this.error = null;
+          this.setupRealtimeListeners();
+          this.notify();
+        }
+        if (stillOpen || this.isSyncing || !this.isOnline) {
           return;
         }
-        if (!this.tryAcquireLeaderLease()) {
+        if (!this.isLeaderTab && !this.tryAcquireLeaderLease()) {
           return;
         }
         if (!this.hasMeaningfulUnsyncedChanges()) {
@@ -595,8 +776,10 @@ class SyncService {
           }
           return;
         }
-        void this.syncWithFirebase();
-      }, 60000);
+        if (!this.retryTimer) {
+          void this.syncWithFirebase();
+        }
+      }, 30000);
     }
 
     // Listen to local storage modifications — ignore hydration, UI-only notify, and no-revision-change callbacks
@@ -625,6 +808,12 @@ class SyncService {
     // Coordinate startup sync & listeners through Firebase Auth state without duplicate blind boot reads
     try {
       auth.onAuthStateChanged((user) => {
+        if (user) {
+          const cb = this.getCircuitBreakerState();
+          if (cb?.open && cb.reason === 'unauthenticated') {
+            this.resetCircuitBreaker({ triggerSync: false });
+          }
+        }
         if (this.isCircuitBreakerOpen()) {
           this.lastBootUid = user?.uid || null;
           this.cleanupRealtimeListeners();
@@ -644,7 +833,7 @@ class SyncService {
               if (this.isCircuitBreakerOpen()) return;
               this.setupRealtimeListeners();
               if (
-                this.tryAcquireLeaderLease() &&
+                (this.isLeaderTab || this.tryAcquireLeaderLease()) &&
                 (isNewAuthSession || this.hasMeaningfulUnsyncedChanges())
               ) {
                 this.triggerSync(350);
@@ -710,10 +899,47 @@ class SyncService {
   private async hydrateQueueStateFromIdb() {
     try {
       await storage.waitForIdbReady();
-      const [items, watermarks] = await Promise.all([
+      let [items, watermarks] = await Promise.all([
         idbStorage.getPendingSyncQueue(),
         idbStorage.getAllSyncWatermarks(),
       ]);
+
+      // Coalesce legacy per-action queue items (`pending_shop_mutation_X`, `pending_settings_update_X`, etc.)
+      // into a single deterministic `pending_scope_${cleanScope}` entry per shop so counts never bloat.
+      if (items.length > 1) {
+        const byScope = new Map<string, typeof items>();
+        for (const item of items) {
+          const clean = cleanSyncScopeId(item.shopId || 'branch_1');
+          const arr = byScope.get(clean) || [];
+          arr.push(item);
+          byScope.set(clean, arr);
+        }
+        const idsToDelete: string[] = [];
+        for (const [clean, group] of byScope.entries()) {
+          const canonicalId = `pending_scope_${clean}`;
+          if (group.length > 1 || (group.length === 1 && group[0].id !== canonicalId)) {
+            const latest = group.reduce((acc, cur) =>
+              (cur.revision || 0) >= (acc.revision || 0) ? cur : acc
+            );
+            await idbStorage.enqueueSyncOperation({
+              ...latest,
+              id: canonicalId,
+              shopId: latest.shopId || clean,
+              status: 'pending',
+            });
+            for (const oldItem of group) {
+              if (oldItem.id !== canonicalId) {
+                idsToDelete.push(oldItem.id);
+              }
+            }
+          }
+        }
+        if (idsToDelete.length > 0) {
+          await idbStorage.removeSyncOperations(idsToDelete);
+          items = await idbStorage.getPendingSyncQueue();
+        }
+      }
+
       const pubCount = getPendingPublicInvoiceCountSync();
       this.pendingQueueCount = items.length + pubCount;
 
@@ -755,7 +981,7 @@ class SyncService {
         }
       }
 
-      if (items.length > 0) {
+      if (items.length > 0 || pubCount > 0) {
         this.hasPendingChanges = true;
         try {
           localStorage.setItem('quickline_pending_sync_v1', 'true');
@@ -765,7 +991,7 @@ class SyncService {
           this.isOnline &&
           auth.currentUser &&
           !this.isSyncing &&
-          this.tryAcquireLeaderLease()
+          (this.isLeaderTab || this.tryAcquireLeaderLease())
         ) {
           this.triggerSync(500);
         }
@@ -793,8 +1019,10 @@ class SyncService {
         reason: 'repeated_failures',
         errorCode: 'max_retries_exceeded',
         errorMessage:
-          this.error || `Auto-sync halted after ${MAX_TRANSIENT_AUTO_RETRIES} transient retry attempts.`,
-        requiresManualReset: true,
+          this.error ||
+          `Temporary sync cooldown (2m) after ${MAX_TRANSIENT_AUTO_RETRIES} transient attempts.`,
+        cooldownMs: TRANSIENT_BREAKER_COOLDOWN_MS,
+        requiresManualReset: false,
       });
       return;
     }
@@ -804,7 +1032,7 @@ class SyncService {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (this.isCircuitBreakerOpen()) return;
-      if (!this.tryAcquireLeaderLease()) return;
+      if (!this.isLeaderTab && !this.tryAcquireLeaderLease()) return;
       if (this.isOnline && !this.isSyncing && this.hasMeaningfulUnsyncedChanges()) {
         void this.syncWithFirebase();
       }
@@ -990,7 +1218,11 @@ class SyncService {
         batch.map(async (meta) => {
           const ref = doc(db, 'store_sync', meta.docId);
           try {
-            const snap = await getDoc(ref);
+            const snap = await this.withTimeout(
+              getDoc(ref),
+              FIRESTORE_OP_TIMEOUT_MS,
+              `Shard read (${meta.docId})`
+            );
             this.sessionCloudReads += 1;
             return { meta, snap };
           } catch (err) {
@@ -1182,7 +1414,11 @@ class SyncService {
           }
 
           try {
-            await setDoc(doc(db, 'store_sync', shard.docId), shardDoc);
+            await this.withTimeout(
+              setDoc(doc(db, 'store_sync', shard.docId), shardDoc),
+              FIRESTORE_OP_TIMEOUT_MS,
+              `Shard write (${shard.docId})`
+            );
             this.sessionCloudWrites += 1;
             committedShardIds.add(shard.docId);
             this.remoteManifestShardIdsByScope.set(cleanScope, new Set(committedShardIds));
@@ -1196,7 +1432,7 @@ class SyncService {
             void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections);
           } catch (err) {
             const classified = this.classifySyncFailure(err);
-            if (classified.immediateTrip) {
+            if (classified.immediateTrip || classified.reason === 'timeout') {
               throw err;
             }
             handleFirestoreError(err, OperationType.WRITE, `store_sync/${shard.docId}`);
@@ -1246,11 +1482,15 @@ class SyncService {
     }
 
     try {
-      await setDoc(doc(db, 'store_sync', manifestDocId), manifestDoc);
+      await this.withTimeout(
+        setDoc(doc(db, 'store_sync', manifestDocId), manifestDoc),
+        FIRESTORE_OP_TIMEOUT_MS,
+        `Manifest publish (${manifestDocId})`
+      );
       this.sessionCloudWrites += 1;
     } catch (err) {
       const classified = this.classifySyncFailure(err);
-      if (classified.immediateTrip) {
+      if (classified.immediateTrip || classified.reason === 'timeout') {
         throw err;
       }
       handleFirestoreError(err, OperationType.WRITE, `store_sync/${manifestDocId}`);
@@ -1259,17 +1499,22 @@ class SyncService {
     this.cachedOwnerIdByDoc.set(manifestDocId, ownerId);
     const activeSet = new Set(plan.shards.map((s) => s.docId));
 
-    // Step 3: Prune obsolete orphaned shards ONLY AFTER manifest commit succeeds
+    // Step 3: Prune obsolete orphaned shards asynchronously (best-effort) after manifest commit
+    // so slow deletes never stall or time out an already-committed manifest push.
     if (previousRemoteShardIds && previousRemoteShardIds.size > 0) {
       const obsoleteIds = Array.from(previousRemoteShardIds).filter((id) => !activeSet.has(id));
-      for (const oldId of obsoleteIds) {
-        try {
-          await deleteDoc(doc(db, 'store_sync', oldId));
-          this.sessionCloudWrites += 1;
-          this.inMemoryShardCache.delete(oldId);
-        } catch {
-          // Best-effort orphan cleanup; never compromise an already committed manifest
-        }
+      if (obsoleteIds.length > 0) {
+        void Promise.allSettled(
+          obsoleteIds.map(async (oldId) => {
+            try {
+              await this.withTimeout(deleteDoc(doc(db, 'store_sync', oldId)), 8000, `Orphan cleanup (${oldId})`);
+              this.sessionCloudWrites += 1;
+              this.inMemoryShardCache.delete(oldId);
+            } catch {
+              // Best-effort orphan cleanup; never compromise an already committed manifest
+            }
+          })
+        );
       }
     }
 
@@ -1587,10 +1832,11 @@ class SyncService {
     if (storage.shouldSuppressSyncEnqueue()) return;
     this.hasPendingChanges = true;
     const activeShopId = storage.getActiveShopId() || 'branch_1';
+    const cleanScope = cleanSyncScopeId(activeShopId);
     const revision = storage.getLocalRevision();
     const nowIso = new Date().toISOString();
-    // Deterministic per-scope coalescing across ALL action types prevents unbounded queue inflation
-    const opId = `pending_${actionType}_${activeShopId}`;
+    // Single coalesced queue operation per shop scope so multiple mutations don't bloat the queue (1 -> 2 -> 4)
+    const opId = `pending_scope_${cleanScope}`;
 
     this.pendingQueueCount = Math.max(1, this.pendingQueueCount);
     try {
@@ -1655,28 +1901,45 @@ class SyncService {
   /**
    * Multi-device bi-directional sharded sync with Firestore:
    * - Never writes >1 MB documents; splits data atomically across deterministic sub-750KB v4 shards + manifest.
-   * - Consumes and acknowledges existing IndexedDB sync_queue items ONLY after manifest commits succeed.
+   * - Consumes and acknowledges existing IndexedDB sync_queue items incrementally as each scope commits.
    */
   public async syncWithFirebase(options?: {
     forcePull?: boolean;
     manualUserTrigger?: boolean;
   }): Promise<{ success: boolean; error?: string }> {
-    const cbState = this.getCircuitBreakerState();
-    if (cbState?.open) {
-      return {
-        success: false,
-        error: `Sync Circuit Breaker is OPEN (${cbState.reason}). Auto-sync is paused to protect Firestore quota. Reset manually in Backup & Restore after quota recovers.`,
-      };
-    }
-
     const forcePull = Boolean(options?.forcePull);
     const manualUserTrigger = Boolean(options?.manualUserTrigger);
 
-    if (!manualUserTrigger && !this.tryAcquireLeaderLease()) {
+    let cbState = this.getCircuitBreakerState();
+    if (cbState?.open) {
+      const autoRecoverableOnManual =
+        manualUserTrigger &&
+        (this.isTransientBreakerReason(cbState.reason) ||
+          (cbState.reason === 'unauthenticated' && Boolean(auth.currentUser)));
+      if (autoRecoverableOnManual) {
+        this.resetCircuitBreaker({ triggerSync: false });
+        cbState = null;
+      } else {
+        return {
+          success: false,
+          error: `Sync Circuit Breaker is OPEN (${cbState.reason}). ${
+            this.isTransientBreakerReason(cbState.reason)
+              ? 'Auto-recovery scheduled shortly.'
+              : 'Reset manually in Backup & Restore after resolving quota/permissions.'
+          }`,
+        };
+      }
+    }
+
+    if (!manualUserTrigger && !this.isLeaderTab && !this.tryAcquireLeaderLease()) {
       return {
         success: false,
         error: 'Background sync is currently managed by another active tab.',
       };
+    }
+
+    if (manualUserTrigger && !this.isLeaderTab) {
+      this.forceClaimLeaderLease();
     }
 
     if (this.isSyncing && this.activeSyncPromise) {
@@ -1712,12 +1975,41 @@ class SyncService {
 
     const queuedBeforeSync = await idbStorage.getPendingSyncQueue();
     const hadPendingChanges = this.hasPendingChanges || queuedBeforeSync.length > 0;
+    const activeShopIdAtStart = storage.getActiveShopId() || 'branch_1';
+    const pushedCleanScopes = new Set<string>();
+    const revisionAtPushStart = storage.getLocalRevision();
+    const pushSnapshotAtIso = new Date().toISOString();
     let shopManifestExists = false;
     let globalManifestExists = false;
     let pullSuccessful = false;
 
+    const flushClearedQueuedScopes = async () => {
+      if (queuedBeforeSync.length === 0 || pushedCleanScopes.size === 0) return;
+      const currentLiveQueue = await idbStorage.getPendingSyncQueue();
+      const liveById = new Map(currentLiveQueue.map((item) => [item.id, item]));
+
+      const idsToClear = queuedBeforeSync
+        .filter((item) => {
+          const itemCleanScope = cleanSyncScopeId(item.shopId || activeShopIdAtStart || 'branch_1');
+          const scopeWasPushed =
+            pushedCleanScopes.has(itemCleanScope) || pushedCleanScopes.has('all');
+          if (!scopeWasPushed) return false;
+
+          const liveItem = liveById.get(item.id);
+          if (liveItem && liveItem.updatedAt && liveItem.updatedAt > pushSnapshotAtIso) {
+            return false;
+          }
+          return (item.revision || 0) <= revisionAtPushStart || item.queuedAt <= pushSnapshotAtIso;
+        })
+        .map((item) => item.id);
+
+      if (idsToClear.length > 0) {
+        await idbStorage.removeSyncOperations(idsToClear);
+      }
+    };
+
     const syncWorker = async (): Promise<{ success: boolean; error?: string }> => {
-      const activeShopId = storage.getActiveShopId() || 'branch_1';
+      const activeShopId = activeShopIdAtStart;
       const cleanShopId = cleanSyncScopeId(activeShopId);
       const isSuper = storage.isSuperAdmin();
 
@@ -1744,7 +2036,11 @@ class SyncService {
           this.skippedRedundantReads += 1;
         } else {
           const shopManifestRef = doc(db, 'store_sync', shopManifestId);
-          const shopManifestSnap = await getDoc(shopManifestRef);
+          const shopManifestSnap = await this.withTimeout(
+            getDoc(shopManifestRef),
+            FIRESTORE_OP_TIMEOUT_MS,
+            `Manifest read (${shopManifestId})`
+          );
           this.sessionCloudReads += 1;
           this.lastPullTime = new Date();
           this.primedManifestScopes.add(cleanShopId);
@@ -1780,7 +2076,11 @@ class SyncService {
             this.skippedRedundantReads += 1;
           } else {
             const globalManifestRef = doc(db, 'store_sync', globalManifestId);
-            const globalManifestSnap = await getDoc(globalManifestRef);
+            const globalManifestSnap = await this.withTimeout(
+              getDoc(globalManifestRef),
+              FIRESTORE_OP_TIMEOUT_MS,
+              `Global manifest read (${globalManifestId})`
+            );
             this.sessionCloudReads += 1;
             this.primedManifestScopes.add('all');
 
@@ -1825,9 +2125,6 @@ class SyncService {
         pullSuccessful &&
         hasAnyDataOrChanges &&
         (hadPendingChanges || !shopManifestExists || (isSuper && !globalManifestExists));
-      const revisionAtPushStart = storage.getLocalRevision();
-      const pushSnapshotAtIso = new Date().toISOString();
-      const pushedCleanScopes = new Set<string>();
 
       if (shouldPush && auth.currentUser) {
         const currentUid = auth.currentUser.uid;
@@ -1866,6 +2163,9 @@ class SyncService {
           pushedCleanScopes.add(cleanSyncScopeId(pushShopId));
         }
 
+        // Flush shop queue items immediately before publishing global overview
+        await flushClearedQueuedScopes();
+
         // Super Admin publishes global consolidated 'all' as sharded manifest_all (never monolithic snapshot_all)
         if (isSuper) {
           const resolvedGlobalOwner = existingGlobalOwnerId || ownerId;
@@ -1877,37 +2177,18 @@ class SyncService {
             nowIso,
           });
           pushedCleanScopes.add('all');
+          await flushClearedQueuedScopes();
         }
       }
 
-      // Flush any queued offline public QR invoices
-      await flushPendingPublicInvoices();
-
-      // Remove queuedBeforeSync items ONLY for scopes whose shard + manifest push succeeded
-      if (queuedBeforeSync.length > 0 && pushedCleanScopes.size > 0) {
-        const currentLiveQueue = await idbStorage.getPendingSyncQueue();
-        const liveById = new Map(currentLiveQueue.map((item) => [item.id, item]));
-
-        const idsToClear = queuedBeforeSync
-          .filter((item) => {
-            const itemCleanScope = cleanSyncScopeId(item.shopId || activeShopId || 'branch_1');
-            const scopeWasPushed =
-              pushedCleanScopes.has(itemCleanScope) || pushedCleanScopes.has('all');
-            if (!scopeWasPushed) return false;
-
-            const liveItem = liveById.get(item.id);
-            if (liveItem && liveItem.updatedAt && liveItem.updatedAt > pushSnapshotAtIso) {
-              // Concurrent edit arrived while this upload was in flight — keep queued for next sync
-              return false;
-            }
-            return (item.revision || 0) <= revisionAtPushStart || item.queuedAt <= pushSnapshotAtIso;
-          })
-          .map((item) => item.id);
-
-        if (idsToClear.length > 0) {
-          await idbStorage.removeSyncOperations(idsToClear);
-        }
+      // Flush any queued offline public QR invoices (non-fatal if individual receipt fails)
+      try {
+        await flushPendingPublicInvoices();
+      } catch {
+        // Pending public invoices remain safely queued for the next pass
       }
+
+      await flushClearedQueuedScopes();
 
       const remainingQueue = await idbStorage.getPendingSyncQueue();
       const remainingPublic = getPendingPublicInvoiceCountSync();
@@ -1916,6 +2197,7 @@ class SyncService {
       this.lastSyncTime = new Date();
       this.error = null;
       this.consecutiveFailureCount = 0;
+      this.consecutiveTimeoutCount = 0;
       this.retryAttemptCount = 0;
       this.clearRetryTimer();
 
@@ -1935,29 +2217,41 @@ class SyncService {
 
     const timeoutLimit = new Promise<{ success: boolean; error?: string }>((_, reject) =>
       setTimeout(() => {
-        const err: any = new Error('Cloud sync request timed out (>45000ms).');
+        const err: any = new Error('Cloud sync request timed out (>90000ms).');
         err.code = 'timeout';
         reject(err);
-      }, 45000)
+      }, 90000)
     );
 
     const executeSync = async (): Promise<{ success: boolean; error?: string }> => {
       try {
         return await Promise.race([syncWorker(), timeoutLimit]);
       } catch (err: any) {
+        // Clear any shop scopes whose manifest push already succeeded before a secondary failure
+        await flushClearedQueuedScopes().catch(() => {});
+
         const classified = this.classifySyncFailure(err);
         const errMsg = classified.message || 'Sync encountered a cloud error.';
         console.warn('Firebase sync halted/deferred:', errMsg);
 
         this.consecutiveFailureCount += 1;
-        this.hasPendingChanges = true;
+        if (classified.reason === 'timeout') {
+          this.consecutiveTimeoutCount += 1;
+          // If Firestore WebChannel/IndexedDB cache repeatedly hangs while browser reports online,
+          // mark Firestore IDB cache for clean recovery on next boot without touching user auth/POS data.
+          if (this.consecutiveTimeoutCount >= 2) {
+            markFirestoreCacheForRecovery();
+          }
+        }
         this.error = errMsg;
 
-        if (queuedBeforeSync.length > 0) {
-          await idbStorage.markSyncQueueFailed(
-            queuedBeforeSync.map((q) => q.id),
-            errMsg
-          );
+        const remainingAfterPartial = await idbStorage.getPendingSyncQueue();
+        const remainingIds = remainingAfterPartial.map((q) => q.id);
+        this.hasPendingChanges = remainingAfterPartial.length > 0;
+        this.pendingQueueCount = remainingAfterPartial.length + getPendingPublicInvoiceCountSync();
+
+        if (remainingIds.length > 0) {
+          await idbStorage.markSyncQueueFailed(remainingIds, errMsg);
           const refreshedQueue = await idbStorage.getPendingSyncQueue();
           this.pendingQueueCount = refreshedQueue.length + getPendingPublicInvoiceCountSync();
         }

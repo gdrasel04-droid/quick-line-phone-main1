@@ -26,21 +26,23 @@ export interface PWAOfflineStatus {
 
 type PWAListener = (status: PWAOfflineStatus) => void;
 
-const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v4';
+const APP_SHELL_CACHE_NAME = 'quickbill-app-shell-v5';
 const STALE_CACHE_NAMES = [
   'quickbill-app-shell-v1',
   'quickbill-app-shell-v2',
   'quickbill-app-shell-v3',
+  'quickbill-app-shell-v4',
   'quickbill-app-assets-v1',
   'quickbill-app-assets-v2',
   'quickbill-app-assets-v3',
+  'quickbill-app-assets-v4',
 ];
 
 const CORE_STATIC_ASSETS = [
   '/',
   '/index.html',
   '/manifest.json',
-  '/icon.svg',
+  '/quick-bill-logo.png',
   '/favicon.ico',
   '/pwa-192x192.png',
   '/pwa-512x512.png',
@@ -547,8 +549,8 @@ class PWAService {
 
       const hasManifest = Boolean(await this.matchCachedAsset('/manifest.json'));
       const hasPrimaryIcon = Boolean(await this.matchCachedAsset('/pwa-192x192.png'));
-      const hasSvgIcon = Boolean(await this.matchCachedAsset('/icon.svg'));
-      const hasIcons = hasPrimaryIcon && hasSvgIcon;
+      const hasMainLogo = Boolean(await this.matchCachedAsset('/quick-bill-logo.png'));
+      const hasIcons = hasPrimaryIcon && hasMainLogo;
 
       const { scriptUrls, styleUrls } = this.collectEssentialDomAndRuntimeUrls();
       const cachedScriptsInStorage = Array.from(uniqueCachedPaths).filter((p) => {
@@ -568,7 +570,7 @@ class PWAService {
       if (!hasIndexHtml) missingAssets.push('/index.html');
       if (!hasManifest) missingAssets.push('/manifest.json');
       if (!hasPrimaryIcon) missingAssets.push('/pwa-192x192.png');
-      if (!hasSvgIcon) missingAssets.push('/icon.svg');
+      if (!hasMainLogo) missingAssets.push('/quick-bill-logo.png');
 
       let allActiveScriptsCached = cachedScriptsInStorage.length > 0 || scriptUrls.length > 0;
       for (const sUrl of scriptUrls) {
