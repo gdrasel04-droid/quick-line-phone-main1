@@ -5,6 +5,9 @@ import {
   signOut,
   onAuthStateChanged,
   sendPasswordResetEmail,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
   getAuth,
   User as FirebaseUser,
 } from 'firebase/auth';
@@ -134,15 +137,60 @@ function clearLocalSession() {
   simulatedUser = null;
 }
 
+const REMEMBERED_LOGIN_STORAGE_KEY = 'quickbill_remembered_login_v1';
+
+export interface RememberedLoginCredentials {
+  email: string;
+  password: string;
+}
+
+export function saveRememberedLoginCredentials(email: string, password: string): void {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) return;
+    const payload = JSON.stringify({ email: cleanEmail, password });
+    const encoded = btoa(unescape(encodeURIComponent(payload)));
+    localStorage.setItem(REMEMBERED_LOGIN_STORAGE_KEY, encoded);
+  } catch {}
+}
+
+export function getRememberedLoginCredentials(): RememberedLoginCredentials | null {
+  try {
+    const raw = localStorage.getItem(REMEMBERED_LOGIN_STORAGE_KEY);
+    if (!raw) return null;
+    const decoded = decodeURIComponent(escape(atob(raw)));
+    const parsed = JSON.parse(decoded);
+    if (parsed && typeof parsed.email === 'string' && typeof parsed.password === 'string') {
+      return { email: parsed.email, password: parsed.password };
+    }
+  } catch {}
+  return null;
+}
+
+export function clearRememberedLoginCredentials(): void {
+  try {
+    localStorage.removeItem(REMEMBERED_LOGIN_STORAGE_KEY);
+  } catch {}
+}
+
 /**
  * Sign in using Firebase Email/Password Authentication with local fallback for admin-created staff accounts.
  * When successful, synchronizes the active user session and locks shop context.
  */
 export async function loginWithEmailAndPassword(
   email: string,
-  password: string
+  password: string,
+  options?: { rememberDevice?: boolean }
 ): Promise<AuthResult> {
   const cleanEmail = email.trim().toLowerCase();
+  const rememberDevice = options?.rememberDevice !== false;
+  const applyRememberedPreference = () => {
+    if (rememberDevice) {
+      saveRememberedLoginCredentials(cleanEmail, password);
+    } else {
+      clearRememberedLoginCredentials();
+    }
+  };
   if (!cleanEmail || !password) {
     return { success: false, error: 'Please enter both email and password.' };
   }
@@ -181,6 +229,12 @@ export async function loginWithEmailAndPassword(
   }
 
   try {
+    try {
+      await setPersistence(
+        auth,
+        rememberDevice ? browserLocalPersistence : browserSessionPersistence
+      );
+    } catch {}
     const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
     const uid = cred.user.uid;
 
@@ -219,6 +273,7 @@ export async function loginWithEmailAndPassword(
       if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
+      applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: 'super_admin' };
     }
 
@@ -338,6 +393,7 @@ export async function loginWithEmailAndPassword(
       if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
+      applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: targetRole };
     }
 
@@ -421,6 +477,7 @@ export async function loginWithEmailAndPassword(
       if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
+      applyRememberedPreference();
       return { success: true, user: cred.user, uid, role };
     } else if (shopWithAdmin) {
       if (typeof navigator === 'undefined' || navigator.onLine) {
@@ -484,6 +541,7 @@ export async function loginWithEmailAndPassword(
       if (!syncService.isCircuitBreakerOpen()) {
         syncService.triggerSync(100);
       }
+      applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: 'admin' };
     } else {
       await signOut(auth);
@@ -597,6 +655,7 @@ export async function loginWithEmailAndPassword(
         const synth = createSyntheticUser(matchedUser);
         simulatedUser = synth;
         notifyAuthListeners(synth, matchedUser.role);
+        applyRememberedPreference();
         return { success: true, user: synth, role: matchedUser.role };
       }
     } else {
@@ -639,6 +698,7 @@ export async function loginWithEmailAndPassword(
         const synth = createSyntheticUser(newAdmin);
         simulatedUser = synth;
         notifyAuthListeners(synth, 'admin');
+        applyRememberedPreference();
         return { success: true, user: synth, role: 'admin' };
       }
     }

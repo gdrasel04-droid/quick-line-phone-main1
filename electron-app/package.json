@@ -1,6 +1,6 @@
 {
   "name": "quick-bill-desktop",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "QUICK BILL Desktop POS — Silent Dual Printing, WhatsApp QR & Background Email",
   "main": "main.cjs",
   "author": "QUICK BILL",
@@ -12,7 +12,7 @@
     "build:setup": "electron-builder --win nsis --publish never"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "^6.7.21",
     "dotenv": "^17.2.3",
     "electron-updater": "^6.3.9",
     "express": "^4.21.2",

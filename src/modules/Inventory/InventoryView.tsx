@@ -44,6 +44,7 @@ import { SparePartsView, isSparePartProduct } from './components/SparePartsView'
 import { ItemHistoryAdjustmentView } from './components/ItemHistoryAdjustmentView';
 import { ItemHistoryModal } from './components/ItemHistoryModal';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 import {
   getAllLocationsAvailabilityForProduct,
   getShopLocationOptions,
@@ -1066,80 +1067,85 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         {/* Actions */}
                         <td className="p-3 text-right whitespace-nowrap">
                           <div className="flex items-center justify-end gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (onNavigate) {
-                                  onNavigate('item_history_adjustment', p.id);
-                                } else {
-                                  handleOpenItemHistory(p);
-                                }
+                            <PortalActionMenu
+                              buttonTitle="Product Actions (History, Adjust, Transfer, Barcode, Edit, Delete)"
+                              header={{
+                                title: p.name,
+                                badge: `${p.stock} pcs`,
                               }}
-                              className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors flex items-center gap-1 cursor-pointer"
-                              title="View Item History & Adjustment ledger"
-                            >
-                              <History className="w-3 h-3" />
-                              <span>History</span>
-                            </button>
-                            {canEditPricesAndStock && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
+                              items={[
+                                {
+                                  id: 'history',
+                                  label: 'Item History & Ledger',
+                                  sublabel: 'View movements & adjustment log',
+                                  icon: <History className="w-3.5 h-3.5" />,
+                                  tone: 'purple',
+                                  onClick: () => {
+                                    if (onNavigate) {
+                                      onNavigate('item_history_adjustment', p.id);
+                                    } else {
+                                      handleOpenItemHistory(p);
+                                    }
+                                  },
+                                },
+                                {
+                                  id: 'adjust',
+                                  label: 'Adjust Stock',
+                                  sublabel: 'Add or reduce quantity',
+                                  icon: <Sliders className="w-3.5 h-3.5" />,
+                                  tone: 'purple',
+                                  hidden: !canEditPricesAndStock,
+                                  onClick: () => {
                                     setAdjustProduct(p);
                                     setAdjustModalOpen(true);
-                                  }}
-                                  className="px-2 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-lg text-[11px] font-semibold border border-purple-200 transition-colors cursor-pointer"
-                                  title="Adjust stock quantity"
-                                >
-                                  Adjust
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
+                                  },
+                                },
+                                {
+                                  id: 'transfer',
+                                  label: 'Transfer Stock',
+                                  sublabel: 'Move between godowns/branches',
+                                  icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                                  tone: 'teal',
+                                  hidden: !canEditPricesAndStock,
+                                  onClick: () => {
                                     setTransferProduct(p);
                                     setTransferModalOpen(true);
-                                  }}
-                                  className="px-2 py-1 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-lg text-[11px] font-semibold border border-teal-200 transition-colors"
-                                  title="Transfer stock location"
-                                >
-                                  Transfer
-                                </button>
-                              </>
-                            )}
-                            {onNavigate && (
-                              <button
-                                type="button"
-                                onClick={() => onNavigate('barcode_generator', p.id)}
-                                className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
-                                title="Generate & Print Barcode Label"
-                              >
-                                <Barcode className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            {canEditPricesAndStock && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingProduct(p);
-                                  setProductModalOpen(true);
-                                }}
-                                className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                                title="Edit product"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                            {canDeleteProduct && (
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteProduct(p)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                                title="Delete product"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
+                                  },
+                                },
+                                {
+                                  id: 'barcode',
+                                  label: 'Generate Barcode Label',
+                                  sublabel: 'Print barcode stickers',
+                                  icon: <Barcode className="w-3.5 h-3.5" />,
+                                  tone: 'indigo',
+                                  hidden: !onNavigate,
+                                  onClick: () => onNavigate?.('barcode_generator', p.id),
+                                },
+                                {
+                                  id: 'edit',
+                                  label: 'Edit Product',
+                                  sublabel: 'Price, SKU, warranty & details',
+                                  icon: <Edit2 className="w-3.5 h-3.5" />,
+                                  tone: 'blue',
+                                  dividerBefore: true,
+                                  hidden: !canEditPricesAndStock,
+                                  onClick: () => {
+                                    setEditingProduct(p);
+                                    setProductModalOpen(true);
+                                  },
+                                },
+                                {
+                                  id: 'delete',
+                                  label: 'Delete Product',
+                                  sublabel: 'Remove from inventory catalog',
+                                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                                  tone: 'rose',
+                                  dividerBefore: !canEditPricesAndStock,
+                                  hidden: !canDeleteProduct,
+                                  onClick: () => handleDeleteProduct(p),
+                                },
+                              ]}
+                            />
                           </div>
                         </td>
                       </tr>
@@ -1365,7 +1371,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
                       {/* Actions */}
                       <td className="p-3 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-1">
+                        <div className="flex items-center justify-end gap-1.5">
                           {/* Quick Status Toggle */}
                           {canEditPricesAndStock && (
                             <select
@@ -1386,41 +1392,43 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                             </select>
                           )}
 
-                          {onNavigate && (
-                            <button
-                              type="button"
-                              onClick={() => onNavigate('barcode_generator', ph.id)}
-                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
-                              title="Generate & Print Barcode Label"
-                            >
-                              <Barcode className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-
-                          {canEditPricesAndStock && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingPhone(ph);
-                                setPhoneModalOpen(true);
-                              }}
-                              className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
-                              title="Edit phone details"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-
-                          {canDeleteProduct && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePhone(ph)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                              title="Delete phone record"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
+                          <PortalActionMenu
+                            buttonTitle="Phone Actions (Barcode, Edit, Delete)"
+                            header={{
+                              title: ph.imei1,
+                              badge: ph.status.replace('_', ' '),
+                            }}
+                            items={[
+                              {
+                                id: 'barcode',
+                                label: 'Generate Barcode Label',
+                                icon: <Barcode className="w-3.5 h-3.5" />,
+                                tone: 'indigo',
+                                hidden: !onNavigate,
+                                onClick: () => onNavigate?.('barcode_generator', ph.id),
+                              },
+                              {
+                                id: 'edit',
+                                label: 'Edit Phone Details',
+                                icon: <Edit2 className="w-3.5 h-3.5" />,
+                                tone: 'blue',
+                                hidden: !canEditPricesAndStock,
+                                onClick: () => {
+                                  setEditingPhone(ph);
+                                  setPhoneModalOpen(true);
+                                },
+                              },
+                              {
+                                id: 'delete',
+                                label: 'Delete Phone Record',
+                                icon: <Trash2 className="w-3.5 h-3.5" />,
+                                tone: 'rose',
+                                dividerBefore: true,
+                                hidden: !canDeleteProduct,
+                                onClick: () => handleDeletePhone(ph),
+                              },
+                            ]}
+                          />
                         </div>
                       </td>
                     </tr>

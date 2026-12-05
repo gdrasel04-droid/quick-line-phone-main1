@@ -61,6 +61,25 @@ export interface WhatsAppDispatchRecord {
   cloudApiMessageId?: string;
 }
 
+export interface ReminderStatementInvoiceRow {
+  invoiceNumber: string;
+  date: string;
+  total: number;
+  paid: number;
+  due: number;
+}
+
+export interface ReminderStatementImagePayload {
+  docNumber: string;
+  title?: string;
+  customerName: string;
+  customerPhone?: string;
+  messageText: string;
+  outstandingDue: number;
+  warrantyPeriod?: string;
+  pendingInvoices?: ReminderStatementInvoiceRow[];
+}
+
 const LAST_DISPATCH_STORAGE_KEY = 'qlp_last_whatsapp_dispatch_v1';
 
 /**
@@ -882,10 +901,12 @@ export async function generateInvoiceImageBlob(params: {
   sale?: Sale | null;
   purchase?: PurchaseOrder | null;
   repairTicket?: RepairTicket | null;
+  reminderStatement?: ReminderStatementImagePayload | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
   supplierInfo?: Supplier | null;
   customersList?: Customer[];
+  suppliersList?: Supplier[];
   salesList?: Sale[];
   salesmenList?: Salesman[];
   invoiceDateTime: { date: string; time: string; full: string };
@@ -898,10 +919,12 @@ export async function generateInvoiceImageBlob(params: {
       sale,
       purchase,
       repairTicket,
+      reminderStatement,
       settings,
       customerInfo,
       supplierInfo,
       customersList,
+      suppliersList,
       salesList,
       salesmenList,
       invoiceDateTime,
@@ -909,9 +932,12 @@ export async function generateInvoiceImageBlob(params: {
     } = params;
     const isSale = !!sale;
     const isPurchase = !sale && !repairTicket && !!purchase;
+    const isReminder = !sale && !repairTicket && !purchase && !!reminderStatement;
     const invoiceSummary = getInvoiceSummaryMetrics(sale, customerInfo, customersList, salesList);
     const isRepairSale = Boolean(isSale && sale && sale.invoiceType === 'repair');
-    const staffName = isSale ? resolveInvoiceStaffName(sale, salesmenList) : '';
+    const staffName = isSale
+      ? resolveInvoiceStaffName(sale, salesmenList)
+      : repairTicket?.technicianName || '';
     const shopName = settings?.shopName || settings?.storeName || '';
     const shopTagline = settings?.tagline || '';
     const shopAddress = settings?.address || settings?.location || '';
@@ -923,6 +949,8 @@ export async function generateInvoiceImageBlob(params: {
       ? saleVatPresentation.isVatApplied
       : isPurchase
       ? Number(purchase?.taxAmount || 0) > 0 || settings?.vatEnabled !== false
+      : isReminder
+      ? Boolean((settings?.vatNumber || '').trim())
       : settings?.vatEnabled !== false && settings?.enableVat !== false;
     const shopVatNumber = isVatEnabled ? (settings?.vatNumber || '').trim() : '';
     const baseConfiguredTaxRate = normalizeVatRatePercent(settings?.taxRate ?? 10) || 10;
@@ -936,19 +964,25 @@ export async function generateInvoiceImageBlob(params: {
         ? sale?.invoiceNumber
         : isPurchase
         ? purchase?.purchaseNumber
-        : repairTicket?.ticketNumber) || 'INV-000';
+        : repairTicket
+        ? repairTicket.ticketNumber
+        : reminderStatement?.docNumber) || 'INV-000';
     const customerName =
       (isSale
         ? sale?.customerName
         : isPurchase
         ? purchase?.supplierName || supplierInfo?.companyName || supplierInfo?.name || 'Supplier'
-        : repairTicket?.customerName) || 'Walk-in Customer';
+        : repairTicket
+        ? repairTicket.customerName
+        : reminderStatement?.customerName || customerInfo?.name) || 'Walk-in Customer';
     const customerPhone =
       (isSale
-        ? sale?.customerPhone
+        ? sale?.customerPhone || customerInfo?.phone || ''
         : isPurchase
-        ? supplierInfo?.phone || ''
-        : repairTicket?.customerPhone) || '';
+        ? resolveSupplierWhatsAppPhone(purchase, supplierInfo, suppliersList) || supplierInfo?.phone || ''
+        : repairTicket
+        ? repairTicket.customerPhone || customerInfo?.phone || ''
+        : reminderStatement?.customerPhone || customerInfo?.phone || '') || '';
 
     // Only the text entered in the existing Terms & Conditions and Footer/Return Policy boxes
     const shopFooterText = (
@@ -1229,6 +1263,8 @@ export async function generateInvoiceImageBlob(params: {
           : 'SALES INVOICE / فاتورة مبيعات'
         : isPurchase
         ? 'PURCHASE ORDER / فاتورة مشتريات'
+        : isReminder
+        ? reminderStatement?.title || 'REMINDER STATEMENT / إشعار تذكير'
         : 'REPAIR JOB INVOICE / سند صيانة';
 
       if (!dryRun) {
@@ -1263,17 +1299,21 @@ export async function generateInvoiceImageBlob(params: {
         ry += 19;
       };
 
-      drawHeaderMetaLine(isPurchase ? 'Purchase No:' : 'Invoice Number:', docNumber, true);
+      drawHeaderMetaLine(
+        isPurchase ? 'Purchase No:' : isReminder ? 'Statement Ref:' : repairTicket ? 'Ticket No:' : 'Invoice Number:',
+        docNumber,
+        true
+      );
       if (isPurchase && purchase?.supplierInvoiceNo) {
         drawHeaderMetaLine('Supplier Inv #:', purchase.supplierInvoiceNo, true);
       }
       if (isRepairSale && sale?.repairTicketNumber) {
         drawHeaderMetaLine('Repair Ticket ID:', sale.repairTicketNumber, true);
       }
-      drawHeaderMetaLine(isPurchase ? 'Purchase Date:' : 'Invoice Date:', invoiceDateTime.date);
-      drawHeaderMetaLine(isPurchase ? 'Time:' : 'Invoice Time:', formatTime12h(invoiceDateTime.time, invoiceDateTime.time));
-      if (isSale && sale) {
-        drawHeaderMetaLine('Staff / Salesman:', staffName, true);
+      drawHeaderMetaLine(isPurchase ? 'Purchase Date:' : isReminder ? 'Notice Date:' : 'Invoice Date:', invoiceDateTime.date);
+      drawHeaderMetaLine(isPurchase ? 'Time:' : isReminder ? 'Time:' : 'Invoice Time:', formatTime12h(invoiceDateTime.time, invoiceDateTime.time));
+      if ((isSale && sale) || (repairTicket && staffName)) {
+        drawHeaderMetaLine(repairTicket ? 'Technician:' : 'Staff / Salesman:', staffName, true);
       }
 
       y += headerBoxH + 14;
@@ -1406,8 +1446,12 @@ export async function generateInvoiceImageBlob(params: {
               : purchase.paymentStatus === 'partial'
               ? 'PARTIAL DUE / رصيد متبقي'
               : 'CREDIT DUE / آجل'
-            : repairTicket && repairTicket.balanceDue > 0
-            ? 'ADVANCE PAID / عربون'
+            : isReminder && reminderStatement
+            ? reminderStatement.outstandingDue > 0.0001
+              ? 'BALANCE DUE / رصيد مستحق'
+              : 'ACCOUNT ACTIVE / حساب نشط'
+            : repairTicket && getRepairFinancials(repairTicket).balanceDue > 0
+            ? 'BALANCE DUE / رصيد متبقي'
             : 'SETTLED / مدفوع';
 
         ctx.font = '700 10px Inter, system-ui, sans-serif';
@@ -1418,7 +1462,8 @@ export async function generateInvoiceImageBlob(params: {
         } else if (
           (isSale && sale && sale.dueAmount > 0) ||
           (isPurchase && purchase && purchase.dueAmount > 0) ||
-          (repairTicket && repairTicket.balanceDue > 0)
+          (isReminder && reminderStatement && reminderStatement.outstandingDue > 0.0001) ||
+          (repairTicket && getRepairFinancials(repairTicket).balanceDue > 0)
         ) {
           ctx.fillStyle = '#fef3c7';
         } else {
@@ -1431,7 +1476,8 @@ export async function generateInvoiceImageBlob(params: {
             ? '#9f1239'
             : (isSale && sale && sale.dueAmount > 0) ||
               (isPurchase && purchase && purchase.dueAmount > 0) ||
-              (repairTicket && repairTicket.balanceDue > 0)
+              (isReminder && reminderStatement && reminderStatement.outstandingDue > 0.0001) ||
+              (repairTicket && getRepairFinancials(repairTicket).balanceDue > 0)
             ? '#92400e'
             : '#065f46';
         ctx.textAlign = 'center';
@@ -1439,7 +1485,7 @@ export async function generateInvoiceImageBlob(params: {
         ctx.textAlign = 'left';
         rcy += 21;
 
-        if (isSale && sale) {
+        if ((isSale && sale) || isPurchase || repairTicket) {
           ctx.fillStyle = '#64748b';
           ctx.font = '400 11.5px Inter, system-ui, sans-serif';
           ctx.fillText('Payment Channel:', rightCardX + 14, rcy);
@@ -2127,43 +2173,293 @@ export async function generateInvoiceImageBlob(params: {
         y += totalsCardH + 16;
       } else if (repairTicket) {
         const fin = getRepairFinancials(repairTicket);
-        const boxH = 120;
+        const imeiSerial = repairTicket.deviceImei || repairTicket.imeiOrSerial || 'N/A';
+        const statusUpper = String(repairTicket.status || 'pending').replace(/_/g, ' ').toUpperCase();
+        const warrantyLabel = (repairTicket.warrantyPeriod || repairTicket.warrantyGranted || '').trim();
+
+        // 3A. Device & Diagnostic Overview Strip
+        ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+        const issueLines = wrapCanvasMultilineText(
+          ctx,
+          `Reported Issue: ${repairTicket.issueDescription || 'General Inspection & Service'}`,
+          contentW - 28
+        );
+        const devBoxH = 52 + issueLines.length * 16 + (warrantyLabel ? 18 : 0);
         if (!dryRun) {
-          ctx.fillStyle = '#f8fafc';
-          ctx.strokeStyle = '#e2e8f0';
-          drawRoundedRectPath(ctx, padX, y, contentW, boxH, 12);
+          ctx.fillStyle = theme.cardBgHex;
+          ctx.strokeStyle = theme.cardBorderHex;
+          ctx.lineWidth = 1;
+          drawRoundedRectPath(ctx, padX, y, contentW, devBoxH, 12);
           ctx.fill();
           ctx.stroke();
+
           ctx.fillStyle = '#0f172a';
-          ctx.font = '700 13px Inter, system-ui, sans-serif';
+          ctx.font = '800 13px Inter, system-ui, sans-serif';
           ctx.fillText(
-            `Device: ${repairTicket.deviceBrand || 'N/A'} ${repairTicket.deviceModel || 'N/A'}  |  IMEI: ${repairTicket.deviceImei || repairTicket.imeiOrSerial || 'N/A'}`,
-            padX + 16,
-            y + 26
+            `Device: ${repairTicket.deviceBrand || ''} ${repairTicket.deviceModel || 'Device'}`.trim() +
+              (repairTicket.deviceColor ? ` (${repairTicket.deviceColor})` : ''),
+            padX + 14,
+            y + 22
           );
-          ctx.font = '400 12px Inter, system-ui, sans-serif';
-          ctx.fillStyle = '#334155';
-          ctx.fillText(
-            `Issue: ${repairTicket.issueDescription || 'N/A'}`,
-            padX + 16,
-            y + 52
-          );
-          ctx.font = '700 13px monospace';
-          ctx.fillStyle = '#0f172a';
-          ctx.fillText(
-            `Final Cost: ${formatBHD(fin.repairTotal)}   |   Advance: ${formatBHD(fin.advancePaid)}   |   Balance Due: ${formatBHD(fin.balanceDue)}`,
-            padX + 16,
-            y + 84
-          );
-          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          ctx.fillStyle = theme.primaryTextHex;
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'right';
+          ctx.fillText(`STATUS: ${statusUpper}`, padX + contentW - 14, y + 22);
+          ctx.textAlign = 'left';
+
           ctx.fillStyle = '#475569';
+          ctx.font = '600 11px monospace';
           ctx.fillText(
-            `In Words: ${formatBHD(fin.repairTotal)} — ${formatAmountInWords(fin.repairTotal, settings?.currency)}`,
-            padX + 16,
-            y + 106
+            `IMEI / Serial: ${imeiSerial}   •   Technician: ${repairTicket.technicianName || 'Workshop Team'}`,
+            padX + 14,
+            y + 40
           );
+
+          let iy = y + 58;
+          ctx.fillStyle = '#334155';
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          issueLines.forEach((ln) => {
+            ctx.fillText(ln, padX + 14, iy);
+            iy += 16;
+          });
+          if (warrantyLabel) {
+            ctx.fillStyle = '#047857';
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.fillText(`Repair Warranty Coverage: ${warrantyLabel}`, padX + 14, iy + 2);
+          }
         }
-        y += boxH + 16;
+        y += devBoxH + 12;
+
+        // 3B. Itemized Spare Parts & Labor Table (Matches Sales Invoice Table)
+        const repRows: Array<{ desc: string; sub?: string; qty: number; rate: number; total: number }> = [];
+        const partsList = Array.isArray(repairTicket.spareParts) ? repairTicket.spareParts : [];
+        partsList.forEach((sp) => {
+          const qty = Number(sp.quantity) || 1;
+          const rate = Number(sp.chargedPrice ?? sp.costPrice ?? 0);
+          const tot = rate * qty;
+          repRows.push({
+            desc: sp.partName || 'Spare Part',
+            sub: sp.sku ? `SKU: ${sp.sku}` : 'Replacement Part',
+            qty,
+            rate,
+            total: tot,
+          });
+        });
+        if (partsList.length === 0 && fin.partsCost > 0) {
+          repRows.push({
+            desc: 'Replacement Spare Parts & Components',
+            sub: 'Workshop Inventory Parts',
+            qty: 1,
+            rate: fin.partsCost,
+            total: fin.partsCost,
+          });
+        }
+        if (fin.laborCost > 0 || repRows.length === 0) {
+          repRows.push({
+            desc: `Repair & Technical Labor Service — ${repairTicket.deviceBrand || ''} ${repairTicket.deviceModel || ''}`.trim(),
+            sub: `Job Ticket #${repairTicket.ticketNumber}`,
+            qty: 1,
+            rate: fin.laborCost > 0 ? fin.laborCost : fin.repairTotal,
+            total: fin.laborCost > 0 ? fin.laborCost : fin.repairTotal,
+          });
+        }
+
+        const colNumW = Math.round(contentW * 0.06);
+        const colDescW = Math.round(contentW * 0.50);
+        const colQtyW = Math.round(contentW * 0.09);
+        const colRateW = Math.round(contentW * 0.17);
+        const colTotW = contentW - colNumW - colDescW - colQtyW - colRateW;
+        const xNum = padX;
+        const xDesc = xNum + colNumW;
+        const xQty = xDesc + colDescW;
+        const xRate = xQty + colQtyW;
+        const xTot = xRate + colRateW;
+
+        const thH = 38;
+        if (!dryRun) {
+          ctx.fillStyle = theme.tableHeaderBgHex;
+          ctx.strokeStyle = theme.tableHeaderBorderHex;
+          ctx.lineWidth = 1;
+          ctx.fillRect(padX, y, contentW, thH);
+          ctx.strokeRect(padX, y, contentW, thH);
+
+          ctx.fillStyle = theme.tableHeaderTextHex;
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('#', xNum + colNumW / 2, y + 23);
+          ctx.textAlign = 'left';
+          ctx.fillText('REPAIR SERVICE & SPARE PARTS DESCRIPTION', xDesc + 10, y + 17);
+          ctx.font = '400 9.5px Inter, system-ui, sans-serif';
+          ctx.fillText('تفاصيل الصيانة وقطع الغيار', xDesc + 10, y + 31);
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('QTY', xQty + colQtyW / 2, y + 23);
+          ctx.textAlign = 'right';
+          ctx.fillText('RATE (BHD)', xRate + colRateW - 10, y + 23);
+          ctx.fillText('TOTAL (BHD)', xTot + colTotW - 12, y + 23);
+          ctx.textAlign = 'left';
+        }
+        y += thH;
+
+        repRows.forEach((row, idx) => {
+          ctx.font = '700 12px Inter, system-ui, sans-serif';
+          const descLines = wrapCanvasMultilineText(ctx, row.desc, colDescW - 20);
+          const rowH = Math.max(38, 18 + descLines.length * 16 + (row.sub ? 14 : 0));
+          if (!dryRun) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(padX, y, contentW, rowH);
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.strokeRect(padX, y, contentW, rowH);
+
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '500 12px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(idx + 1), xNum + colNumW / 2, y + 22);
+
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 12px Inter, system-ui, sans-serif';
+            let ryLine = y + 20;
+            descLines.forEach((ln) => {
+              ctx.fillText(ln, xDesc + 10, ryLine);
+              ryLine += 16;
+            });
+            if (row.sub) {
+              ctx.fillStyle = '#64748b';
+              ctx.font = '500 10.5px Inter, system-ui, sans-serif';
+              ctx.fillText(row.sub, xDesc + 10, ryLine);
+            }
+
+            ctx.fillStyle = '#1e293b';
+            ctx.font = '600 12px monospace';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(row.qty), xQty + colQtyW / 2, y + 22);
+
+            ctx.textAlign = 'right';
+            ctx.font = '400 12px monospace';
+            ctx.fillText(formatBHD(row.rate), xRate + colRateW - 10, y + 22);
+            ctx.font = '700 12.5px monospace';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillText(formatBHD(row.total), xTot + colTotW - 12, y + 22);
+            ctx.textAlign = 'left';
+          }
+          y += rowH;
+        });
+
+        // 3C. Formal Repair Totals Card (Right Side) + Words
+        y += 14;
+        const repWordsStr = `${formatBHD(fin.repairTotal)} — ${formatAmountInWords(fin.repairTotal, settings?.currency)}`;
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const repWordsLines = wrapCanvasMultilineText(ctx, repWordsStr, cardW - 44);
+        const repWordsBoxH = 26 + repWordsLines.length * 15;
+        const repTotalsH = 198 + repWordsBoxH;
+
+        if (!dryRun) {
+          if (repairTicket.notes || repairTicket.technicianNotes) {
+            const noteTxt = (repairTicket.technicianNotes || repairTicket.notes || '').trim();
+            const nLines = wrapCanvasMultilineText(ctx, noteTxt, cardW - 28);
+            ctx.fillStyle = '#f8fafc';
+            ctx.strokeStyle = '#e2e8f0';
+            drawRoundedRectPath(ctx, padX, y, cardW, Math.min(repTotalsH, 52 + nLines.length * 16), 12);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 11.5px Inter, system-ui, sans-serif';
+            ctx.fillText('Technician Remarks & Conditions:', padX + 14, y + 22);
+            ctx.fillStyle = '#475569';
+            ctx.font = '400 11px Inter, system-ui, sans-serif';
+            nLines.slice(0, 6).forEach((ln, idx) => {
+              ctx.fillText(ln, padX + 14, y + 40 + idx * 16);
+            });
+          }
+
+          ctx.fillStyle = theme.cardBgHex;
+          ctx.strokeStyle = theme.cardBorderHex;
+          drawRoundedRectPath(ctx, rightCardX, y, cardW, repTotalsH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          let rty = y + 24;
+          const drawRepRow = (lbl: string, val: string, valColor = '#0f172a') => {
+            ctx.fillStyle = '#475569';
+            ctx.font = '400 12px Inter, system-ui, sans-serif';
+            ctx.fillText(lbl, rightCardX + 14, rty);
+            ctx.fillStyle = valColor;
+            ctx.font = '600 12px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(val, rightCardX + cardW - 14, rty);
+            ctx.textAlign = 'left';
+            rty += 22;
+          };
+
+          drawRepRow('Spare Parts Cost:', formatBHD(fin.partsCost));
+          drawRepRow('Labor / Service Charge:', formatBHD(fin.laborCost));
+
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, rty - 10);
+          ctx.lineTo(rightCardX + cardW - 14, rty - 10);
+          ctx.stroke();
+
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '900 15px Inter, system-ui, sans-serif';
+          ctx.fillText('Total Repair Cost', rightCardX + 14, rty + 8);
+          ctx.fillStyle = theme.primaryHex;
+          ctx.font = '900 17px monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(formatBHD(fin.repairTotal), rightCardX + cardW - 14, rty + 10);
+          ctx.textAlign = 'left';
+          rty += 22;
+
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#e2e8f0';
+          drawRoundedRectPath(ctx, rightCardX + 14, rty, cardW - 28, repWordsBoxH, 8);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+          ctx.fillText('TOTAL AMOUNT IN WORDS:', rightCardX + 22, rty + 14);
+          ctx.fillStyle = '#334155';
+          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          repWordsLines.forEach((ln, idx) => {
+            ctx.fillText(ln, rightCardX + 22, rty + 30 + idx * 15);
+          });
+          rty += repWordsBoxH + 16;
+
+          drawRepRow('Payment Method:', paymentInfo.label);
+          drawRepRow('Advance / Paid:', formatBHD(fin.advancePaid), '#047857');
+
+          const dueBoxY = rty - 10;
+          if (fin.balanceDue > 0) {
+            ctx.fillStyle = '#fffbeb';
+            ctx.strokeStyle = '#fde68a';
+            drawRoundedRectPath(ctx, rightCardX + 14, dueBoxY, cardW - 28, 30, 8);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#78350f';
+            ctx.font = '700 12px Inter, system-ui, sans-serif';
+            ctx.fillText('Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.fillStyle = '#b45309';
+            ctx.font = '700 14px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(formatBHD(fin.balanceDue), rightCardX + cardW - 22, dueBoxY + 20);
+            ctx.textAlign = 'left';
+          } else {
+            ctx.fillStyle = '#ecfdf5';
+            ctx.strokeStyle = '#a7f3d0';
+            drawRoundedRectPath(ctx, rightCardX + 14, dueBoxY, cardW - 28, 30, 8);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#065f46';
+            ctx.font = '600 12px Inter, system-ui, sans-serif';
+            ctx.fillText('Balance Due', rightCardX + 22, dueBoxY + 19);
+            ctx.font = '700 12px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText('0.000 BHD (Settled)', rightCardX + cardW - 22, dueBoxY + 19);
+            ctx.textAlign = 'left';
+          }
+        }
+        y += repTotalsH + 16;
       } else if (isPurchase && purchase) {
         const colNumW = Math.round(contentW * 0.06);
         const colDescW = Math.round(contentW * 0.44);
@@ -2261,8 +2557,29 @@ export async function generateInvoiceImageBlob(params: {
         });
 
         y += 14;
-        const poTotalsH = 148;
+        const poWordsStr = `${formatBHD(purchase.grandTotal)} — ${formatAmountInWords(purchase.grandTotal, settings?.currency)}`;
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const poWordsLines = wrapCanvasMultilineText(ctx, poWordsStr, cardW - 44);
+        const poWordsBoxH = 26 + poWordsLines.length * 15;
+        const poTotalsH = 196 + poWordsBoxH;
         if (!dryRun) {
+          if (purchase.notes) {
+            const pNotes = wrapCanvasMultilineText(ctx, purchase.notes, cardW - 28);
+            ctx.fillStyle = '#f8fafc';
+            ctx.strokeStyle = '#e2e8f0';
+            drawRoundedRectPath(ctx, padX, y, cardW, Math.min(poTotalsH, 50 + pNotes.length * 16), 12);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 11.5px Inter, system-ui, sans-serif';
+            ctx.fillText('Purchase Voucher Notes:', padX + 14, y + 22);
+            ctx.fillStyle = '#475569';
+            ctx.font = '400 11px Inter, system-ui, sans-serif';
+            pNotes.slice(0, 6).forEach((ln, idx) => {
+              ctx.fillText(ln, padX + 14, y + 40 + idx * 16);
+            });
+          }
+
           ctx.fillStyle = theme.cardBgHex;
           ctx.strokeStyle = theme.cardBorderHex;
           drawRoundedRectPath(ctx, rightCardX, y, cardW, poTotalsH, 12);
@@ -2272,23 +2589,184 @@ export async function generateInvoiceImageBlob(params: {
           let py = y + 24;
           const drawPoRow = (lbl: string, val: string, bold = false, valHex = '#0f172a') => {
             ctx.fillStyle = bold ? '#0f172a' : '#475569';
-            ctx.font = `${bold ? '800 13.5px' : '500 12px'} Inter, system-ui, sans-serif`;
+            ctx.font = `${bold ? '800 14px' : '500 12px'} Inter, system-ui, sans-serif`;
             ctx.fillText(lbl, rightCardX + 14, py);
             ctx.fillStyle = valHex;
-            ctx.font = `${bold ? '800 14px' : '600 12px'} monospace`;
+            ctx.font = `${bold ? '800 15px' : '600 12px'} monospace`;
             ctx.textAlign = 'right';
             ctx.fillText(val, rightCardX + cardW - 14, py);
             ctx.textAlign = 'left';
-            py += 24;
+            py += 22;
           };
 
           drawPoRow('Subtotal Excl. Tax:', formatBHD(purchase.subtotal));
           drawPoRow('VAT Amount:', formatBHD(purchase.taxAmount));
-          drawPoRow('Grand Total:', formatBHD(purchase.grandTotal), true, theme.primaryHex);
+
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.beginPath();
+          ctx.moveTo(rightCardX + 14, py - 10);
+          ctx.lineTo(rightCardX + cardW - 14, py - 10);
+          ctx.stroke();
+
+          drawPoRow('Grand Total', formatBHD(purchase.grandTotal), true, theme.primaryHex);
+
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#e2e8f0';
+          drawRoundedRectPath(ctx, rightCardX + 14, py - 4, cardW - 28, poWordsBoxH, 8);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+          ctx.fillText('TOTAL AMOUNT IN WORDS:', rightCardX + 22, py + 10);
+          ctx.fillStyle = '#334155';
+          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          poWordsLines.forEach((ln, idx) => {
+            ctx.fillText(ln, rightCardX + 22, py + 26 + idx * 15);
+          });
+          py += poWordsBoxH + 14;
+
+          drawPoRow('Payment Method:', paymentInfo.label);
           drawPoRow('Paid Amount:', formatBHD(purchase.paidAmount), false, '#047857');
-          drawPoRow('Balance Due:', formatBHD(purchase.dueAmount), true, '#b45309');
+          drawPoRow('Balance Due:', formatBHD(purchase.dueAmount), true, purchase.dueAmount > 0 ? '#b45309' : '#047857');
         }
         y += poTotalsH + 16;
+      } else if (isReminder && reminderStatement) {
+        const pendingRows = Array.isArray(reminderStatement.pendingInvoices)
+          ? reminderStatement.pendingInvoices
+          : [];
+
+        if (pendingRows.length > 0) {
+          const colNumW = Math.round(contentW * 0.06);
+          const colInvW = Math.round(contentW * 0.28);
+          const colDateW = Math.round(contentW * 0.18);
+          const colTotW = Math.round(contentW * 0.16);
+          const colPaidW = Math.round(contentW * 0.16);
+          const colDueW = contentW - colNumW - colInvW - colDateW - colTotW - colPaidW;
+
+          const xNum = padX;
+          const xInv = xNum + colNumW;
+          const xDate = xInv + colInvW;
+          const xTot = xDate + colDateW;
+          const xPaid = xTot + colTotW;
+          const xDue = xPaid + colPaidW;
+
+          const thH = 36;
+          if (!dryRun) {
+            ctx.fillStyle = theme.tableHeaderBgHex;
+            ctx.strokeStyle = theme.tableHeaderBorderHex;
+            ctx.fillRect(padX, y, contentW, thH);
+            ctx.strokeRect(padX, y, contentW, thH);
+
+            ctx.fillStyle = theme.tableHeaderTextHex;
+            ctx.font = '700 11px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('#', xNum + colNumW / 2, y + 22);
+            ctx.textAlign = 'left';
+            ctx.fillText('INVOICE REFERENCE', xInv + 10, y + 22);
+            ctx.fillText('DATE', xDate + 10, y + 22);
+            ctx.textAlign = 'right';
+            ctx.fillText('TOTAL BHD', xTot + colTotW - 10, y + 22);
+            ctx.fillText('PAID BHD', xPaid + colPaidW - 10, y + 22);
+            ctx.fillText('BALANCE DUE', xDue + colDueW - 10, y + 22);
+            ctx.textAlign = 'left';
+          }
+          y += thH;
+
+          pendingRows.slice(0, 12).forEach((inv, idx) => {
+            const rowH = 34;
+            if (!dryRun) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(padX, y, contentW, rowH);
+              ctx.strokeStyle = '#e2e8f0';
+              ctx.strokeRect(padX, y, contentW, rowH);
+
+              ctx.fillStyle = '#94a3b8';
+              ctx.font = '500 11.5px monospace';
+              ctx.textAlign = 'center';
+              ctx.fillText(String(idx + 1), xNum + colNumW / 2, y + 21);
+
+              ctx.textAlign = 'left';
+              ctx.fillStyle = '#0f172a';
+              ctx.font = '700 12px monospace';
+              ctx.fillText(inv.invoiceNumber, xInv + 10, y + 21);
+              ctx.fillStyle = '#475569';
+              ctx.font = '500 11.5px monospace';
+              ctx.fillText(inv.date, xDate + 10, y + 21);
+
+              ctx.textAlign = 'right';
+              ctx.fillStyle = '#334155';
+              ctx.fillText(formatBHD(inv.total), xTot + colTotW - 10, y + 21);
+              ctx.fillStyle = '#047857';
+              ctx.fillText(formatBHD(inv.paid), xPaid + colPaidW - 10, y + 21);
+              ctx.fillStyle = inv.due > 0.0001 ? '#b45309' : '#047857';
+              ctx.font = '700 12px monospace';
+              ctx.fillText(formatBHD(inv.due), xDue + colDueW - 10, y + 21);
+              ctx.textAlign = 'left';
+            }
+            y += rowH;
+          });
+          y += 14;
+        }
+
+        // Personalized Reminder Notice Card + Balance Summary Card
+        ctx.font = '400 12px Inter, system-ui, sans-serif';
+        const remMsgLines = wrapCanvasMultilineText(
+          ctx,
+          reminderStatement.messageText || `Reminder for ${customerName}`,
+          cardW - 28
+        );
+        const remLeftH = Math.max(120, 44 + remMsgLines.length * 17);
+
+        const dueVal = Math.max(0, Number(reminderStatement.outstandingDue) || 0);
+        const remWordsStr = `${formatBHD(dueVal)} — ${formatAmountInWords(dueVal, settings?.currency)}`;
+        ctx.font = '600 11px Inter, system-ui, sans-serif';
+        const remWordsLines = wrapCanvasMultilineText(ctx, remWordsStr, cardW - 44);
+        const remRightH = Math.max(remLeftH, 108 + remWordsLines.length * 15);
+
+        if (!dryRun) {
+          ctx.fillStyle = '#eff6ff';
+          ctx.strokeStyle = '#bfdbfe';
+          drawRoundedRectPath(ctx, padX, y, cardW, remRightH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#1e3a8a';
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.fillText('OFFICIAL CUSTOMER MESSAGE / إشعار العميل', padX + 14, y + 22);
+          ctx.fillStyle = '#172554';
+          ctx.font = '400 11.5px Inter, system-ui, sans-serif';
+          remMsgLines.forEach((ln, idx) => {
+            ctx.fillText(ln, padX + 14, y + 44 + idx * 17);
+          });
+
+          ctx.fillStyle = theme.cardBgHex;
+          ctx.strokeStyle = theme.cardBorderHex;
+          drawRoundedRectPath(ctx, rightCardX, y, cardW, remRightH, 12);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#475569';
+          ctx.font = '700 11px Inter, system-ui, sans-serif';
+          ctx.fillText('TOTAL OUTSTANDING BALANCE', rightCardX + 14, y + 24);
+          ctx.fillStyle = dueVal > 0.0001 ? '#b45309' : '#047857';
+          ctx.font = '900 22px monospace';
+          ctx.fillText(`${formatBHD(dueVal)} ${settings?.currency || 'BHD'}`, rightCardX + 14, y + 54);
+
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#e2e8f0';
+          drawRoundedRectPath(ctx, rightCardX + 14, y + 68, cardW - 28, 28 + remWordsLines.length * 15, 8);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#64748b';
+          ctx.font = '700 9.5px Inter, system-ui, sans-serif';
+          ctx.fillText('BALANCE IN WORDS:', rightCardX + 22, y + 83);
+          ctx.fillStyle = '#334155';
+          ctx.font = '600 11px Inter, system-ui, sans-serif';
+          remWordsLines.forEach((ln, idx) => {
+            ctx.fillText(ln, rightCardX + 22, y + 99 + idx * 15);
+          });
+        }
+        y += remRightH + 16;
       }
 
       // --- 5. TERMS & EXCHANGE CONDITIONS (FOOTER / RETURN POLICY) ---
@@ -2309,7 +2787,11 @@ export async function generateInvoiceImageBlob(params: {
             ctx.fillText(
               isSale
                 ? 'TERMS & EXCHANGE CONDITIONS / الشروط وسياسة الاستبدال'
-                : 'REPAIR TERMS & CONDITIONS',
+                : isPurchase
+                ? 'PURCHASE VOUCHER NOTES & TERMS / شروط المشتريات'
+                : isReminder
+                ? 'REMINDER & PAYMENT NOTICE / ملاحظات الدفع'
+                : 'REPAIR TERMS & CONDITIONS / شروط الصيانة',
               padX,
               y + 18
             );
@@ -2342,7 +2824,7 @@ export async function generateInvoiceImageBlob(params: {
             ctx.fillText(
               isSale
                 ? 'INVOICE TERMS & CONDITIONS / الشروط والأحكام'
-                : 'INVOICE TERMS & CONDITIONS',
+                : 'TERMS & CONDITIONS / الشروط والأحكام',
               padX,
               y + 18
             );
@@ -2372,17 +2854,21 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillStyle = theme.thankYouTextHex;
         ctx.font = '700 13.5px Inter, system-ui, sans-serif';
         ctx.fillText(
-          isSale
-            ? `Thank you for shopping with ${shopName}!`
-            : 'Thank you for trusting our repair services!',
+          isSale || isReminder
+            ? `Thank you for choosing ${shopName}!`
+            : isPurchase
+            ? `Official Purchase Voucher — ${shopName}`
+            : `Thank you for trusting ${shopName} Repair Workshop!`,
           width / 2,
           y + 20
         );
         ctx.fillStyle = '#475569';
         ctx.font = '500 11.5px Inter, system-ui, sans-serif';
         ctx.fillText(
-          isSale
+          isSale || isReminder
             ? 'شكراً لتسوقكم معنا ويسعدنا دائماً تقديم أفضل الخدمات لكم'
+            : isPurchase
+            ? 'سند استلام ومشتريات معتمد من النظام'
             : 'نسعد بخدمتكم دائماً في مركز الصيانة المعتمد',
           width / 2,
           y + 38
@@ -2403,7 +2889,7 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillStyle = '#94a3b8';
         ctx.font = '600 10.5px Inter, system-ui, sans-serif';
         ctx.fillText(
-          isSale
+          isSale || isReminder
             ? 'AUTHORIZED SIGNATORY & STAMP / ختم وتوقيع المحل'
             : isPurchase
             ? 'RECEIVED BY / STOREKEEPER'
@@ -2413,7 +2899,7 @@ export async function generateInvoiceImageBlob(params: {
         );
         ctx.textAlign = 'right';
         ctx.fillText(
-          isSale
+          isSale || isReminder
             ? 'CUSTOMER ACCEPTANCE SIGNATURE / توقيع المستلم'
             : isPurchase
             ? 'SUPPLIER REPRESENTATIVE'
@@ -2435,11 +2921,11 @@ export async function generateInvoiceImageBlob(params: {
         ctx.fillStyle = '#475569';
         ctx.font = '400 11px Inter, system-ui, sans-serif';
         ctx.fillText(shopName, padX, sigLineY + 16);
-        if (isSale && staffName) {
+        if ((isSale || repairTicket) && staffName) {
           ctx.fillStyle = '#64748b';
           ctx.font = '400 11px monospace';
           ctx.textAlign = 'right';
-          ctx.fillText(`Staff / Salesman: ${staffName}`, padX + 380, sigLineY + 16);
+          ctx.fillText(`${repairTicket ? 'Technician' : 'Staff / Salesman'}: ${staffName}`, padX + 380, sigLineY + 16);
         }
         ctx.fillStyle = '#475569';
         ctx.font = '400 11px Inter, system-ui, sans-serif';
@@ -2639,6 +3125,7 @@ export async function executeOneClickWhatsAppSend(params: {
   sale?: Sale | null;
   purchase?: PurchaseOrder | null;
   repairTicket?: RepairTicket | null;
+  reminderStatement?: ReminderStatementImagePayload | null;
   settings: StoreSettings;
   customerInfo?: Customer | null;
   supplierInfo?: Supplier | null;
@@ -2651,6 +3138,7 @@ export async function executeOneClickWhatsAppSend(params: {
   invoiceDateTime: { date: string; time: string; full: string };
   paymentInfo: { label: string; short: string; arabic: string };
   overridePhone?: string;
+  customCaption?: string;
   isTestToShop?: boolean;
   shopId?: string;
   silentBackgroundOnly?: boolean;
@@ -2666,6 +3154,7 @@ export async function executeOneClickWhatsAppSend(params: {
     sale,
     purchase,
     repairTicket,
+    reminderStatement,
     settings,
     customerInfo,
     supplierInfo,
@@ -2678,6 +3167,7 @@ export async function executeOneClickWhatsAppSend(params: {
     invoiceDateTime,
     paymentInfo,
     overridePhone,
+    customCaption,
     isTestToShop = false,
     shopId,
     silentBackgroundOnly = false,
@@ -2721,9 +3211,23 @@ export async function executeOneClickWhatsAppSend(params: {
 
   const isSale = !!sale;
   const isPurchase = !!purchase;
-  const docNumber = (isSale ? sale?.invoiceNumber : isPurchase ? (purchase?.supplierInvoiceNo || purchase?.purchaseNumber) : repairTicket?.ticketNumber) || 'INV-000';
+  const isReminder = !sale && !purchase && !repairTicket && !!reminderStatement;
+  const docNumber =
+    (isSale
+      ? sale?.invoiceNumber
+      : isPurchase
+      ? purchase?.supplierInvoiceNo || purchase?.purchaseNumber
+      : repairTicket
+      ? repairTicket.ticketNumber
+      : reminderStatement?.docNumber) || 'INV-000';
   const customerName =
-    (isSale ? sale?.customerName : isPurchase ? (purchase?.supplierName || supplierInfo?.companyName || 'Valued Supplier') : repairTicket?.customerName) || 'Walk-in Customer';
+    (isSale
+      ? sale?.customerName
+      : isPurchase
+      ? purchase?.supplierName || supplierInfo?.companyName || 'Valued Supplier'
+      : repairTicket
+      ? repairTicket.customerName
+      : reminderStatement?.customerName || customerInfo?.name) || 'Walk-in Customer';
 
   const resolvedSupplierObj =
     supplierInfo ||
@@ -2746,6 +3250,8 @@ export async function executeOneClickWhatsAppSend(params: {
     ? overridePhone
     : isPurchase
     ? resolveSupplierWhatsAppPhone(purchase, resolvedSupplierObj, suppliersList)
+    : isReminder
+    ? reminderStatement?.customerPhone || customerInfo?.phone || ''
     : resolveCustomerWhatsAppPhone(sale, repairTicket, customerInfo, customersList);
 
   const normalized = normalizeWhatsAppNumber(targetRawPhone);
@@ -2762,34 +3268,39 @@ export async function executeOneClickWhatsAppSend(params: {
   }
 
   // Requirements 20, 21, 22: Automatically generate/download the A4 invoice PDF when WhatsApp invoice is sent
-  const pdfFilename = `${isSale ? 'Invoice' : isPurchase ? 'Purchase' : 'Repair'}_${docNumber}_A4.pdf`.replace(
+  const pdfFilename = `${isSale ? 'Invoice' : isPurchase ? 'Purchase' : isReminder ? 'Statement' : 'Repair'}_${docNumber}_A4.pdf`.replace(
     /[\s/\\:]+/g,
     '_'
   );
 
-  // Build exact WhatsApp invoice message (returns "" when disabled or whatsapp.normal_text disabled)
-  const whatsappMessage = buildWhatsAppInvoiceMessage({
-    sale,
-    purchase,
-    repairTicket,
-    settings,
-    customerInfo,
-    salesmenList,
-    invoiceDateTime,
-    paymentInfo,
-    pdfFilename,
-    shopId: resolvedShopId,
-    featureAccess: {
-      allowNormalText,
-      allowCustomTemplates,
-    },
-  });
+  // Build exact WhatsApp invoice message (or use customCaption when provided by Reminder Hub)
+  const resolvedCustomCaption = customCaption !== undefined ? customCaption.trim() : '';
+  const whatsappMessage = resolvedCustomCaption
+    ? allowNormalText
+      ? resolvedCustomCaption
+      : ''
+    : buildWhatsAppInvoiceMessage({
+        sale,
+        purchase,
+        repairTicket,
+        settings,
+        customerInfo,
+        salesmenList,
+        invoiceDateTime,
+        paymentInfo,
+        pdfFilename,
+        shopId: resolvedShopId,
+        featureAccess: {
+          allowNormalText,
+          allowCustomTemplates,
+        },
+      });
 
   const cleanMessage = (whatsappMessage || '').trim();
 
   // Prepare A4 PDF attachment (when whatsapp.pdf_image_attachment or Cloud API is permitted)
   let pdfBlob: Blob | null = null;
-  if (allowPdfImageAttachment || (allowCloudApi && settings.whatsappApiEnabled)) {
+  if (!isReminder && (allowPdfImageAttachment || (allowCloudApi && settings.whatsappApiEnabled))) {
     try {
       if (isPurchase && purchase) {
         pdfBlob = await generatePurchasePdfBlob({
@@ -2827,10 +3338,12 @@ export async function executeOneClickWhatsAppSend(params: {
         sale,
         purchase,
         repairTicket,
+        reminderStatement,
         settings,
         customerInfo,
         supplierInfo: resolvedSupplierObj,
         customersList,
+        suppliersList,
         salesList,
         salesmenList,
         invoiceDateTime,

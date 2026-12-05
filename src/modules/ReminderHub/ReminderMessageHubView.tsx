@@ -21,10 +21,12 @@ import {
   AlertTriangle,
   Receipt,
   X,
+  MessageCircle,
 } from 'lucide-react';
 import {
   ReminderCustomTemplate,
   ReminderTemplateCategory,
+  RepairTicket,
   Sale,
   StoreSettings,
 } from '../../types';
@@ -47,11 +49,14 @@ import {
   resolveReminderVariables,
 } from '../../utils/reminderHubService';
 import {
+  ReminderStatementImagePayload,
   executeOneClickWhatsAppSend,
   normalizeWhatsAppNumber,
 } from '../../utils/whatsappInvoiceService';
 import { getShopWhatsAppConnection } from '../../utils/whatsappConnectionService';
 import { formatTime12h } from '../../utils/dateUtils';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
+import { isDesktopApp } from '../../services/desktopBridgeService';
 
 const ALL_TABS: Array<{ id: ReminderHubTab; label: string }> = [
   { id: 'all', label: 'All Customers' },
@@ -115,6 +120,7 @@ export const ReminderMessageHubView: React.FC = () => {
   // Action feedback & duplicate-click guard
   const [copiedNotice, setCopiedNotice] = useState<boolean>(false);
   const [isDispatching, setIsDispatching] = useState<boolean>(false);
+  const [quickSendingKey, setQuickSendingKey] = useState<string | null>(null);
   const [dispatchStatus, setDispatchStatus] = useState<{
     type: 'info' | 'success' | 'error';
     message: string;
@@ -557,6 +563,169 @@ export const ReminderMessageHubView: React.FC = () => {
     }
   };
 
+  const buildCustomerReminderStatement = (
+    customer: ReminderCustomerEntry,
+    captionText: string,
+    invoiceOpt?: ReminderInvoiceOption | null,
+    repairOpt?: ReminderRepairOption | null
+  ): ReminderStatementImagePayload => {
+    const refInvoices =
+      customer.dueInvoices.length > 0 ? customer.dueInvoices : customer.allInvoices.slice(0, 5);
+    const docSeed =
+      invoiceOpt?.invoiceNumber ||
+      repairOpt?.ticketNumber ||
+      customer.latestInvoiceNumber ||
+      customer.latestRepairTicketNumber ||
+      customer.customerId?.slice(-6) ||
+      'NOTICE';
+    return {
+      docNumber: `REM-${docSeed}`,
+      title:
+        customer.totalOutstandingDue > 0.0001
+          ? 'PAYMENT DUE REMINDER / تذكير بدفع المستحقات'
+          : 'CUSTOMER REMINDER NOTICE / إشعار تذكير للعميل',
+      customerName: customer.customerName,
+      customerPhone: customer.customerPhone,
+      messageText: captionText,
+      outstandingDue: customer.totalOutstandingDue,
+      warrantyPeriod: invoiceOpt?.warrantyPeriod || repairOpt?.warrantyPeriod || '',
+      pendingInvoices: refInvoices.map((inv) => ({
+        invoiceNumber: inv.invoiceNumber,
+        date: inv.invoiceDate,
+        total: inv.grandTotal,
+        paid: inv.paidAmount,
+        due: inv.dueAmount,
+      })),
+    };
+  };
+
+  const handleQuickSentReminder = async (opts: {
+    key: string;
+    customer: ReminderCustomerEntry;
+    invoiceOpt?: ReminderInvoiceOption | null;
+    repairOpt?: ReminderRepairOption | null;
+    overridePhone?: string;
+    customCaption?: string;
+    preferRepair?: boolean;
+    preferStatement?: boolean;
+  }) => {
+    const targetShopId = opts.customer.shopId || effectiveShopId;
+    const canSendInvoice = storage.hasFeatureAccess('whatsapp.send_invoice', targetShopId);
+    if (!canSendInvoice) {
+      const msg = 'Sending Invoices on WhatsApp is disabled on this shop subscription plan.';
+      setDispatchStatus({ type: 'error', message: msg });
+      emitWhatsAppToast('error', msg);
+      return;
+    }
+
+    const rawPhone =
+      opts.overridePhone !== undefined
+        ? opts.overridePhone
+        : opts.customer.customerPhone || effectiveRawPhone;
+    const phoneCheck = normalizeWhatsAppNumber(rawPhone);
+    if (!phoneCheck.isValid) {
+      const msg =
+        phoneCheck.errorMessage ||
+        `Enter a valid WhatsApp phone number for ${opts.customer.customerName}.`;
+      setDispatchStatus({ type: 'error', message: msg });
+      emitWhatsAppToast('error', msg);
+      return;
+    }
+
+    if (quickSendingKey || isDispatching) return;
+    setQuickSendingKey(opts.key);
+    try {
+      const shopSettings = storage.getShopSettings(targetShopId);
+      const useStatement = Boolean(opts.preferStatement);
+      const targetRepair: RepairTicket | null =
+        !useStatement &&
+        opts.repairOpt?.repairTicket &&
+        (opts.preferRepair || !opts.invoiceOpt?.saleRecord)
+          ? opts.repairOpt.repairTicket
+          : null;
+      const targetSale: Sale | null =
+        !useStatement && !targetRepair && opts.invoiceOpt?.saleRecord
+          ? opts.invoiceOpt.saleRecord
+          : null;
+
+      const resolvedVars = buildReminderVariableValues({
+        customer: opts.customer,
+        invoice: opts.invoiceOpt || null,
+        repair: opts.repairOpt || null,
+        shopSettings,
+      });
+      const caption =
+        opts.customCaption !== undefined
+          ? opts.customCaption.trim()
+          : resolveReminderVariables(activeTemplateBody, resolvedVars).trim();
+
+      const statementPayload =
+        !targetSale && !targetRepair
+          ? buildCustomerReminderStatement(
+              opts.customer,
+              caption,
+              opts.invoiceOpt || null,
+              opts.repairOpt || null
+            )
+          : null;
+
+      const rawMethod = (targetSale?.paymentMethod || targetRepair?.paymentMethod || 'cash') as string;
+      const payInfo = PAYMENT_LABEL_MAP[rawMethod] || PAYMENT_LABEL_MAP.cash;
+      const rawDate =
+        targetSale?.date ||
+        targetSale?.createdAt ||
+        targetRepair?.completedDate ||
+        targetRepair?.receivedDate ||
+        opts.invoiceOpt?.invoiceDate ||
+        opts.repairOpt?.completedDate ||
+        new Date().toISOString();
+      const datePart = rawDate.slice(0, 10);
+      const timePart = formatTime12h(rawDate);
+
+      const res = await executeOneClickWhatsAppSend({
+        sale: targetSale,
+        repairTicket: targetRepair,
+        reminderStatement: statementPayload,
+        settings: shopSettings,
+        customerInfo: opts.customer.customerRecord || null,
+        customersList: liveSnapshot.customers || [],
+        salesList: liveSnapshot.sales || [],
+        salesmenList: liveSnapshot.salesmen || [],
+        format: 'a4',
+        invoiceDateTime: {
+          date: datePart,
+          time: timePart,
+          full: `${datePart} ${timePart}`,
+        },
+        paymentInfo: payInfo,
+        overridePhone: phoneCheck.normalizedPhone,
+        customCaption: caption,
+        shopId: targetShopId,
+        silentBackgroundOnly: isDesktopApp(),
+      });
+
+      if (res.status === 'sent' && res.record) {
+        emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+        setDispatchStatus({
+          type: 'success',
+          message:
+            res.record.deliveryMode === 'desktop_qr_silent'
+              ? `Quick Sent PNG silently to ${res.record.recipientDisplay} (${res.record.docNumber}).`
+              : `WhatsApp opened for ${res.record.recipientDisplay} (${res.record.docNumber}) with PNG ready.`,
+        });
+      } else {
+        const errMsg = res.errorMessage || 'WhatsApp Send Failed';
+        emitWhatsAppToast('error', errMsg);
+        setDispatchStatus({ type: 'error', message: errMsg });
+      }
+    } catch {
+      emitWhatsAppToast('error', 'WhatsApp Send Failed');
+      setDispatchStatus({ type: 'error', message: 'WhatsApp Send Failed' });
+    } finally {
+      setQuickSendingKey(null);
+    }
+  };
+
   const handleSendAttachedInvoiceOrRepair = async () => {
     if (!allowSendInvoiceWhatsApp) {
       setDispatchStatus({
@@ -773,12 +942,25 @@ export const ReminderMessageHubView: React.FC = () => {
             ) : (
               filteredCustomers.map((customer) => {
                 const isSelected = selectedCustomer?.key === customer.key;
+                const rowKey = `cust_${customer.key}`;
+                const rowInv =
+                  activeTab === 'due_partial'
+                    ? customer.dueInvoices[0] || null
+                    : customer.dueInvoices[0] || customer.allInvoices[0] || null;
+                const rowRep = customer.readyRepairs[0] || null;
                 return (
-                  <button
+                  <div
                     key={customer.key}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => handleSelectCustomer(customer)}
-                    className={`w-full text-left px-4 py-3 transition-colors flex items-start justify-between gap-3 ${
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectCustomer(customer);
+                      }
+                    }}
+                    className={`w-full text-left px-4 py-3 transition-colors flex items-start justify-between gap-3 cursor-pointer ${
                       isSelected
                         ? 'bg-blue-50/80 border-l-4 border-l-blue-600'
                         : 'hover:bg-slate-50 border-l-4 border-l-transparent'
@@ -825,9 +1007,9 @@ export const ReminderMessageHubView: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="text-right shrink-0">
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
                       {customer.totalOutstandingDue > 0.0001 ? (
-                        <div>
+                        <div className="text-right">
                           <div className="text-[10px] font-semibold uppercase text-rose-600">
                             Due
                           </div>
@@ -840,8 +1022,33 @@ export const ReminderMessageHubView: React.FC = () => {
                           {customer.allInvoices.length} inv
                         </span>
                       )}
+
+                      {allowSendInvoiceWhatsApp && customer.hasValidPhone && (
+                        <button
+                          type="button"
+                          disabled={Boolean(quickSendingKey)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectCustomer(customer);
+                            void handleQuickSentReminder({
+                              key: rowKey,
+                              customer,
+                              invoiceOpt: rowInv,
+                              repairOpt: rowRep,
+                              preferRepair: activeTab === 'repairs',
+                              preferStatement:
+                                activeTab === 'due_partial' && customer.dueInvoices.length > 1,
+                            });
+                          }}
+                          className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[10px] shadow-2xs cursor-pointer inline-flex items-center gap-1 transition-all active:scale-95 whitespace-nowrap"
+                          title={`Quick Sent PNG + reminder to ${customer.customerName}`}
+                        >
+                          <MessageCircle className="w-3 h-3 fill-current shrink-0" />
+                          <span>{quickSendingKey === rowKey ? 'Sending...' : 'Quick Sent'}</span>
+                        </button>
+                      )}
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -871,15 +1078,24 @@ export const ReminderMessageHubView: React.FC = () => {
                     <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
                       {availableCustomerInvoices.map((inv) => {
                         const isInvSelected = selectedInvoice?.id === inv.id;
+                        const invSendKey = `inv_${inv.id}`;
                         return (
-                          <button
+                          <div
                             key={inv.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() => {
                               setSelectedInvoiceId(inv.id);
                               setDispatchStatus(null);
                             }}
-                            className={`w-full text-left p-2.5 rounded-xl border transition-all ${
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedInvoiceId(inv.id);
+                                setDispatchStatus(null);
+                              }
+                            }}
+                            className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                               isInvSelected
                                 ? 'bg-white border-blue-600 ring-1 ring-blue-600/20 shadow-2xs'
                                 : 'bg-white/80 border-slate-200 hover:border-slate-300'
@@ -902,9 +1118,38 @@ export const ReminderMessageHubView: React.FC = () => {
                                   {inv.invoiceNumber}
                                 </span>
                               </div>
-                              <span className="text-[11px] text-slate-500 font-mono shrink-0">
-                                {inv.invoiceDate}
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[11px] text-slate-500 font-mono">
+                                  {inv.invoiceDate}
+                                </span>
+                                {allowSendInvoiceWhatsApp && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(quickSendingKey)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedInvoiceId(inv.id);
+                                      void handleQuickSentReminder({
+                                        key: invSendKey,
+                                        customer: selectedCustomer,
+                                        invoiceOpt: inv,
+                                        repairOpt: selectedRepair,
+                                        overridePhone: normalizedRecipient.isValid
+                                          ? normalizedRecipient.normalizedPhone
+                                          : selectedCustomer.customerPhone,
+                                        customCaption: isInvSelected ? composerText : undefined,
+                                      });
+                                    }}
+                                    className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-md text-[10px] shadow-2xs cursor-pointer inline-flex items-center gap-1 transition-all active:scale-95"
+                                    title={`Quick Sent Invoice ${inv.invoiceNumber} PNG`}
+                                  >
+                                    <MessageCircle className="w-2.5 h-2.5 fill-current shrink-0" />
+                                    <span>
+                                      {quickSendingKey === invSendKey ? 'Sending...' : 'Quick Sent'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-slate-100 text-[11px]">
@@ -933,7 +1178,7 @@ export const ReminderMessageHubView: React.FC = () => {
                                 </div>
                               </div>
                             </div>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -954,15 +1199,24 @@ export const ReminderMessageHubView: React.FC = () => {
                     <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
                       {availableReadyRepairs.map((rep) => {
                         const isRepSelected = selectedRepair?.id === rep.id;
+                        const repSendKey = `rep_${rep.id}`;
                         return (
-                          <button
+                          <div
                             key={rep.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() => {
                               setSelectedRepairId(rep.id);
                               setDispatchStatus(null);
                             }}
-                            className={`w-full text-left p-2.5 rounded-xl border transition-all ${
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setSelectedRepairId(rep.id);
+                                setDispatchStatus(null);
+                              }
+                            }}
+                            className={`w-full text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                               isRepSelected
                                 ? 'bg-white border-emerald-600 ring-1 ring-emerald-600/20 shadow-2xs'
                                 : 'bg-white/80 border-slate-200 hover:border-slate-300'
@@ -985,9 +1239,39 @@ export const ReminderMessageHubView: React.FC = () => {
                                   {rep.ticketNumber}
                                 </span>
                               </div>
-                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 shrink-0">
-                                Ready for Pickup
-                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
+                                  Ready for Pickup
+                                </span>
+                                {allowSendInvoiceWhatsApp && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(quickSendingKey)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedRepairId(rep.id);
+                                      void handleQuickSentReminder({
+                                        key: repSendKey,
+                                        customer: selectedCustomer,
+                                        invoiceOpt: selectedInvoice,
+                                        repairOpt: rep,
+                                        overridePhone: normalizedRecipient.isValid
+                                          ? normalizedRecipient.normalizedPhone
+                                          : selectedCustomer.customerPhone,
+                                        customCaption: isRepSelected ? composerText : undefined,
+                                        preferRepair: true,
+                                      });
+                                    }}
+                                    className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-md text-[10px] shadow-2xs cursor-pointer inline-flex items-center gap-1 transition-all active:scale-95"
+                                    title={`Quick Sent Repair ${rep.ticketNumber} PNG`}
+                                  >
+                                    <MessageCircle className="w-2.5 h-2.5 fill-current shrink-0" />
+                                    <span>
+                                      {quickSendingKey === repSendKey ? 'Sending...' : 'Quick Sent'}
+                                    </span>
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px] text-slate-600">
                               <span className="truncate font-medium">{rep.deviceName}</span>
@@ -997,7 +1281,7 @@ export const ReminderMessageHubView: React.FC = () => {
                                 </span>
                               )}
                             </div>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -1386,14 +1670,37 @@ export const ReminderMessageHubView: React.FC = () => {
                 )}
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                  {/* Large Primary Button: Send via PC WhatsApp */}
+                  {/* Primary 1-Click Silent Backend PNG Send */}
+                  <button
+                    type="button"
+                    disabled={Boolean(quickSendingKey) || isDispatching || !allowSendInvoiceWhatsApp}
+                    onClick={() =>
+                      void handleQuickSentReminder({
+                        key: 'primary_action',
+                        customer: selectedCustomer,
+                        invoiceOpt: selectedInvoice,
+                        repairOpt: selectedRepair,
+                        overridePhone: normalizedRecipient.isValid
+                          ? normalizedRecipient.normalizedPhone
+                          : effectiveRawPhone,
+                        customCaption: composerText,
+                        preferRepair: activeTab === 'repairs',
+                      })
+                    }
+                    className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-extrabold shadow-sm transition-all whitespace-nowrap cursor-pointer"
+                  >
+                    <MessageCircle className="w-4 h-4 fill-current shrink-0" />
+                    <span>{quickSendingKey === 'primary_action' ? 'Sending PNG...' : 'Quick Sent (PNG)'}</span>
+                  </button>
+
+                  {/* Open PC WhatsApp Text */}
                   <button
                     type="button"
                     disabled={isDispatching || !allowNormalWhatsAppText}
                     onClick={handleSendPcWhatsApp}
-                    className="flex-1 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-extrabold shadow-sm transition-all whitespace-nowrap"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 disabled:opacity-50 disabled:cursor-not-allowed text-emerald-900 text-xs font-extrabold transition-all whitespace-nowrap cursor-pointer"
                   >
-                    <Send className="w-4 h-4" />
+                    <Send className="w-3.5 h-3.5 text-emerald-700" />
                     <span>Send via PC WhatsApp</span>
                   </button>
 

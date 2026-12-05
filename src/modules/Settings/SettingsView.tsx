@@ -77,6 +77,7 @@ import {
   ThermalLogoSizeOption,
   QrCodeSizeOption,
 } from '../../utils/invoicePdfGenerator';
+import { LiveThermalPrintSimulation } from './components/LiveThermalPrintSimulation';
 import {
   parseWhatsAppCustomMessageParts,
   formatWhatsAppInvoiceTextMessage,
@@ -279,6 +280,12 @@ export const SettingsView: React.FC = () => {
   );
   const [thermalTextDarkness, setThermalTextDarkness] = useState<number>(
     typeof initialConfig.thermalTextDarkness === 'number' ? initialConfig.thermalTextDarkness : 100
+  );
+  const [thermalLogoInvert, setThermalLogoInvert] = useState<boolean>(
+    Boolean(initialConfig.thermalLogoInvert)
+  );
+  const [thermalLogoCrispBw, setThermalLogoCrispBw] = useState<boolean>(
+    Boolean(initialConfig.thermalLogoCrispBw)
   );
   const [thermalExtraEndLines, setThermalExtraEndLines] = useState<string>(
     String(
@@ -506,7 +513,7 @@ export const SettingsView: React.FC = () => {
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
   const currentSettings = storage.getShopSettings(selectedShopId);
-  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${currentSettings.thermalExtraEndLines ?? 1}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}_${currentSettings.whatsappAutoSendOnCtrlP}_${currentSettings.smtpEmail || ''}_${currentSettings.desktopReleaseRepo || ''}_${currentSettings.desktopLiveWebUrl || ''}`;
+  const settingsVersion = `${selectedShopId}_${currentSettings.updatedAt || currentShop?.updatedAt || ''}_${currentSettings.shopName || currentSettings.storeName || ''}_${currentSettings.logoUrl || currentSettings.logo || ''}_${currentSettings.qrCodeUrl || currentSettings.qrCode || ''}_${currentSettings.vatEnabled}_${currentSettings.vatQrEnabled}_${currentSettings.vatNumber}_${currentSettings.publicInvoiceBaseUrl || ''}_${currentSettings.cardFeeEnabled}_${currentSettings.cardFeePercentage}_${currentSettings.invoiceTheme}_${currentSettings.thermalWidth}_${currentSettings.thermalLogoSize}_${currentSettings.thermalLogoCustomWidthMm}_${currentSettings.thermalLogoCustomHeightMm}_${currentSettings.qrCodeSize}_${currentSettings.thermalQrCustomSizeMm}_${currentSettings.thermalLogoDarkness}_${currentSettings.thermalQrDarkness}_${currentSettings.thermalTextDarkness}_${Boolean(currentSettings.thermalLogoInvert)}_${Boolean(currentSettings.thermalLogoCrispBw)}_${currentSettings.thermalExtraEndLines ?? 1}_${currentSettings.whatsappInvoiceTextEnabled}_${currentSettings.whatsappIncludeTransactionDetails}_${currentSettings.whatsappCustomMessage1}_${currentSettings.whatsappCustomMessage}_${currentSettings.whatsappInstagram}_${currentSettings.whatsappLocation}_${currentSettings.whatsappAutoSendOnCtrlP}_${currentSettings.smtpEmail || ''}_${currentSettings.desktopReleaseRepo || ''}_${currentSettings.desktopLiveWebUrl || ''}`;
 
   // Load shop settings when selectedShopId or shop settings change
   useEffect(() => {
@@ -559,6 +566,8 @@ export const SettingsView: React.FC = () => {
     setThermalLogoDarkness(typeof config.thermalLogoDarkness === 'number' ? config.thermalLogoDarkness : 100);
     setThermalQrDarkness(typeof config.thermalQrDarkness === 'number' ? config.thermalQrDarkness : 100);
     setThermalTextDarkness(typeof config.thermalTextDarkness === 'number' ? config.thermalTextDarkness : 100);
+    setThermalLogoInvert(Boolean(config.thermalLogoInvert));
+    setThermalLogoCrispBw(Boolean(config.thermalLogoCrispBw));
     setThermalExtraEndLines(
       String(
         typeof config.thermalExtraEndLines === 'number'
@@ -1159,6 +1168,8 @@ export const SettingsView: React.FC = () => {
       thermalLogoDarkness,
       thermalQrDarkness,
       thermalTextDarkness,
+      thermalLogoInvert,
+      thermalLogoCrispBw,
       thermalExtraEndLines: isAdmin
         ? Math.max(0, Math.min(25, Math.round(Number(thermalExtraEndLines) || 0)))
         : (typeof currentConfig.thermalExtraEndLines === 'number' ? currentConfig.thermalExtraEndLines : 1),
@@ -1216,7 +1227,7 @@ export const SettingsView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 pb-16 max-w-4xl">
+    <div className={`space-y-6 pb-16 ${activeTab === 'print_settings' ? 'max-w-7xl' : 'max-w-4xl'}`}>
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -2735,6 +2746,8 @@ export const SettingsView: React.FC = () => {
             )}
           </div>
 
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-7 space-y-5 min-w-0">
           {/* A) INVOICE THEME SETTINGS */}
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3350,6 +3363,89 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {/* Logo Thermal Processing Modes (Invert Dark Logo Background & Crisp B&W Thermal Mode) */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                id="toggle-thermal-logo-invert"
+                disabled={!canModifySettings}
+                onClick={() => {
+                  const next = !thermalLogoInvert;
+                  setThermalLogoInvert(next);
+                  storage.updateSettings({ thermalLogoInvert: next }, selectedShopId);
+                  setThemeSavedFeedback(
+                    next ? 'Invert Dark Logo Background enabled' : 'Invert Dark Logo Background disabled'
+                  );
+                  setTimeout(() => setThemeSavedFeedback(null), 3000);
+                }}
+                className={`p-3 rounded-xl border text-left transition-all flex items-start justify-between gap-3 ${
+                  !canModifySettings ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                } ${
+                  thermalLogoInvert
+                    ? 'border-blue-600 bg-white ring-2 ring-blue-500/20'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-xs text-slate-900">
+                    Invert Dark Logo Background
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                    Turns dark/black logo boxes white so white artwork prints crisp black on thermal paper.
+                  </div>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold shrink-0 ${
+                    thermalLogoInvert
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  {thermalLogoInvert ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                id="toggle-thermal-logo-crisp-bw"
+                disabled={!canModifySettings}
+                onClick={() => {
+                  const next = !thermalLogoCrispBw;
+                  setThermalLogoCrispBw(next);
+                  storage.updateSettings({ thermalLogoCrispBw: next }, selectedShopId);
+                  setThemeSavedFeedback(
+                    next ? 'Crisp B&W Thermal Mode enabled' : 'Crisp B&W Thermal Mode disabled'
+                  );
+                  setTimeout(() => setThemeSavedFeedback(null), 3000);
+                }}
+                className={`p-3 rounded-xl border text-left transition-all flex items-start justify-between gap-3 ${
+                  !canModifySettings ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'
+                } ${
+                  thermalLogoCrispBw
+                    ? 'border-emerald-600 bg-white ring-2 ring-emerald-500/20'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-xs text-slate-900">
+                    Crisp B&amp;W Thermal Mode
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">
+                    Applies sharp pure black-and-white contrast for clean 203-DPI thermal output with zero gray blur.
+                  </div>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-md font-mono text-[10px] font-bold shrink-0 ${
+                    thermalLogoCrispBw
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 text-slate-600 border border-slate-200'
+                  }`}
+                >
+                  {thermalLogoCrispBw ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
@@ -3453,6 +3549,40 @@ export const SettingsView: React.FC = () => {
               <p className="text-[10px] text-slate-500 mt-1">
                 Separate from the Warranty / Return Policy above. Saved persistently and displayed on invoice PDF, PNG, and thermal print.
               </p>
+            </div>
+          </div>
+            </div>
+
+            {/* Right Sticky Live Print Simulation */}
+            <div className="lg:col-span-5 lg:sticky lg:top-4 min-w-0">
+              <LiveThermalPrintSimulation
+                shopName={shopName}
+                tagline={tagline}
+                address={address}
+                phone={phone}
+                email={email}
+                crNumber={crNumber}
+                vatNumber={vatNumber}
+                vatEnabled={vatEnabled}
+                vatQrEnabled={vatQrEnabled}
+                logoUrl={logoUrl}
+                qrCodeUrl={qrCodeUrl}
+                thermalWidth={thermalWidth}
+                thermalLogoSize={thermalLogoSize}
+                thermalLogoCustomWidthMm={thermalLogoCustomWidthMm}
+                thermalLogoCustomHeightMm={thermalLogoCustomHeightMm}
+                qrCodeSize={qrCodeSize}
+                thermalQrCustomSizeMm={thermalQrCustomSizeMm}
+                thermalLogoDarkness={thermalLogoDarkness}
+                thermalQrDarkness={thermalQrDarkness}
+                thermalTextDarkness={thermalTextDarkness}
+                thermalLogoInvert={thermalLogoInvert}
+                thermalLogoCrispBw={thermalLogoCrispBw}
+                thermalExtraEndLines={Number(thermalExtraEndLines) || 0}
+                invoiceFooter={invoiceFooter}
+                currencySymbol={currentSettings.currencySymbol || 'BD'}
+                taxRate={Number(taxRate) || 10}
+              />
             </div>
           </div>
         </div>

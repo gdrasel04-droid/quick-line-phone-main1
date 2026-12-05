@@ -49,6 +49,8 @@ export const initialStoreSettings: StoreSettings = {
   thermalLogoDarkness: 100,
   thermalQrDarkness: 100,
   thermalTextDarkness: 100,
+  thermalLogoInvert: false,
+  thermalLogoCrispBw: false,
   thermalExtraEndLines: 1,
   invoiceTheme: 'green',
   currency: 'BHD',

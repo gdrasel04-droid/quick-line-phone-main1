@@ -293,8 +293,15 @@ export function computeCashFlowReport(params: {
     if (!pDate) return;
 
     if (pay.type === 'customer_receipt') {
-      // Avoid duplicating immediate invoice checkout cash already captured in Sales
-      if (pay.referenceType === 'sale' || (pay.referenceInvoice && pay.referenceType !== 'account_settlement')) {
+      // Avoid duplicating immediate invoice checkout cash OR advance deposits/reversals already captured in Customer Advances
+      if (
+        pay.referenceType === 'sale' ||
+        pay.referenceType === 'advance_deposit' ||
+        pay.referenceType === 'advance_refund' ||
+        pay.referenceType === 'supplier_advance_refund' ||
+        pay.referenceType === 'advance_reversal' ||
+        (pay.referenceInvoice && pay.referenceType !== 'account_settlement')
+      ) {
         return;
       }
       allCashEvents.push({
@@ -309,7 +316,14 @@ export function computeCashFlowReport(params: {
         bucketCategory: 'customerDueCollections',
       });
     } else if (pay.type === 'supplier_payment') {
-      if (pay.referenceInvoice && purchaseNumbersWithPaid.has(pay.referenceInvoice)) return;
+      if (
+        pay.referenceType === 'supplier_advance_deposit' ||
+        pay.referenceType === 'supplier_advance_refund' ||
+        pay.referenceType === 'advance_reversal' ||
+        (pay.referenceInvoice && purchaseNumbersWithPaid.has(pay.referenceInvoice))
+      ) {
+        return;
+      }
       allCashEvents.push({
         id: `cf_supp_${pay.id}`,
         date: pDate,
@@ -322,6 +336,14 @@ export function computeCashFlowReport(params: {
         bucketCategory: 'supplierPayments',
       });
     } else if (pay.type === 'refund') {
+      if (
+        pay.referenceType === 'advance_refund' ||
+        pay.referenceType === 'advance_deposit' ||
+        pay.referenceType === 'supplier_advance_refund' ||
+        pay.referenceType === 'advance_reversal'
+      ) {
+        return;
+      }
       allCashEvents.push({
         id: `cf_ref_${pay.id}`,
         date: pDate,
@@ -806,7 +828,16 @@ export function computeBankAccountReport(params: {
     if (!pDate) return;
     const b = resolveBankBucket(p.bankAccountId, p.bankAccountName, p.bankName);
     if (p.type === 'customer_receipt') {
-      if (p.referenceType === 'sale' || (p.referenceInvoice && p.referenceType !== 'account_settlement')) return;
+      if (
+        p.referenceType === 'sale' ||
+        p.referenceType === 'advance_deposit' ||
+        p.referenceType === 'advance_refund' ||
+        p.referenceType === 'supplier_advance_refund' ||
+        p.referenceType === 'advance_reversal' ||
+        (p.referenceInvoice && p.referenceType !== 'account_settlement')
+      ) {
+        return;
+      }
       events.push({
         id: `bk_pay_${p.id}`,
         date: pDate,
@@ -823,7 +854,14 @@ export function computeBankAccountReport(params: {
         categoryKind: p.paymentMethod === 'benefit_pay' || p.paymentMethod === 'card' ? 'card_benefit_in' : 'other_in',
       });
     } else if (p.type === 'supplier_payment') {
-      if (p.referenceInvoice && poWithPaid.has(p.referenceInvoice)) return;
+      if (
+        p.referenceType === 'supplier_advance_deposit' ||
+        p.referenceType === 'supplier_advance_refund' ||
+        p.referenceType === 'advance_reversal' ||
+        (p.referenceInvoice && poWithPaid.has(p.referenceInvoice))
+      ) {
+        return;
+      }
       events.push({
         id: `bk_pay_${p.id}`,
         date: pDate,
@@ -840,6 +878,14 @@ export function computeBankAccountReport(params: {
         categoryKind: 'po_supplier_out',
       });
     } else if (p.type === 'refund') {
+      if (
+        p.referenceType === 'advance_refund' ||
+        p.referenceType === 'advance_deposit' ||
+        p.referenceType === 'supplier_advance_refund' ||
+        p.referenceType === 'advance_reversal'
+      ) {
+        return;
+      }
       events.push({
         id: `bk_ref_${p.id}`,
         date: pDate,

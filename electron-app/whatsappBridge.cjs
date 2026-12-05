@@ -11,18 +11,27 @@ async function loadBaileys() {
   return baileysModule;
 }
 
-function createMemoryCacheStore(maxSize = 2000) {
+function createMemoryCacheStore(maxSize = 3000, ttlMs = 0) {
   const map = new Map();
   return {
     get(key) {
-      return map.get(key);
+      const entry = map.get(key);
+      if (!entry) return undefined;
+      if (ttlMs > 0 && entry.expiresAt > 0 && Date.now() > entry.expiresAt) {
+        map.delete(key);
+        return undefined;
+      }
+      return entry.value;
     },
     set(key, value) {
       if (map.size >= maxSize) {
         const firstKey = map.keys().next().value;
         if (firstKey !== undefined) map.delete(firstKey);
       }
-      map.set(key, value);
+      map.set(key, {
+        value,
+        expiresAt: ttlMs > 0 ? Date.now() + ttlMs : 0,
+      });
     },
     del(key) {
       map.delete(key);
@@ -58,18 +67,20 @@ class DesktopWhatsAppBridge {
     return path.join(this.getSessionDir(shopId), 'sent-messages-cache.json');
   }
 
-  loadShopSentCache(shopId) {
+  loadShopSentCache(shopId, bufferJson) {
     const clean = this.sanitizeShopId(shopId);
     if (this.sentMessages.has(clean)) {
       return this.sentMessages.get(clean);
     }
     const cacheMap = new Map();
+    const reviver = bufferJson?.reviver || baileysModule?.BufferJSON?.reviver;
     try {
       const file = this.getMessageCacheFile(clean);
       if (fs.existsSync(file)) {
-        const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const content = fs.readFileSync(file, 'utf8');
+        const raw = typeof reviver === 'function' ? JSON.parse(content, reviver) : JSON.parse(content);
         if (Array.isArray(raw)) {
-          for (const item of raw.slice(-250)) {
+          for (const item of raw.slice(-500)) {
             if (item?.id && item?.message) {
               cacheMap.set(item.id, item.message);
             }
@@ -83,20 +94,23 @@ class DesktopWhatsAppBridge {
     return cacheMap;
   }
 
-  rememberSentMessage(shopId, msgId, messageObj) {
+  rememberSentMessage(shopId, msgId, messageObj, bufferJson) {
     if (!msgId || !messageObj) return;
     const clean = this.sanitizeShopId(shopId);
-    const cacheMap = this.loadShopSentCache(clean);
-    if (cacheMap.size >= 250) {
+    const cacheMap = this.loadShopSentCache(clean, bufferJson);
+    if (cacheMap.size >= 500) {
       const oldestKey = cacheMap.keys().next().value;
       if (oldestKey !== undefined) cacheMap.delete(oldestKey);
     }
     cacheMap.set(msgId, messageObj);
+    const replacer = bufferJson?.replacer || baileysModule?.BufferJSON?.replacer;
     try {
       const serialized = Array.from(cacheMap.entries())
-        .slice(-200)
+        .slice(-500)
         .map(([id, message]) => ({ id, message }));
-      fs.writeFileSync(this.getMessageCacheFile(clean), JSON.stringify(serialized), 'utf8');
+      const jsonText =
+        typeof replacer === 'function' ? JSON.stringify(serialized, replacer) : JSON.stringify(serialized);
+      fs.writeFileSync(this.getMessageCacheFile(clean), jsonText, 'utf8');
     } catch {
       // ignore disk write issues
     }
@@ -181,12 +195,14 @@ class DesktopWhatsAppBridge {
       fetchLatestBaileysVersion,
       makeCacheableSignalKeyStore,
       Browsers,
+      BufferJSON,
+      proto,
     } = await loadBaileys();
 
     const silentLogger = pino({ level: 'silent' });
     const sessionDir = this.getSessionDir(cleanId);
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    this.loadShopSentCache(cleanId);
+    this.loadShopSentCache(cleanId, BufferJSON);
 
     let version;
     try {
@@ -196,7 +212,8 @@ class DesktopWhatsAppBridge {
       version = undefined;
     }
 
-    const msgRetryCounterCache = createMemoryCacheStore(2000);
+    const msgRetryCounterCache = createMemoryCacheStore(3000, 15 * 60 * 1000);
+    const userDevicesCache = createMemoryCacheStore(3000, 10 * 60 * 1000);
 
     const entry = {
       shopId: cleanId,
@@ -208,6 +225,7 @@ class DesktopWhatsAppBridge {
       lastError: '',
       manualStop: false,
       connectedAtMs: 0,
+      verifiedRecipients: new Set(),
       updatedAt: new Date().toISOString(),
     };
     this.sessions.set(cleanId, entry);
@@ -221,7 +239,7 @@ class DesktopWhatsAppBridge {
     const browserTuple =
       Browsers && typeof Browsers.windows === 'function'
         ? Browsers.windows('Desktop')
-        : ['QUICK BILL Desktop', 'Chrome', '1.0.0'];
+        : ['QUICK BILL Desktop', 'Chrome', '1.0.2'];
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
@@ -230,17 +248,32 @@ class DesktopWhatsAppBridge {
         keys: cachedKeys,
       },
       msgRetryCounterCache,
+      userDevicesCache,
+      enableRecentMessageCache: true,
+      retryRequestDelayMs: 500,
+      maxMsgRetryCount: 5,
       getMessage: async (key) => {
         if (!key?.id) return undefined;
-        const cacheMap = this.loadShopSentCache(cleanId);
-        return cacheMap.get(key.id);
+        const cacheMap = this.loadShopSentCache(cleanId, BufferJSON);
+        const cached = cacheMap.get(key.id);
+        if (!cached) return undefined;
+        try {
+          if (proto?.Message && typeof proto.Message.fromObject === 'function') {
+            return proto.Message.fromObject(cached);
+          }
+        } catch {
+          // fallback to plain object if already shaped properly
+        }
+        return cached;
       },
       printQRInTerminal: false,
       browser: browserTuple,
       logger: silentLogger,
       markOnlineOnConnect: false,
       syncFullHistory: false,
-      defaultQueryTimeoutMs: 25000,
+      defaultQueryTimeoutMs: 60000,
+      connectTimeoutMs: 60000,
+      keepAliveIntervalMs: 25000,
     });
     entry.sock = sock;
 
@@ -255,7 +288,20 @@ class DesktopWhatsAppBridge {
         const msgs = Array.isArray(upsert?.messages) ? upsert.messages : [];
         for (const m of msgs) {
           if (m?.key?.fromMe && m?.key?.id && m?.message) {
-            this.rememberSentMessage(cleanId, m.key.id, m.message);
+            this.rememberSentMessage(cleanId, m.key.id, m.message, BufferJSON);
+          }
+        }
+      } catch {}
+    });
+
+    sock.ev.on('messages.update', (updates) => {
+      try {
+        const list = Array.isArray(updates) ? updates : [];
+        for (const u of list) {
+          const jid = u?.key?.remoteJid;
+          const status = u?.update?.status;
+          if (jid && status === 0) {
+            entry.verifiedRecipients.delete(jid);
           }
         }
       } catch {}
@@ -290,6 +336,7 @@ class DesktopWhatsAppBridge {
         entry.qrDataUrl = '';
         entry.lastError = '';
         entry.connectedAtMs = Date.now();
+        entry.verifiedRecipients.clear();
         entry.updatedAt = new Date().toISOString();
         this.emitStatus(cleanId);
       } else if (connection === 'close') {
@@ -297,6 +344,7 @@ class DesktopWhatsAppBridge {
         const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
         entry.qrDataUrl = '';
+        entry.verifiedRecipients.clear();
         entry.updatedAt = new Date().toISOString();
 
         if (entry.manualStop || loggedOut) {
@@ -331,7 +379,7 @@ class DesktopWhatsAppBridge {
     return this.getStatus(cleanId);
   }
 
-  async waitForConnectedEntry(shopId, timeoutMs = 9000) {
+  async waitForConnectedEntry(shopId, timeoutMs = 12000) {
     const cleanId = this.sanitizeShopId(shopId);
     const start = Date.now();
     let entry = this.sessions.get(cleanId);
@@ -344,10 +392,10 @@ class DesktopWhatsAppBridge {
     while (Date.now() - start < timeoutMs) {
       entry = this.sessions.get(cleanId);
       if (entry && entry.state === 'connected' && entry.sock) {
-        // Give initial pre-key / app-state handshake 400ms to settle right after open
+        // Give initial pre-key upload / app-state sync 1200ms to settle right after open
         const elapsedSinceOpen = Date.now() - (entry.connectedAtMs || 0);
-        if (elapsedSinceOpen < 450) {
-          await new Promise((r) => setTimeout(r, 450 - elapsedSinceOpen));
+        if (elapsedSinceOpen < 1200) {
+          await new Promise((r) => setTimeout(r, 1200 - elapsedSinceOpen));
         }
         return entry;
       }
@@ -384,7 +432,7 @@ class DesktopWhatsAppBridge {
 
   async sendPng({ shopId, recipientDigits, pngBase64, caption }) {
     const cleanId = this.sanitizeShopId(shopId);
-    const entry = await this.waitForConnectedEntry(cleanId, 9000);
+    const entry = await this.waitForConnectedEntry(cleanId, 12000);
 
     if (!entry || entry.state !== 'connected' || !entry.sock) {
       return {
@@ -410,30 +458,61 @@ class DesktopWhatsAppBridge {
     }
 
     try {
+      const baileys = await loadBaileys();
       let targetJid = `${digits}@s.whatsapp.net`;
       try {
         if (typeof entry.sock.onWhatsApp === 'function') {
           const check = await entry.sock.onWhatsApp(digits);
-          const found = Array.isArray(check) ? check.find((r) => r?.exists) : null;
+          const found = Array.isArray(check)
+            ? check.find((r) => r?.exists && r?.jid && !String(r.jid).endsWith('@lid'))
+            : null;
           if (found?.jid) {
             targetJid = found.jid;
           }
         }
-        if (typeof entry.sock.assertSessions === 'function') {
-          await entry.sock.assertSessions([targetJid], false).catch(() => {});
-        }
       } catch {
-        // fallback cleanly to canonical JID
+        // fallback cleanly to canonical @s.whatsapp.net JID
+      }
+
+      const verifiedSet = entry.verifiedRecipients || (entry.verifiedRecipients = new Set());
+      const forceSessionRefresh = !verifiedSet.has(targetJid);
+
+      try {
+        if (typeof entry.sock.presenceSubscribe === 'function') {
+          await entry.sock.presenceSubscribe(targetJid).catch(() => {});
+        }
+        if (typeof entry.sock.assertSessions === 'function') {
+          await entry.sock.assertSessions([targetJid], forceSessionRefresh).catch(() => {});
+        }
+        verifiedSet.add(targetJid);
+      } catch {
+        // continue gracefully
       }
 
       const buffer = Buffer.from(rawB64, 'base64');
-      const sent = await entry.sock.sendMessage(targetJid, {
+      const payload = {
         image: buffer,
+        mimetype: 'image/png',
         caption: String(caption || '').trim() || undefined,
-      });
+      };
+
+      let sent;
+      try {
+        sent = await entry.sock.sendMessage(targetJid, payload);
+      } catch (firstErr) {
+        if (!forceSessionRefresh && typeof entry.sock.assertSessions === 'function') {
+          verifiedSet.delete(targetJid);
+          await new Promise((r) => setTimeout(r, 400));
+          await entry.sock.assertSessions([targetJid], true).catch(() => {});
+          sent = await entry.sock.sendMessage(targetJid, payload);
+          verifiedSet.add(targetJid);
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (sent?.key?.id && sent?.message) {
-        this.rememberSentMessage(cleanId, sent.key.id, sent.message);
+        this.rememberSentMessage(cleanId, sent.key.id, sent.message, baileys?.BufferJSON);
       }
 
       entry.updatedAt = new Date().toISOString();

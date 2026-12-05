@@ -1465,6 +1465,8 @@ export interface StoreSettings {
   thermalLogoDarkness?: number; // Adjustable Logo Darkness for Thermal Print only (20 - 200, default 100)
   thermalQrDarkness?: number; // Adjustable QR Darkness for Thermal Print only (20 - 200, default 100)
   thermalTextDarkness?: number; // Adjustable Text Darkness for Thermal Print only (20 - 200, default 100)
+  thermalLogoInvert?: boolean; // Invert dark/black logo backgrounds to white for thermal print only
+  thermalLogoCrispBw?: boolean; // Crisp B&W pure monochrome threshold mode for thermal logos
   thermalExtraEndLines?: number; // Extra blank lines at the bottom before thermal auto-cut (0 - 25)
   barcodeLabelPresetId?: string; // Saved Barcode Label Size Preset ID
   barcodeLabelWidthMm?: number; // Saved Barcode Label Width in mm

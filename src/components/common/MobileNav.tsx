@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -30,6 +30,8 @@ import {
   HandCoins,
   BellRing,
   Zap,
+  Layers,
+  ChevronDown,
 } from 'lucide-react';
 import { ModuleId } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -40,6 +42,21 @@ interface MobileNavProps {
   onNavigate: (module: ModuleId) => void;
   isOpen: boolean;
   onClose: () => void;
+}
+
+interface MobileNavItem {
+  id: ModuleId;
+  label: string;
+  icon: React.ElementType;
+  badge?: number | string;
+}
+
+interface MobileAccordionGroup {
+  id: string;
+  label: string;
+  icon: React.ElementType;
+  iconBoxClass: string;
+  items: MobileNavItem[];
 }
 
 export const MobileNav: React.FC<MobileNavProps> = ({
@@ -54,41 +71,133 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   const currentShopSettings = storage.getShopSettings(state.activeShopId || 'branch_1');
   const isVatEnabled = Boolean(currentShopSettings?.enableVat || currentShopSettings?.vatEnabled);
 
-  const allModules: { id: ModuleId; label: string; icon: React.ElementType; group: string }[] = [
-    { id: 'dashboard', label: '1. Dashboard', icon: LayoutDashboard, group: 'Core' },
-    { id: 'pos', label: '2. Sales / POS', icon: ShoppingCart, group: 'Core' },
-    { id: 'salesmen', label: 'Field Sales & Agents', icon: Briefcase, group: 'Core' },
-    { id: 'inventory', label: '3. Inventory & Stock', icon: Boxes, group: 'Stock & Devices' },
-    { id: 'imei', label: '4. Mobile IMEI Tracking', icon: Smartphone, group: 'Stock & Devices' },
-    { id: 'accessories', label: '5. Accessories Stock', icon: Headphones, group: 'Stock & Devices' },
-    { id: 'purchases', label: '6. Purchase Orders', icon: Truck, group: 'Stock & Devices' },
-    { id: 'quick_purchase', label: 'Quick Purchase', icon: Zap, group: 'Stock & Devices' },
-    { id: 'consignment', label: 'Consignment Stock', icon: Handshake, group: 'Stock & Devices' },
-    { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode, group: 'Stock & Devices' },
-    { id: 'price_stock_checker', label: 'Price & IMEI Checker', icon: Tag, group: 'Stock & Devices' },
-    { id: 'item_history_adjustment', label: 'Item History & Adjustments', icon: History, group: 'Stock & Devices' },
-    { id: 'customers', label: '7. Customers', icon: Users, group: 'CRM & Services' },
-    { id: 'customers_parties', label: 'Customers & Parties', icon: UsersRound, group: 'CRM & Services' },
-    { id: 'reminder_hub', label: 'Reminder Message Hub', icon: BellRing, group: 'CRM & Services' },
-    { id: 'suppliers', label: '8. Suppliers', icon: Building2, group: 'CRM & Services' },
-    { id: 'repairs', label: '9. Repair Management', icon: Wrench, group: 'CRM & Services' },
-    { id: 'warranty_lookup', label: 'Warranty Lookup', icon: ShieldCheck, group: 'CRM & Services' },
-    { id: 'cash_bank', label: 'Cash & Bank', icon: Landmark, group: 'Finance & Ledger' },
-    { id: 'expenses', label: '10. Expenses', icon: Receipt, group: 'Finance & Ledger' },
-    { id: 'payments', label: '11. Payments & Due', icon: Wallet, group: 'Finance & Ledger' },
-    { id: 'invoices', label: '12. Invoices & Receipts', icon: FileText, group: 'Finance & Ledger' },
-    { id: 'reports', label: '13. Reports & P&L', icon: BarChart3, group: 'Finance & Ledger' },
-    { id: 'owner_handover', label: 'Owner Handover', icon: HandCoins, group: 'Finance & Ledger' },
-    ...(isVatEnabled
-      ? [{ id: 'vat_report' as ModuleId, label: 'VAT Report & Return', icon: Calculator, group: 'Finance & Ledger' }]
-      : []),
-    { id: 'audit_log', label: 'Audit Log & History', icon: ClipboardCheck, group: 'System' },
-    { id: 'settings', label: '14. Settings', icon: Settings, group: 'System' },
-    { id: 'users', label: '15. User Management', icon: ShieldCheck, group: 'System' },
-    { id: 'backup', label: '16. Backup & Restore', icon: Database, group: 'System' },
-  ];
+  const topShortcuts: MobileNavItem[] = useMemo(
+    () =>
+      [
+        { id: 'dashboard' as ModuleId, label: 'Dashboard', icon: LayoutDashboard },
+        { id: 'pos' as ModuleId, label: 'Sales / POS', icon: ShoppingCart },
+        { id: 'invoices' as ModuleId, label: 'Invoices List', icon: FileText },
+      ].filter((m) => isModuleAllowedForUser(activeUser, m.id)),
+    [activeUser]
+  );
 
-  const allowedModules = allModules.filter((m) => isModuleAllowedForUser(activeUser, m.id));
+  const accordionGroups: MobileAccordionGroup[] = useMemo(() => {
+    const groups: MobileAccordionGroup[] = [
+      {
+        id: 'sales_stock',
+        label: 'Sales & Stock',
+        icon: Layers,
+        iconBoxClass: 'bg-emerald-500/15 text-emerald-400',
+        items: [
+          {
+            id: 'inventory',
+            label: 'Inventory & Stock',
+            icon: Boxes,
+            badge: metrics.lowStockProducts.length > 0 ? metrics.lowStockProducts.length : undefined,
+          },
+          { id: 'imei', label: 'IMEI Management', icon: Smartphone },
+          { id: 'accessories', label: 'Accessories', icon: Headphones },
+          { id: 'consignment', label: 'Consignment Stock', icon: Handshake },
+          { id: 'salesmen', label: 'Field Sales / Agents', icon: Briefcase },
+        ],
+      },
+      {
+        id: 'purchase_supply',
+        label: 'Purchase & Supply',
+        icon: Truck,
+        iconBoxClass: 'bg-sky-500/15 text-sky-400',
+        items: [
+          { id: 'purchases', label: 'Purchase & History', icon: Truck },
+          { id: 'quick_purchase', label: 'Quick Purchase', icon: Zap },
+          { id: 'suppliers', label: 'Suppliers', icon: Building2 },
+        ],
+      },
+      {
+        id: 'utilities_tools',
+        label: 'Utilities & Tools',
+        icon: Wrench,
+        iconBoxClass: 'bg-amber-500/15 text-amber-400',
+        items: [
+          { id: 'barcode_generator', label: 'Barcode Generator', icon: Barcode },
+          { id: 'price_stock_checker', label: 'Price & IMEI Checker', icon: Tag },
+          { id: 'item_history_adjustment', label: 'Item History & Adjustments', icon: History },
+          { id: 'warranty_lookup', label: 'Warranty Lookup', icon: ShieldCheck },
+        ],
+      },
+      {
+        id: 'crm_service',
+        label: 'CRM & Service',
+        icon: Users,
+        iconBoxClass: 'bg-cyan-500/15 text-cyan-400',
+        items: [
+          {
+            id: 'repairs',
+            label: 'Repair Management',
+            icon: Wrench,
+            badge: metrics.activeRepairsCount > 0 ? metrics.activeRepairsCount : undefined,
+          },
+          { id: 'customers', label: 'Customers', icon: Users },
+          { id: 'customers_parties', label: 'Customers & Parties', icon: UsersRound },
+          { id: 'reminder_hub', label: 'Reminder Message Hub', icon: BellRing },
+        ],
+      },
+      {
+        id: 'accounts_reports',
+        label: 'Accounts & Reports',
+        icon: BarChart3,
+        iconBoxClass: 'bg-violet-500/15 text-violet-400',
+        items: [
+          { id: 'cash_bank', label: 'Cash & Bank', icon: Landmark },
+          { id: 'expenses', label: 'Expenses', icon: Receipt },
+          {
+            id: 'payments',
+            label: 'Payments & Due',
+            icon: Wallet,
+            badge: outstandingDueCount > 0 ? outstandingDueCount : undefined,
+          },
+          { id: 'reports', label: 'Reports & P&L', icon: BarChart3 },
+          { id: 'owner_handover', label: 'Owner Handover', icon: HandCoins },
+          ...(isVatEnabled
+            ? [{ id: 'vat_report' as ModuleId, label: 'VAT Report & Return', icon: Calculator }]
+            : []),
+          { id: 'audit_log', label: 'Audit Log & Compliance', icon: ClipboardCheck },
+        ],
+      },
+    ];
+
+    return groups
+      .map((g) => ({
+        ...g,
+        items: g.items.filter((m) => isModuleAllowedForUser(activeUser, m.id)),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [
+    activeUser,
+    metrics.lowStockProducts.length,
+    metrics.activeRepairsCount,
+    outstandingDueCount,
+    isVatEnabled,
+  ]);
+
+  const bottomShortcuts: MobileNavItem[] = useMemo(
+    () =>
+      [
+        { id: 'users' as ModuleId, label: 'Staff & Roles', icon: ShieldCheck },
+        { id: 'settings' as ModuleId, label: 'Shop Settings', icon: Settings },
+        { id: 'backup' as ModuleId, label: 'Backup & Restore', icon: Database },
+      ].filter((m) => isModuleAllowedForUser(activeUser, m.id)),
+    [activeUser]
+  );
+
+  const [openGroupId, setOpenGroupId] = useState<string | null>(() => {
+    const found = accordionGroups.find((g) => g.items.some((i) => i.id === currentModule));
+    return found ? found.id : null;
+  });
+
+  useEffect(() => {
+    const found = accordionGroups.find((g) => g.items.some((i) => i.id === currentModule));
+    if (found) setOpenGroupId(found.id);
+  }, [currentModule, accordionGroups]);
 
   const handleSelect = (modId: ModuleId) => {
     onNavigate(modId);
@@ -114,7 +223,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
           <button
             type="button"
             onClick={() => onNavigate('pos')}
-            className={`flex flex-col items-center justify-center py-1 px-3 rounded-xl transition-colors min-h-[44px] min-w-[64px] bg-blue-600 text-white shadow-sm font-semibold`}
+            className="flex flex-col items-center justify-center py-1 px-3 rounded-xl transition-colors min-h-[44px] min-w-[64px] bg-blue-600 text-white shadow-sm font-semibold"
           >
             <ShoppingCart className="w-5 h-5" />
             <span className="text-[11px] mt-0.5 font-bold">POS</span>
@@ -132,7 +241,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
             <Wrench className="w-5 h-5" />
             <span className="text-[10px] mt-0.5">Repairs</span>
             {metrics.activeRepairsCount > 0 && (
-              <span className="absolute top-1 right-2 w-2 h-2 rounded-full bg-amber-500"></span>
+              <span className="absolute top-1 right-2 w-2 h-2 rounded-full bg-amber-500" />
             )}
           </button>
         )}
@@ -200,18 +309,18 @@ export const MobileNav: React.FC<MobileNavProps> = ({
           {/* Drawer content */}
           <div className="relative w-4/5 max-w-sm bg-slate-900 text-white h-full flex flex-col z-10 shadow-2xl">
             <div className="p-4 border-b border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <img
                   src="/quick-bill-logo.png"
                   alt="QUICK BILL"
                   className="w-9 h-9 rounded-xl object-contain shrink-0"
                 />
-                <div>
-                  <div className="font-extrabold text-base tracking-tight text-white">
+                <div className="min-w-0">
+                  <div className="font-extrabold text-base tracking-tight text-white truncate">
                     QUICK BILL
                   </div>
-                  <div className="text-xs text-slate-400">
-                    {state.settings.storeName} • {permissions.roleLabel}
+                  <div className="text-xs text-slate-400 truncate">
+                    {state.settings.storeName} · {permissions.roleLabel}
                   </div>
                 </div>
               </div>
@@ -224,50 +333,159 @@ export const MobileNav: React.FC<MobileNavProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3 space-y-1">
-              <div className="px-3 py-1 text-[11px] font-bold text-slate-400 uppercase tracking-wider">
-                {permissions.roleLabel} Allowed Modules
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              <div className="px-2 py-0.5 text-[10px] font-bold text-blue-300/75 uppercase tracking-wider">
+                Shop Menu · {permissions.roleLabel}
               </div>
 
-              {allowedModules.map((m) => {
-                const Icon = m.icon;
-                const isActive = currentModule === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => handleSelect(m.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left text-sm font-semibold transition-colors min-h-[44px] ${
-                      isActive
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                    }`}
-                  >
-                    <Icon className={`w-4 h-4 ${isActive ? 'text-white' : 'text-slate-400'}`} />
-                    <span className="flex-1 truncate">{m.label}</span>
-                    {m.id === 'payments' && outstandingDueCount > 0 && (
-                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500 text-slate-900 shrink-0">
-                        {outstandingDueCount}
+              {/* Top Quick Shortcuts */}
+              <div className="space-y-1">
+                {topShortcuts.map((m) => {
+                  const Icon = m.icon;
+                  const isActive = currentModule === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => handleSelect(m.id)}
+                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left text-xs font-bold transition-colors min-h-[44px] ${
+                        isActive
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-800/45 text-slate-200 hover:bg-slate-800 hover:text-white border border-slate-800'
+                      }`}
+                    >
+                      <span
+                        className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                          isActive ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4" />
                       </span>
-                    )}
-                    {m.id === 'repairs' && metrics.activeRepairsCount > 0 && (
-                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-blue-500 text-white shrink-0">
-                        {metrics.activeRepairsCount}
-                      </span>
-                    )}
-                    {m.id === 'inventory' && metrics.lowStockProducts.length > 0 && (
-                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-rose-500 text-white shrink-0">
-                        {metrics.lowStockProducts.length}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+                      <span className="flex-1 truncate">{m.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Collapsible Accordion Groups */}
+              {accordionGroups.length > 0 && (
+                <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
+                  {accordionGroups.map((group) => {
+                    const GroupIcon = group.icon;
+                    const isExpanded = openGroupId === group.id;
+                    const hasActive = group.items.some((i) => i.id === currentModule);
+
+                    return (
+                      <div
+                        key={group.id}
+                        className={`rounded-xl border overflow-hidden ${
+                          hasActive || isExpanded
+                            ? 'bg-slate-800/75 border-blue-500/40'
+                            : 'bg-slate-800/45 border-slate-800'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setOpenGroupId((prev) => (prev === group.id ? null : group.id))}
+                          className="w-full flex items-center justify-between px-3 py-2.5 text-left min-h-[44px]"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${group.iconBoxClass}`}
+                            >
+                              <GroupIcon className="w-4 h-4" />
+                            </span>
+                            <span className="text-xs font-bold text-slate-100 truncate">
+                              {group.label}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-[11px] font-mono tabular-nums text-slate-400">
+                              {group.items.length}
+                            </span>
+                            <ChevronDown
+                              className={`w-4 h-4 text-slate-400 transition-transform duration-150 ${
+                                isExpanded ? 'rotate-180 text-white' : ''
+                              }`}
+                            />
+                          </div>
+                        </button>
+
+                        {isExpanded && (
+                          <div className="px-2 pb-2 pt-1 space-y-1 border-t border-slate-700/50 bg-slate-900/40">
+                            {group.items.map((m) => {
+                              const Icon = m.icon;
+                              const isActive = currentModule === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => handleSelect(m.id)}
+                                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold min-h-[40px] ${
+                                    isActive
+                                      ? 'bg-blue-600 text-white'
+                                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                                  }`}
+                                >
+                                  <Icon
+                                    className={`w-4 h-4 shrink-0 ${
+                                      isActive ? 'text-white' : 'text-slate-400'
+                                    }`}
+                                  />
+                                  <span className="flex-1 truncate">{m.label}</span>
+                                  {m.badge !== undefined && (
+                                    <span className="text-[10px] font-mono tabular-nums font-bold px-1.5 py-0.5 rounded bg-slate-700 text-slate-100 shrink-0">
+                                      {m.badge}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Bottom Admin Shortcuts */}
+              {bottomShortcuts.length > 0 && (
+                <div className="pt-1.5 border-t border-slate-800 space-y-1">
+                  {bottomShortcuts.map((m) => {
+                    const Icon = m.icon;
+                    const isActive = currentModule === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => handleSelect(m.id)}
+                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left text-xs font-bold transition-colors min-h-[44px] ${
+                          isActive
+                            ? 'bg-blue-600 text-white'
+                            : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                        }`}
+                      >
+                        <span
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isActive ? 'bg-white/20 text-white' : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4" />
+                        </span>
+                        <span className="flex-1 truncate">{m.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="p-4 border-t border-slate-800 bg-slate-950 text-xs text-slate-400">
               <div className="font-semibold text-slate-300">{state.settings.storeName}</div>
-              <div className="text-[11px] text-slate-500">Commercial Registration: {state.settings.crNumber}</div>
+              <div className="text-[11px] text-slate-500">
+                Commercial Registration: {state.settings.crNumber}
+              </div>
             </div>
           </div>
         </div>

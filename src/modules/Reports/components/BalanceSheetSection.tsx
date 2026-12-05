@@ -27,6 +27,14 @@ import {
   exportReportToExcel,
 } from '../../../utils/universalReportExporter';
 
+export interface OrphanedFinancialEntriesSummary {
+  orphanedPaymentIds: string[];
+  orphanedAdvanceIds: string[];
+  archivedZeroTxCustomerIds: string[];
+  totalCount: number;
+  totalAmount: number;
+}
+
 interface BalanceSheetSectionProps {
   result: BalanceSheetResult;
   asOfDate: string;
@@ -35,6 +43,12 @@ interface BalanceSheetSectionProps {
   shopName: string;
   canManageSettings: boolean;
   onSaveConfig: (config: BalanceSheetConfig) => void;
+  orphanedSummary?: OrphanedFinancialEntriesSummary;
+  onCleanupOrphanedBalances?: () => {
+    removedPayments: number;
+    removedCustomerAdvances: number;
+    removedArchivedCustomers: number;
+  };
   formatBHD: (v?: number) => string;
 }
 
@@ -46,11 +60,14 @@ export const BalanceSheetSection: React.FC<BalanceSheetSectionProps> = ({
   shopName,
   canManageSettings,
   onSaveConfig,
+  orphanedSummary,
+  onCleanupOrphanedBalances,
   formatBHD,
 }) => {
   const [drilldownItem, setDrilldownItem] = useState<BalanceSheetLineItem | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [cleanupBanner, setCleanupBanner] = useState('');
 
   const initialCfg: BalanceSheetConfig = settings?.balanceSheetConfig || {};
   const [formState, setFormState] = useState<BalanceSheetConfig>(initialCfg);
@@ -467,6 +484,55 @@ export const BalanceSheetSection: React.FC<BalanceSheetSectionProps> = ({
         </div>
       )}
 
+      {/* Orphaned / Leftover Entries Cleanup Banner */}
+      {orphanedSummary && orphanedSummary.totalCount > 0 && onCleanupOrphanedBalances && canManageSettings && (
+        <div className="p-4 bg-rose-50 border border-rose-300 rounded-2xl text-xs text-rose-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Trash2 className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-bold">
+                Orphaned or Archived Zero-Invoice Ledger Entries Detected ({orphanedSummary.totalCount})
+              </div>
+              <div className="text-[11px] text-rose-900 mt-0.5">
+                Found leftover entries from deleted invoices or archived customers with no active invoices (
+                {orphanedSummary.orphanedPaymentIds.length} payment(s), {orphanedSummary.orphanedAdvanceIds.length} advance entry(s), {orphanedSummary.archivedZeroTxCustomerIds.length} archived customer(s)).
+                Cleaning these removes phantom cash/advance balances.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const res = onCleanupOrphanedBalances();
+              setCleanupBanner(
+                `Cleaned ${res.removedPayments} orphaned payment(s), ${res.removedCustomerAdvances} advance entry(s), and ${res.removedArchivedCustomers} archived zero-history customer(s).`
+              );
+              setDrilldownItem(null);
+            }}
+            className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shrink-0 cursor-pointer flex items-center gap-1.5"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Clean Orphaned Entries</span>
+          </button>
+        </div>
+      )}
+
+      {cleanupBanner && (
+        <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-2xl text-xs text-emerald-900 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-semibold">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{cleanupBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCleanupBanner('')}
+            className="p-1 text-emerald-700 hover:text-emerald-950"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Three Statements Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div>
@@ -567,7 +633,25 @@ export const BalanceSheetSection: React.FC<BalanceSheetSectionProps> = ({
                 ))
               )}
             </div>
-            <div className="flex justify-end pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <div>
+                {orphanedSummary && orphanedSummary.totalCount > 0 && onCleanupOrphanedBalances && canManageSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const res = onCleanupOrphanedBalances();
+                      setCleanupBanner(
+                        `Cleaned ${res.removedPayments} orphaned payment(s), ${res.removedCustomerAdvances} advance entry(s), and ${res.removedArchivedCustomers} archived zero-history customer(s).`
+                      );
+                      setDrilldownItem(null);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Clean {orphanedSummary.totalCount} Orphaned Entry(s)</span>
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setDrilldownItem(null)}

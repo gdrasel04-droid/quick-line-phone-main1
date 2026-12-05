@@ -691,6 +691,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [activeReport, state.expenses, state.sales, currentShopId, resolvedStartDate, resolvedEndDate, periodLabel]
   );
 
+  const orphanedSummary = useMemo(
+    () =>
+      activeReport === 'balance_sheet'
+        ? storage.getOrphanedFinancialEntriesSummary(currentShopId)
+        : undefined,
+    [activeReport, state, currentShopId, storage]
+  );
+
   const balanceSheetResult = useMemo(
     () =>
       activeReport === 'balance_sheet'
@@ -2250,6 +2258,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           canManageSettings={canManageSettings}
           onSaveConfig={(balanceSheetConfig) =>
             storage.updateSettings({ balanceSheetConfig }, currentShopId)
+          }
+          orphanedSummary={orphanedSummary}
+          onCleanupOrphanedBalances={() =>
+            storage.cleanupOrphanedFinancialEntries(currentShopId)
           }
           formatBHD={formatBHD}
         />

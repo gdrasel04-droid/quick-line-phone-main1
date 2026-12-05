@@ -39,9 +39,11 @@ import {
 } from '../../utils/whatsappInvoiceService';
 import { executeThermal80mmPrint } from '../../utils/thermalPrintService';
 import { emitWhatsAppToast } from '../../utils/whatsappToast';
+import { isDesktopApp } from '../../services/desktopBridgeService';
 import { SendEmailModal } from '../../components/common/SendEmailModal';
 import { NewPurchaseModal } from './components/NewPurchaseModal';
 import { BarcodePrintModal, BarcodePrintItem } from './components/BarcodePrintModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 interface PurchasesViewProps {
   onOpenNewPurchase?: () => void;
@@ -65,6 +67,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   const [poManualPhonePrompt, setPoManualPhonePrompt] = useState(false);
   const [poManualPhoneInput, setPoManualPhoneInput] = useState('');
   const [isSendingPoWa, setIsSendingPoWa] = useState(false);
+  const [quickSendingPoId, setQuickSendingPoId] = useState<string | null>(null);
 
   const getPoSupplierObj = (po: PurchaseOrder | null) => {
     if (!po) return null;
@@ -78,6 +81,42 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
               (s.name || '').trim().toLowerCase() === lowerName))
       ) || null
     );
+  };
+
+  const handleQuickSentPurchase = async (po: PurchaseOrder) => {
+    if (quickSendingPoId || isSendingPoWa) return;
+    setQuickSendingPoId(po.id);
+    try {
+      const resolvedShopId = po.shopId || state.settings.id || 'branch_1';
+      const settings = storage.getShopSettings(resolvedShopId);
+      const supObj = getPoSupplierObj(po);
+      const splitDt = splitDateTime12h(po.date || po.createdAt || '');
+      const payLabel = (po.paymentMethod || 'bank transfer').replace(/_/g, ' ').toUpperCase();
+      const res = await executeOneClickWhatsAppSend({
+        purchase: po,
+        settings,
+        supplierInfo: supObj,
+        suppliersList: state.suppliers,
+        format: 'a4',
+        invoiceDateTime: {
+          date: splitDt.date || '',
+          time: splitDt.time || '',
+          full: formatDateTime12h(po.date || po.createdAt),
+        },
+        paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+        shopId: resolvedShopId,
+        silentBackgroundOnly: isDesktopApp(),
+      });
+      if (res.status === 'sent') {
+        emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+      } else {
+        emitWhatsAppToast('error', res.errorMessage || 'WhatsApp Send Failed');
+      }
+    } catch {
+      emitWhatsAppToast('error', 'WhatsApp Send Failed');
+    } finally {
+      setQuickSendingPoId(null);
+    }
   };
 
   const triggerPurchaseWhatsApp = async (
@@ -646,60 +685,74 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                     </td>
 
                     <td className="p-3 text-right whitespace-nowrap">
-                      <div className="flex items-center justify-end gap-1">
-                        {/* Pay Due Button */}
-                        {po.dueAmount > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPayModal(po)}
-                            className="p-1.5 rounded-lg text-amber-700 hover:bg-amber-50 transition-colors"
-                            title="Record Payment for Remaining Due"
-                          >
-                            <DollarSign className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-
+                      <div className="flex items-center justify-end gap-1.5">
                         {/* Print Receiving Note */}
                         <button
                           type="button"
                           onClick={() => handleOpenPrintModal(po)}
-                          className="p-1.5 rounded-lg text-slate-600 hover:text-blue-700 hover:bg-blue-50 transition-colors"
+                          className="p-1.5 rounded-lg text-slate-600 hover:text-blue-700 hover:bg-blue-50 border border-slate-200 bg-white transition-colors cursor-pointer"
                           title="Print Goods Receiving Voucher / PO"
                         >
                           <Printer className="w-3.5 h-3.5" />
                         </button>
 
-                        {/* Generate & Print Barcode Labels */}
+                        {/* 1-Click Backend Quick Sent (PNG + Message) */}
                         <button
                           type="button"
-                          onClick={() => handleOpenBarcodePrintModal(po)}
-                          className="p-1.5 rounded-lg text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 transition-colors"
-                          title="Generate & Print Barcode Labels"
+                          onClick={() => void handleQuickSentPurchase(po)}
+                          disabled={quickSendingPoId === po.id}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                          title={`Send Purchase ${po.purchaseNumber} PNG via WhatsApp in background`}
                         >
-                          <Barcode className="w-3.5 h-3.5" />
+                          <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                          <span>{quickSendingPoId === po.id ? 'Sending...' : 'Quick Sent'}</span>
                         </button>
 
-                        {/* View Items */}
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPO(po)}
-                          className="p-1.5 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
-                          title="View Purchase Details"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-
-                        {/* Delete PO */}
-                        {canDeletePO && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenDeleteModal(po)}
-                            className="p-1.5 rounded-lg transition-colors text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            title="Delete Purchase & Roll Back Stock"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        {/* Three-Dot Portal Menu */}
+                        <PortalActionMenu
+                          buttonTitle="Purchase Actions (Pay Due, Barcodes, View, Delete)"
+                          header={{
+                            title: po.purchaseNumber,
+                            badge: po.paymentStatus,
+                          }}
+                          items={[
+                            {
+                              id: 'view',
+                              label: 'View Purchase Details',
+                              sublabel: 'Inspect received items & totals',
+                              icon: <Eye className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              onClick: () => setSelectedPO(po),
+                            },
+                            {
+                              id: 'pay_due',
+                              label: 'Pay Remaining Due',
+                              sublabel: `Due: ${formatBHD(po.dueAmount)}`,
+                              icon: <DollarSign className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              hidden: !(po.dueAmount > 0),
+                              onClick: () => handleOpenPayModal(po),
+                            },
+                            {
+                              id: 'barcodes',
+                              label: 'Generate Barcode Labels',
+                              sublabel: 'Print labels for received items',
+                              icon: <Barcode className="w-3.5 h-3.5" />,
+                              tone: 'indigo',
+                              onClick: () => handleOpenBarcodePrintModal(po),
+                            },
+                            {
+                              id: 'delete_po',
+                              label: 'Delete Purchase Order',
+                              sublabel: 'Roll back stock & ledger entries',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              hidden: !canDeletePO,
+                              onClick: () => handleOpenDeleteModal(po),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>
@@ -839,10 +892,21 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                     handleOpenPrintModal(selectedPO);
                     setSelectedPO(null);
                   }}
-                  className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5"
+                  className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print Note</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleQuickSentPurchase(selectedPO)}
+                  disabled={quickSendingPoId === selectedPO.id}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs cursor-pointer"
+                  title="Send Purchase Invoice PNG via WhatsApp"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                  <span>{quickSendingPoId === selectedPO.id ? 'Sending...' : 'Quick Sent'}</span>
                 </button>
 
                 <button
@@ -1044,8 +1108,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs cursor-pointer"
                   title="Send Purchase Order PNG on WhatsApp"
                 >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>{isSendingPoWa ? 'Sending...' : 'WhatsApp (PNG)'}</span>
+                  <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                  <span>{isSendingPoWa ? 'Sending...' : 'Quick Sent (PNG)'}</span>
                 </button>
 
                 <button
@@ -1127,7 +1191,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
               id="printable-receipt"
               className={
                 printFormat === 'thermal'
-                  ? 'thermal-format roll-80mm p-3 bg-white text-slate-900 text-xs mx-auto w-[70mm] max-w-[70mm] box-border overflow-x-hidden print:px-[1.5mm] print:py-[1mm] print:m-0'
+                  ? 'thermal-format roll-80mm p-3 bg-white text-slate-900 text-xs mx-auto w-[67mm] max-w-[67mm] box-border overflow-x-hidden print:px-[2mm] print:py-[1mm] print:m-0'
                   : 'a4-format p-8 bg-white text-slate-900 text-xs print:p-0 print:m-0'
               }
             >

@@ -41,6 +41,7 @@ import { resolveInvoiceStaffName, generateInvoicePdfBlob, triggerBlobDownload } 
 import { generateSalesVatInvoicesPdfBlob } from '../../utils/vatInvoicePdfGenerator';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 import {
   recalculateSaleItemWithDiscount,
   resolveSaleVatPresentation,
@@ -94,9 +95,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const deletingSaleRef = useRef<boolean>(false);
 
-  // Three-dot action menu active ID
-  const [activeActionMenuSaleId, setActiveActionMenuSaleId] = useState<string | null>(null);
-
   // Refund Modal State
   const [refundModalOpen, setRefundModalOpen] = useState<boolean>(false);
   const [invoiceToRefund, setInvoiceToRefund] = useState<Sale | null>(null);
@@ -127,16 +125,6 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [staffReassignError, setStaffReassignError] = useState<string>('');
   const [isSavingStaffReassign, setIsSavingStaffReassign] = useState<boolean>(false);
 
-  // Close three-dot menu when clicking outside
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement).closest('.invoice-action-menu-container')) {
-        setActiveActionMenuSaleId(null);
-      }
-    };
-    window.addEventListener('click', handleClickOutside);
-    return () => window.removeEventListener('click', handleClickOutside);
-  }, []);
 
   // User Notifications
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
@@ -1595,232 +1583,109 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           <span>{quickSendingSaleId === sale.id ? 'Sending...' : 'Quick Sent'}</span>
                         </button>
 
-                        {/* Three-Dot Menu */}
-                        <div className="relative invoice-action-menu-container inline-block text-left">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setActiveActionMenuSaleId(activeActionMenuSaleId === sale.id ? null : sale.id);
-                            }}
-                            className={`p-1.5 rounded-lg cursor-pointer transition-colors border ${
-                              activeActionMenuSaleId === sale.id
-                                ? 'bg-blue-50 text-blue-700 border-blue-300 shadow-xs ring-2 ring-blue-100'
-                                : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100 border-slate-200 bg-white'
-                            }`}
-                            title="Invoice Actions (Edit, Return, Refund, PDF, Delete)"
-                          >
-                            <MoreVertical className="w-4 h-4" />
-                          </button>
-
-                          {/* Dropdown Menu */}
-                          {activeActionMenuSaleId === sale.id && (
-                            <div
-                              className="absolute right-0 top-full mt-1 z-50 bg-white rounded-xl shadow-2xl border border-slate-200 py-1.5 w-60 text-xs text-left animate-in fade-in zoom-in-95 divide-y divide-slate-100"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              {/* Header Info */}
-                              <div className="px-3 py-1.5 bg-slate-50 text-[10px] text-slate-500 font-mono flex items-center justify-between">
-                                <span className="font-bold text-slate-800">{sale.invoiceNumber}</span>
-                                <span
-                                  className={`px-1.5 py-0.5 rounded font-bold uppercase text-[9px] ${
-                                    sale.status === 'refunded'
-                                      ? 'bg-rose-100 text-rose-700'
-                                      : sale.status === 'partial_due'
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-emerald-100 text-emerald-800'
-                                  }`}
-                                >
-                                  {sale.status === 'partial_due' ? 'Partial Due' : sale.status}
-                                </span>
-                              </div>
-
-                              {/* Group 1: View, Edit & Download PDF */}
-                              <div className="py-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveActionMenuSaleId(null);
-                                    onPrintInvoice(sale);
-                                  }}
-                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 transition-colors cursor-pointer"
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                                    <Eye className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-slate-800">View Invoice</div>
-                                    <div className="text-[10px] text-slate-400">Open full popup, print &amp; share</div>
-                                  </div>
-                                </button>
-
-                                {storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleOpenEditInvoice(sale);
-                                  }}
-                                  disabled={sale.status === 'refunded' || sale.invoiceType === 'repair'}
-                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
-                                    sale.status === 'refunded' || sale.invoiceType === 'repair'
-                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
-                                      : 'text-slate-700 hover:bg-amber-50 hover:text-amber-900 cursor-pointer'
-                                  }`}
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-slate-800">Edit Invoice</div>
-                                    <div className="text-[10px] text-slate-400">Modify items, qty, totals</div>
-                                  </div>
-                                </button>
-                                )}
-
-                                {canAssignStaff && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setActiveActionMenuSaleId(null);
-                                      setSelectedInvoice(sale);
-                                      setIsInvoiceEditMode(false);
-                                      setIsStaffReassignOpen(true);
-                                    }}
-                                    disabled={sale.status === 'refunded'}
-                                    className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
-                                      sale.status === 'refunded'
-                                        ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
-                                        : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
-                                    }`}
-                                  >
-                                    <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                                      <UserCheck className="w-3.5 h-3.5" />
-                                    </div>
-                                    <div>
-                                      <div className="font-bold text-slate-800">Assign / Change Staff</div>
-                                      <div className="text-[10px] text-slate-400">Reassign salesman &amp; commission</div>
-                                    </div>
-                                  </button>
-                                )}
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleOpenDownloadPdf(sale);
-                                  }}
-                                  className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-slate-700 hover:bg-blue-50 hover:text-blue-900 transition-colors cursor-pointer"
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
-                                    <FileText className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div className="flex-1">
-                                    <div className="font-bold text-slate-800">Open / Download PDF</div>
-                                    <div className="text-[10px] text-slate-400">View, print or save A4 / Thermal</div>
-                                  </div>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleDirectDownloadPdf(sale, e);
-                                  }}
-                                  className="w-full text-left px-3 py-1.5 font-medium flex items-center gap-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer pl-12 text-[11px]"
-                                >
-                                  <Download className="w-3 h-3 text-slate-400" />
-                                  <span>Direct Download A4 PDF</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleDownloadSalesVatPdf([sale], sale.invoiceNumber, e);
-                                  }}
-                                  className="w-full text-left px-3 py-1.5 font-medium flex items-center gap-2 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-900 transition-colors cursor-pointer pl-12 text-[11px]"
-                                >
-                                  <Download className="w-3 h-3 text-emerald-600" />
-                                  <span>Download Sales VAT Invoice PDF</span>
-                                </button>
-                              </div>
-
-                              {/* Group 2: Return & Refund */}
-                              {storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice && (
-                              <div className="py-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleOpenReturnModal(sale);
-                                  }}
-                                  disabled={sale.status === 'refunded'}
-                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
-                                    sale.status === 'refunded'
-                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
-                                      : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-900 cursor-pointer'
-                                  }`}
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-700 flex items-center justify-center shrink-0">
-                                    <RotateCcw className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-slate-800">Return Items</div>
-                                    <div className="text-[10px] text-slate-400">Return items to stock</div>
-                                  </div>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setActiveActionMenuSaleId(null);
-                                    handleOpenRefundModal(sale);
-                                  }}
-                                  disabled={sale.status === 'refunded'}
-                                  className={`w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 transition-colors ${
-                                    sale.status === 'refunded'
-                                      ? 'text-slate-300 cursor-not-allowed bg-slate-50/50'
-                                      : 'text-rose-700 hover:bg-rose-50 cursor-pointer'
-                                  }`}
-                                >
-                                  <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-                                    <DollarSign className="w-3.5 h-3.5" />
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-slate-800">Refund Invoice</div>
-                                    <div className="text-[10px] text-slate-400">
-                                      {sale.status === 'refunded' ? 'Already refunded' : 'Full refund & restock items'}
-                                    </div>
-                                  </div>
-                                </button>
-                              </div>
-                              )}
-
-                              {/* Group 3: Delete / Void */}
-                              {canDeleteInvoice && (
-                                <div className="py-1">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      setActiveActionMenuSaleId(null);
-                                      handleOpenDelete(sale, e);
-                                    }}
-                                    className="w-full text-left px-3 py-2 font-medium flex items-center gap-2.5 text-rose-700 hover:bg-rose-50 transition-colors cursor-pointer"
-                                  >
-                                    <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </div>
-                                    <div>
-                                      <div className="font-bold text-rose-700">Delete Invoice</div>
-                                      <div className="text-[10px] text-rose-400">Authorized void &amp; reversal</div>
-                                    </div>
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
+                        {/* Three-Dot Portal Menu (never clipped inside table scroll box) */}
+                        <PortalActionMenu
+                          buttonTitle="Invoice Actions (Edit, Return, Refund, PDF, Delete)"
+                          header={{
+                            title: sale.invoiceNumber,
+                            badge: sale.status === 'partial_due' ? 'Partial Due' : sale.status,
+                            badgeClassName:
+                              sale.status === 'refunded'
+                                ? 'bg-rose-100 text-rose-700'
+                                : sale.status === 'partial_due'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-emerald-100 text-emerald-800',
+                          }}
+                          items={[
+                            {
+                              id: 'view',
+                              label: 'View Invoice',
+                              sublabel: 'Open full popup, print & share',
+                              icon: <Eye className="w-3.5 h-3.5" />,
+                              tone: 'indigo',
+                              onClick: () => onPrintInvoice(sale),
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Invoice',
+                              sublabel: 'Modify items, qty, totals',
+                              icon: <Edit3 className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              hidden: !(storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice),
+                              disabled: sale.status === 'refunded' || sale.invoiceType === 'repair',
+                              onClick: () => handleOpenEditInvoice(sale),
+                            },
+                            {
+                              id: 'assign_staff',
+                              label: 'Assign / Change Staff',
+                              sublabel: 'Reassign salesman & commission',
+                              icon: <UserCheck className="w-3.5 h-3.5" />,
+                              tone: 'indigo',
+                              hidden: !canAssignStaff,
+                              disabled: sale.status === 'refunded',
+                              onClick: () => {
+                                setSelectedInvoice(sale);
+                                setIsInvoiceEditMode(false);
+                                setIsStaffReassignOpen(true);
+                              },
+                            },
+                            {
+                              id: 'open_pdf',
+                              label: 'Open / Download PDF',
+                              sublabel: 'View, print or save A4 / Thermal',
+                              icon: <FileText className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              onClick: () => handleOpenDownloadPdf(sale),
+                            },
+                            {
+                              id: 'direct_a4_pdf',
+                              label: 'Direct Download A4 PDF',
+                              icon: <Download className="w-3 h-3 text-slate-400" />,
+                              tone: 'default',
+                              compact: true,
+                              onClick: (e) => handleDirectDownloadPdf(sale, e),
+                            },
+                            {
+                              id: 'vat_pdf',
+                              label: 'Download Sales VAT Invoice PDF',
+                              icon: <Download className="w-3 h-3 text-emerald-600" />,
+                              tone: 'emerald',
+                              compact: true,
+                              onClick: (e) => handleDownloadSalesVatPdf([sale], sale.invoiceNumber, e),
+                            },
+                            {
+                              id: 'return_items',
+                              label: 'Return Items',
+                              sublabel: 'Return items to stock',
+                              icon: <RotateCcw className="w-3.5 h-3.5" />,
+                              tone: 'indigo',
+                              dividerBefore: true,
+                              hidden: !(storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice),
+                              disabled: sale.status === 'refunded',
+                              onClick: () => handleOpenReturnModal(sale),
+                            },
+                            {
+                              id: 'refund_invoice',
+                              label: 'Refund Invoice',
+                              sublabel: sale.status === 'refunded' ? 'Already refunded' : 'Full refund & restock items',
+                              icon: <DollarSign className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              hidden: !(storage.hasFeatureAccess('action.invoice_edit_refund', sale.shopId) && canEditInvoice),
+                              disabled: sale.status === 'refunded',
+                              onClick: () => handleOpenRefundModal(sale),
+                            },
+                            {
+                              id: 'delete_invoice',
+                              label: 'Delete Invoice',
+                              sublabel: 'Authorized void & reversal',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              hidden: !canDeleteInvoice,
+                              onClick: (e) => handleOpenDelete(sale, e),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>

@@ -463,6 +463,8 @@ export interface ThermalDarknessConfig {
   logoDarkness: number;
   qrDarkness: number;
   textDarkness: number;
+  logoInvert: boolean;
+  logoCrispBw: boolean;
   logoFilter: string;
   qrFilter: string;
   textColor: string;
@@ -485,13 +487,21 @@ export function getThermalDarknessConfig(
   const logoDarkness = clamp(settings?.thermalLogoDarkness, 100);
   const qrDarkness = clamp(settings?.thermalQrDarkness, 100);
   const textDarkness = clamp(settings?.thermalTextDarkness, 100);
+  const logoInvert = Boolean(settings?.thermalLogoInvert);
+  const logoCrispBw = Boolean(settings?.thermalLogoCrispBw);
 
-  // Logo filter: at 100% -> grayscale(1) contrast(2.35) brightness(0.75)
-  const logoContrast = Number((1.0 + (logoDarkness / 100) * 1.35).toFixed(2));
-  const logoBrightness = Number(
-    Math.max(0.22, Math.min(1.45, 1.35 - (logoDarkness / 100) * 0.6)).toFixed(2)
-  );
-  const logoFilter = `grayscale(1) contrast(${logoContrast}) brightness(${logoBrightness})`;
+  // Logo filter:
+  // 1) Convert to grayscale first, then optionally invert dark backgrounds to white BEFORE thresholding.
+  // 2) Put brightness() BEFORE contrast() so white thermal paper stays #ffffff while foreground ink deepens.
+  // 3) Crisp B&W Thermal Mode applies high contrast thresholding for 203-DPI razor-sharp 1-bit output.
+  const invertPrefix = logoInvert ? 'invert(1) ' : '';
+  const logoBrightness = logoCrispBw
+    ? Number(Math.max(0.58, Math.min(1.5, 1.5 - (logoDarkness / 100) * 0.46)).toFixed(2))
+    : Number(Math.max(0.68, Math.min(1.4, 1.32 - ((logoDarkness - 20) / 180) * 0.64)).toFixed(2));
+  const logoContrast = logoCrispBw
+    ? 9.5
+    : Number((1.35 + (logoDarkness / 100) * 1.1).toFixed(2));
+  const logoFilter = `grayscale(1) ${invertPrefix}brightness(${logoBrightness}) contrast(${logoContrast})`;
 
   // QR filter: at 100% -> grayscale(1) contrast(3.2) brightness(0.8)
   const qrContrast = Number((1.2 + (qrDarkness / 100) * 2.0).toFixed(2));
@@ -533,6 +543,8 @@ export function getThermalDarknessConfig(
     logoDarkness,
     qrDarkness,
     textDarkness,
+    logoInvert,
+    logoCrispBw,
     logoFilter,
     qrFilter,
     textColor,
@@ -634,8 +646,8 @@ function enforceThermalPageRule(
   if (typeof document === 'undefined') return () => {};
   const is58mm = paperWidth === '58mm';
   const rollMm = is58mm ? '58mm' : '80mm';
-  const safeContentMm = is58mm ? '48mm' : '70mm';
-  const printableRollMm = is58mm ? 45 : 67;
+  const safeContentMm = is58mm ? '46mm' : '67mm';
+  const printableRollMm = is58mm ? 43 : 63;
   const logoDims = getThermalLogoDimensions(settings as StoreSettings | undefined, is58mm);
   const qrDims = getQrCodeDimensions(settings as StoreSettings | undefined, is58mm);
   const darkness = getThermalDarknessConfig(settings);
@@ -653,12 +665,12 @@ function enforceThermalPageRule(
   styleEl.textContent = `
     @media print {
       @page {
-        size: ${rollMm} auto !important;
+        size: ${rollMm} 297mm !important;
         margin: 0mm !important;
       }
       html, body {
-        width: ${safeContentMm} !important;
-        max-width: ${safeContentMm} !important;
+        width: 100% !important;
+        max-width: 100% !important;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
@@ -676,7 +688,7 @@ function enforceThermalPageRule(
         min-height: 0 !important;
         max-height: none !important;
         margin: 0mm !important;
-        padding: 1mm ${is58mm ? '1mm' : '1.5mm'} !important;
+        padding: 1mm ${is58mm ? '1.5mm' : '2mm'} !important;
         box-sizing: border-box !important;
         overflow: hidden !important;
       }
@@ -707,8 +719,7 @@ function enforceThermalPageRule(
         width: auto !important;
         object-fit: contain !important;
         filter: ${darkness.logoFilter} !important;
-        image-rendering: -webkit-optimize-contrast !important;
-        image-rendering: crisp-edges !important;
+        image-rendering: ${darkness.logoCrispBw ? 'pixelated' : '-webkit-optimize-contrast'} !important;
       }
       #printable-receipt img.thermal-shop-qr {
         width: ${qrDims.printSizeMm}mm !important;
@@ -839,6 +850,10 @@ export async function executeThermal80mmPrint(options: {
 
   // 1. Attempt Direct Silent Print if PC/Electron/Nativefier bridge is present (Requirement 17)
   if (w && directEnabled && hasDirectDesktopPrintBridge()) {
+    const receiptEl = typeof document !== 'undefined' ? document.getElementById('printable-receipt') : null;
+    const measuredHeightMm = receiptEl
+      ? Math.max(297, Math.ceil((receiptEl.scrollHeight / 3.7795275591) + 25))
+      : 297;
     const printPayload = {
       silent: true,
       printBackground: true,
@@ -846,10 +861,11 @@ export async function executeThermal80mmPrint(options: {
       deviceName: thermalPrinter,
       printerName: thermalPrinter,
       paperWidthMm,
+      paperHeightMm: measuredHeightMm,
       printableWidthMm,
       dpi: { horizontal: 203, vertical: 203 }, // Gainscha GA-E200I native 203 DPI
-      pageSize: { width: paperWidthMm * 1000, height: 297000 }, // roll width in microns for Electron webContents.print
-      margins: { marginType: 'none' },
+      pageSize: { width: paperWidthMm * 1000, height: measuredHeightMm * 1000 }, // roll size in microns for Electron webContents.print
+      margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
       scaleFactor: 100,
       docNumber: options.docNumber,
     };

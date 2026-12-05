@@ -24,6 +24,7 @@ import {
 import { IMEIPhone, PhoneCondition, PhoneStatus } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getRolePermissionsForUser } from '../../services/storage';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 interface IMEIViewProps {
   onNavigate?: (mod: any, tabOrId?: string) => void;
@@ -639,37 +640,42 @@ export const IMEIView: React.FC<IMEIViewProps> = ({ onNavigate }) => {
                     </td>
 
                     <td className="p-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPhoneDetails(phone)}
-                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-purple-50 hover:text-purple-700 text-slate-700 text-[11px] font-semibold transition-colors cursor-pointer"
-                          title="View complete device timeline and history"
-                        >
-                          Details
-                        </button>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            onClick={() => handleStartEdit(phone)}
-                            className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold transition-colors flex items-center gap-1 cursor-pointer"
-                            title="Edit IMEI numbers, condition, and details"
-                          >
-                            <Edit className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                        )}
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() => handleStartDelete(phone)}
-                            className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold transition-colors flex items-center gap-1 cursor-pointer"
-                            title="Delete device record"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>Delete</span>
-                          </button>
-                        )}
+                      <div className="flex items-center justify-end">
+                        <PortalActionMenu
+                          buttonTitle="Device Actions (Details, Edit, Delete)"
+                          header={{
+                            title: phone.imei1,
+                            badge: phone.status.replace('_', ' '),
+                          }}
+                          items={[
+                            {
+                              id: 'details',
+                              label: 'Device Timeline & Details',
+                              sublabel: 'View complete device history',
+                              icon: <Info className="w-3.5 h-3.5" />,
+                              tone: 'purple',
+                              onClick: () => setSelectedPhoneDetails(phone),
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Device Record',
+                              sublabel: 'IMEI numbers, condition & details',
+                              icon: <Edit className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              hidden: !canEdit,
+                              onClick: () => handleStartEdit(phone),
+                            },
+                            {
+                              id: 'delete',
+                              label: 'Delete Device Record',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              hidden: !canDelete,
+                              onClick: () => handleStartDelete(phone),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>

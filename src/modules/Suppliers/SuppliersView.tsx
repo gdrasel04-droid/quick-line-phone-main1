@@ -25,6 +25,7 @@ import { formatBHD } from '../../services/storage';
 import { formatDateTime12h } from '../../utils/dateUtils';
 import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { SupplierStatementModal } from './components/SupplierStatementModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 export const SuppliersView: React.FC = () => {
   const { state, storage } = useStorage();
@@ -456,76 +457,83 @@ export const SuppliersView: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        {hasDue && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedSupplier(supplier);
-                              const due = Number(supplier.balanceDue ?? supplier.dueBalance ?? 0);
-                              setPayAmount(due > 0 ? due.toString() : '');
-                              setPayModalOpen(true);
-                            }}
-                            className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold shadow-xs transition-all cursor-pointer"
-                          >
-                            Pay Due
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setSelectedSupplier(supplier)}
-                          className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-semibold"
-                        >
-                          Details
-                        </button>
-                        {storage.hasFeatureAccess('action.customer_supplier_statements', supplier.shopId) && (
-                          <button
-                            type="button"
-                            onClick={() => setStatementSupplier(supplier)}
-                            className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                            title="View Statement, Download PDF & Share WhatsApp PNG"
-                          >
-                            <Receipt className="w-3 h-3 text-purple-600" />
-                            <span>Statement</span>
-                          </button>
-                        )}
-                        {canEditSupplier && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditSupplier(supplier)}
-                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                            title="Edit Supplier / Party Details"
-                          >
-                            <Edit3 className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                        )}
-                        {canDeleteSupplier && (
-                          supplier.status === 'archived' || supplier.status === 'inactive' ? (
-                            <button
-                              type="button"
-                              onClick={() => {
+                      <div className="flex items-center justify-end">
+                        <PortalActionMenu
+                          buttonTitle="Supplier Actions (Pay Due, Details, Statement, Edit, Archive/Delete)"
+                          header={{
+                            title: supplier.companyName,
+                            badge:
+                              supplier.status === 'archived' || supplier.status === 'inactive'
+                                ? 'Archived'
+                                : hasDue
+                                ? `${formatBHD(Number(supplier.balanceDue ?? supplier.dueBalance ?? 0))} Due`
+                                : 'Active',
+                          }}
+                          items={[
+                            {
+                              id: 'pay_due',
+                              label: 'Pay Due Balance',
+                              sublabel: 'Record supplier payment',
+                              icon: <DollarSign className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              hidden: !hasDue,
+                              onClick: () => {
+                                setSelectedSupplier(supplier);
+                                const due = Number(supplier.balanceDue ?? supplier.dueBalance ?? 0);
+                                setPayAmount(due > 0 ? due.toString() : '');
+                                setPayModalOpen(true);
+                              },
+                            },
+                            {
+                              id: 'details',
+                              label: 'View Details & Ledger',
+                              icon: <FileCheck className="w-3.5 h-3.5" />,
+                              tone: 'default',
+                              onClick: () => setSelectedSupplier(supplier),
+                            },
+                            {
+                              id: 'statement',
+                              label: 'Statement (PDF & WhatsApp)',
+                              sublabel: 'Download PDF or share via WhatsApp',
+                              icon: <Receipt className="w-3.5 h-3.5" />,
+                              tone: 'purple',
+                              hidden: !storage.hasFeatureAccess('action.customer_supplier_statements', supplier.shopId),
+                              onClick: () => setStatementSupplier(supplier),
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Supplier',
+                              sublabel: 'Update vendor & tax details',
+                              icon: <Edit3 className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              hidden: !canEditSupplier,
+                              onClick: () => handleOpenEditSupplier(supplier),
+                            },
+                            {
+                              id: 'restore',
+                              label: 'Restore Supplier',
+                              icon: <RotateCcw className="w-3.5 h-3.5" />,
+                              tone: 'emerald',
+                              dividerBefore: true,
+                              hidden: !(canDeleteSupplier && (supplier.status === 'archived' || supplier.status === 'inactive')),
+                              onClick: () => {
                                 storage.restoreSupplier(supplier.id);
                                 setActionNotice(`Supplier "${supplier.companyName}" restored to active vendors.`);
                                 setTimeout(() => setActionNotice(''), 3500);
-                              }}
-                              className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                              title="Restore Archived Supplier"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              <span>Restore</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setSupplierToDelete(supplier)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
-                              title={hasSupplierHistory(supplier) ? 'Archive Supplier (Preserves Financial History)' : 'Delete Supplier'}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )
-                        )}
+                              },
+                            },
+                            {
+                              id: 'delete_archive',
+                              label: hasSupplierHistory(supplier) ? 'Archive Supplier' : 'Delete Supplier',
+                              sublabel: hasSupplierHistory(supplier) ? 'Preserves financial history' : 'Permanently remove record',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              hidden: !(canDeleteSupplier && supplier.status !== 'archived' && supplier.status !== 'inactive'),
+                              onClick: () => setSupplierToDelete(supplier),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>

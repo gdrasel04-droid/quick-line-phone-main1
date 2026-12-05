@@ -23,6 +23,7 @@ import { downloadReportPdf, exportReportToExcel } from '../../utils/universalRep
 import { PrintExpenseVoucherModal, categoryDisplayNames } from './components/PrintExpenseVoucherModal';
 import { PrintExpenseStatementModal } from './components/PrintExpenseStatementModal';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 export type PeriodFilter = 'all' | 'today' | 'this_week' | 'this_month' | 'custom';
 
@@ -724,35 +725,40 @@ export const ExpensesView: React.FC = () => {
                     )}
                   </td>
                   <td className="p-3 text-right">
-                    <div className="flex items-center justify-end gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setVoucherExpense(expense)}
-                        className="p-1.5 text-slate-400 hover:text-emerald-600 rounded-lg hover:bg-emerald-50 transition-colors"
-                        title="Print Voucher"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
-                      {canEditExpense && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenEditModal(expense)}
-                          className="p-1.5 text-slate-400 hover:text-blue-600 rounded-lg hover:bg-blue-50 transition-colors"
-                          title="Edit Expense"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {canDeleteExpense && (
-                        <button
-                          type="button"
-                          onClick={() => setExpenseToDelete(expense)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
-                          title="Delete Expense"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                    <div className="flex items-center justify-end">
+                      <PortalActionMenu
+                        buttonTitle="Expense Actions (Print Voucher, Edit, Delete)"
+                        header={{
+                          title: expense.receiptNumber || expense.title,
+                          badge: formatBHD(expense.amount),
+                        }}
+                        items={[
+                          {
+                            id: 'print_voucher',
+                            label: 'Print Voucher',
+                            icon: <Printer className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            onClick: () => setVoucherExpense(expense),
+                          },
+                          {
+                            id: 'edit',
+                            label: 'Edit Expense',
+                            icon: <Edit2 className="w-3.5 h-3.5" />,
+                            tone: 'blue',
+                            hidden: !canEditExpense,
+                            onClick: () => handleOpenEditModal(expense),
+                          },
+                          {
+                            id: 'delete',
+                            label: 'Delete Expense',
+                            icon: <Trash2 className="w-3.5 h-3.5" />,
+                            tone: 'rose',
+                            dividerBefore: true,
+                            hidden: !canDeleteExpense,
+                            onClick: () => setExpenseToDelete(expense),
+                          },
+                        ]}
+                      />
                     </div>
                   </td>
                 </tr>

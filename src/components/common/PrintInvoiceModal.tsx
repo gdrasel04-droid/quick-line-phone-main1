@@ -259,6 +259,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       invoiceSettings.thermalLogoDarkness,
       invoiceSettings.thermalQrDarkness,
       invoiceSettings.thermalTextDarkness,
+      invoiceSettings.thermalLogoInvert,
+      invoiceSettings.thermalLogoCrispBw,
       invoiceSettings,
     ]
   );
@@ -299,23 +301,24 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const dynamicPrintStyles = useMemo(() => {
     if (format === 'thermal') {
       const is58 = thermalRollWidth === '58mm';
-      const rollSize = is58 ? '58mm auto' : '80mm auto';
-      const safeContentMm = is58 ? '48mm' : '70mm';
-      const printableRollMm = is58 ? 45 : 67;
+      const rollSize = is58 ? '58mm 297mm' : '80mm 297mm';
+      const safeContentMm = is58 ? '46mm' : '67mm';
+      const printableRollMm = is58 ? 43 : 63;
       const maxLogoW = shopQrCode
         ? Math.max(12, Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm - qrCodeDims.printSizeMm - 3))
         : Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm);
       return `
         @media print {
           @page {
-            size: ${rollSize};
+            size: ${rollSize} !important;
             margin: 0mm !important;
           }
           #printable-receipt.thermal-format {
             width: ${safeContentMm} !important;
             max-width: ${safeContentMm} !important;
             min-width: ${safeContentMm} !important;
-            padding: 1mm ${is58 ? '1mm' : '1.5mm'} !important;
+            margin: 0mm !important;
+            padding: 1mm ${is58 ? '1.5mm' : '2mm'} !important;
             box-sizing: border-box !important;
             overflow: hidden !important;
           }
@@ -346,8 +349,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
             width: auto !important;
             object-fit: contain !important;
             filter: ${thermalDarkness.logoFilter} !important;
-            image-rendering: -webkit-optimize-contrast !important;
-            image-rendering: crisp-edges !important;
+            image-rendering: ${thermalDarkness.logoCrispBw ? 'pixelated' : '-webkit-optimize-contrast'} !important;
           }
           #printable-receipt img.thermal-shop-qr {
             width: ${qrCodeDims.printSizeMm}mm !important;
@@ -2500,6 +2502,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                               )}px`,
                               width: 'auto',
                               filter: thermalDarkness.logoFilter,
+                              imageRendering: thermalDarkness.logoCrispBw ? 'pixelated' : 'auto',
                             }}
                           />
                         )}
@@ -2539,6 +2542,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                             )}px`,
                             width: 'auto',
                             filter: thermalDarkness.logoFilter,
+                            imageRendering: thermalDarkness.logoCrispBw ? 'pixelated' : 'auto',
                           }}
                         />
                       </div>

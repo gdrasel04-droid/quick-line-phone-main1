@@ -3358,6 +3358,12 @@ export class StorageRepository {
               } else if (typeof loaded.thermalTextDarkness !== 'number') {
                 loaded.thermalTextDarkness = 100;
               }
+              if (typeof loaded.thermalLogoInvert !== 'boolean') {
+                loaded.thermalLogoInvert = false;
+              }
+              if (typeof loaded.thermalLogoCrispBw !== 'boolean') {
+                loaded.thermalLogoCrispBw = false;
+              }
               if (savedBarcodeSize) {
                 const parsedSize = JSON.parse(savedBarcodeSize);
                 if (parsedSize && typeof parsedSize.widthMm === 'number' && typeof parsedSize.heightMm === 'number') {
@@ -3760,6 +3766,12 @@ export class StorageRepository {
             loaded.thermalTextDarkness = savedTextDarkness;
           } else if (typeof loaded.thermalTextDarkness !== 'number') {
             loaded.thermalTextDarkness = 100;
+          }
+          if (typeof loaded.thermalLogoInvert !== 'boolean') {
+            loaded.thermalLogoInvert = false;
+          }
+          if (typeof loaded.thermalLogoCrispBw !== 'boolean') {
+            loaded.thermalLogoCrispBw = false;
           }
           const savedBarcodeSize = localStorage.getItem('quickline_barcode_label_size_v1');
           if (savedBarcodeSize) {
@@ -10440,14 +10452,37 @@ export class StorageRepository {
     const saleInvoiceNo = sale.invoiceNumber;
 
     // Identify linked items to record tombstones before filtering
-    const linkedPayments = (this.state.payments || []).filter(
-      (p) => p.referenceInvoice === saleInvoiceNo
-    );
+    const linkedPayments: typeof this.state.payments = [];
+    const adjustedPaymentUpdates = new Map<string, { amount: number; invoiceAllocations: Array<{ invoiceNumber: string; amount: number }> }>();
+    for (const p of this.state.payments || []) {
+      if (p.referenceInvoice === saleInvoiceNo) {
+        linkedPayments.push(p);
+        continue;
+      }
+      const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+      if (Array.isArray(allocs) && allocs.some((a) => a.invoiceNumber === saleInvoiceNo)) {
+        const matchedAmt = allocs
+          .filter((a) => a.invoiceNumber === saleInvoiceNo)
+          .reduce((s, a) => s + (a.amount || 0), 0);
+        const remainingAllocs = allocs.filter((a) => a.invoiceNumber !== saleInvoiceNo);
+        const remainingAmt = Number(Math.max(0, (p.amount || 0) - matchedAmt).toFixed(3));
+        if (remainingAmt <= 0.0001 || remainingAllocs.length === 0) {
+          linkedPayments.push(p);
+        } else {
+          adjustedPaymentUpdates.set(p.id, { amount: remainingAmt, invoiceAllocations: remainingAllocs });
+        }
+      }
+    }
+    const removedPaymentIds = new Set(linkedPayments.map((p) => p.id));
+
     const linkedSaleItems = (this.state.sale_items || []).filter(
       (si) => si.saleId === sale.id || si.invoiceNumber === saleInvoiceNo
     );
     const linkedInvoices = (this.state.invoices || []).filter(
       (inv) => inv.invoiceNumber === saleInvoiceNo || inv.referenceId === sale.id
+    );
+    const linkedCustomerAdvances = (this.state.customer_advances || []).filter(
+      (ca) => ca.invoiceId === sale.id || (saleInvoiceNo && ca.invoiceNumber === saleInvoiceNo)
     );
 
     const saleMarkers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
@@ -10497,13 +10532,23 @@ export class StorageRepository {
         shopId: si.shopId || saleShopId,
       });
     }
+    for (const ca of linkedCustomerAdvances) {
+      saleMarkers.push({
+        id: ca.id,
+        collection: 'customer_advances',
+        shopId: ca.shopId || saleShopId,
+      });
+    }
     this.recordDeletions(saleMarkers);
 
-    // 5. Remove linked payment records from payments table (Table 14) (Requirement 3 & 8)
+    // 5. Remove/update linked payment records from payments table (Table 14) (Requirement 3 & 8)
     // Deletes the checkout payment voucher AND any subsequent debt collection vouchers tied to this invoice
-    this.state.payments = (this.state.payments || []).filter(
-      (p) => p.referenceInvoice !== sale.invoiceNumber
-    );
+    this.state.payments = (this.state.payments || [])
+      .filter((p) => !removedPaymentIds.has(p.id) && p.referenceInvoice !== sale.invoiceNumber)
+      .map((p) => {
+        const adj = adjustedPaymentUpdates.get(p.id);
+        return adj ? { ...p, amount: adj.amount, invoiceAllocations: adj.invoiceAllocations } : p;
+      });
 
     // 6. Remove sale items from sale_items table (Table 8)
     this.state.sale_items = (this.state.sale_items || []).filter(
@@ -11992,6 +12037,380 @@ export class StorageRepository {
 
   public deleteCustomer(id: string) {
     return this.deleteOrArchiveCustomer(id);
+  }
+
+  /**
+   * Permanently removes a customer along with any standalone advance deposits / orphan payments
+   * when they have NO active sales, invoices, repair tickets, credit notes, cheques, or outstanding due.
+   */
+  public forceDeleteCustomerAndBalances(id: string): {
+    success: boolean;
+    action: 'deleted' | 'blocked' | 'denied' | 'not_found';
+    message: string;
+    removedPayments: number;
+    removedAdvances: number;
+  } {
+    const activeUser = this.getActiveUser();
+    const isAdmin =
+      !activeUser ||
+      activeUser.role === 'admin' ||
+      activeUser.role === 'manager' ||
+      activeUser.role === 'super_admin' ||
+      this.isSuperAdmin(activeUser);
+    if (!isAdmin) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: Only authorized Admin users can permanently delete customers.',
+        removedPayments: 0,
+        removedAdvances: 0,
+      };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === id);
+    if (!cust) {
+      return {
+        success: false,
+        action: 'not_found',
+        message: 'Customer record not found.',
+        removedPayments: 0,
+        removedAdvances: 0,
+      };
+    }
+    if (!this.isItemAccessible(cust.shopId)) {
+      return {
+        success: false,
+        action: 'denied',
+        message: 'Access Denied: You cannot delete customers from another shop.',
+        removedPayments: 0,
+        removedAdvances: 0,
+      };
+    }
+
+    const elig = this.getCustomerDeletionEligibility(id);
+    if (
+      elig.counts.sales > 0 ||
+      elig.counts.invoices > 0 ||
+      elig.counts.repairs > 0 ||
+      elig.counts.creditNotes > 0 ||
+      elig.counts.cheques > 0 ||
+      elig.dueBalance > 0.0001
+    ) {
+      const blocking: string[] = [];
+      if (elig.counts.sales > 0) blocking.push(`${elig.counts.sales} sale(s)`);
+      if (elig.counts.invoices > 0) blocking.push(`${elig.counts.invoices} invoice(s)`);
+      if (elig.counts.repairs > 0) blocking.push(`${elig.counts.repairs} repair(s)`);
+      if (elig.counts.creditNotes > 0) blocking.push(`${elig.counts.creditNotes} return(s)`);
+      if (elig.counts.cheques > 0) blocking.push(`${elig.counts.cheques} cheque(s)`);
+      if (elig.dueBalance > 0.0001) blocking.push(`due balance (${formatBHD(elig.dueBalance)})`);
+      return {
+        success: false,
+        action: 'blocked',
+        message: `Cannot permanently delete "${cust.name}" while active documents exist (${blocking.join(', ')}). Delete those invoices/repairs first or Archive the customer.`,
+        removedPayments: 0,
+        removedAdvances: 0,
+      };
+    }
+
+    const custShopId = cust.shopId || this.getActiveShopId() || 'branch_1';
+    const cleanPhone = cust.phone ? cust.phone.replace(/\D/g, '') : undefined;
+    const custNameLower = (cust.name || '').trim().toLowerCase();
+
+    const advancesToRemove = (this.state.customer_advances || []).filter((ca) => ca.customerId === id);
+    const paymentsToRemove = (this.state.payments || []).filter(
+      (p) =>
+        p.partyId === id ||
+        (p.type !== 'supplier_payment' &&
+          !p.partyId &&
+          (p.shopId || 'branch_1') === custShopId &&
+          custNameLower !== 'walk-in customer' &&
+          Boolean(custNameLower) &&
+          (p.partyName || '').trim().toLowerCase() === custNameLower)
+    );
+
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: cust.id,
+        collection: 'customers',
+        shopId: custShopId,
+        secondaryKey: cleanPhone ? `${custShopId}_${cleanPhone}` : undefined,
+      },
+    ];
+    for (const ca of advancesToRemove) {
+      markers.push({
+        id: ca.id,
+        collection: 'customer_advances',
+        shopId: ca.shopId || custShopId,
+      });
+    }
+    for (const p of paymentsToRemove) {
+      markers.push({
+        id: p.id,
+        collection: 'payments',
+        shopId: p.shopId || custShopId,
+        secondaryKey: p.voucherNo ? `${p.shopId || custShopId}_${p.voucherNo}` : undefined,
+      });
+    }
+    this.recordDeletions(markers);
+
+    const advIds = new Set(advancesToRemove.map((a) => a.id));
+    const payIds = new Set(paymentsToRemove.map((p) => p.id));
+    this.state.customer_advances = (this.state.customer_advances || []).filter((ca) => !advIds.has(ca.id));
+    this.state.payments = (this.state.payments || []).filter((p) => !payIds.has(p.id));
+    this.state.customers = this.state.customers.filter((c) => c.id !== id);
+
+    this.reconcileCustomerDues();
+    this.persist();
+
+    return {
+      success: true,
+      action: 'deleted',
+      message: `Customer "${cust.name}" and ${advancesToRemove.length} advance entry(s) / ${paymentsToRemove.length} payment(s) permanently deleted.`,
+      removedPayments: paymentsToRemove.length,
+      removedAdvances: advancesToRemove.length,
+    };
+  }
+
+  /**
+   * Scans the shop ledger for orphaned payment vouchers, orphaned customer advances,
+   * or archived zero-transaction customers that still carry leftover cash/advance balances.
+   */
+  public getOrphanedFinancialEntriesSummary(shopId?: string): {
+    orphanedPaymentIds: string[];
+    orphanedAdvanceIds: string[];
+    archivedZeroTxCustomerIds: string[];
+    totalCount: number;
+    totalAmount: number;
+  } {
+    const scopeShopId = shopId || this.getActiveShopId() || 'branch_1';
+    const inScope = (itemShop?: string) =>
+      scopeShopId === 'all' || !itemShop || itemShop === scopeShopId || (scopeShopId === 'branch_1' && !itemShop);
+
+    const validSaleInvoices = new Set<string>();
+    (this.state.sales || []).forEach((s) => {
+      if (s.invoiceNumber) validSaleInvoices.add(s.invoiceNumber);
+      if (s.id) validSaleInvoices.add(s.id);
+    });
+    (this.state.invoices || []).forEach((inv) => {
+      if (inv.invoiceNumber) validSaleInvoices.add(inv.invoiceNumber);
+      if (inv.id) validSaleInvoices.add(inv.id);
+    });
+    const validRepairRefs = new Set<string>();
+    (this.state.repairs || []).forEach((r) => {
+      if (r.ticketNumber) validRepairRefs.add(r.ticketNumber);
+      if (r.invoiceNumber) validRepairRefs.add(r.invoiceNumber);
+      if (r.id) validRepairRefs.add(r.id);
+    });
+    const validPurchaseRefs = new Set<string>();
+    (this.state.purchases || []).forEach((po) => {
+      if (po.purchaseNumber) validPurchaseRefs.add(po.purchaseNumber);
+      if (po.id) validPurchaseRefs.add(po.id);
+    });
+
+    const customersById = new Map((this.state.customers || []).map((c) => [c.id, c]));
+    const suppliersById = new Map((this.state.suppliers || []).map((s) => [s.id, s]));
+
+    // Identify archived customers that have ZERO sales, invoices, repairs, credit notes, or cheques
+    const archivedZeroTxCustomerIds: string[] = [];
+    (this.state.customers || [])
+      .filter((c) => inScope(c.shopId) && (c.status === 'archived' || c.status === 'inactive'))
+      .forEach((c) => {
+        const elig = this.getCustomerDeletionEligibility(c.id);
+        if (
+          elig.counts.sales === 0 &&
+          elig.counts.invoices === 0 &&
+          elig.counts.repairs === 0 &&
+          elig.counts.creditNotes === 0 &&
+          elig.counts.cheques === 0 &&
+          elig.dueBalance <= 0.0001
+        ) {
+          archivedZeroTxCustomerIds.push(c.id);
+        }
+      });
+    const archivedZeroTxSet = new Set(archivedZeroTxCustomerIds);
+
+    const orphanedPaymentIds: string[] = [];
+    let totalAmount = 0;
+
+    (this.state.payments || [])
+      .filter((p) => inScope(p.shopId))
+      .forEach((p) => {
+        let isOrphan = false;
+        if (p.referenceType === 'sale') {
+          if (p.referenceInvoice && !validSaleInvoices.has(p.referenceInvoice)) {
+            isOrphan = true;
+          }
+        } else if (p.referenceType === 'repair') {
+          if (p.referenceInvoice && !validRepairRefs.has(p.referenceInvoice)) {
+            isOrphan = true;
+          }
+        } else if (p.referenceType === 'account_settlement') {
+          const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+          if (Array.isArray(allocs) && allocs.length > 0) {
+            const anyAlive = allocs.some(
+              (a) => validSaleInvoices.has(a.invoiceNumber) || validRepairRefs.has(a.invoiceNumber)
+            );
+            if (!anyAlive) isOrphan = true;
+          } else if (
+            p.referenceInvoice &&
+            !p.referenceInvoice.startsWith('DUE-SETTLE-') &&
+            !validSaleInvoices.has(p.referenceInvoice) &&
+            !validRepairRefs.has(p.referenceInvoice)
+          ) {
+            isOrphan = true;
+          } else if (p.partyId && (!customersById.has(p.partyId) || archivedZeroTxSet.has(p.partyId))) {
+            isOrphan = true;
+          }
+        } else if (
+          p.referenceType === 'advance_deposit' ||
+          p.referenceType === 'advance_refund' ||
+          (p.referenceType === 'advance_reversal' && !(p.voucherNo || '').startsWith('SADV-'))
+        ) {
+          if (p.partyId && (!customersById.has(p.partyId) || archivedZeroTxSet.has(p.partyId))) {
+            isOrphan = true;
+          }
+        } else if (
+          p.referenceType === 'supplier_advance_deposit' ||
+          p.referenceType === 'supplier_advance_refund' ||
+          (p.referenceType === 'advance_reversal' && (p.voucherNo || '').startsWith('SADV-'))
+        ) {
+          if (p.partyId && !suppliersById.has(p.partyId)) {
+            isOrphan = true;
+          }
+        } else if (p.type === 'supplier_payment' && p.referenceType === 'purchase' && p.referenceInvoice) {
+          if (!validPurchaseRefs.has(p.referenceInvoice)) {
+            isOrphan = true;
+          }
+        }
+
+        if (isOrphan) {
+          orphanedPaymentIds.push(p.id);
+          totalAmount += Number(p.amount || 0);
+        }
+      });
+
+    const orphanedAdvanceIds: string[] = [];
+    (this.state.customer_advances || [])
+      .filter((ca) => inScope(ca.shopId))
+      .forEach((ca) => {
+        const cust = customersById.get(ca.customerId);
+        const linkedInvoiceDeleted =
+          Boolean(ca.invoiceNumber) &&
+          !validSaleInvoices.has(ca.invoiceNumber!) &&
+          !validRepairRefs.has(ca.invoiceNumber!);
+        if (!cust || archivedZeroTxSet.has(ca.customerId) || linkedInvoiceDeleted) {
+          orphanedAdvanceIds.push(ca.id);
+        }
+      });
+
+    archivedZeroTxCustomerIds.forEach((cid) => {
+      const cust = customersById.get(cid);
+      if (cust && (cust.advanceBalance || 0) > 0) {
+        totalAmount += Number(cust.advanceBalance || 0);
+      }
+    });
+
+    const totalCount =
+      orphanedPaymentIds.length + orphanedAdvanceIds.length + archivedZeroTxCustomerIds.length;
+
+    return {
+      orphanedPaymentIds,
+      orphanedAdvanceIds,
+      archivedZeroTxCustomerIds,
+      totalCount,
+      totalAmount: Number(totalAmount.toFixed(3)),
+    };
+  }
+
+  /**
+   * Permanently removes orphaned payment vouchers, orphaned customer advances, and
+   * archived zero-history customers (with Firestore deletion tombstones) so financial reports reset accurately.
+   */
+  public cleanupOrphanedFinancialEntries(shopId?: string): {
+    removedPayments: number;
+    removedCustomerAdvances: number;
+    removedArchivedCustomers: number;
+  } {
+    const scopeShopId = shopId || this.getActiveShopId() || 'branch_1';
+    const summary = this.getOrphanedFinancialEntriesSummary(scopeShopId);
+
+    const paySet = new Set(summary.orphanedPaymentIds);
+    const advSet = new Set(summary.orphanedAdvanceIds);
+    const archCustSet = new Set(summary.archivedZeroTxCustomerIds);
+
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [];
+
+    (this.state.payments || []).forEach((p) => {
+      if (paySet.has(p.id)) {
+        const sId = p.shopId || scopeShopId || 'branch_1';
+        markers.push({
+          id: p.id,
+          collection: 'payments',
+          shopId: sId,
+          secondaryKey: p.voucherNo ? `${sId}_${p.voucherNo}` : undefined,
+        });
+      }
+    });
+    (this.state.customer_advances || []).forEach((ca) => {
+      if (advSet.has(ca.id)) {
+        markers.push({
+          id: ca.id,
+          collection: 'customer_advances',
+          shopId: ca.shopId || scopeShopId || 'branch_1',
+        });
+      }
+    });
+    (this.state.customers || []).forEach((c) => {
+      if (archCustSet.has(c.id)) {
+        const sId = c.shopId || scopeShopId || 'branch_1';
+        const cleanPhone = c.phone ? c.phone.replace(/\D/g, '') : undefined;
+        markers.push({
+          id: c.id,
+          collection: 'customers',
+          shopId: sId,
+          secondaryKey: cleanPhone ? `${sId}_${cleanPhone}` : undefined,
+        });
+      }
+    });
+
+    if (markers.length > 0) {
+      this.recordDeletions(markers);
+    }
+
+    // Also trim any partial allocations referencing deleted invoices from remaining settlement payments
+    const validRefs = new Set<string>();
+    (this.state.sales || []).forEach((s) => s.invoiceNumber && validRefs.add(s.invoiceNumber));
+    (this.state.invoices || []).forEach((i) => i.invoiceNumber && validRefs.add(i.invoiceNumber));
+    (this.state.repairs || []).forEach((r) => {
+      if (r.ticketNumber) validRefs.add(r.ticketNumber);
+      if (r.invoiceNumber) validRefs.add(r.invoiceNumber);
+    });
+
+    this.state.payments = (this.state.payments || [])
+      .filter((p) => !paySet.has(p.id))
+      .map((p) => {
+        const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+        if (p.referenceType === 'account_settlement' && Array.isArray(allocs) && allocs.length > 0) {
+          const kept = allocs.filter((a) => validRefs.has(a.invoiceNumber));
+          if (kept.length !== allocs.length && kept.length > 0) {
+            const newAmt = Number(kept.reduce((s, a) => s + (a.amount || 0), 0).toFixed(3));
+            return { ...p, amount: newAmt, invoiceAllocations: kept };
+          }
+        }
+        return p;
+      });
+
+    this.state.customer_advances = (this.state.customer_advances || []).filter((ca) => !advSet.has(ca.id));
+    this.state.customers = (this.state.customers || []).filter((c) => !archCustSet.has(c.id));
+
+    this.reconcileCustomerDues();
+    this.persist();
+
+    return {
+      removedPayments: paySet.size,
+      removedCustomerAdvances: advSet.size,
+      removedArchivedCustomers: archCustSet.size,
+    };
   }
 
   // ==========================================
@@ -14467,12 +14886,35 @@ export class StorageRepository {
     const removedParts = (this.state.repair_parts || []).filter(
       (rp) => rp.repairId === id || rp.ticketNumber === ticket.ticketNumber
     );
-    const removedPayments = (this.state.payments || []).filter(
-      (p) =>
-        p.referenceInvoice === ticket.ticketNumber ||
+    const removedPayments: typeof this.state.payments = [];
+    const adjustedRepPaymentUpdates = new Map<string, { amount: number; invoiceAllocations: Array<{ invoiceNumber: string; amount: number }> }>();
+    const ticketRefs = new Set([ticket.ticketNumber, ticket.invoiceNumber].filter(Boolean) as string[]);
+
+    for (const p of this.state.payments || []) {
+      if (
+        (p.referenceInvoice && ticketRefs.has(p.referenceInvoice)) ||
         p.id === `pay_rep_adv_${id}` ||
         p.id === `pay_rep_settle_${id}`
-    );
+      ) {
+        removedPayments.push(p);
+        continue;
+      }
+      const allocs = (p as any).invoiceAllocations as Array<{ invoiceNumber: string; amount: number }> | undefined;
+      if (Array.isArray(allocs) && allocs.some((a) => ticketRefs.has(a.invoiceNumber))) {
+        const matchedAmt = allocs
+          .filter((a) => ticketRefs.has(a.invoiceNumber))
+          .reduce((s, a) => s + (a.amount || 0), 0);
+        const remainingAllocs = allocs.filter((a) => !ticketRefs.has(a.invoiceNumber));
+        const remainingAmt = Number(Math.max(0, (p.amount || 0) - matchedAmt).toFixed(3));
+        if (remainingAmt <= 0.0001 || remainingAllocs.length === 0) {
+          removedPayments.push(p);
+        } else {
+          adjustedRepPaymentUpdates.set(p.id, { amount: remainingAmt, invoiceAllocations: remainingAllocs });
+        }
+      }
+    }
+    const removedRepPayIds = new Set(removedPayments.map((p) => p.id));
+
     const removedInvoices = (this.state.invoices || []).filter(
       (inv) =>
         inv.repairTicketId === id ||
@@ -14480,6 +14922,9 @@ export class StorageRepository {
         inv.repairTicketNumber === ticket.ticketNumber ||
         inv.id === `inv_rep_${id}` ||
         (ticket.invoiceNumber && inv.invoiceNumber === ticket.invoiceNumber)
+    );
+    const removedAdvances = (this.state.customer_advances || []).filter(
+      (ca) => ca.invoiceNumber && ticketRefs.has(ca.invoiceNumber)
     );
 
     const repMarkers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
@@ -14521,6 +14966,13 @@ export class StorageRepository {
         secondaryKey: `${inv.shopId || repShopId}_${inv.invoiceNumber}`,
       });
     }
+    for (const ca of removedAdvances) {
+      repMarkers.push({
+        id: ca.id,
+        collection: 'customer_advances',
+        shopId: ca.shopId || repShopId,
+      });
+    }
     this.recordDeletions(repMarkers);
 
     // Remove from repair_parts if any
@@ -14528,12 +14980,22 @@ export class StorageRepository {
       (rp) => rp.repairId !== id && rp.ticketNumber !== ticket.ticketNumber
     );
 
-    // Remove linked payment records for this repair ticket
-    this.state.payments = (this.state.payments || []).filter(
-      (p) =>
-        p.referenceInvoice !== ticket.ticketNumber &&
-        p.id !== `pay_rep_adv_${id}` &&
-        p.id !== `pay_rep_settle_${id}`
+    // Remove/update linked payment records for this repair ticket
+    this.state.payments = (this.state.payments || [])
+      .filter(
+        (p) =>
+          !removedRepPayIds.has(p.id) &&
+          !(p.referenceInvoice && ticketRefs.has(p.referenceInvoice)) &&
+          p.id !== `pay_rep_adv_${id}` &&
+          p.id !== `pay_rep_settle_${id}`
+      )
+      .map((p) => {
+        const adj = adjustedRepPaymentUpdates.get(p.id);
+        return adj ? { ...p, amount: adj.amount, invoiceAllocations: adj.invoiceAllocations } : p;
+      });
+
+    this.state.customer_advances = (this.state.customer_advances || []).filter(
+      (ca) => !(ca.invoiceNumber && ticketRefs.has(ca.invoiceNumber))
     );
 
     // Remove linked Repair Invoice record if any
@@ -18021,6 +18483,8 @@ export class StorageRepository {
         thermalLogoDarkness: 100,
         thermalQrDarkness: 100,
         thermalTextDarkness: 100,
+        thermalLogoInvert: false,
+        thermalLogoCrispBw: false,
         thermalPrinterName: 'Gainscha GA-E200I',
         barcodePrinterName: 'Zebra ZD220 / GK420t Label Printer',
         a4PrinterName: 'Standard A4 Laser / Inkjet Printer',
@@ -19139,6 +19603,14 @@ export class StorageRepository {
           : (typeof this.state.settings?.thermalTextDarkness === 'number'
           ? this.state.settings.thermalTextDarkness
           : 100);
+      const thermalLogoInvert =
+        typeof bSettings.thermalLogoInvert === 'boolean'
+          ? bSettings.thermalLogoInvert
+          : Boolean(this.state.settings?.thermalLogoInvert);
+      const thermalLogoCrispBw =
+        typeof bSettings.thermalLogoCrispBw === 'boolean'
+          ? bSettings.thermalLogoCrispBw
+          : Boolean(this.state.settings?.thermalLogoCrispBw);
       const thermalPrinterName =
         bSettings.thermalPrinterName || this.state.settings?.thermalPrinterName || 'Gainscha GA-E200I';
       const barcodePrinterName =
@@ -19191,6 +19663,8 @@ export class StorageRepository {
         thermalLogoDarkness,
         thermalQrDarkness,
         thermalTextDarkness,
+        thermalLogoInvert,
+        thermalLogoCrispBw,
         thermalPrinterName,
         barcodePrinterName,
         directThermalPrint,
@@ -19250,6 +19724,8 @@ export class StorageRepository {
     const thermalLogoDarkness = typeof bSettings.thermalLogoDarkness === 'number' ? bSettings.thermalLogoDarkness : 100;
     const thermalQrDarkness = typeof bSettings.thermalQrDarkness === 'number' ? bSettings.thermalQrDarkness : 100;
     const thermalTextDarkness = typeof bSettings.thermalTextDarkness === 'number' ? bSettings.thermalTextDarkness : 100;
+    const thermalLogoInvert = typeof bSettings.thermalLogoInvert === 'boolean' ? bSettings.thermalLogoInvert : false;
+    const thermalLogoCrispBw = typeof bSettings.thermalLogoCrispBw === 'boolean' ? bSettings.thermalLogoCrispBw : false;
     const thermalExtraEndLines =
       typeof bSettings.thermalExtraEndLines === 'number' && !isNaN(bSettings.thermalExtraEndLines)
         ? Math.max(0, Math.min(25, Math.round(bSettings.thermalExtraEndLines)))
@@ -19327,6 +19803,8 @@ export class StorageRepository {
       thermalLogoDarkness,
       thermalQrDarkness,
       thermalTextDarkness,
+      thermalLogoInvert,
+      thermalLogoCrispBw,
       thermalExtraEndLines,
       taxRate,
       pricesIncludeTax,

@@ -18,7 +18,7 @@ export interface ResolvedDesktopReleaseAsset {
 const DESKTOP_REPO_STORAGE_KEY = 'quickbill_github_release_repo_v1';
 const DESKTOP_LIVE_URL_STORAGE_KEY = 'quickbill_desktop_live_web_url_v1';
 
-export const DEFAULT_DESKTOP_VERSION = '1.0.0';
+export const DEFAULT_DESKTOP_VERSION = '1.0.2';
 export const DEFAULT_GITHUB_REPO = 'gdrasel04-droid/quick-line-phone-main1';
 export const DEFAULT_LIVE_WEB_URL = 'https://quick-line-phone-main1.pages.dev/';
 

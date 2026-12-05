@@ -19,6 +19,8 @@ import {
   getLastAuthError,
   getLastBlockedLicenseInfo,
   clearLastBlockedLicenseInfo,
+  getRememberedLoginCredentials,
+  clearRememberedLoginCredentials,
 } from '../../services/authService';
 import { ResolvedShopLicenseInfo } from '../../utils/shopLicense';
 import { LicenseExpiredScreen } from './LicenseExpiredScreen';
@@ -35,8 +37,11 @@ interface LoginPageProps {
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
+  const [initialSaved] = useState(() => getRememberedLoginCredentials());
+  const [email, setEmail] = useState(() => initialSaved?.email || '');
+  const [password, setPassword] = useState(() => initialSaved?.password || '');
+  const [rememberDevice, setRememberDevice] = useState(true);
+  const [hasSavedCredentials, setHasSavedCredentials] = useState(() => Boolean(initialSaved?.email));
   const [showPassword, setShowPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState(() => getLastAuthError() || '');
@@ -148,7 +153,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
 
     setIsSubmitting(true);
     try {
-      const res = await loginWithEmailAndPassword(cleanEmail, password);
+      const res = await loginWithEmailAndPassword(cleanEmail, password, { rememberDevice });
       if (res.blockedLicense) {
         setBlockedLicense(res.blockedLicense);
         return;
@@ -156,6 +161,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       if (!res.success) {
         setErrorMessage(res.error || 'Authentication failed. Please verify your credentials.');
       } else {
+        setHasSavedCredentials(rememberDevice);
         if (onLoginSuccess) {
           onLoginSuccess();
         }
@@ -382,6 +388,45 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                         )}
                       </button>
                     </div>
+                  </div>
+
+                  {/* Remember Login on This Device */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <label
+                      htmlFor="remember-device"
+                      className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none"
+                    >
+                      <input
+                        id="remember-device"
+                        type="checkbox"
+                        checked={rememberDevice}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setRememberDevice(checked);
+                          if (!checked) {
+                            clearRememberedLoginCredentials();
+                            setHasSavedCredentials(false);
+                          }
+                        }}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600 cursor-pointer"
+                      />
+                      <span>Remember login on this device</span>
+                    </label>
+                    {hasSavedCredentials && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearRememberedLoginCredentials();
+                          setHasSavedCredentials(false);
+                          setEmail('');
+                          setPassword('');
+                          setRememberDevice(false);
+                        }}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-rose-600 transition-colors cursor-pointer"
+                      >
+                        Forget saved
+                      </button>
+                    )}
                   </div>
 
                   <div className="pt-2">

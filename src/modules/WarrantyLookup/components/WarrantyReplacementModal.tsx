@@ -260,15 +260,16 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
   const dynamicPrintStyles = useMemo(() => {
     if (docFormat === 'thermal') {
       const rollMm = is58mmRoll ? '58mm' : '80mm';
+      const safeWarrantyMm = is58mmRoll ? '46mm' : '67mm';
       return `
         @media print {
           @page {
-            size: ${rollMm} auto !important;
+            size: ${rollMm} 297mm !important;
             margin: 0mm !important;
           }
           html, body {
-            width: ${rollMm} !important;
-            max-width: ${rollMm} !important;
+            width: 100% !important;
+            max-width: 100% !important;
             height: auto !important;
             min-height: 0 !important;
             max-height: none !important;
@@ -278,13 +279,16 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
             background: #ffffff !important;
           }
           #printable-receipt.thermal-format {
-            width: ${rollMm} !important;
-            max-width: ${rollMm} !important;
-            min-width: ${rollMm} !important;
+            width: ${safeWarrantyMm} !important;
+            max-width: ${safeWarrantyMm} !important;
+            min-width: ${safeWarrantyMm} !important;
             height: auto !important;
             min-height: 0 !important;
             max-height: none !important;
             margin: 0mm !important;
+            padding: 1mm ${is58mmRoll ? '1.5mm' : '2mm'} !important;
+            box-sizing: border-box !important;
+            overflow: hidden !important;
           }
           #printable-receipt.thermal-format,
           #printable-receipt.thermal-format * {

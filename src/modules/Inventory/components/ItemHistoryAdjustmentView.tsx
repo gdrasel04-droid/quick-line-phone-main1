@@ -36,6 +36,7 @@ import { formatBHD, getRolePermissionsForUser } from '../../../services/storage'
 import { useStorage } from '../../../hooks/useStorage';
 import { PrintInvoiceModal } from '../../../components/common/PrintInvoiceModal';
 import { ConfirmDeleteModal } from '../../../components/common/ConfirmDeleteModal';
+import { PortalActionMenu } from '../../../components/common/PortalActionMenu';
 import {
   generateInvoicePdfBlob,
   downloadPdfBlob,
@@ -179,23 +180,7 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
     return products.length > 0 ? products[0].id : '';
   });
 
-  // 3-Dots dropdown state
-  const [activeItemMenuId, setActiveItemMenuId] = useState<string | null>(null);
-  const [activeTxMenuId, setActiveTxMenuId] = useState<string | null>(null);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
-
-  // Close menus on outside click
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (!target.closest('[data-dropdown-container]')) {
-        setActiveItemMenuId(null);
-        setActiveTxMenuId(null);
-      }
-    };
-    document.addEventListener('click', handleClickOutside);
-    return () => document.removeEventListener('click', handleClickOutside);
-  }, []);
 
   // Sync external prop changes
   useEffect(() => {
@@ -1517,7 +1502,6 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
               const hasCons = Boolean(consMeta?.hasConsignment);
               const isMixed = hasCons && (p.stock > 0 || (p.stockBatches && p.stockBatches.length > 0));
               const isZero = p.stock === 0 && consRem === 0;
-              const isMenuOpen = activeItemMenuId === p.id;
 
               return (
                 <div
@@ -1593,55 +1577,38 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                       )}
                     </div>
 
-                    <div className="relative">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSelectProduct(p.id);
-                          setActiveItemMenuId(isMenuOpen ? null : p.id);
-                          setActiveTxMenuId(null);
-                        }}
-                        className="text-slate-400 hover:text-slate-700 p-1 rounded hover:bg-slate-200/50 cursor-pointer"
-                        title="Options"
-                      >
-                        <MoreVertical className="w-3.5 h-3.5" />
-                      </button>
-
-                      {/* Dropdown Menu (View/Edit, Delete) matching Image 1 */}
-                      {isMenuOpen && (
-                        <div className="absolute right-0 top-7 z-40 bg-white rounded-lg shadow-xl border border-slate-200 py-1 w-32 text-xs divide-y divide-slate-100 animate-in fade-in zoom-in-95">
-                          {canEditPricesAndStock && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setActiveItemMenuId(null);
-                                handleOpenEditProduct(p);
-                              }}
-                              className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5 text-slate-400" />
-                              <span>View/Edit</span>
-                            </button>
-                          )}
-
-                          {canDeleteItemOrTx && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setActiveItemMenuId(null);
-                                setProductToDelete(p);
-                              }}
-                              className="w-full text-left px-3 py-1.5 text-rose-600 hover:bg-rose-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-rose-500" />
-                              <span>Delete</span>
-                            </button>
-                          )}
-                        </div>
-                      )}
+                    <div onClick={(e) => e.stopPropagation()}>
+                      <PortalActionMenu
+                        buttonTitle="Item Options (View/Edit, Delete)"
+                        iconSize="sm"
+                        menuWidthClass="w-44"
+                        buttonClassName="text-slate-400 hover:text-slate-700 p-1 rounded hover:bg-slate-200/50 cursor-pointer"
+                        items={[
+                          {
+                            id: 'view_edit',
+                            label: 'View/Edit Item',
+                            icon: <Eye className="w-3.5 h-3.5" />,
+                            tone: 'blue',
+                            hidden: !canEditPricesAndStock,
+                            onClick: () => {
+                              handleSelectProduct(p.id);
+                              handleOpenEditProduct(p);
+                            },
+                          },
+                          {
+                            id: 'delete',
+                            label: 'Delete Item',
+                            icon: <Trash2 className="w-3.5 h-3.5" />,
+                            tone: 'rose',
+                            dividerBefore: canEditPricesAndStock,
+                            hidden: !canDeleteItemOrTx,
+                            onClick: () => {
+                              handleSelectProduct(p.id);
+                              setProductToDelete(p);
+                            },
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
                 </div>
@@ -2128,7 +2095,6 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                           : isNeg
                           ? `-${entry.quantity}`
                           : `${entry.quantity}`;
-                        const isMenuOpen = activeTxMenuId === entry.id;
 
                         return (
                           <tr
@@ -2282,169 +2248,105 @@ export const ItemHistoryAdjustmentView: React.FC<ItemHistoryAdjustmentViewProps>
                               {statusLabel}
                             </td>
 
-                            {/* 3-Dots Menu (Matches Image 2) */}
-                            <td
-                              className="py-3 px-2 text-center text-slate-400 hover:text-slate-600 relative whitespace-nowrap"
-                              data-dropdown-container
-                            >
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setActiveTxMenuId(isMenuOpen ? null : entry.id);
-                                  setActiveItemMenuId(null);
+                            {/* 3-Dots Portal Menu */}
+                            <td className="py-3 px-2 text-center text-slate-400 hover:text-slate-600 whitespace-nowrap">
+                              <PortalActionMenu
+                                buttonTitle="Transaction Options"
+                                iconSize="sm"
+                                menuWidthClass="w-48"
+                                buttonClassName="p-1 rounded hover:bg-slate-200/50 cursor-pointer text-slate-500 hover:text-slate-900"
+                                header={{
+                                  title: entry.referenceNumber || entry.typeLabel,
                                 }}
-                                className="p-1 rounded hover:bg-slate-200/50 cursor-pointer"
-                                title="Transaction Options"
-                              >
-                                <MoreVertical className="w-3.5 h-3.5" />
-                              </button>
-
-                              {/* Dropdown Menu (View/Edit, Cancel Invoice, Delete, Duplicate, Open PDF, Preview, Print, Convert To Return, Payment History, View History) */}
-                              {isMenuOpen && (
-                                <div className="absolute right-2 top-8 z-40 bg-white rounded-lg shadow-2xl border border-slate-200 py-1.5 w-44 text-xs divide-y divide-slate-100 text-slate-700 text-left animate-in fade-in zoom-in-95">
-                                  <div className="py-0.5">
-                                    {/* View/Edit: Opens full Purchase or Sale Order showing all items added on that date */}
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleOpenTransactionViewEdit(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer text-blue-700"
-                                    >
-                                      <span>{canEditTx ? 'View/Edit' : 'View Details'}</span>
-                                    </button>
-
-                                    {canEditTx && (entry.transactionType === 'pos_sale' ||
-                                      entry.sourceType === 'sale' ||
-                                      Boolean(
-                                        effectiveSales.find(
-                                          (s) =>
-                                            (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
-                                            s.invoiceNumber === entry.referenceNumber ||
-                                            s.id === entry.referenceNumber
-                                        )
-                                      )) && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setActiveTxMenuId(null);
-                                          handleCancelInvoice(entry);
-                                        }}
-                                        className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium text-slate-700 flex items-center gap-1.5 cursor-pointer"
-                                      >
-                                        <span>Cancel Invoice</span>
-                                      </button>
-                                    )}
-
-                                    {canDeleteItemOrTx && (
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setActiveTxMenuId(null);
-                                          handleDeleteTransaction(entry);
-                                        }}
-                                        className="w-full text-left px-3 py-1.5 hover:bg-rose-50 text-rose-600 font-medium flex items-center gap-1.5 cursor-pointer"
-                                      >
-                                        <span>Delete</span>
-                                      </button>
-                                    )}
-                                  </div>
-
-                                  <div className="py-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleDuplicateSale(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Duplicate</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleOpenPdfA4(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-blue-50 text-blue-700 font-medium flex items-center gap-1.5 cursor-pointer"
-                                      title="Open directly in A4 size PDF format"
-                                    >
-                                      <span>Open PDF</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handlePrintTransactionReceipt(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Preview</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handlePrintTransactionReceipt(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Print</span>
-                                    </button>
-                                  </div>
-
-                                  <div className="py-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleConvertToReturn(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Convert To Return</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        setSelectedPaymentHistoryEntry(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>Payment History</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setActiveTxMenuId(null);
-                                        handleOpenTransactionViewEdit(entry);
-                                      }}
-                                      className="w-full text-left px-3 py-1.5 hover:bg-slate-50 font-medium flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <span>View History</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
+                                items={[
+                                  {
+                                    id: 'view_edit',
+                                    label: canEditTx ? 'View / Edit' : 'View Details',
+                                    icon: <Eye className="w-3.5 h-3.5" />,
+                                    tone: 'blue',
+                                    onClick: () => handleOpenTransactionViewEdit(entry),
+                                  },
+                                  {
+                                    id: 'cancel_invoice',
+                                    label: 'Cancel Invoice',
+                                    icon: <RotateCcw className="w-3.5 h-3.5" />,
+                                    tone: 'amber',
+                                    hidden: !(
+                                      canEditTx &&
+                                      (entry.transactionType === 'pos_sale' ||
+                                        entry.sourceType === 'sale' ||
+                                        Boolean(
+                                          effectiveSales.find(
+                                            (s) =>
+                                              (entry.sourceRecordId && s.id === entry.sourceRecordId) ||
+                                              s.invoiceNumber === entry.referenceNumber ||
+                                              s.id === entry.referenceNumber
+                                          )
+                                        ))
+                                    ),
+                                    onClick: () => handleCancelInvoice(entry),
+                                  },
+                                  {
+                                    id: 'delete_tx',
+                                    label: 'Delete Transaction',
+                                    icon: <Trash2 className="w-3.5 h-3.5" />,
+                                    tone: 'rose',
+                                    hidden: !canDeleteItemOrTx,
+                                    onClick: () => handleDeleteTransaction(entry),
+                                  },
+                                  {
+                                    id: 'duplicate',
+                                    label: 'Duplicate',
+                                    icon: <Copy className="w-3.5 h-3.5" />,
+                                    tone: 'default',
+                                    dividerBefore: true,
+                                    onClick: () => handleDuplicateSale(entry),
+                                  },
+                                  {
+                                    id: 'open_pdf',
+                                    label: 'Open PDF (A4)',
+                                    icon: <FileText className="w-3.5 h-3.5" />,
+                                    tone: 'blue',
+                                    onClick: () => handleOpenPdfA4(entry),
+                                  },
+                                  {
+                                    id: 'preview',
+                                    label: 'Preview',
+                                    icon: <Eye className="w-3.5 h-3.5" />,
+                                    tone: 'default',
+                                    onClick: () => handlePrintTransactionReceipt(entry),
+                                  },
+                                  {
+                                    id: 'print',
+                                    label: 'Print',
+                                    icon: <Printer className="w-3.5 h-3.5" />,
+                                    tone: 'default',
+                                    onClick: () => handlePrintTransactionReceipt(entry),
+                                  },
+                                  {
+                                    id: 'convert_return',
+                                    label: 'Convert To Return',
+                                    icon: <RotateCcw className="w-3.5 h-3.5" />,
+                                    tone: 'indigo',
+                                    dividerBefore: true,
+                                    onClick: () => handleConvertToReturn(entry),
+                                  },
+                                  {
+                                    id: 'payment_history',
+                                    label: 'Payment History',
+                                    icon: <CreditCard className="w-3.5 h-3.5" />,
+                                    tone: 'emerald',
+                                    onClick: () => setSelectedPaymentHistoryEntry(entry),
+                                  },
+                                  {
+                                    id: 'view_history',
+                                    label: 'View History',
+                                    icon: <HistoryIcon className="w-3.5 h-3.5" />,
+                                    tone: 'default',
+                                    onClick: () => handleOpenTransactionViewEdit(entry),
+                                  },
+                                ]}
+                              />
                             </td>
                           </tr>
                         );

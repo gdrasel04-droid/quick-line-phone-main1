@@ -28,6 +28,7 @@ import { formatDateTime12h } from '../../utils/dateUtils';
 import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
 import { CustomerStatementModal } from './components/CustomerStatementModal';
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 export const CustomersView: React.FC = () => {
   const { state, storage } = useStorage();
@@ -274,6 +275,27 @@ export const CustomersView: React.FC = () => {
         setTimeout(() => setActionNotice(''), 5000);
       }
       setCustomerToDelete(null);
+    } finally {
+      deletingCustomerRef.current = false;
+    }
+  };
+
+  const handleForceDeleteCustomer = () => {
+    if (!customerToDelete || deletingCustomerRef.current) return;
+    deletingCustomerRef.current = true;
+    try {
+      const res = storage.forceDeleteCustomerAndBalances(customerToDelete.id);
+      if (res.success) {
+        if (selectedCustomer?.id === customerToDelete.id) {
+          setSelectedCustomer(null);
+        }
+        setActionNotice(res.message);
+        setTimeout(() => setActionNotice(''), 5000);
+        setCustomerToDelete(null);
+      } else {
+        setActionNotice(res.message);
+        setTimeout(() => setActionNotice(''), 5000);
+      }
     } finally {
       deletingCustomerRef.current = false;
     }
@@ -608,86 +630,105 @@ export const CustomersView: React.FC = () => {
                     </td>
 
                     <td className="p-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAdvanceModalCustomer(customer);
-                            setAdvanceAmountInput('');
-                            setAdvanceReference('');
-                            setAdvanceNotes('');
-                            setAdvancePaymentMethod('cash');
+                      <div className="flex items-center justify-end">
+                        <PortalActionMenu
+                          buttonTitle="Customer Actions (Advance, Collect Due, Statement, History, Edit, Delete)"
+                          header={{
+                            title: customer.name,
+                            badge:
+                              customer.status === 'archived' || customer.status === 'inactive'
+                                ? 'Archived'
+                                : hasDue
+                                ? `${formatBHD(customer.balanceDue)} Due`
+                                : (customer.advanceBalance || 0) > 0.0001
+                                ? `Adv ${formatBHD(customer.advanceBalance || 0)}`
+                                : 'Active',
                           }}
-                          className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                          title="Record Customer Advance Deposit"
-                        >
-                          <Plus className="w-3 h-3 text-emerald-600" />
-                          <span>Advance</span>
-                        </button>
-                        {hasDue && (
-                          <button
-                            type="button"
-                            onClick={() => setCollectDueCustomer(customer)}
-                            className="px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-[11px] font-bold transition-all shadow-xs cursor-pointer"
-                          >
-                            Collect Due
-                          </button>
-                        )}
-                        {storage.hasFeatureAccess('action.customer_supplier_statements', customer.shopId) && (
-                          <button
-                            type="button"
-                            onClick={() => setStatementCustomer(customer)}
-                            className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[11px] font-semibold flex items-center gap-1 transition-colors"
-                            title="Print Customer Statement"
-                          >
-                            <Printer className="w-3 h-3" />
-                            <span>Statement</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setSelectedCustomer(customer)}
-                          className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-semibold"
-                        >
-                          View History
-                        </button>
-                        {canEditCustomer && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditCustomer(customer)}
-                            className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                            title="Edit Customer Details"
-                          >
-                            <Edit3 className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                        )}
-                        {canDeleteCustomer && (
-                          customer.status === 'archived' || customer.status === 'inactive' ? (
-                            <button
-                              type="button"
-                              onClick={() => {
+                          items={[
+                            {
+                              id: 'advance',
+                              label: 'Record Advance Deposit',
+                              sublabel: 'Deposit, refund or adjust advance',
+                              icon: <Plus className="w-3.5 h-3.5" />,
+                              tone: 'emerald',
+                              onClick: () => {
+                                setAdvanceModalCustomer(customer);
+                                setAdvanceAmountInput('');
+                                setAdvanceReference('');
+                                setAdvanceNotes('');
+                                setAdvancePaymentMethod('cash');
+                              },
+                            },
+                            {
+                              id: 'collect_due',
+                              label: 'Collect Due Payment',
+                              sublabel: `Due: ${formatBHD(customer.balanceDue)}`,
+                              icon: <DollarSign className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              hidden: !hasDue,
+                              onClick: () => setCollectDueCustomer(customer),
+                            },
+                            {
+                              id: 'statement',
+                              label: 'Print / Share Statement',
+                              sublabel: 'PDF & WhatsApp customer statement',
+                              icon: <Printer className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              hidden: !storage.hasFeatureAccess('action.customer_supplier_statements', customer.shopId),
+                              onClick: () => setStatementCustomer(customer),
+                            },
+                            {
+                              id: 'history',
+                              label: 'View Account History',
+                              sublabel: 'Invoices, payments & advances',
+                              icon: <Receipt className="w-3.5 h-3.5" />,
+                              tone: 'indigo',
+                              onClick: () => setSelectedCustomer(customer),
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Customer Details',
+                              icon: <Edit3 className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              dividerBefore: true,
+                              hidden: !canEditCustomer,
+                              onClick: () => handleOpenEditCustomer(customer),
+                            },
+                            {
+                              id: 'restore',
+                              label: 'Restore Customer',
+                              icon: <RotateCcw className="w-3.5 h-3.5" />,
+                              tone: 'emerald',
+                              dividerBefore: true,
+                              hidden: !(canDeleteCustomer && (customer.status === 'archived' || customer.status === 'inactive')),
+                              onClick: () => {
                                 storage.restoreCustomer(customer.id);
                                 setActionNotice(`Customer "${customer.name}" restored to active directory.`);
                                 setTimeout(() => setActionNotice(''), 3500);
-                              }}
-                              className="px-2 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                              title="Restore Archived Customer"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              <span>Restore</span>
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setCustomerToDelete(customer)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
-                              title={hasCustomerHistory(customer) ? 'Archive Customer (Preserves Financial History)' : 'Delete Customer'}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )
-                        )}
+                              },
+                            },
+                            {
+                              id: 'delete_archive',
+                              label:
+                                customer.status === 'archived' || customer.status === 'inactive'
+                                  ? 'Delete Customer Permanently'
+                                  : hasCustomerHistory(customer)
+                                  ? 'Archive or Delete Customer'
+                                  : 'Delete Customer',
+                              sublabel:
+                                customer.status === 'archived' || customer.status === 'inactive'
+                                  ? 'Permanently remove & clear advances'
+                                  : hasCustomerHistory(customer)
+                                  ? 'Archive or permanent clear'
+                                  : 'Permanently remove record',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: !canEditCustomer,
+                              hidden: !canDeleteCustomer,
+                              onClick: () => setCustomerToDelete(customer),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>
@@ -1298,69 +1339,111 @@ export const CustomersView: React.FC = () => {
       )}
 
       {/* Modal 6: Admin Customer Delete / Archive Confirmation */}
-      {customerToDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
-            <div className="flex items-start gap-3 mb-3">
-              <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="font-bold text-base text-slate-900">
-                  {hasCustomerHistory(customerToDelete) ? 'Archive Customer Account' : 'Delete Customer Account'}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {customerToDelete.name} ({customerToDelete.phone})
-                </p>
-              </div>
-            </div>
+      {customerToDelete && (() => {
+        const elig = storage.getCustomerDeletionEligibility(customerToDelete.id);
+        const canForceClearAdvances =
+          !elig.canDeletePermanently &&
+          elig.counts.sales === 0 &&
+          elig.counts.invoices === 0 &&
+          elig.counts.repairs === 0 &&
+          elig.counts.creditNotes === 0 &&
+          elig.counts.cheques === 0 &&
+          elig.dueBalance <= 0.0001;
+        const alreadyArchived = customerToDelete.status === 'archived' || customerToDelete.status === 'inactive';
 
-            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-2 mb-4">
-              {hasCustomerHistory(customerToDelete) ? (
-                <>
-                  <p className="font-semibold text-amber-900">
-                    This customer has linked financial records or outstanding due ({formatBHD(customerToDelete.balanceDue)}).
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl p-6 max-w-md w-full shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95">
+              <div className="flex items-start gap-3 mb-3">
+                <div className="p-2.5 bg-amber-100 text-amber-800 rounded-xl shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">
+                    {elig.canDeletePermanently
+                      ? 'Delete Customer Account'
+                      : canForceClearAdvances
+                      ? 'Archive or Permanently Delete Customer'
+                      : 'Archive Customer Account'}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {customerToDelete.name} ({customerToDelete.phone})
                   </p>
-                  <p className="text-slate-600 leading-relaxed">
-                    To protect historical Sales, Profit, Cash, Bank, and Invoice totals, this record will be marked as <strong>Archived / Inactive</strong> instead of permanently deleted. All historical invoices, payments, and due balances remain preserved.
-                  </p>
-                </>
-              ) : (
-                <p className="text-slate-700 leading-relaxed">
-                  This customer has no linked sales invoices, payments, or outstanding due. Confirming will permanently remove this customer record.
-                </p>
-              )}
-            </div>
+                </div>
+              </div>
 
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setCustomerToDelete(null)}
-                className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-xs font-semibold"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDeleteCustomer}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5"
-              >
-                {hasCustomerHistory(customerToDelete) ? (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs space-y-2 mb-4">
+                {elig.canDeletePermanently ? (
+                  <p className="text-slate-700 leading-relaxed">
+                    This customer has no linked sales invoices, payments, advances, or outstanding due. Confirming will permanently remove this customer record.
+                  </p>
+                ) : canForceClearAdvances ? (
                   <>
-                    <Archive className="w-3.5 h-3.5" />
-                    <span>Confirm Archive</span>
+                    <p className="font-semibold text-amber-900">
+                      This customer has 0 active invoices/repairs, but carries {elig.reasons.join(', ')}.
+                    </p>
+                    <p className="text-slate-600 leading-relaxed">
+                      You can <strong>Archive</strong> to preserve advance/payment ledger entries, or choose <strong>Delete Permanently &amp; Clear Balances</strong> to wipe the customer and their advance/orphan payment entries from reports completely.
+                    </p>
                   </>
                 ) : (
                   <>
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Confirm Delete</span>
+                    <p className="font-semibold text-amber-900">
+                      This customer has linked active history ({elig.reasons.join(', ')}).
+                    </p>
+                    <p className="text-slate-600 leading-relaxed">
+                      To protect historical Sales, Profit, Cash, Bank, and Invoice totals, this record can be marked as <strong>Archived / Inactive</strong> instead of permanently deleted. Delete linked invoices/repairs first if you want a permanent removal.
+                    </p>
                   </>
                 )}
-              </button>
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCustomerToDelete(null)}
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                {canForceClearAdvances && (
+                  <button
+                    type="button"
+                    onClick={handleForceDeleteCustomer}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete Permanently &amp; Clear</span>
+                  </button>
+                )}
+                {(!alreadyArchived || elig.canDeletePermanently) && (
+                  <button
+                    type="button"
+                    onClick={handleConfirmDeleteCustomer}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer ${
+                      elig.canDeletePermanently
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-amber-500 hover:bg-amber-600 text-white'
+                    }`}
+                  >
+                    {!elig.canDeletePermanently ? (
+                      <>
+                        <Archive className="w-3.5 h-3.5" />
+                        <span>{canForceClearAdvances ? 'Archive Only' : 'Confirm Archive'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Confirm Delete</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Modal 7: Manage Customer Advance (Deposit, Refund, Correction) */}
       {advanceModalCustomer && (

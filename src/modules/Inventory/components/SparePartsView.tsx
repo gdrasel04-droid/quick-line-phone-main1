@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { Product } from '../../../types';
 import { formatBHD } from '../../../services/storage';
+import { PortalActionMenu } from '../../../components/common/PortalActionMenu';
 
 export interface SparePartsViewProps {
   products: Product[];
@@ -621,31 +622,40 @@ export const SparePartsView: React.FC<SparePartsViewProps> = ({
 
                     {/* Actions */}
                     <td className="p-3.5 text-center">
-                      <div className="flex items-center justify-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => onAdjustStock(part)}
-                          className="p-1.5 text-teal-700 hover:text-teal-900 hover:bg-teal-50 rounded-lg transition-colors"
-                          title="Quick Stock Adjustment"
-                        >
-                          <SlidersHorizontal className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onEditProduct(part)}
-                          className="p-1.5 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg transition-colors"
-                          title="Edit Spare Part Details & Pricing"
-                        >
-                          <Edit2 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteProduct(part)}
-                          className="p-1.5 text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded-lg transition-colors"
-                          title="Delete Spare Part"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                      <div className="flex items-center justify-center">
+                        <PortalActionMenu
+                          buttonTitle="Spare Part Actions (Adjust, Edit, Delete)"
+                          header={{
+                            title: part.name,
+                            badge: `${part.stock} pcs`,
+                          }}
+                          items={[
+                            {
+                              id: 'adjust',
+                              label: 'Adjust Stock',
+                              sublabel: 'Quick stock adjustment',
+                              icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
+                              tone: 'teal',
+                              onClick: () => onAdjustStock(part),
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Spare Part',
+                              sublabel: 'Details & pricing',
+                              icon: <Edit2 className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              onClick: () => onEditProduct(part),
+                            },
+                            {
+                              id: 'delete',
+                              label: 'Delete Spare Part',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              onClick: () => onDeleteProduct(part),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>

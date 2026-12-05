@@ -40,6 +40,7 @@ import { PartyAdvanceModal } from './PartyAdvanceModal';
 import { PartyFullHistoryModal } from './PartyFullHistoryModal';
 import { SupplierPayDueModal } from './SupplierPayDueModal';
 import { QuickPhoneModal } from './QuickPhoneModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -453,6 +454,13 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
         : cardDeleteEligibility.canDeletePermanently
         ? storage.deleteSupplierPermanently(deleteConfirmTarget.id)
         : storage.archiveSupplier(deleteConfirmTarget.id);
+    setDeleteConfirmTarget(null);
+    notify(res.message, res.success ? 'info' : 'error');
+  };
+
+  const handleForceDeleteCustomer = () => {
+    if (!deleteConfirmTarget || deleteConfirmTarget.partyKind !== 'customer') return;
+    const res = storage.forceDeleteCustomerAndBalances(deleteConfirmTarget.id);
     setDeleteConfirmTarget(null);
     notify(res.message, res.success ? 'info' : 'error');
   };
@@ -911,15 +919,6 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                             <h3 className="text-base font-extrabold text-cyan-300 truncate max-w-[180px]" title={customer.name}>
                               {customer.name}
                             </h3>
-                            <button
-                              type="button"
-                              disabled={busyId === `wa_${customer.id}`}
-                              onClick={() => triggerCustomerWhatsApp(customer)}
-                              title="Share Full History PDF on WhatsApp"
-                              className="w-6 h-6 rounded-md bg-emerald-500/15 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-400 flex items-center justify-center transition-colors shrink-0 disabled:opacity-50"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                            </button>
                             <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-bold">
                               Retail
                             </span>
@@ -1031,33 +1030,16 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setHistoryModalState({ partyKind: 'customer', customer })}
-                        className="flex-1 min-w-[110px] py-2 px-3 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/40 text-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                        className="flex-1 min-w-[110px] py-2 px-3 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/40 text-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <Eye className="w-3.5 h-3.5" />
                         Full History
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === customer.id}
-                        onClick={() => handleCustomerPdf(item)}
-                        className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-xs font-bold flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        PDF
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleCustomerExcel(item)}
-                        className="py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold flex items-center gap-1"
-                      >
-                        <FileSpreadsheet className="w-3.5 h-3.5" />
-                        Excel
                       </button>
                       {item.dueBalance > 0.0001 && !isArchived && (
                         <button
                           type="button"
                           onClick={() => setCollectDueCustomer(customer)}
-                          className="py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1"
+                          className="py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <CreditCard className="w-3.5 h-3.5" />
                           Collect Due
@@ -1074,7 +1056,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                             if (onOpenNewSale) onOpenNewSale();
                             else if (onNavigate) onNavigate('pos');
                           }}
-                          className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/35 text-cyan-300 text-[11px] font-bold flex items-center gap-1"
+                          className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/35 text-cyan-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <ShoppingCart className="w-3 h-3" />
                           POS
@@ -1085,7 +1067,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                             onClick={() =>
                               setAdvanceModalState({ partyKind: 'customer', initialCustomer: customer })
                             }
-                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold flex items-center gap-1"
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                           >
                             <Wallet className="w-3 h-3" />
                             + Advance
@@ -1093,46 +1075,72 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPartyFormState({ mode: 'customer', editingCustomer: customer })
-                          }
-                          title="Edit Customer"
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        {isArchived ? (
-                          <button
-                            type="button"
-                            onClick={() => {
+                      <PortalActionMenu
+                        dark
+                        buttonTitle="Customer Actions (Share, PDF, Excel, Edit, Delete/Archive)"
+                        header={{
+                          title: customer.name,
+                          badge: isArchived ? 'Archived' : item.dueBalance > 0.0001 ? `${formatBHD(item.dueBalance)} Due` : 'Active',
+                        }}
+                        items={[
+                          {
+                            id: 'share_whatsapp',
+                            label: 'Share Statement on WhatsApp',
+                            sublabel: 'Send full history PDF',
+                            icon: <MessageCircle className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            disabled: busyId === `wa_${customer.id}`,
+                            onClick: () => triggerCustomerWhatsApp(customer),
+                          },
+                          {
+                            id: 'pdf',
+                            label: 'Download History PDF',
+                            icon: <Download className="w-3.5 h-3.5" />,
+                            tone: 'blue',
+                            disabled: busyId === customer.id,
+                            onClick: () => handleCustomerPdf(item),
+                          },
+                          {
+                            id: 'excel',
+                            label: 'Export Statement Excel',
+                            icon: <FileSpreadsheet className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            onClick: () => handleCustomerExcel(item),
+                          },
+                          {
+                            id: 'edit',
+                            label: 'Edit Customer',
+                            icon: <Edit3 className="w-3.5 h-3.5" />,
+                            tone: 'amber',
+                            dividerBefore: true,
+                            onClick: () =>
+                              setPartyFormState({ mode: 'customer', editingCustomer: customer }),
+                          },
+                          {
+                            id: 'restore',
+                            label: 'Restore Customer',
+                            icon: <RotateCcw className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            hidden: !isArchived,
+                            onClick: () => {
                               storage.restoreCustomer(customer.id);
                               notify(`Restored customer "${customer.name}".`);
-                            }}
-                            title="Restore Customer"
-                            className="p-1.5 rounded-lg text-emerald-400 hover:text-emerald-300 hover:bg-slate-800 transition-colors"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() =>
+                            },
+                          },
+                          {
+                            id: 'delete_archive',
+                            label: isArchived ? 'Delete Customer Permanently' : 'Delete / Archive Customer',
+                            icon: <Trash2 className="w-3.5 h-3.5" />,
+                            tone: 'rose',
+                            onClick: () =>
                               setDeleteConfirmTarget({
                                 partyKind: 'customer',
                                 id: customer.id,
                                 name: customer.name,
-                              })
-                            }
-                            title="Delete / Archive Customer"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
+                              }),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
                 );
@@ -1187,15 +1195,6 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                             <h3 className="text-base font-extrabold text-indigo-300 truncate max-w-[180px]" title={partyTitle}>
                               {partyTitle}
                             </h3>
-                            <button
-                              type="button"
-                              disabled={busyId === `wa_${supplier.id}`}
-                              onClick={() => triggerSupplierWhatsApp(supplier)}
-                              title="Share Vendor Statement PDF on WhatsApp"
-                              className="w-6 h-6 rounded-md bg-emerald-500/15 hover:bg-emerald-500/35 border border-emerald-500/40 text-emerald-400 flex items-center justify-center transition-colors shrink-0 disabled:opacity-50"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                            </button>
                             <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-indigo-300 text-[10px] font-bold">
                               {catLabel}
                             </span>
@@ -1285,33 +1284,16 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => setHistoryModalState({ partyKind: 'supplier', supplier })}
-                        className="flex-1 min-w-[110px] py-2 px-3 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/40 text-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                        className="flex-1 min-w-[110px] py-2 px-3 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/40 text-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <Eye className="w-3.5 h-3.5" />
                         Full History
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === supplier.id}
-                        onClick={() => handleSupplierPdf(item)}
-                        className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 text-xs font-bold flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        PDF
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleSupplierExcel(item)}
-                        className="py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold flex items-center gap-1"
-                      >
-                        <FileSpreadsheet className="w-3.5 h-3.5" />
-                        Excel
                       </button>
                       {item.payableBalance > 0.0001 && !isArchived && (
                         <button
                           type="button"
                           onClick={() => setPayDueSupplier(supplier)}
-                          className="py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1"
+                          className="py-2 px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <CreditCard className="w-3.5 h-3.5" />
                           Pay Due
@@ -1326,10 +1308,10 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onNavigate('purchases')}
-                            className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/35 text-indigo-300 text-[11px] font-bold flex items-center gap-1"
+                            className="px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/35 text-indigo-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                           >
                             <Truck className="w-3 h-3" />
-                            Purchase & PO
+                            Purchase &amp; PO
                           </button>
                         )}
                         {!isArchived && (
@@ -1338,7 +1320,7 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                             onClick={() =>
                               setAdvanceModalState({ partyKind: 'supplier', initialSupplier: supplier })
                             }
-                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold flex items-center gap-1"
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                           >
                             <Wallet className="w-3 h-3" />
                             + Advance
@@ -1346,46 +1328,73 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPartyFormState({ mode: 'supplier', editingSupplier: supplier })
-                          }
-                          title="Edit Supplier"
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        {isArchived ? (
-                          <button
-                            type="button"
-                            onClick={() => {
+                      <PortalActionMenu
+                        dark
+                        buttonTitle="Supplier Actions (Share, PDF, Excel, Edit, Delete/Archive)"
+                        header={{
+                          title: partyTitle,
+                          badge: isArchived ? 'Archived' : item.payableBalance > 0.0001 ? `${formatBHD(item.payableBalance)} Due` : 'Active',
+                        }}
+                        items={[
+                          {
+                            id: 'share_whatsapp',
+                            label: 'Share Statement on WhatsApp',
+                            sublabel: 'Send vendor statement PDF',
+                            icon: <MessageCircle className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            disabled: busyId === `wa_${supplier.id}`,
+                            onClick: () => triggerSupplierWhatsApp(supplier),
+                          },
+                          {
+                            id: 'pdf',
+                            label: 'Download Statement PDF',
+                            icon: <Download className="w-3.5 h-3.5" />,
+                            tone: 'blue',
+                            disabled: busyId === supplier.id,
+                            onClick: () => handleSupplierPdf(item),
+                          },
+                          {
+                            id: 'excel',
+                            label: 'Export Statement Excel',
+                            icon: <FileSpreadsheet className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            onClick: () => handleSupplierExcel(item),
+                          },
+                          {
+                            id: 'edit',
+                            label: 'Edit Supplier',
+                            icon: <Edit3 className="w-3.5 h-3.5" />,
+                            tone: 'amber',
+                            dividerBefore: true,
+                            onClick: () =>
+                              setPartyFormState({ mode: 'supplier', editingSupplier: supplier }),
+                          },
+                          {
+                            id: 'restore',
+                            label: 'Restore Supplier',
+                            icon: <RotateCcw className="w-3.5 h-3.5" />,
+                            tone: 'emerald',
+                            hidden: !isArchived,
+                            onClick: () => {
                               storage.restoreSupplier(supplier.id);
                               notify(`Restored supplier "${partyTitle}".`);
-                            }}
-                            title="Restore Supplier"
-                            className="p-1.5 rounded-lg text-emerald-400 hover:text-emerald-300 hover:bg-slate-800 transition-colors"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() =>
+                            },
+                          },
+                          {
+                            id: 'delete_archive',
+                            label: 'Delete / Archive Supplier',
+                            icon: <Trash2 className="w-3.5 h-3.5" />,
+                            tone: 'rose',
+                            hidden: isArchived,
+                            onClick: () =>
                               setDeleteConfirmTarget({
                                 partyKind: 'supplier',
                                 id: supplier.id,
                                 name: partyTitle,
-                              })
-                            }
-                            title="Delete / Archive Supplier"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
+                              }),
+                          },
+                        ]}
+                      />
                     </div>
                   </div>
                 );
@@ -1765,69 +1774,99 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
         />
       )}
 
-      {deleteConfirmTarget && cardDeleteEligibility && (
-        <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-100 p-5 space-y-4">
-            <div className="flex items-start gap-3">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                  cardDeleteEligibility.canDeletePermanently
-                    ? 'bg-rose-500/20 text-rose-400'
-                    : 'bg-amber-500/20 text-amber-400'
-                }`}
-              >
-                <AlertTriangle className="w-5 h-5" />
+      {deleteConfirmTarget && cardDeleteEligibility && (() => {
+        const canForceClearCustomer =
+          deleteConfirmTarget.partyKind === 'customer' &&
+          !cardDeleteEligibility.canDeletePermanently &&
+          cardDeleteEligibility.counts.sales === 0 &&
+          cardDeleteEligibility.counts.invoices === 0 &&
+          cardDeleteEligibility.counts.repairs === 0 &&
+          cardDeleteEligibility.counts.creditNotes === 0 &&
+          cardDeleteEligibility.counts.cheques === 0 &&
+          cardDeleteEligibility.dueBalance <= 0.0001;
+        return (
+          <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-100 p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <div
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                    cardDeleteEligibility.canDeletePermanently || canForceClearCustomer
+                      ? 'bg-rose-500/20 text-rose-400'
+                      : 'bg-amber-500/20 text-amber-400'
+                  }`}
+                >
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    {cardDeleteEligibility.canDeletePermanently
+                      ? `Permanently Delete ${deleteConfirmTarget.partyKind === 'customer' ? 'Customer' : 'Supplier'}?`
+                      : canForceClearCustomer
+                      ? 'Archive or Permanently Delete Customer'
+                      : 'Permanent Delete Blocked — Safe Archive'}
+                  </h3>
+                  {cardDeleteEligibility.canDeletePermanently ? (
+                    <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                      <strong>{deleteConfirmTarget.name}</strong> has no transaction history (no invoices, purchases, payments, returns, or advances). It will be permanently deleted.
+                    </p>
+                  ) : (
+                    <div className="text-xs text-slate-300 mt-1 space-y-1.5 leading-relaxed">
+                      <p>
+                        <strong>{deleteConfirmTarget.name}</strong> has leftover history/balances:
+                      </p>
+                      <ul className="list-disc pl-4 text-amber-300 space-y-0.5">
+                        {cardDeleteEligibility.reasons.map((r) => (
+                          <li key={r}>{r}</li>
+                        ))}
+                      </ul>
+                      <p className="text-slate-400">
+                        {canForceClearCustomer
+                          ? 'No invoices or repairs remain. You can safely Archive OR permanently delete the customer and clear their remaining advance/orphan payment entries.'
+                          : 'Safely archiving keeps all old invoices, reports, and ledger entries intact.'}
+                      </p>
+                    </div>
+                  )}
+                </div>
               </div>
-              <div>
-                <h3 className="text-sm font-bold text-white">
-                  {cardDeleteEligibility.canDeletePermanently
-                    ? `Permanently Delete ${deleteConfirmTarget.partyKind === 'customer' ? 'Customer' : 'Supplier'}?`
-                    : `Permanent Delete Blocked — Safe Archive`}
-                </h3>
-                {cardDeleteEligibility.canDeletePermanently ? (
-                  <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                    <strong>{deleteConfirmTarget.name}</strong> has no transaction history (no invoices, purchases, payments, returns, or advances). It will be permanently deleted.
-                  </p>
-                ) : (
-                  <div className="text-xs text-slate-300 mt-1 space-y-1.5 leading-relaxed">
-                    <p>
-                      <strong>{deleteConfirmTarget.name}</strong> has linked history and cannot be permanently deleted:
-                    </p>
-                    <ul className="list-disc pl-4 text-amber-300 space-y-0.5">
-                      {cardDeleteEligibility.reasons.map((r) => (
-                        <li key={r}>{r}</li>
-                      ))}
-                    </ul>
-                    <p className="text-slate-400">
-                      Safely archiving keeps all old invoices, reports, and ledger entries intact.
-                    </p>
-                  </div>
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteConfirmTarget(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700"
+                >
+                  Cancel
+                </button>
+                {canForceClearCustomer && (
+                  <button
+                    type="button"
+                    onClick={handleForceDeleteCustomer}
+                    className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-500 cursor-pointer"
+                  >
+                    Delete Permanently &amp; Clear
+                  </button>
+                )}
+                {(!cardDeleteEligibility.isArchived || cardDeleteEligibility.canDeletePermanently) && (
+                  <button
+                    type="button"
+                    onClick={handleConfirmDeleteOrArchive}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                      cardDeleteEligibility.canDeletePermanently
+                        ? 'text-white bg-rose-600 hover:bg-rose-500'
+                        : 'text-slate-950 bg-amber-400 hover:bg-amber-300'
+                    }`}
+                  >
+                    {cardDeleteEligibility.canDeletePermanently
+                      ? 'Delete Permanently'
+                      : canForceClearCustomer
+                      ? 'Archive Only'
+                      : 'Archive / Deactivate'}
+                  </button>
                 )}
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => setDeleteConfirmTarget(null)}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDeleteOrArchive}
-                className={`px-4 py-2 rounded-xl text-xs font-bold ${
-                  cardDeleteEligibility.canDeletePermanently
-                    ? 'text-white bg-rose-600 hover:bg-rose-500'
-                    : 'text-slate-950 bg-amber-400 hover:bg-amber-300'
-                }`}
-              >
-                {cardDeleteEligibility.canDeletePermanently ? 'Delete Permanently' : 'Archive / Deactivate'}
-              </button>
-            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

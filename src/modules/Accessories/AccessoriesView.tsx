@@ -19,6 +19,7 @@ import { AccessoryItem, AccessorySubCategory } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD } from '../../services/storage';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 interface AccessoriesViewProps {
   onNavigate?: (mod: any, tabOrId?: string) => void;
@@ -333,33 +334,43 @@ export const AccessoriesView: React.FC<AccessoriesViewProps> = ({ onNavigate }) 
                     </td>
                     <td className="p-3 text-slate-500 text-[11px]">{item.shelfLocation || 'Hooks'}</td>
                     <td className="p-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setRestockItem(item);
-                            setRestockQty(10);
+                      <div className="flex items-center justify-end">
+                        <PortalActionMenu
+                          buttonTitle="Accessory Actions (Restock, Edit, Delete)"
+                          header={{
+                            title: item.name,
+                            badge: `${item.stockQty} pcs`,
                           }}
-                          className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded-lg text-[11px] transition-colors"
-                        >
-                          + Restock
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openEdit(item)}
-                          className="p-1 text-slate-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                          title="Edit accessory & warranty"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteAccessory(item)}
-                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
-                          title="Delete accessory"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          items={[
+                            {
+                              id: 'restock',
+                              label: 'Restock Item',
+                              sublabel: 'Add incoming units',
+                              icon: <PackagePlus className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              onClick: () => {
+                                setRestockItem(item);
+                                setRestockQty(10);
+                              },
+                            },
+                            {
+                              id: 'edit',
+                              label: 'Edit Accessory',
+                              sublabel: 'Price, warranty & details',
+                              icon: <Edit2 className="w-3.5 h-3.5" />,
+                              tone: 'amber',
+                              onClick: () => openEdit(item),
+                            },
+                            {
+                              id: 'delete',
+                              label: 'Delete Accessory',
+                              icon: <Trash2 className="w-3.5 h-3.5" />,
+                              tone: 'rose',
+                              dividerBefore: true,
+                              onClick: () => handleDeleteAccessory(item),
+                            },
+                          ]}
+                        />
                       </div>
                     </td>
                   </tr>

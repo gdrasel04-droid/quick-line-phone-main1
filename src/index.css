@@ -159,17 +159,17 @@
     color: #0f172a !important;
   }
 
-  /* 80mm & 58mm Thermal Receipt physical printable boundary (70mm safe content inside 72mm head on 80mm roll) */
+  /* 80mm & 58mm Thermal Receipt physical printable boundary (67mm safe content inside 72mm printhead) */
   #printable-receipt.thermal-format {
-    min-width: 70mm !important;
+    min-width: 67mm !important;
     margin: 0 !important;
-    padding: 1mm 1.5mm !important;
+    padding: 1mm 2mm !important;
     box-sizing: border-box !important;
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
-    width: 70mm !important;
-    max-width: 70mm !important;
+    width: 67mm !important;
+    max-width: 67mm !important;
     overflow: hidden !important;
     color: #000000 !important;
     background: #ffffff !important;
@@ -229,26 +229,26 @@
   }
 
   #printable-receipt.thermal-format.roll-80mm {
-    width: 70mm !important;
-    max-width: 70mm !important;
-    min-width: 70mm !important;
+    width: 67mm !important;
+    max-width: 67mm !important;
+    min-width: 67mm !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
-    padding: 1mm 1.5mm !important;
+    padding: 1mm 2mm !important;
     margin: 0 !important;
     box-sizing: border-box !important;
     overflow: hidden !important;
   }
 
   #printable-receipt.thermal-format.roll-58mm {
-    width: 48mm !important;
-    max-width: 48mm !important;
-    min-width: 48mm !important;
+    width: 46mm !important;
+    max-width: 46mm !important;
+    min-width: 46mm !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
-    padding: 1mm 1mm !important;
+    padding: 1mm 1.5mm !important;
     margin: 0 !important;
     box-sizing: border-box !important;
     overflow: hidden !important;

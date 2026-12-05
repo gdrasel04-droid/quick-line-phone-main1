@@ -35,12 +35,13 @@ import {
   AlertCircle,
   Barcode,
   Download,
+  MessageCircle,
 } from 'lucide-react';
 import { RepairJob, RepairStatus, RepairPaymentStatus, PaymentMethod, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getRepairFinancials, isRepairRevenueRecognized } from '../../services/storage';
 import { downloadReportPdf, exportReportToExcel } from '../../utils/universalReportExporter';
-import { formatDateTime12h, getCurrentTime12h } from '../../utils/dateUtils';
+import { formatDateTime12h, getCurrentTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { SparePartsCatalogModal } from './components/SparePartsCatalogModal';
 import { isSparePartProduct } from '../Inventory/components/SparePartsView';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
@@ -49,6 +50,10 @@ import {
   getThermalDarknessConfig,
 } from '../../utils/thermalPrintService';
 import { getThermalLogoDimensions } from '../../utils/invoicePdfGenerator';
+import { executeOneClickWhatsAppSend } from '../../utils/whatsappInvoiceService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
+import { isDesktopApp } from '../../services/desktopBridgeService';
+import { PortalActionMenu } from '../../components/common/PortalActionMenu';
 
 interface RepairsViewProps {
   onNavigate?: (module: string, tab?: string) => void;
@@ -99,6 +104,49 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [printSlipFormat, setPrintSlipFormat] = useState<'a4' | 'thermal'>('a4');
   const [repairThermalRoll, setRepairThermalRoll] = useState<'80mm' | '58mm'>('80mm');
   const [repairLogoError, setRepairLogoError] = useState(false);
+  const [quickSendingRepairId, setQuickSendingRepairId] = useState<string | null>(null);
+
+  const handleQuickSentRepair = async (job: RepairJob) => {
+    if (quickSendingRepairId) return;
+    setQuickSendingRepairId(job.id);
+    try {
+      const resolvedShopId = job.shopId || state.activeShopId || 'branch_1';
+      const settings = storage.getShopSettings(resolvedShopId);
+      const customerInfo =
+        state.customers.find(
+          (c) =>
+            (job.customerId && c.id === job.customerId) ||
+            (job.customerPhone && c.phone === job.customerPhone)
+        ) || null;
+      const rawDate = job.completedDate || job.receivedDate || job.createdAt || new Date().toISOString();
+      const splitDt = splitDateTime12h(rawDate);
+      const payLabel = (job.paymentMethod || 'cash').replace(/_/g, ' ').toUpperCase();
+      const res = await executeOneClickWhatsAppSend({
+        repairTicket: job,
+        settings,
+        customerInfo,
+        customersList: state.customers,
+        format: 'a4',
+        invoiceDateTime: {
+          date: splitDt.date || '',
+          time: splitDt.time || '',
+          full: formatDateTime12h(rawDate),
+        },
+        paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+        shopId: resolvedShopId,
+        silentBackgroundOnly: isDesktopApp(),
+      });
+      if (res.status === 'sent') {
+        emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+      } else {
+        emitWhatsAppToast('error', res.errorMessage || 'WhatsApp Send Failed');
+      }
+    } catch {
+      emitWhatsAppToast('error', 'WhatsApp Send Failed');
+    } finally {
+      setQuickSendingRepairId(null);
+    }
+  };
 
   // Active fresh print ticket reference
   const activePrintTicket = printClaimModal
@@ -1052,75 +1100,84 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
                       <button
                         type="button"
-                        onClick={() => {
-                          const fin = getRepairFinancials(job);
-                          setSelectedTicket(job);
-                          setNewStatus(job.status);
-                          setNewPaymentStatus(fin.isReceived ? 'received' : fin.paymentStatus);
-                          setNewPaymentMethod(job.paymentMethod || 'cash');
-                          setNewCostParts(fin.partsCost.toString());
-                          setNewLaborCost(fin.laborCost.toString());
-                          setNewAdvancePaid(fin.advancePaid.toString());
-                          setTechnicianNotes(job.technicianNotes || '');
-                          setStatusUpdateModalOpen(true);
-                        }}
-                        className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 font-semibold rounded-lg text-[11px] transition-colors"
-                      >
-                        Status / Cost
-                      </button>
-
-                      {onNavigate && (
-                        <button
-                          type="button"
-                          onClick={() => onNavigate('barcode_generator', job.id)}
-                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors cursor-pointer"
-                          title="Generate & Print Repair Barcode Label"
-                        >
-                          <Barcode className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
                         onClick={() => setPrintClaimModal(job)}
-                        className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg"
+                        className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 border border-slate-200 bg-white rounded-lg cursor-pointer transition-colors"
                         title="Print Claim Slip"
                       >
                         <Printer className="w-3.5 h-3.5" />
                       </button>
 
-                      {job.status !== 'cancelled' ? (
-                        <button
-                          type="button"
-                          onClick={() => openCancelModal(job)}
-                          className="p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors"
-                          title="Cancel Repair (Keep in History)"
-                        >
-                          <Ban className="w-3.5 h-3.5" />
-                        </button>
-                      ) : (
-                        <span className="p-1.5 text-rose-300" title="Repair is Cancelled">
-                          <Ban className="w-3.5 h-3.5" />
-                        </span>
-                      )}
-
                       <button
                         type="button"
-                        disabled={!canDeleteTicket}
-                        onClick={() => openDeleteModal(job)}
-                        className={`p-1.5 rounded-lg transition-colors ${
-                          canDeleteTicket
-                            ? 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer'
-                            : 'text-slate-300 opacity-50 cursor-not-allowed'
-                        }`}
+                        onClick={() => void handleQuickSentRepair(job)}
+                        disabled={quickSendingRepairId === job.id}
+                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
                         title={
-                          canDeleteTicket
-                            ? 'Permanently Delete Ticket'
-                            : 'Delete permission required'
+                          job.customerPhone
+                            ? `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp to ${job.customerPhone}`
+                            : `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp`
                         }
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                        <span>{quickSendingRepairId === job.id ? 'Sending...' : 'Quick Sent'}</span>
                       </button>
+
+                      <PortalActionMenu
+                        buttonTitle="Repair Actions (Status/Cost, Barcode, Cancel, Delete)"
+                        header={{
+                          title: job.ticketNumber,
+                          badge: job.status.replace(/_/g, ' '),
+                        }}
+                        items={[
+                          {
+                            id: 'status_cost',
+                            label: 'Status / Cost Update',
+                            sublabel: 'Update progress, charges & payment',
+                            icon: <Wrench className="w-3.5 h-3.5" />,
+                            tone: 'purple',
+                            onClick: () => {
+                              const fin = getRepairFinancials(job);
+                              setSelectedTicket(job);
+                              setNewStatus(job.status);
+                              setNewPaymentStatus(fin.isReceived ? 'received' : fin.paymentStatus);
+                              setNewPaymentMethod(job.paymentMethod || 'cash');
+                              setNewCostParts(fin.partsCost.toString());
+                              setNewLaborCost(fin.laborCost.toString());
+                              setNewAdvancePaid(fin.advancePaid.toString());
+                              setTechnicianNotes(job.technicianNotes || '');
+                              setStatusUpdateModalOpen(true);
+                            },
+                          },
+                          {
+                            id: 'barcode',
+                            label: 'Generate Barcode Label',
+                            sublabel: 'Print repair tag label',
+                            icon: <Barcode className="w-3.5 h-3.5" />,
+                            tone: 'indigo',
+                            hidden: !onNavigate,
+                            onClick: () => onNavigate?.('barcode_generator', job.id),
+                          },
+                          {
+                            id: 'cancel_repair',
+                            label: job.status === 'cancelled' ? 'Already Cancelled' : 'Cancel Repair',
+                            sublabel: job.status === 'cancelled' ? 'Ticket is cancelled' : 'Keep in history as cancelled',
+                            icon: <Ban className="w-3.5 h-3.5" />,
+                            tone: 'amber',
+                            dividerBefore: true,
+                            disabled: job.status === 'cancelled',
+                            onClick: () => openCancelModal(job),
+                          },
+                          {
+                            id: 'delete_repair',
+                            label: 'Delete Ticket Permanently',
+                            sublabel: canDeleteTicket ? 'Remove ticket & restore parts' : 'Delete permission required',
+                            icon: <Trash2 className="w-3.5 h-3.5" />,
+                            tone: 'rose',
+                            disabled: !canDeleteTicket,
+                            onClick: () => openDeleteModal(job),
+                          },
+                        ]}
+                      />
                     </div>
                   </td>
                 </tr>
@@ -2400,14 +2457,14 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
               }, 1000);
             };
 
-            const safeRepairMm = is58mmRoll ? '48mm' : '70mm';
+            const safeRepairMm = is58mmRoll ? '46mm' : '67mm';
             const repairPrintCss =
               printSlipFormat === 'thermal'
                 ? `@media print {
-                    @page { size: ${rollMm} auto !important; margin: 0mm !important; }
+                    @page { size: ${rollMm} 297mm !important; margin: 0mm !important; }
                     html, body {
-                      width: ${safeRepairMm} !important;
-                      max-width: ${safeRepairMm} !important;
+                      width: 100% !important;
+                      max-width: 100% !important;
                       height: auto !important;
                       min-height: 0 !important;
                       max-height: none !important;
@@ -2424,7 +2481,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       min-height: 0 !important;
                       max-height: none !important;
                       margin: 0mm !important;
-                      padding: 1mm ${is58mmRoll ? '1mm' : '1.5mm'} !important;
+                      padding: 1mm ${is58mmRoll ? '1.5mm' : '2mm'} !important;
                       box-sizing: border-box !important;
                       overflow: hidden !important;
                     }
@@ -2506,6 +2563,19 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                             Thermal 58mm
                           </button>
                         </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickSentRepair(activePrintTicket)}
+                          disabled={quickSendingRepairId === activePrintTicket.id}
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          title="Send Repair Invoice PNG via WhatsApp"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                          <span>
+                            {quickSendingRepairId === activePrintTicket.id ? 'Sending...' : 'Quick Sent (PNG)'}
+                          </span>
+                        </button>
 
                         <button
                           type="button"

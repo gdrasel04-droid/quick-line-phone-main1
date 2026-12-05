@@ -159,7 +159,7 @@ async function resolveTargetPrinterName(requestedName, category) {
   }
 }
 
-async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, color }) {
+async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, color, dpi }) {
   const printWin = new BrowserWindow({
     show: false,
     width: 800,
@@ -179,7 +179,9 @@ async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, col
         silent: true,
         printBackground: true,
         color: Boolean(color),
-        margins: { marginType: 'none' },
+        margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
+        scaleFactor: 100,
+        ...(dpi ? { dpi } : {}),
         ...(deviceName ? { deviceName } : {}),
         ...(pageSizeMicrons ? { pageSize: pageSizeMicrons } : {}),
       };
@@ -202,7 +204,7 @@ async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, col
   }
 }
 
-async function printCurrentWindowSilently({ deviceName, pageSizeMicrons, color }) {
+async function printCurrentWindowSilently({ deviceName, pageSizeMicrons, color, dpi }) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return { success: false, error: 'Main window is not active.' };
   }
@@ -211,7 +213,9 @@ async function printCurrentWindowSilently({ deviceName, pageSizeMicrons, color }
       silent: true,
       printBackground: true,
       color: Boolean(color),
-      margins: { marginType: 'none' },
+      margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
+      scaleFactor: 100,
+      ...(dpi ? { dpi } : {}),
       ...(deviceName ? { deviceName } : {}),
       ...(pageSizeMicrons ? { pageSize: pageSizeMicrons } : {}),
     };
@@ -456,22 +460,27 @@ if (!gotSingleLock) {
         payload.deviceName || payload.printerName,
         'thermal'
       );
+      const widthMm = Number(payload.paperWidthMm) || 80;
+      const heightMm = Math.max(297, Number(payload.paperHeightMm) || 297);
       const pageSizeMicrons = payload.pageSize || {
-        width: (Number(payload.paperWidthMm) || 80) * 1000,
-        height: 297000,
+        width: Math.round(widthMm * 1000),
+        height: Math.round(heightMm * 1000),
       };
+      const dpi = payload.dpi || { horizontal: 203, vertical: 203 };
       if (payload.htmlContent) {
         return await printHtmlSilently({
           htmlContent: payload.htmlContent,
           deviceName,
           pageSizeMicrons,
           color: false,
+          dpi,
         });
       }
       return await printCurrentWindowSilently({
         deviceName,
         pageSizeMicrons,
         color: false,
+        dpi,
       });
     });
 
