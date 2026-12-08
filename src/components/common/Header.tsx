@@ -290,6 +290,8 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'bg-blue-50 text-blue-800 border-blue-200 hover:bg-blue-100 animate-pulse'
                     : sync.pendingQueueCount > 0
                     ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                    : sync.isSleeping
+                    ? 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
                     : isAuthenticated
                     ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                     : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
@@ -303,6 +305,8 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'Syncing changes with Firebase Firestore...'
                     : sync.pendingQueueCount > 0
                     ? `${sync.pendingQueueCount} pending change(s) queued for Firebase sync`
+                    : sync.isSleeping
+                    ? 'Tab auto-slept after 2 minutes of inactivity to save cloud reads'
                     : isAuthenticated
                     ? `Firebase Connected: ${firebaseUser?.email} • Sync ready`
                     : 'Firebase Auth: Click to Sign In'
@@ -317,7 +321,11 @@ export const Header: React.FC<HeaderProps> = ({
                 ) : (
                   <Shield
                     className={`w-3.5 h-3.5 ${
-                      isAuthenticated ? 'text-emerald-600' : 'text-slate-400'
+                      sync.isSleeping
+                        ? 'text-slate-400'
+                        : isAuthenticated
+                        ? 'text-emerald-600'
+                        : 'text-slate-400'
                     }`}
                   />
                 )}
@@ -332,6 +340,8 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'Syncing...'
                     : sync.pendingQueueCount > 0
                     ? `Queued (${sync.pendingQueueCount})`
+                    : sync.isSleeping
+                    ? 'Sleep Mode'
                     : isAuthenticated
                     ? 'Firebase Active'
                     : 'Firebase Login'}

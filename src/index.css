@@ -159,17 +159,17 @@
     color: #0f172a !important;
   }
 
-  /* 80mm & 58mm Thermal Receipt physical printable boundary (67mm safe content inside 72mm printhead) */
+  /* 80mm & 58mm Thermal Receipt physical printable boundary (68mm safe content centered inside 72mm printhead) */
   #printable-receipt.thermal-format {
-    min-width: 67mm !important;
-    margin: 0 !important;
-    padding: 1mm 2mm !important;
+    min-width: 68mm !important;
+    margin: 0 auto !important;
+    padding: 1mm 1mm !important;
     box-sizing: border-box !important;
     box-shadow: none !important;
     border: none !important;
     border-radius: 0 !important;
-    width: 67mm !important;
-    max-width: 67mm !important;
+    width: 68mm !important;
+    max-width: 68mm !important;
     overflow: hidden !important;
     color: #000000 !important;
     background: #ffffff !important;
@@ -229,27 +229,27 @@
   }
 
   #printable-receipt.thermal-format.roll-80mm {
-    width: 67mm !important;
-    max-width: 67mm !important;
-    min-width: 67mm !important;
+    width: 68mm !important;
+    max-width: 68mm !important;
+    min-width: 68mm !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
-    padding: 1mm 2mm !important;
-    margin: 0 !important;
+    padding: 1mm 1mm !important;
+    margin: 0 auto !important;
     box-sizing: border-box !important;
     overflow: hidden !important;
   }
 
   #printable-receipt.thermal-format.roll-58mm {
-    width: 46mm !important;
-    max-width: 46mm !important;
-    min-width: 46mm !important;
+    width: 45mm !important;
+    max-width: 45mm !important;
+    min-width: 45mm !important;
     height: auto !important;
     min-height: 0 !important;
     max-height: none !important;
-    padding: 1mm 1.5mm !important;
-    margin: 0 !important;
+    padding: 1mm 1mm !important;
+    margin: 0 auto !important;
     box-sizing: border-box !important;
     overflow: hidden !important;
   }
@@ -327,18 +327,20 @@
   box-sizing: border-box !important;
 }
 
-#printable-receipt.thermal-format.roll-80mm {
-  width: 80mm !important;
-  max-width: 80mm !important;
-  min-width: 80mm !important;
-  box-sizing: border-box !important;
-}
+@media screen {
+  #printable-receipt.thermal-format.roll-80mm {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    min-width: 80mm !important;
+    box-sizing: border-box !important;
+  }
 
-#printable-receipt.thermal-format.roll-58mm {
-  width: 58mm !important;
-  max-width: 58mm !important;
-  min-width: 58mm !important;
-  box-sizing: border-box !important;
+  #printable-receipt.thermal-format.roll-58mm {
+    width: 58mm !important;
+    max-width: 58mm !important;
+    min-width: 58mm !important;
+    box-sizing: border-box !important;
+  }
 }
 
 #printable-receipt.thermal-format * {

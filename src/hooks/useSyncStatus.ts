@@ -12,7 +12,7 @@ export function useSyncStatus() {
   }, []);
 
   const triggerManualSync = () => {
-    return syncService.syncWithFirebase({ forcePull: true });
+    return syncService.syncWithFirebase({ forcePull: true, manualUserTrigger: true });
   };
 
   return {

@@ -68,7 +68,7 @@ import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
 import { ReadOnlyShopLicenseCard } from '../../components/common/ReadOnlyShopLicenseCard';
 import { AiModelSettingsPanel } from '../QuickPurchase/components/AiModelSettingsPanel';
 import { normalizeAiExtractionSettings } from '../../utils/aiExtractionModels';
-import type { AiExtractionSettings } from '../../types';
+import type { AiExtractionSettings, StoreSettings } from '../../types';
 import {
   getInvoiceThemePalette,
   getThermalLogoDimensions,
@@ -90,13 +90,17 @@ import {
 import {
   COMMON_THERMAL_80MM_PRINTERS,
   COMMON_BARCODE_LABEL_PRINTERS,
+  COMMON_A4_PRINTERS,
   DEFAULT_THERMAL_PRINTER,
   DEFAULT_BARCODE_PRINTER,
   DEFAULT_A4_PRINTER,
   getSavedThermalPrinter,
   getSavedBarcodePrinter,
+  getSavedA4Printer,
   savePrinterSelectionsToStorage,
-  detectSystemPrinters,
+  syncLocalPrintersWithSystem,
+  executeTestPrinterJob,
+  getCachedDetectedPrinters,
   hasDirectDesktopPrintBridge,
   isBarcodePrinterName,
   isThermalReceiptPrinterName,
@@ -116,6 +120,42 @@ export const SettingsView: React.FC = () => {
       : (activeShopId || shops[0]?.id || '');
 
   const [selectedShopId, setSelectedShopId] = useState<string>(defaultShopId);
+  const selectedShopIdRef = useRef<string>(selectedShopId);
+  selectedShopIdRef.current = selectedShopId;
+  const pendingDebouncedSettingsRef = useRef<Partial<StoreSettings>>({});
+  const settingsDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushDebouncedSettingsUpdate = () => {
+    if (settingsDebounceTimerRef.current) {
+      clearTimeout(settingsDebounceTimerRef.current);
+      settingsDebounceTimerRef.current = null;
+    }
+    const patch = pendingDebouncedSettingsRef.current;
+    if (Object.keys(patch).length > 0) {
+      pendingDebouncedSettingsRef.current = {};
+      storage.updateSettings(patch, selectedShopIdRef.current);
+    }
+  };
+
+  const scheduleDebouncedSettingsUpdate = (patch: Partial<StoreSettings>, delayMs: number = 700) => {
+    pendingDebouncedSettingsRef.current = {
+      ...pendingDebouncedSettingsRef.current,
+      ...patch,
+    };
+    if (settingsDebounceTimerRef.current) {
+      clearTimeout(settingsDebounceTimerRef.current);
+    }
+    settingsDebounceTimerRef.current = setTimeout(() => {
+      flushDebouncedSettingsUpdate();
+    }, delayMs);
+  };
+
+  useEffect(() => {
+    return () => {
+      flushDebouncedSettingsUpdate();
+    };
+  }, []);
+
   const currentShop = shops.find((s) => s.id === selectedShopId) || shops.find((s) => s.isMain) || shops[0];
   const isMainShop = Boolean(currentShop?.isMain) || selectedShopId === 'branch_1';
   const initialConfig = storage.getShopSettings(selectedShopId || undefined);
@@ -252,7 +292,7 @@ export const SettingsView: React.FC = () => {
     initialConfig.benefitPayIban || ''
   );
   const [thermalWidth, setThermalWidth] = useState<'80mm' | '58mm' | 'a4'>(
-    initialConfig.thermalWidth || '80mm'
+    initialConfig.thermalWidth === 'a4' ? 'a4' : '80mm'
   );
   const [invoiceTheme, setInvoiceTheme] = useState<InvoiceThemeOption>(
     (initialConfig.invoiceTheme as InvoiceThemeOption) || 'green'
@@ -303,8 +343,8 @@ export const SettingsView: React.FC = () => {
   const [barcodePrinterName, setBarcodePrinterName] = useState<string>(() =>
     getSavedBarcodePrinter(initialConfig)
   );
-  const [a4PrinterName, setA4PrinterName] = useState<string>(
-    initialConfig.a4PrinterName || DEFAULT_A4_PRINTER
+  const [a4PrinterName, setA4PrinterName] = useState<string>(() =>
+    getSavedA4Printer(initialConfig)
   );
   const [directThermalPrint, setDirectThermalPrint] = useState<boolean>(
     initialConfig.directThermalPrint !== false
@@ -312,7 +352,10 @@ export const SettingsView: React.FC = () => {
   const [directBarcodePrint, setDirectBarcodePrint] = useState<boolean>(
     initialConfig.directBarcodePrint !== false
   );
-  const [detectedPrinters, setDetectedPrinters] = useState<PrinterDeviceOption[]>([]);
+  const [detectedPrinters, setDetectedPrinters] = useState<PrinterDeviceOption[]>(() =>
+    getCachedDetectedPrinters()
+  );
+  const [detectingPrinters, setDetectingPrinters] = useState(false);
   const [printerError, setPrinterError] = useState<string | null>(null);
   const [printerSavedMessage, setPrinterSavedMessage] = useState<string | null>(null);
 
@@ -501,14 +544,79 @@ export const SettingsView: React.FC = () => {
     }
   };
 
-  // Detect OS / Electron / Nativefier printers if available
-  const handleRefreshPrinters = async () => {
-    const found = await detectSystemPrinters();
-    setDetectedPrinters(found);
+  // Detect OS / Electron / Desktop printers and auto-bind per-PC if needed
+  const handleRefreshPrinters = async (forceAutoBind = false, silentBoot = false) => {
+    setDetectingPrinters(true);
+    setPrinterError(null);
+    try {
+      const result = await syncLocalPrintersWithSystem({
+        settings: storage.getShopSettings(selectedShopId),
+        forceAutoBind,
+      });
+      setDetectedPrinters(result.detectedPrinters);
+
+      if (result.updatedSlots.length > 0 || forceAutoBind) {
+        setThermalPrinterName(result.resolved.thermalPrinter);
+        setBarcodePrinterName(result.resolved.barcodePrinter);
+        setA4PrinterName(result.resolved.a4Printer);
+      }
+
+      if (!silentBoot) {
+        if (result.detectedPrinters.length > 0) {
+          const boundNames = [
+            result.matched.thermalPrinter ? `Thermal: ${result.matched.thermalPrinter}` : null,
+            result.matched.barcodePrinter ? `Barcode: ${result.matched.barcodePrinter}` : null,
+            result.matched.a4Printer ? `A4: ${result.matched.a4Printer}` : null,
+          ].filter(Boolean);
+          setPrinterSavedMessage(
+            `Detected ${result.detectedPrinters.length} printer(s) on this PC.${
+              boundNames.length > 0
+                ? ` Auto-matched → ${boundNames.join(' • ')}`
+                : ' Select your installed printer queues below.'
+            }`
+          );
+          setTimeout(() => setPrinterSavedMessage(null), 5000);
+        } else {
+          setPrinterSavedMessage(
+            hasDirectDesktopPrintBridge()
+              ? 'No OS printers returned. Check Windows Printers & Scanners and click Detect again.'
+              : 'Browser preview mode: select your printer brand below or use the Desktop App (.exe) for automatic Windows printer detection.'
+          );
+          setTimeout(() => setPrinterSavedMessage(null), 5000);
+        }
+      }
+    } finally {
+      setDetectingPrinters(false);
+    }
+  };
+
+  const handleTestPrinter = async (type: 'thermal' | 'barcode' | 'a4') => {
+    setPrinterError(null);
+    const queue =
+      type === 'thermal'
+        ? thermalPrinterName
+        : type === 'barcode'
+        ? barcodePrinterName
+        : a4PrinterName;
+    const res = await executeTestPrinterJob({
+      type,
+      printerName: queue,
+      shopName: shopName || currentShop?.name || 'QUICK BILL POS',
+    });
+    if (res.success) {
+      setPrinterSavedMessage(
+        `Test ${type.toUpperCase()} page sent to "${res.printerName}" (${
+          res.method === 'direct_desktop' ? 'Silent Direct Print' : 'Browser Print Dialog'
+        }).`
+      );
+      setTimeout(() => setPrinterSavedMessage(null), 4500);
+    } else {
+      setPrinterError(res.error || `Failed to send ${type.toUpperCase()} test print to "${queue}".`);
+    }
   };
 
   useEffect(() => {
-    handleRefreshPrinters();
+    void handleRefreshPrinters(false, true);
   }, []);
 
   // Track settings version for selectedShopId so real-time cloud updates reload form without manual refresh
@@ -556,7 +664,7 @@ export const SettingsView: React.FC = () => {
     setInvoiceFooter(config.invoiceFooter ?? config.receiptFooterText ?? '');
     setInvoiceTermsAndConditions(config.invoiceTermsAndConditions ?? '');
     setBenefitPayIban(config.benefitPayIban || '');
-    setThermalWidth(config.thermalWidth || '80mm');
+    setThermalWidth(config.thermalWidth === 'a4' ? 'a4' : '80mm');
     setInvoiceTheme((config.invoiceTheme as InvoiceThemeOption) || 'green');
     setThermalLogoSize((config.thermalLogoSize as ThermalLogoSizeOption) || 'medium');
     setThermalLogoCustomWidthMm(config.thermalLogoCustomWidthMm || 44);
@@ -577,7 +685,7 @@ export const SettingsView: React.FC = () => {
     );
     setThermalPrinterName(getSavedThermalPrinter(config));
     setBarcodePrinterName(getSavedBarcodePrinter(config));
-    setA4PrinterName(config.a4PrinterName || DEFAULT_A4_PRINTER);
+    setA4PrinterName(getSavedA4Printer(config));
     setDirectThermalPrint(config.directThermalPrint !== false);
     setDirectBarcodePrint(config.directBarcodePrint !== false);
     setWhatsappApiEnabled(Boolean(config.whatsappApiEnabled));
@@ -2446,20 +2554,22 @@ export const SettingsView: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200">
                 {hasDirectDesktopPrintBridge()
-                  ? 'Direct Desktop Print Active'
-                  : 'Native 80mm Print Spooler Ready'}
+                  ? `Direct Desktop Print Active${detectedPrinters.length > 0 ? ` (${detectedPrinters.length} OS)` : ''}`
+                  : 'Native Print Spooler Ready'}
               </span>
               <button
                 type="button"
-                onClick={handleRefreshPrinters}
-                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Scan for connected system printers"
+                id="btn-auto-detect-printers"
+                disabled={detectingPrinters}
+                onClick={() => handleRefreshPrinters(true, false)}
+                className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="Scan connected Windows/OS printers on this PC and auto-bind Thermal, Barcode & A4 printers"
               >
-                <RefreshCw className="w-3 h-3" />
-                <span>Detect Printers</span>
+                <RefreshCw className={`w-3 h-3 ${detectingPrinters ? 'animate-spin' : ''}`} />
+                <span>{detectingPrinters ? 'Scanning...' : 'Auto-Detect & Bind Printers'}</span>
               </button>
             </div>
           </div>
@@ -2478,20 +2588,109 @@ export const SettingsView: React.FC = () => {
             </div>
           )}
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            {/* A. 80mm Thermal Receipt Printer (Used by Sale & Print) */}
+          {/* Default Sale Auto-Print Format Switch (Thermal 80mm vs A4 Full Page) */}
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-bold text-slate-900">
+                  Invoice Print Mode (Sale &amp; Print / Ctrl+P Auto-Routing)
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Choose whether <strong>Sale &amp; Print</strong> and <strong>Ctrl+P</strong> automatically print to <strong>80mm Thermal Roll</strong> (silent backend print) or <strong>Full Page A4 Sheet</strong>.
+                </p>
+              </div>
+              <span className="text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full bg-white border border-slate-300 text-slate-800">
+                Active: {thermalWidth === 'a4' ? 'Full Page A4' : 'Thermal 80mm'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                id="btn-print-mode-thermal"
+                onClick={() => {
+                  setThermalWidth('80mm');
+                  if (canModifySettings) {
+                    storage.updateSettings({ thermalWidth: '80mm' }, selectedShopId);
+                    setPrinterSavedMessage('Default Print Mode set to Thermal 80mm (Backend Silent Auto-Print).');
+                    setTimeout(() => setPrinterSavedMessage(null), 3500);
+                  }
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                  thermalWidth !== 'a4'
+                    ? 'border-blue-600 bg-white ring-2 ring-blue-500/20 shadow-2xs'
+                    : 'border-slate-200 bg-white/70 hover:bg-white'
+                }`}
+              >
+                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${thermalWidth !== 'a4' ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                  <Receipt className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <span>Thermal 80mm Receipt</span>
+                    {thermalWidth !== 'a4' && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-bold">Selected</span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-slate-500 mt-0.5">
+                    Backend silent auto-print to your connected 80mm POS printer (any brand).
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                id="btn-print-mode-a4"
+                onClick={() => {
+                  setThermalWidth('a4');
+                  if (canModifySettings) {
+                    storage.updateSettings({ thermalWidth: 'a4' }, selectedShopId);
+                    setPrinterSavedMessage('Default Print Mode set to Full Page A4 Invoice.');
+                    setTimeout(() => setPrinterSavedMessage(null), 3500);
+                  }
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                  thermalWidth === 'a4'
+                    ? 'border-emerald-600 bg-white ring-2 ring-emerald-500/20 shadow-2xs'
+                    : 'border-slate-200 bg-white/70 hover:bg-white'
+                }`}
+              >
+                <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${thermalWidth === 'a4' ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                  <FileText className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <span>Full Page A4 Invoice</span>
+                    {thermalWidth === 'a4' && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">Selected</span>
+                    )}
+                  </div>
+                  <div className="text-[10.5px] text-slate-500 mt-0.5">
+                    Sale &amp; Print and Ctrl+P automatically print full-page A4 VAT invoices.
+                  </div>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            {/* A. 80mm Thermal Receipt Printer */}
             <div className="p-4 rounded-xl bg-blue-50/50 border border-blue-200/80 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="select-thermal-printer"
                   className="font-bold text-slate-900 flex items-center gap-1.5"
                 >
-                  <Printer className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Default 80mm Thermal Receipt Printer *</span>
+                  <Printer className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span>80mm Thermal Printer</span>
                 </label>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-600 text-white">
-                  80mm POS Roll
-                </span>
+                <button
+                  type="button"
+                  onClick={() => handleTestPrinter('thermal')}
+                  className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white cursor-pointer shrink-0"
+                >
+                  Test Print
+                </button>
               </div>
 
               <select
@@ -2519,7 +2718,7 @@ export const SettingsView: React.FC = () => {
                 className="w-full px-3 py-2 border border-blue-300 rounded-xl text-slate-900 bg-white font-semibold focus:outline-hidden focus:border-blue-600"
               >
                 {detectedPrinters.length > 0 && (
-                  <optgroup label="Detected System Printers">
+                  <optgroup label="Detected Printers on This PC">
                     {detectedPrinters
                       .filter((p) => !isBarcodePrinterName(p.name, barcodePrinterName))
                       .map((p) => (
@@ -2529,19 +2728,19 @@ export const SettingsView: React.FC = () => {
                       ))}
                   </optgroup>
                 )}
-                <optgroup label="80mm POS Thermal Receipt Printers">
+                <optgroup label="Any 80mm POS Thermal Printer Brand">
                   {COMMON_THERMAL_80MM_PRINTERS.map((p) => (
                     <option key={p.name} value={p.name}>
                       {p.label}
                     </option>
                   ))}
                 </optgroup>
-                <option value="__custom__">Custom / Installed OS Thermal Printer Queue...</option>
+                <option value="__custom__">Custom Windows / OS Queue Name...</option>
               </select>
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Saved Thermal Printer Queue Name (Persisted Across Restart):
+                  Active Queue Name (This PC):
                 </label>
                 <input
                   id="input-thermal-printer-name"
@@ -2551,29 +2750,33 @@ export const SettingsView: React.FC = () => {
                     setThermalPrinterName(e.target.value);
                     setPrinterError(null);
                   }}
-                  placeholder="e.g. Gainscha GA-E200I"
+                  placeholder="e.g. POS80 Printer / EPSON TM-T20III"
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-hidden focus:border-blue-600"
                 />
               </div>
 
               <p className="text-[10px] text-slate-600 leading-relaxed">
-                Used automatically when clicking <strong>Sale &amp; Print</strong> or pressing <strong>Ctrl + P</strong> on an active/completed Sale. Never sends thermal receipts to the Barcode Printer.
+                Works with Gainscha, POS80, Epson, Xprinter, Rongta, Star, Bixolon, Citizen, HPRT &amp; more.
               </p>
             </div>
 
-            {/* B. Barcode Label Printer (Stored Separately from Thermal Receipt Printer) */}
+            {/* B. Dedicated Barcode Label Printer */}
             <div className="p-4 rounded-xl bg-purple-50/50 border border-purple-200/80 space-y-2.5">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <label
                   htmlFor="select-barcode-printer"
                   className="font-bold text-slate-900 flex items-center gap-1.5"
                 >
-                  <Barcode className="w-3.5 h-3.5 text-purple-600" />
-                  <span>Dedicated Barcode Label Printer *</span>
+                  <Barcode className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                  <span>Barcode Label Printer</span>
                 </label>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-600 text-white">
-                  Zebra / Sticker Labels
-                </span>
+                <button
+                  type="button"
+                  onClick={() => handleTestPrinter('barcode')}
+                  className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white cursor-pointer shrink-0"
+                >
+                  Test Print
+                </button>
               </div>
 
               <select
@@ -2601,7 +2804,7 @@ export const SettingsView: React.FC = () => {
                 className="w-full px-3 py-2 border border-purple-300 rounded-xl text-slate-900 bg-white font-semibold focus:outline-hidden focus:border-purple-600"
               >
                 {detectedPrinters.length > 0 && (
-                  <optgroup label="Detected System Printers">
+                  <optgroup label="Detected Printers on This PC">
                     {detectedPrinters
                       .filter((p) => !isThermalReceiptPrinterName(p.name, thermalPrinterName))
                       .map((p) => (
@@ -2611,19 +2814,19 @@ export const SettingsView: React.FC = () => {
                       ))}
                   </optgroup>
                 )}
-                <optgroup label="Barcode Sticker / Label Printers (Zebra, Xprinter, TSC)">
+                <optgroup label="Any Barcode Sticker Printer Brand">
                   {COMMON_BARCODE_LABEL_PRINTERS.map((p) => (
                     <option key={p.name} value={p.name}>
                       {p.label}
                     </option>
                   ))}
                 </optgroup>
-                <option value="__custom__">Custom / Installed Barcode Label Queue...</option>
+                <option value="__custom__">Custom Barcode Label Queue...</option>
               </select>
 
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  Saved Barcode Printer Queue Name (Stored Separately):
+                  Active Queue Name (This PC):
                 </label>
                 <input
                   id="input-barcode-printer-name"
@@ -2633,26 +2836,107 @@ export const SettingsView: React.FC = () => {
                     setBarcodePrinterName(e.target.value);
                     setPrinterError(null);
                   }}
-                  placeholder="e.g. Zebra ZD220 / GK420t Label Printer"
+                  placeholder="e.g. ZDesigner ZD220 / Xprinter XP-365B / TSC"
                   className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-hidden focus:border-purple-600"
                 />
               </div>
 
               <p className="text-[10px] text-slate-600 leading-relaxed">
-                Used exclusively by the <strong>Barcode Generator</strong> for single &amp; bulk barcode labels (e.g. 50mm × 25mm). Never uses the Thermal Printer.
+                Stored separately from Receipt Printer. Used by Barcode Generator &amp; Purchase Labels.
+              </p>
+            </div>
+
+            {/* C. Standard A4 Invoice Printer */}
+            <div className="p-4 rounded-xl bg-emerald-50/50 border border-emerald-200/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="select-a4-printer"
+                  className="font-bold text-slate-900 flex items-center gap-1.5"
+                >
+                  <FileText className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>Standard A4 Printer</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => handleTestPrinter('a4')}
+                  className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer shrink-0"
+                >
+                  Test Print
+                </button>
+              </div>
+
+              <select
+                id="select-a4-printer"
+                value={
+                  COMMON_A4_PRINTERS.some((p) => p.name === a4PrinterName) ||
+                  detectedPrinters.some((p) => p.name === a4PrinterName)
+                    ? a4PrinterName
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val !== '__custom__') {
+                    setA4PrinterName(val);
+                    setPrinterError(null);
+                    persistPrintersImmediately(
+                      thermalPrinterName,
+                      barcodePrinterName,
+                      val,
+                      directThermalPrint,
+                      directBarcodePrint
+                    );
+                  }
+                }}
+                className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-slate-900 bg-white font-semibold focus:outline-hidden focus:border-emerald-600"
+              >
+                {detectedPrinters.length > 0 && (
+                  <optgroup label="Detected Printers on This PC">
+                    {detectedPrinters.map((p) => (
+                      <option key={`det-a4-${p.name}`} value={p.name}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                <optgroup label="Standard A4 Laser / Inkjet Printers">
+                  {COMMON_A4_PRINTERS.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <option value="__custom__">Custom A4 Printer Queue...</option>
+              </select>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                  Active Queue Name (This PC):
+                </label>
+                <input
+                  id="input-a4-printer-name"
+                  type="text"
+                  value={a4PrinterName}
+                  onChange={(e) => setA4PrinterName(e.target.value)}
+                  placeholder="e.g. HP LaserJet / Canon / Epson EcoTank"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-hidden focus:border-emerald-600"
+                />
+              </div>
+
+              <p className="text-[10px] text-slate-600 leading-relaxed">
+                Used automatically when <strong>Full Page A4 Invoice</strong> mode is selected.
               </p>
             </div>
           </div>
 
-          {/* Direct Print Toggles & A4 Printer Row */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2 border-t border-slate-100 text-xs">
+          {/* Direct Print Toggles */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100 text-xs">
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-3">
               <div>
                 <div className="font-bold text-slate-900">
-                  Direct Thermal Print on &ldquo;Sale &amp; Print&rdquo;
+                  Direct Silent Print on &ldquo;Sale &amp; Print&rdquo; (Thermal / A4)
                 </div>
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  Sends 80mm receipt directly to saved Thermal Printer when supported.
+                  Sends invoice directly to your selected Thermal or A4 printer silently in Desktop mode.
                 </p>
               </div>
               <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -2672,7 +2956,7 @@ export const SettingsView: React.FC = () => {
                   Direct Barcode Print to Zebra / Label Printer
                 </div>
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  Sends single &amp; bulk barcode labels directly to saved Barcode Printer when supported.
+                  Sends single &amp; bulk barcode labels silently to your saved Barcode Printer when supported.
                 </p>
               </div>
               <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -2685,26 +2969,14 @@ export const SettingsView: React.FC = () => {
                 <div className="w-10 h-5 bg-slate-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-600"></div>
               </label>
             </div>
-
-            <div>
-              <label className="block font-semibold text-slate-700 mb-1">
-                Standard A4 Invoice Printer (Separate from Thermal POS)
-              </label>
-              <input
-                type="text"
-                value={a4PrinterName}
-                onChange={(e) => setA4PrinterName(e.target.value)}
-                placeholder="e.g. HP LaserJet Pro A4"
-                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono text-slate-800 focus:outline-hidden focus:border-blue-500"
-              />
-            </div>
           </div>
 
           {/* Dedicated Save Printer Settings Footer */}
           <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-xs">
             <div className="text-[11px] text-slate-500 font-mono">
-              Active Routing: <strong className="text-blue-700">80mm Receipt → {thermalPrinterName || DEFAULT_THERMAL_PRINTER}</strong>{' '}
-              | <strong className="text-purple-700">Barcode Labels → {barcodePrinterName || DEFAULT_BARCODE_PRINTER}</strong>
+              Routing: <strong className="text-blue-700">80mm → {thermalPrinterName || DEFAULT_THERMAL_PRINTER}</strong>{' '}
+              | <strong className="text-purple-700">Barcode → {barcodePrinterName || DEFAULT_BARCODE_PRINTER}</strong>{' '}
+              | <strong className="text-emerald-700">A4 → {a4PrinterName || DEFAULT_A4_PRINTER}</strong>
             </div>
 
             <button
@@ -2874,7 +3146,7 @@ export const SettingsView: React.FC = () => {
                 <Maximize2 className="w-4 h-4 text-blue-600" />
                 <div>
                   <span className="font-bold text-slate-900 block">
-                    Thermal Receipt Logo Size (80mm / 58mm Thermal Print Only)
+                    Thermal Receipt Logo Size (80mm Thermal Print Only)
                   </span>
                   <span className="text-[11px] text-slate-500">
                     Controls the size of your saved shop logo on Thermal Receipts without altering your stored logo or A4 layout.
@@ -2974,12 +3246,14 @@ export const SettingsView: React.FC = () => {
                       onChange={(e) => {
                         const w = Math.min(72, Math.max(12, Number(e.target.value) || 44));
                         setThermalLogoCustomWidthMm(w);
-                        storage.updateSettings({
+                        scheduleDebouncedSettingsUpdate({
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm: w,
                           thermalLogoCustomHeightMm,
-                        }, selectedShopId);
+                        });
                       }}
+                      onPointerUp={() => flushDebouncedSettingsUpdate()}
+                      onKeyUp={() => flushDebouncedSettingsUpdate()}
                       className="flex-1 accent-blue-600 cursor-pointer"
                     />
                     <input
@@ -2991,12 +3265,13 @@ export const SettingsView: React.FC = () => {
                       onChange={(e) => {
                         const w = Math.min(72, Math.max(12, Number(e.target.value) || 44));
                         setThermalLogoCustomWidthMm(w);
-                        storage.updateSettings({
+                        scheduleDebouncedSettingsUpdate({
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm: w,
                           thermalLogoCustomHeightMm,
-                        }, selectedShopId);
+                        });
                       }}
+                      onBlur={() => flushDebouncedSettingsUpdate()}
                       className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                     />
                   </div>
@@ -3016,12 +3291,14 @@ export const SettingsView: React.FC = () => {
                       onChange={(e) => {
                         const h = Math.min(45, Math.max(6, Number(e.target.value) || 18));
                         setThermalLogoCustomHeightMm(h);
-                        storage.updateSettings({
+                        scheduleDebouncedSettingsUpdate({
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm,
                           thermalLogoCustomHeightMm: h,
-                        }, selectedShopId);
+                        });
                       }}
+                      onPointerUp={() => flushDebouncedSettingsUpdate()}
+                      onKeyUp={() => flushDebouncedSettingsUpdate()}
                       className="flex-1 accent-blue-600 cursor-pointer"
                     />
                     <input
@@ -3033,12 +3310,13 @@ export const SettingsView: React.FC = () => {
                       onChange={(e) => {
                         const h = Math.min(45, Math.max(6, Number(e.target.value) || 18));
                         setThermalLogoCustomHeightMm(h);
-                        storage.updateSettings({
+                        scheduleDebouncedSettingsUpdate({
                           thermalLogoSize: 'custom',
                           thermalLogoCustomWidthMm,
                           thermalLogoCustomHeightMm: h,
-                        }, selectedShopId);
+                        });
                       }}
+                      onBlur={() => flushDebouncedSettingsUpdate()}
                       className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                     />
                   </div>
@@ -3147,12 +3425,14 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const s = Math.min(48, Math.max(10, Number(e.target.value) || 24));
                       setThermalQrCustomSizeMm(s);
-                      storage.updateSettings({
+                      scheduleDebouncedSettingsUpdate({
                         qrCodeSize: 'custom',
                         thermalQrSize: 'custom',
                         thermalQrCustomSizeMm: s,
-                      }, selectedShopId);
+                      });
                     }}
+                    onPointerUp={() => flushDebouncedSettingsUpdate()}
+                    onKeyUp={() => flushDebouncedSettingsUpdate()}
                     className="flex-1 accent-emerald-600 cursor-pointer"
                   />
                   <input
@@ -3164,12 +3444,13 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const s = Math.min(48, Math.max(10, Number(e.target.value) || 24));
                       setThermalQrCustomSizeMm(s);
-                      storage.updateSettings({
+                      scheduleDebouncedSettingsUpdate({
                         qrCodeSize: 'custom',
                         thermalQrSize: 'custom',
                         thermalQrCustomSizeMm: s,
-                      }, selectedShopId);
+                      });
                     }}
+                    onBlur={() => flushDebouncedSettingsUpdate()}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
                 </div>
@@ -3240,8 +3521,10 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalLogoDarkness(val);
-                      storage.updateSettings({ thermalLogoDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalLogoDarkness: val });
                     }}
+                    onPointerUp={() => flushDebouncedSettingsUpdate()}
+                    onKeyUp={() => flushDebouncedSettingsUpdate()}
                     className="flex-1 accent-blue-600 cursor-pointer"
                   />
                   <input
@@ -3253,8 +3536,9 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalLogoDarkness(val);
-                      storage.updateSettings({ thermalLogoDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalLogoDarkness: val });
                     }}
+                    onBlur={() => flushDebouncedSettingsUpdate()}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
                 </div>
@@ -3289,8 +3573,10 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalQrDarkness(val);
-                      storage.updateSettings({ thermalQrDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalQrDarkness: val });
                     }}
+                    onPointerUp={() => flushDebouncedSettingsUpdate()}
+                    onKeyUp={() => flushDebouncedSettingsUpdate()}
                     className="flex-1 accent-emerald-600 cursor-pointer"
                   />
                   <input
@@ -3302,8 +3588,9 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalQrDarkness(val);
-                      storage.updateSettings({ thermalQrDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalQrDarkness: val });
                     }}
+                    onBlur={() => flushDebouncedSettingsUpdate()}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
                 </div>
@@ -3338,8 +3625,10 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalTextDarkness(val);
-                      storage.updateSettings({ thermalTextDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalTextDarkness: val });
                     }}
+                    onPointerUp={() => flushDebouncedSettingsUpdate()}
+                    onKeyUp={() => flushDebouncedSettingsUpdate()}
                     className="flex-1 accent-slate-900 cursor-pointer"
                   />
                   <input
@@ -3351,8 +3640,9 @@ export const SettingsView: React.FC = () => {
                     onChange={(e) => {
                       const val = Math.min(200, Math.max(20, Number(e.target.value) || 100));
                       setThermalTextDarkness(val);
-                      storage.updateSettings({ thermalTextDarkness: val }, selectedShopId);
+                      scheduleDebouncedSettingsUpdate({ thermalTextDarkness: val });
                     }}
+                    onBlur={() => flushDebouncedSettingsUpdate()}
                     className="w-16 px-2 py-1 border border-slate-300 rounded-lg font-mono text-xs font-bold text-slate-900 text-center"
                   />
                 </div>
@@ -3470,12 +3760,13 @@ export const SettingsView: React.FC = () => {
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1">
-                Default Thermal Receipt Width
+                Default Invoice Paper Format (Thermal 80mm / A4)
               </label>
               <select
-                value={thermalWidth}
+                id="select-default-paper-format"
+                value={thermalWidth === 'a4' ? 'a4' : '80mm'}
                 onChange={(e) => {
-                  const val = e.target.value as '80mm' | '58mm' | 'a4';
+                  const val = e.target.value === 'a4' ? 'a4' : '80mm';
                   setThermalWidth(val);
                   if (isAdmin) {
                     storage.updateSettings({ thermalWidth: val }, selectedShopId);
@@ -3483,9 +3774,8 @@ export const SettingsView: React.FC = () => {
                 }}
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-slate-800 bg-white font-semibold focus:outline-hidden focus:border-blue-500"
               >
-                <option value="80mm">Standard 80mm POS Thermal Paper (Most Common)</option>
-                <option value="58mm">Compact 58mm Mobile Thermal Paper</option>
-                <option value="a4">Full Page A4 Laser / Inkjet Sheet</option>
+                <option value="80mm">Thermal 80mm POS Receipt (Backend Silent Auto-Print)</option>
+                <option value="a4">Full Page A4 Invoice Sheet (A4 Auto-Print)</option>
               </select>
             </div>
 
@@ -3505,14 +3795,15 @@ export const SettingsView: React.FC = () => {
                   setThermalExtraEndLines(raw);
                   if (isAdmin && raw !== '') {
                     const clamped = Math.max(0, Math.min(25, Math.round(Number(raw) || 0)));
-                    storage.updateSettings({ thermalExtraEndLines: clamped }, selectedShopId);
+                    scheduleDebouncedSettingsUpdate({ thermalExtraEndLines: clamped });
                   }
                 }}
                 onBlur={() => {
                   const clamped = Math.max(0, Math.min(25, Math.round(Number(thermalExtraEndLines) || 0)));
                   setThermalExtraEndLines(String(clamped));
                   if (isAdmin) {
-                    storage.updateSettings({ thermalExtraEndLines: clamped }, selectedShopId);
+                    scheduleDebouncedSettingsUpdate({ thermalExtraEndLines: clamped });
+                    flushDebouncedSettingsUpdate();
                   }
                 }}
                 className="w-full px-3 py-2.5 border border-slate-300 rounded-xl font-mono font-bold text-slate-800 bg-white focus:outline-hidden focus:border-blue-500"
@@ -3567,6 +3858,7 @@ export const SettingsView: React.FC = () => {
                 vatQrEnabled={vatQrEnabled}
                 logoUrl={logoUrl}
                 qrCodeUrl={qrCodeUrl}
+                invoiceTheme={invoiceTheme}
                 thermalWidth={thermalWidth}
                 thermalLogoSize={thermalLogoSize}
                 thermalLogoCustomWidthMm={thermalLogoCustomWidthMm}
@@ -3580,6 +3872,7 @@ export const SettingsView: React.FC = () => {
                 thermalLogoCrispBw={thermalLogoCrispBw}
                 thermalExtraEndLines={Number(thermalExtraEndLines) || 0}
                 invoiceFooter={invoiceFooter}
+                invoiceTermsAndConditions={invoiceTermsAndConditions}
                 currencySymbol={currentSettings.currencySymbol || 'BD'}
                 taxRate={Number(taxRate) || 10}
               />

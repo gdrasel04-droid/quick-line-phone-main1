@@ -93,6 +93,11 @@ export const MODULE_CATALOG_FOR_ROLES: ModuleCatalogEntry[] = [
     ],
   },
   { id: 'cash_bank', label: 'Cash & Bank', group: 'Finance & Accounting' },
+  {
+    id: 'business_transactions',
+    label: 'Business Transactions',
+    group: 'Finance & Accounting',
+  },
   { id: 'expenses', label: 'Expenses', group: 'Finance & Accounting' },
   {
     id: 'payments',
@@ -222,6 +227,7 @@ export const STAFF_ROLE_PRESETS: StaffRolePresetDefinition[] = [
       'warranty_lookup',
       'price_stock_checker',
       'cash_bank',
+      'business_transactions',
       'expenses',
       'payments',
       'invoices',

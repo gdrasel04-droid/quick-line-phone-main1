@@ -1573,11 +1573,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
           y += 1;
           repairTicket.spareParts.forEach((sp) => {
             const qty = Number(sp.quantity) || 1;
-            const unitAmt = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
-            drawMetaRow(
-              `Part (${safePdfText(sp.partName)} x${qty}):`,
-              formatBHD(unitAmt * qty)
-            );
+            drawMetaRow(`Part (${safePdfText(sp.partName)}):`, `x${qty}`);
           });
         }
 
@@ -1588,10 +1584,7 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
         }
         y += 1.5;
 
-        drawMetaRow('Estimated Cost:', formatBHD(estCostVal));
-        drawMetaRow('Spare Parts:', formatBHD(fin.partsCost));
-        drawMetaRow('Labor:', formatBHD(fin.laborCost));
-        drawMetaRow('Final Cost:', formatBHD(fin.repairTotal), true);
+        drawMetaRow('Total Cost:', formatBHD(fin.repairTotal), true);
         const repWordsStr = safePdfText(
           `In Words: ${formatBHD(fin.repairTotal)} - ${formatAmountInWords(fin.repairTotal, settings?.currency)}`
         );
@@ -2808,27 +2801,24 @@ export async function generateInvoicePdfBlob(options: InvoicePdfOptions): Promis
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8);
       doc.setTextColor(51, 65, 85);
-      doc.text(`Spare Parts (${repairTicket.spareParts.length}):`, marginX, y + 4);
+      doc.text(`Replaced Parts (${repairTicket.spareParts.length}):`, marginX, y + 4);
       y += 5.5;
       repairTicket.spareParts.forEach((sp) => {
         const qty = Number(sp.quantity) || 1;
-        const unitAmt = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
         doc.setFont('helvetica', 'normal');
         doc.setFontSize(8);
         doc.setTextColor(15, 23, 42);
         doc.text(`• ${safePdfText(sp.partName)} (Qty: ${qty})`, marginX + 3, y + 3.5);
-        doc.setFont('helvetica', 'bold');
-        doc.text(formatBHD(unitAmt * qty), marginX + contentW - 3, y + 3.5, { align: 'right' });
         y += 4.5;
       });
       y += 2;
     }
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(8.5);
+    doc.setFontSize(9);
     doc.setTextColor(15, 23, 42);
     doc.text(
-      `Estimated Cost: ${formatBHD(estCostVal)}   |   Spare Parts: ${formatBHD(fin.partsCost)}   |   Labor: ${formatBHD(fin.laborCost)}   |   Final Cost: ${formatBHD(fin.repairTotal)}`,
+      `Total Repair Cost: ${formatBHD(fin.repairTotal)}`,
       marginX,
       y + 4
     );

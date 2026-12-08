@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -147,6 +147,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
         icon: BarChart3,
         iconBoxClass: 'bg-violet-500/15 text-violet-400',
         items: [
+          { id: 'business_transactions', label: 'Business Transactions', icon: Layers },
           { id: 'cash_bank', label: 'Cash & Bank', icon: Landmark },
           { id: 'expenses', label: 'Expenses', icon: Receipt },
           {
@@ -194,10 +195,20 @@ export const MobileNav: React.FC<MobileNavProps> = ({
     return found ? found.id : null;
   });
 
+  const accordionGroupsRef = useRef(accordionGroups);
+  accordionGroupsRef.current = accordionGroups;
+  const prevModuleRef = useRef<ModuleId>(currentModule);
+
   useEffect(() => {
-    const found = accordionGroups.find((g) => g.items.some((i) => i.id === currentModule));
-    if (found) setOpenGroupId(found.id);
-  }, [currentModule, accordionGroups]);
+    if (prevModuleRef.current === currentModule) return;
+    prevModuleRef.current = currentModule;
+    const found = accordionGroupsRef.current.find((g) => g.items.some((i) => i.id === currentModule));
+    setOpenGroupId(found ? found.id : null);
+  }, [currentModule]);
+
+  const toggleGroup = (groupId: string) => {
+    setOpenGroupId((prev) => (prev === groupId ? null : groupId));
+  };
 
   const handleSelect = (modId: ModuleId) => {
     onNavigate(modId);
@@ -333,7 +344,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            <div className="flex-1 overflow-y-auto [overflow-anchor:none] p-3 space-y-2">
               <div className="px-2 py-0.5 text-[10px] font-bold text-blue-300/75 uppercase tracking-wider">
                 Shop Menu · {permissions.roleLabel}
               </div>
@@ -367,7 +378,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                 })}
               </div>
 
-              {/* Collapsible Accordion Groups */}
+              {/* Collapsible Accordion Groups (Auto-minimize single open with smooth grid transition) */}
               {accordionGroups.length > 0 && (
                 <div className="pt-1.5 border-t border-slate-800 space-y-1.5">
                   {accordionGroups.map((group) => {
@@ -378,7 +389,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                     return (
                       <div
                         key={group.id}
-                        className={`rounded-xl border overflow-hidden ${
+                        className={`rounded-xl border transition-colors duration-200 overflow-hidden ${
                           hasActive || isExpanded
                             ? 'bg-slate-800/75 border-blue-500/40'
                             : 'bg-slate-800/45 border-slate-800'
@@ -386,8 +397,9 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                       >
                         <button
                           type="button"
-                          onClick={() => setOpenGroupId((prev) => (prev === group.id ? null : group.id))}
-                          className="w-full flex items-center justify-between px-3 py-2.5 text-left min-h-[44px]"
+                          onClick={() => toggleGroup(group.id)}
+                          aria-expanded={isExpanded}
+                          className="w-full flex items-center justify-between px-3 py-2.5 text-left min-h-[44px] transition-colors duration-150"
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             <span
@@ -404,45 +416,55 @@ export const MobileNav: React.FC<MobileNavProps> = ({
                               {group.items.length}
                             </span>
                             <ChevronDown
-                              className={`w-4 h-4 text-slate-400 transition-transform duration-150 ${
+                              className={`w-4 h-4 text-slate-400 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
                                 isExpanded ? 'rotate-180 text-white' : ''
                               }`}
                             />
                           </div>
                         </button>
 
-                        {isExpanded && (
-                          <div className="px-2 pb-2 pt-1 space-y-1 border-t border-slate-700/50 bg-slate-900/40">
-                            {group.items.map((m) => {
-                              const Icon = m.icon;
-                              const isActive = currentModule === m.id;
-                              return (
-                                <button
-                                  key={m.id}
-                                  type="button"
-                                  onClick={() => handleSelect(m.id)}
-                                  className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold min-h-[40px] ${
-                                    isActive
-                                      ? 'bg-blue-600 text-white'
-                                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                                  }`}
-                                >
-                                  <Icon
-                                    className={`w-4 h-4 shrink-0 ${
-                                      isActive ? 'text-white' : 'text-slate-400'
+                        <div
+                          aria-hidden={!isExpanded}
+                          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+                            isExpanded
+                              ? 'grid-rows-[1fr] opacity-100'
+                              : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                          }`}
+                        >
+                          <div className="overflow-hidden min-h-0">
+                            <div className="px-2 pb-2 pt-1 space-y-1 border-t border-slate-700/50 bg-slate-900/40">
+                              {group.items.map((m) => {
+                                const Icon = m.icon;
+                                const isActive = currentModule === m.id;
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    tabIndex={isExpanded ? 0 : -1}
+                                    onClick={() => handleSelect(m.id)}
+                                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left text-xs font-semibold min-h-[40px] transition-colors duration-150 ${
+                                      isActive
+                                        ? 'bg-blue-600 text-white'
+                                        : 'text-slate-300 hover:bg-slate-800 hover:text-white'
                                     }`}
-                                  />
-                                  <span className="flex-1 truncate">{m.label}</span>
-                                  {m.badge !== undefined && (
-                                    <span className="text-[10px] font-mono tabular-nums font-bold px-1.5 py-0.5 rounded bg-slate-700 text-slate-100 shrink-0">
-                                      {m.badge}
-                                    </span>
-                                  )}
-                                </button>
-                              );
-                            })}
+                                  >
+                                    <Icon
+                                      className={`w-4 h-4 shrink-0 ${
+                                        isActive ? 'text-white' : 'text-slate-400'
+                                      }`}
+                                    />
+                                    <span className="flex-1 truncate">{m.label}</span>
+                                    {m.badge !== undefined && (
+                                      <span className="text-[10px] font-mono tabular-nums font-bold px-1.5 py-0.5 rounded bg-slate-700 text-slate-100 shrink-0">
+                                        {m.badge}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
-                        )}
+                        </div>
                       </div>
                     );
                   })}

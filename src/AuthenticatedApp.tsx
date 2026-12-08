@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import './firebase';
 import { syncService } from './services/syncService';
 import { ModuleId, Sale, RepairTicket, HeldCart } from './types';
@@ -14,50 +14,180 @@ import {
   isPasscodeSessionUnlocked,
   clearPasscodeSessionUnlock,
 } from './services/passcodeService';
-import { LoginPage } from './components/auth/LoginPage';
-import { LicenseExpiredScreen } from './components/auth/LicenseExpiredScreen';
-import { PasscodeLockScreen } from './components/common/PasscodeLockScreen';
 import { Sidebar } from './components/common/Sidebar';
 import { Header } from './components/common/Header';
 import { MobileNav } from './components/common/MobileNav';
-import { PrintInvoiceModal } from './components/common/PrintInvoiceModal';
-import { NewSaleModal } from './modules/POS/components/NewSaleModal';
-import { QuickSaleModal } from './modules/POS/components/QuickSaleModal';
-import { NewPurchaseModal } from './modules/Purchases/components/NewPurchaseModal';
-
-// 16 Business Modules
-import { DashboardView } from './modules/Dashboard/DashboardView';
-import { POSView } from './modules/POS/POSView';
-import { InventoryView } from './modules/Inventory/InventoryView';
-import { IMEIView } from './modules/IMEI/IMEIView';
-import { AccessoriesView } from './modules/Accessories/AccessoriesView';
-import { PurchasesView } from './modules/Purchases/PurchasesView';
-import { QuickPurchaseView } from './modules/QuickPurchase/QuickPurchaseView';
-import { CustomersView } from './modules/Customers/CustomersView';
-import { CustomersPartiesView } from './modules/CustomersParties/CustomersPartiesView';
-import { SuppliersView } from './modules/Suppliers/SuppliersView';
-import { RepairsView } from './modules/Repairs/RepairsView';
-import { ExpensesView } from './modules/Expenses/ExpensesView';
-import { PaymentsDueView } from './modules/PaymentsDue/PaymentsDueView';
-import { InvoicesView } from './modules/Invoices/InvoicesView';
-import { ReportsView } from './modules/Reports/ReportsView';
-import { SettingsView } from './modules/Settings/SettingsView';
-import { UsersView } from './modules/Users/UsersView';
-import { BackupView } from './modules/Backup/BackupView';
-import { SalesmenView } from './modules/Salesmen/SalesmenView';
-import { CashBankView } from './modules/CashBank/CashBankView';
-import { BarcodeGeneratorView } from './modules/BarcodeGenerator/BarcodeGeneratorView';
-import { ConsignmentView } from './modules/Consignment/ConsignmentView';
-import { ItemHistoryAdjustmentView } from './modules/Inventory/components/ItemHistoryAdjustmentView';
-import { WarrantyLookupView } from './modules/WarrantyLookup/WarrantyLookupView';
-import { PriceStockCheckerView } from './modules/PriceStockChecker/PriceStockCheckerView';
-import { VATReportView } from './modules/VATReport/VATReportView';
-import { OwnerHandoverView } from './modules/OwnerHandover/OwnerHandoverView';
-import { ReminderMessageHubView } from './modules/ReminderHub/ReminderMessageHubView';
-
 import { CheckCircle2, AlertCircle, X } from 'lucide-react';
 import { isDesktopApp } from './services/desktopBridgeService';
 import { WHATSAPP_TOAST_EVENT, WhatsAppToastDetail } from './utils/whatsappToast';
+import { syncLocalPrintersWithSystem } from './utils/thermalPrintService';
+
+const LoginPage = lazy(() =>
+  import('./components/auth/LoginPage').then((m) => ({ default: m.LoginPage }))
+);
+const LicenseExpiredScreen = lazy(() =>
+  import('./components/auth/LicenseExpiredScreen').then((m) => ({
+    default: m.LicenseExpiredScreen,
+  }))
+);
+const PasscodeLockScreen = lazy(() =>
+  import('./components/common/PasscodeLockScreen').then((m) => ({
+    default: m.PasscodeLockScreen,
+  }))
+);
+const PrintInvoiceModal = lazy(() =>
+  import('./components/common/PrintInvoiceModal').then((m) => ({
+    default: m.PrintInvoiceModal,
+  }))
+);
+const NewSaleModal = lazy(() =>
+  import('./modules/POS/components/NewSaleModal').then((m) => ({
+    default: m.NewSaleModal,
+  }))
+);
+const QuickSaleModal = lazy(() =>
+  import('./modules/POS/components/QuickSaleModal').then((m) => ({
+    default: m.QuickSaleModal,
+  }))
+);
+const NewPurchaseModal = lazy(() =>
+  import('./modules/Purchases/components/NewPurchaseModal').then((m) => ({
+    default: m.NewPurchaseModal,
+  }))
+);
+
+// Business Modules (loaded on demand per active route)
+const DashboardView = lazy(() =>
+  import('./modules/Dashboard/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const POSView = lazy(() =>
+  import('./modules/POS/POSView').then((m) => ({ default: m.POSView }))
+);
+const InventoryView = lazy(() =>
+  import('./modules/Inventory/InventoryView').then((m) => ({ default: m.InventoryView }))
+);
+const IMEIView = lazy(() =>
+  import('./modules/IMEI/IMEIView').then((m) => ({ default: m.IMEIView }))
+);
+const AccessoriesView = lazy(() =>
+  import('./modules/Accessories/AccessoriesView').then((m) => ({
+    default: m.AccessoriesView,
+  }))
+);
+const PurchasesView = lazy(() =>
+  import('./modules/Purchases/PurchasesView').then((m) => ({ default: m.PurchasesView }))
+);
+const QuickPurchaseView = lazy(() =>
+  import('./modules/QuickPurchase/QuickPurchaseView').then((m) => ({
+    default: m.QuickPurchaseView,
+  }))
+);
+const CustomersView = lazy(() =>
+  import('./modules/Customers/CustomersView').then((m) => ({ default: m.CustomersView }))
+);
+const CustomersPartiesView = lazy(() =>
+  import('./modules/CustomersParties/CustomersPartiesView').then((m) => ({
+    default: m.CustomersPartiesView,
+  }))
+);
+const SuppliersView = lazy(() =>
+  import('./modules/Suppliers/SuppliersView').then((m) => ({ default: m.SuppliersView }))
+);
+const RepairsView = lazy(() =>
+  import('./modules/Repairs/RepairsView').then((m) => ({ default: m.RepairsView }))
+);
+const ExpensesView = lazy(() =>
+  import('./modules/Expenses/ExpensesView').then((m) => ({ default: m.ExpensesView }))
+);
+const PaymentsDueView = lazy(() =>
+  import('./modules/PaymentsDue/PaymentsDueView').then((m) => ({
+    default: m.PaymentsDueView,
+  }))
+);
+const InvoicesView = lazy(() =>
+  import('./modules/Invoices/InvoicesView').then((m) => ({ default: m.InvoicesView }))
+);
+const ReportsView = lazy(() =>
+  import('./modules/Reports/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const SettingsView = lazy(() =>
+  import('./modules/Settings/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const UsersView = lazy(() =>
+  import('./modules/Users/UsersView').then((m) => ({ default: m.UsersView }))
+);
+const BackupView = lazy(() =>
+  import('./modules/Backup/BackupView').then((m) => ({ default: m.BackupView }))
+);
+const SalesmenView = lazy(() =>
+  import('./modules/Salesmen/SalesmenView').then((m) => ({ default: m.SalesmenView }))
+);
+const CashBankView = lazy(() =>
+  import('./modules/CashBank/CashBankView').then((m) => ({ default: m.CashBankView }))
+);
+const BusinessTransactionsView = lazy(() =>
+  import('./modules/Dashboard/components/BusinessTransactionsModal').then((m) => ({
+    default: m.BusinessTransactionsView,
+  }))
+);
+const BarcodeGeneratorView = lazy(() =>
+  import('./modules/BarcodeGenerator/BarcodeGeneratorView').then((m) => ({
+    default: m.BarcodeGeneratorView,
+  }))
+);
+const ConsignmentView = lazy(() =>
+  import('./modules/Consignment/ConsignmentView').then((m) => ({
+    default: m.ConsignmentView,
+  }))
+);
+const ItemHistoryAdjustmentView = lazy(() =>
+  import('./modules/Inventory/components/ItemHistoryAdjustmentView').then((m) => ({
+    default: m.ItemHistoryAdjustmentView,
+  }))
+);
+const WarrantyLookupView = lazy(() =>
+  import('./modules/WarrantyLookup/WarrantyLookupView').then((m) => ({
+    default: m.WarrantyLookupView,
+  }))
+);
+const PriceStockCheckerView = lazy(() =>
+  import('./modules/PriceStockChecker/PriceStockCheckerView').then((m) => ({
+    default: m.PriceStockCheckerView,
+  }))
+);
+const VATReportView = lazy(() =>
+  import('./modules/VATReport/VATReportView').then((m) => ({ default: m.VATReportView }))
+);
+const OwnerHandoverView = lazy(() =>
+  import('./modules/OwnerHandover/OwnerHandoverView').then((m) => ({
+    default: m.OwnerHandoverView,
+  }))
+);
+const ReminderMessageHubView = lazy(() =>
+  import('./modules/ReminderHub/ReminderMessageHubView').then((m) => ({
+    default: m.ReminderMessageHubView,
+  }))
+);
+
+const ScreenLoadingFallback = () => (
+  <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
+    <img
+      src="/quick-bill-logo.png"
+      alt="QUICK BILL"
+      className="w-16 h-16 rounded-2xl object-contain mb-4 shadow-xl shadow-blue-500/20"
+    />
+    <div className="w-8 h-8 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-3" />
+    <div className="text-white text-sm font-semibold tracking-wide">QUICK BILL</div>
+    <div className="text-slate-400 text-xs mt-1">Loading screen...</div>
+  </div>
+);
+
+const ModuleLoadingFallback = () => (
+  <div className="flex flex-col items-center justify-center py-24 text-slate-500">
+    <div className="w-8 h-8 border-4 border-blue-500/20 border-t-blue-600 rounded-full animate-spin mb-3" />
+    <div className="text-xs font-medium">Loading section...</div>
+  </div>
+);
 
 export default function AuthenticatedApp() {
   const [currentModule, setCurrentModule] = useState<ModuleId>('dashboard');
@@ -104,14 +234,32 @@ export default function AuthenticatedApp() {
     return !isPasscodeSessionUnlocked(passcodeConfig.targetId);
   });
 
-  // Verify authoritative server shop license & clock on session boot/refresh for non-super-admins
+  // Verify authoritative server shop license & clock once per session/shop switch for non-super-admins
+  const lastVerifiedShopKeyRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (!isAuthenticated || isSuperUser || syncService.isCircuitBreakerOpen()) return;
+    if (!isAuthenticated || isSuperUser || syncService.isCircuitBreakerOpen()) {
+      if (!isAuthenticated) lastVerifiedShopKeyRef.current = null;
+      return;
+    }
     const targetShopId = activeUser?.shopId || activeShopId;
     if (targetShopId && targetShopId !== 'all' && (typeof navigator === 'undefined' || navigator.onLine)) {
+      const verifyKey = `${user?.uid || ''}:${targetShopId}`;
+      if (lastVerifiedShopKeyRef.current === verifyKey) return;
+      lastVerifiedShopKeyRef.current = verifyKey;
       void syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
     }
-  }, [isAuthenticated, isSuperUser, activeUser?.shopId, activeShopId]);
+  }, [isAuthenticated, isSuperUser, user?.uid, activeUser?.shopId, activeShopId]);
+
+  // Auto-detect & bind connected OS printers locally for this PC once on Desktop startup
+  const didBootPrinterSyncRef = React.useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || didBootPrinterSyncRef.current) return;
+    didBootPrinterSyncRef.current = true;
+    void syncLocalPrintersWithSystem({
+      settings: storage.getShopSettings(activeShopId),
+      forceAutoBind: false,
+    });
+  }, [isAuthenticated, activeShopId, storage]);
 
   // Keep passcode lock synchronized with user / shop changes
   useEffect(() => {
@@ -362,6 +510,10 @@ export default function AuthenticatedApp() {
   ) => {
     setGlobalNewSaleMinimized(false);
     setLastCompletedSale(sale);
+    const activePaperMode =
+      storage.getShopSettings(sale.shopId || activeShopId)?.thermalWidth === 'a4'
+        ? 'A4 invoice'
+        : '80mm thermal receipt';
     if (openInvoiceModal || andPrint || andWhatsApp) {
       setPrintModalData({
         sale,
@@ -375,8 +527,8 @@ export default function AuthenticatedApp() {
         ? `Sale ${sale.invoiceNumber} completed — sending invoice & PDF on WhatsApp!`
         : andPrint
         ? isDesktopApp() && !openInvoiceModal
-          ? `Sale ${sale.invoiceNumber} saved — printing silently!`
-          : `Sale ${sale.invoiceNumber} completed — printing 80mm thermal receipt!`
+          ? `Sale ${sale.invoiceNumber} saved — printing ${activePaperMode} silently!`
+          : `Sale ${sale.invoiceNumber} completed — printing ${activePaperMode}!`
         : `Sale ${sale.invoiceNumber} recorded successfully!`
     );
   };
@@ -545,6 +697,8 @@ export default function AuthenticatedApp() {
         );
       case 'cash_bank':
         return <CashBankView onNavigateModule={(mod) => navigateToModule(mod as ModuleId)} />;
+      case 'business_transactions':
+        return <BusinessTransactionsView />;
       case 'barcode_generator':
         return (
           <BarcodeGeneratorView
@@ -607,25 +761,31 @@ export default function AuthenticatedApp() {
   }
 
   if (!isAuthenticated || !user) {
-    return <LoginPage />;
+    return (
+      <Suspense fallback={<ScreenLoadingFallback />}>
+        <LoginPage />
+      </Suspense>
+    );
   }
 
   if (blockedLicenseInfo) {
     return (
-      <LicenseExpiredScreen
-        licenseInfo={blockedLicenseInfo}
-        mode="session"
-        onCheckStatus={async () => {
-          await syncService.fetchShopFromCloud(blockedLicenseInfo.shopId, { fromServer: true });
-          const next = storage.getShopLicenseInfo(blockedLicenseInfo.shopId);
-          return !next.isBlocked;
-        }}
-        onSignOut={() => {
-          clearPasscodeSessionUnlock();
-          clearLastBlockedLicenseInfo();
-          logout();
-        }}
-      />
+      <Suspense fallback={<ScreenLoadingFallback />}>
+        <LicenseExpiredScreen
+          licenseInfo={blockedLicenseInfo}
+          mode="session"
+          onCheckStatus={async () => {
+            await syncService.fetchShopFromCloud(blockedLicenseInfo.shopId, { fromServer: true });
+            const next = storage.getShopLicenseInfo(blockedLicenseInfo.shopId);
+            return !next.isBlocked;
+          }}
+          onSignOut={() => {
+            clearPasscodeSessionUnlock();
+            clearLastBlockedLicenseInfo();
+            logout();
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -636,20 +796,22 @@ export default function AuthenticatedApp() {
     passcodeConfig.passcodeSalt
   ) {
     return (
-      <PasscodeLockScreen
-        activeUser={activeUser}
-        activeShop={storage.getActiveShop()}
-        passcodeSalt={passcodeConfig.passcodeSalt}
-        passcodeHash={passcodeConfig.passcodeHash}
-        scope={passcodeConfig.scope as 'user' | 'shop'}
-        targetId={passcodeConfig.targetId}
-        onUnlock={() => setIsPasscodeLocked(false)}
-        onSignOut={() => {
-          setIsPasscodeLocked(false);
-          clearPasscodeSessionUnlock();
-          logout();
-        }}
-      />
+      <Suspense fallback={<ScreenLoadingFallback />}>
+        <PasscodeLockScreen
+          activeUser={activeUser}
+          activeShop={storage.getActiveShop()}
+          passcodeSalt={passcodeConfig.passcodeSalt}
+          passcodeHash={passcodeConfig.passcodeHash}
+          scope={passcodeConfig.scope as 'user' | 'shop'}
+          targetId={passcodeConfig.targetId}
+          onUnlock={() => setIsPasscodeLocked(false)}
+          onSignOut={() => {
+            setIsPasscodeLocked(false);
+            clearPasscodeSessionUnlock();
+            logout();
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -679,107 +841,121 @@ export default function AuthenticatedApp() {
                 : 'p-4 lg:p-6 max-w-7xl'
             }`}
           >
-            {renderCurrentModule()}
+            <Suspense fallback={<ModuleLoadingFallback />}>
+              {renderCurrentModule()}
+            </Suspense>
           </main>
         </div>
       </div>
 
-      <NewSaleModal
-        key={`sale-session-${saleSessionKey}`}
-        isOpen={globalNewSaleOpen}
-        isMinimized={globalNewSaleMinimized}
-        onMinimize={() => {
-          setGlobalNewSaleOpen(false);
-          setGlobalNewSaleMinimized(true);
-        }}
-        onRestore={() => {
-          setGlobalNewSaleMinimized(false);
-          setGlobalNewSaleOpen(true);
-        }}
-        onClose={() => {
-          setGlobalNewSaleOpen(false);
-          setGlobalNewSaleMinimized(false);
-          setRestoredHeldCart(null);
-          setSaleSessionKey((prev) => prev + 1);
-        }}
-        onSaleCompleted={(sale, andPrint, andWhatsApp, openInvoiceModal) => {
-          handleSaleCompleted(sale, andPrint, andWhatsApp, openInvoiceModal ?? false);
-        }}
-        initialHeldCart={restoredHeldCart}
-        onHeldCartRestored={() => setRestoredHeldCart(null)}
-        onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
-      />
+      {(globalNewSaleOpen || globalNewSaleMinimized || Boolean(restoredHeldCart)) && (
+        <Suspense fallback={null}>
+          <NewSaleModal
+            key={`sale-session-${saleSessionKey}`}
+            isOpen={globalNewSaleOpen}
+            isMinimized={globalNewSaleMinimized}
+            onMinimize={() => {
+              setGlobalNewSaleOpen(false);
+              setGlobalNewSaleMinimized(true);
+            }}
+            onRestore={() => {
+              setGlobalNewSaleMinimized(false);
+              setGlobalNewSaleOpen(true);
+            }}
+            onClose={() => {
+              setGlobalNewSaleOpen(false);
+              setGlobalNewSaleMinimized(false);
+              setRestoredHeldCart(null);
+              setSaleSessionKey((prev) => prev + 1);
+            }}
+            onSaleCompleted={(sale, andPrint, andWhatsApp, openInvoiceModal) => {
+              handleSaleCompleted(sale, andPrint, andWhatsApp, openInvoiceModal ?? false);
+            }}
+            initialHeldCart={restoredHeldCart}
+            onHeldCartRestored={() => setRestoredHeldCart(null)}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
+          />
+        </Suspense>
+      )}
 
-      <QuickSaleModal
-        key={`quick-sale-session-${quickSaleSessionKey}`}
-        isOpen={globalQuickSaleOpen}
-        isMinimized={globalQuickSaleMinimized}
-        offsetLevel={globalNewSaleMinimized ? 1 : 0}
-        onMinimize={() => {
-          setGlobalQuickSaleOpen(false);
-          setGlobalQuickSaleMinimized(true);
-        }}
-        onRestore={() => {
-          setGlobalQuickSaleMinimized(false);
-          setGlobalQuickSaleOpen(true);
-        }}
-        onClose={() => {
-          setGlobalQuickSaleOpen(false);
-          setGlobalQuickSaleMinimized(false);
-          setQuickSaleSessionKey((prev) => prev + 1);
-        }}
-        onSaleCompleted={(sale, andPrint, andWhatsApp, openInvoiceModal) => {
-          setLastCompletedSale(sale);
-          if (openInvoiceModal || andPrint || andWhatsApp) {
-            setPrintModalData({
-              sale,
-              autoPrintThermal: Boolean(andPrint),
-              autoSendWhatsApp: Boolean(andWhatsApp),
-              silentExecution: isDesktopApp() && !openInvoiceModal,
-            });
-          }
-          if (andWhatsApp) {
-            showToast(`Quick Sale ${sale.invoiceNumber} saved — opening WhatsApp invoice!`);
-          } else if (andPrint) {
-            showToast(
-              isDesktopApp() && !openInvoiceModal
-                ? `Quick Sale ${sale.invoiceNumber} saved — printing silently!`
-                : `Quick Sale ${sale.invoiceNumber} saved — opening Print Bill!`
-            );
-          } else {
-            showToast(`Quick Sale ${sale.invoiceNumber} saved!`);
-          }
-        }}
-        onShowToast={(msg) => showToast(msg)}
-        onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
-      />
+      {(globalQuickSaleOpen || globalQuickSaleMinimized) && (
+        <Suspense fallback={null}>
+          <QuickSaleModal
+            key={`quick-sale-session-${quickSaleSessionKey}`}
+            isOpen={globalQuickSaleOpen}
+            isMinimized={globalQuickSaleMinimized}
+            offsetLevel={globalNewSaleMinimized ? 1 : 0}
+            onMinimize={() => {
+              setGlobalQuickSaleOpen(false);
+              setGlobalQuickSaleMinimized(true);
+            }}
+            onRestore={() => {
+              setGlobalQuickSaleMinimized(false);
+              setGlobalQuickSaleOpen(true);
+            }}
+            onClose={() => {
+              setGlobalQuickSaleOpen(false);
+              setGlobalQuickSaleMinimized(false);
+              setQuickSaleSessionKey((prev) => prev + 1);
+            }}
+            onSaleCompleted={(sale, andPrint, andWhatsApp, openInvoiceModal) => {
+              setLastCompletedSale(sale);
+              if (openInvoiceModal || andPrint || andWhatsApp) {
+                setPrintModalData({
+                  sale,
+                  autoPrintThermal: Boolean(andPrint),
+                  autoSendWhatsApp: Boolean(andWhatsApp),
+                  silentExecution: isDesktopApp() && !openInvoiceModal,
+                });
+              }
+              if (andWhatsApp) {
+                showToast(`Quick Sale ${sale.invoiceNumber} saved — opening WhatsApp invoice!`);
+              } else if (andPrint) {
+                showToast(
+                  isDesktopApp() && !openInvoiceModal
+                    ? `Quick Sale ${sale.invoiceNumber} saved — printing silently!`
+                    : `Quick Sale ${sale.invoiceNumber} saved — opening Print Bill!`
+                );
+              } else {
+                showToast(`Quick Sale ${sale.invoiceNumber} saved!`);
+              }
+            }}
+            onShowToast={(msg) => showToast(msg)}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod as ModuleId, tabOrId)}
+          />
+        </Suspense>
+      )}
 
-      <NewPurchaseModal
-        key={`purchase-session-${purchaseSessionKey}`}
-        isOpen={globalNewPurchaseOpen}
-        isMinimized={globalNewPurchaseMinimized}
-        offsetBottom={globalNewSaleMinimized || globalQuickSaleMinimized}
-        offsetLevel={
-          (globalNewSaleMinimized ? 1 : 0) + (globalQuickSaleMinimized ? 1 : 0)
-        }
-        onMinimize={() => {
-          setGlobalNewPurchaseOpen(false);
-          setGlobalNewPurchaseMinimized(true);
-        }}
-        onRestore={() => {
-          setGlobalNewPurchaseMinimized(false);
-          setGlobalNewPurchaseOpen(true);
-        }}
-        onClose={() => {
-          setGlobalNewPurchaseOpen(false);
-          setGlobalNewPurchaseMinimized(false);
-          setPurchaseSessionKey((prev) => prev + 1);
-        }}
-        onPurchaseCreated={(po) => {
-          setGlobalNewPurchaseMinimized(false);
-          showToast(`Purchase ${po?.purchaseNumber || ''} recorded successfully!`);
-        }}
-      />
+      {(globalNewPurchaseOpen || globalNewPurchaseMinimized) && (
+        <Suspense fallback={null}>
+          <NewPurchaseModal
+            key={`purchase-session-${purchaseSessionKey}`}
+            isOpen={globalNewPurchaseOpen}
+            isMinimized={globalNewPurchaseMinimized}
+            offsetBottom={globalNewSaleMinimized || globalQuickSaleMinimized}
+            offsetLevel={
+              (globalNewSaleMinimized ? 1 : 0) + (globalQuickSaleMinimized ? 1 : 0)
+            }
+            onMinimize={() => {
+              setGlobalNewPurchaseOpen(false);
+              setGlobalNewPurchaseMinimized(true);
+            }}
+            onRestore={() => {
+              setGlobalNewPurchaseMinimized(false);
+              setGlobalNewPurchaseOpen(true);
+            }}
+            onClose={() => {
+              setGlobalNewPurchaseOpen(false);
+              setGlobalNewPurchaseMinimized(false);
+              setPurchaseSessionKey((prev) => prev + 1);
+            }}
+            onPurchaseCreated={(po) => {
+              setGlobalNewPurchaseMinimized(false);
+              showToast(`Purchase ${po?.purchaseNumber || ''} recorded successfully!`);
+            }}
+          />
+        </Suspense>
+      )}
 
       <MobileNav
         currentModule={currentModule}
@@ -789,19 +965,21 @@ export default function AuthenticatedApp() {
       />
 
       {printModalData && (
-        <PrintInvoiceModal
-          sale={printModalData.sale}
-          repairTicket={printModalData.repairTicket}
-          autoPrintThermal={printModalData.autoPrintThermal}
-          autoSendWhatsApp={printModalData.autoSendWhatsApp}
-          silentExecution={Boolean(printModalData.silentExecution)}
-          onClose={() => {
-            setPrintModalData(null);
-            if (!globalNewSaleMinimized && !globalNewSaleOpen) {
-              setSaleSessionKey((prev) => prev + 1);
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <PrintInvoiceModal
+            sale={printModalData.sale}
+            repairTicket={printModalData.repairTicket}
+            autoPrintThermal={printModalData.autoPrintThermal}
+            autoSendWhatsApp={printModalData.autoSendWhatsApp}
+            silentExecution={Boolean(printModalData.silentExecution)}
+            onClose={() => {
+              setPrintModalData(null);
+              if (!globalNewSaleMinimized && !globalNewSaleOpen) {
+                setSaleSessionKey((prev) => prev + 1);
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {waToast && (

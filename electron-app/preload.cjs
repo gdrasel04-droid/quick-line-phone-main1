@@ -16,13 +16,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('desktop:update-event', handler);
   },
 
-  // Dual Silent Printers (Thermal 80mm/58mm vs Barcode Label)
+  // Multi-Device Silent Printers (Thermal 80mm, Barcode Label, Standard A4)
   getPrinters: () => ipcRenderer.invoke('printer:get-list'),
   printThermal: (payload) => ipcRenderer.invoke('printer:print-thermal', payload),
   printBarcode: (payload) => ipcRenderer.invoke('printer:print-barcode', payload),
+  printA4: (payload) => ipcRenderer.invoke('printer:print-a4', payload),
   print: (payload) =>
     payload && payload.printerType === 'barcode_label'
       ? ipcRenderer.invoke('printer:print-barcode', payload)
+      : payload && payload.printerType === 'a4_invoice'
+      ? ipcRenderer.invoke('printer:print-a4', payload)
       : ipcRenderer.invoke('printer:print-thermal', payload),
 
   // Desktop Background WhatsApp QR Linked Session (PNG Send)

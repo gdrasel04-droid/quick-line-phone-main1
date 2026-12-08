@@ -17,6 +17,7 @@ import {
   History,
   CheckCircle2,
   Lock,
+  Phone,
 } from 'lucide-react';
 import {
   DefectiveUnitDisposition,
@@ -28,7 +29,11 @@ import {
   WarrantyReplacementRecord,
 } from '../../../types';
 import { useStorage } from '../../../hooks/useStorage';
-import { getBahrainNowDate } from '../../../utils/dateUtils';
+import {
+  formatDateTime12h,
+  getBahrainNowDate,
+  splitDateTime12h,
+} from '../../../utils/dateUtils';
 import {
   buildWarrantyReplacementWhatsAppText,
   calculateOriginalWarrantySchedule,
@@ -43,7 +48,11 @@ import {
   openExternalUrlSafely,
   triggerBlobDownload,
 } from '../../../utils/invoicePdfGenerator';
-import { normalizeWhatsAppNumber } from '../../../utils/whatsappInvoiceService';
+import {
+  executeOneClickWhatsAppSend,
+  normalizeWhatsAppNumber,
+} from '../../../utils/whatsappInvoiceService';
+import { emitWhatsAppToast } from '../../../utils/whatsappToast';
 import {
   DEFAULT_A4_PRINTER,
   executeThermal80mmPrint,
@@ -111,7 +120,29 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
     );
   }, [shopProducts, saleItem]);
 
+  const linkedCustomer = useMemo(() => {
+    return (
+      (state.customers || []).find(
+        (c) =>
+          (sale.customerId && c.id === sale.customerId) ||
+          (sale.customerPhone && c.phone === sale.customerPhone) ||
+          (sale.customerName && c.name?.toLowerCase() === sale.customerName.toLowerCase())
+      ) || null
+    );
+  }, [state.customers, sale]);
+
+  const initialPhoneValue = (
+    initialRecord?.customerPhone ||
+    sale.customerPhone ||
+    linkedCustomer?.phone ||
+    ''
+  ).trim();
+
   const [replacementDate, setReplacementDate] = useState<string>(getBahrainNowDate());
+  const [customerPhone, setCustomerPhone] = useState<string>(initialPhoneValue);
+  const [quickSendAfterConfirm, setQuickSendAfterConfirm] = useState<boolean>(
+    Boolean(initialPhoneValue)
+  );
   const [newProductId, setNewProductId] = useState<string>(
     originalProduct?.id || saleItem.productId || ''
   );
@@ -125,6 +156,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
   const [exceptionReason, setExceptionReason] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [isSendingWhatsApp, setIsSendingWhatsApp] = useState<boolean>(false);
 
   // Unique idempotency token per form session to prevent duplicate click creation
   const requestIdRef = useRef<string>(
@@ -167,13 +199,94 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
     );
   }, [state.product_imei, shopId, selectedReplacementProduct]);
 
-  const handleSubmitReplacement = (e: React.FormEvent) => {
-    e.preventDefault();
+  const sendReplacementWhatsApp = async (
+    record: WarrantyReplacementRecord,
+    overridePhone?: string
+  ) => {
+    if (isSendingWhatsApp) return;
+    const targetPhone = (overridePhone ?? record.customerPhone ?? customerPhone ?? '').trim();
+    const normalized = normalizeWhatsAppNumber(targetPhone);
+    if (!normalized.isValid) {
+      const msg =
+        normalized.errorMessage || 'Please enter a valid customer WhatsApp phone (+973).';
+      setDocNotice(msg);
+      emitWhatsAppToast('error', msg);
+      return;
+    }
+
+    setIsSendingWhatsApp(true);
+    try {
+      const historyForItem = storage.getWarrantyReplacementsForItem(
+        record.originalSaleId,
+        record.saleItemIndex
+      );
+      const message = buildWarrantyReplacementWhatsAppText({
+        record,
+        allReplacementsForItem: historyForItem.length > 0 ? historyForItem : [record],
+        originalSale: sale,
+        fallbackSaleItem: saleItem,
+        settings,
+      });
+
+      const rawDt = record.createdAt || record.replacementDate || new Date().toISOString();
+      const splitDt = splitDateTime12h(rawDt);
+
+      const res = await executeOneClickWhatsAppSend({
+        overridePhone: targetPhone,
+        settings,
+        customerInfo: linkedCustomer,
+        customersList: state.customers,
+        format: 'a4',
+        invoiceDateTime: {
+          date: splitDt.date || record.replacementDate,
+          time: splitDt.time || '',
+          full: formatDateTime12h(rawDt),
+        },
+        paymentInfo: { label: 'WARRANTY REPLACEMENT', short: 'REPLACEMENT', arabic: '' },
+        shopId,
+        silentBackgroundOnly: false,
+        customCaption: message,
+        reminderStatement: {
+          docNumber: record.replacementDocumentNumber,
+          title: 'WARRANTY REPLACEMENT TOKEN',
+          customerName: record.customerName,
+          customerPhone: targetPhone,
+          messageText: message,
+          outstandingDue: 0,
+          warrantyPeriod: record.originalWarrantyDuration,
+        },
+      });
+
+      if (res.status === 'sent') {
+        setDocNotice(`Replacement token sent via WhatsApp to ${normalized.displayPhone}`);
+        emitWhatsAppToast('success', 'Replacement Token Sent to WhatsApp');
+      } else {
+        const errTxt = res.errorMessage || 'WhatsApp Send Failed';
+        setDocNotice(errTxt);
+        emitWhatsAppToast('error', errTxt);
+      }
+      setTimeout(() => setDocNotice(null), 4000);
+    } catch {
+      setDocNotice('WhatsApp Send Failed');
+      emitWhatsAppToast('error', 'WhatsApp Send Failed');
+    } finally {
+      setIsSendingWhatsApp(false);
+    }
+  };
+
+  const processFormRef = useRef<HTMLFormElement>(null);
+
+  const handleSubmitReplacement = (e?: React.FormEvent, forceQuickSend = false) => {
+    if (e) e.preventDefault();
+    if (!e && processFormRef.current && !processFormRef.current.reportValidity()) {
+      return;
+    }
     if (isSubmitting) return;
     setErrorMsg(null);
     setIsSubmitting(true);
 
     try {
+      const cleanPhone = customerPhone.trim();
       const res = storage.processWarrantyReplacement({
         saleId: sale.id,
         saleItemIndex,
@@ -184,6 +297,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
         newSerialImei,
         defectiveDisposition,
         replacementNotes,
+        customerPhone: cleanPhone || undefined,
         isAuthorizedException,
         exceptionReason,
         clientRequestId: requestIdRef.current,
@@ -198,6 +312,10 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
       setActiveDocRecord(res.record);
       setViewMode('document');
       if (onSuccess) onSuccess(res.record);
+
+      if (forceQuickSend || quickSendAfterConfirm) {
+        void sendReplacementWhatsApp(res.record, cleanPhone || res.record.customerPhone);
+      }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unexpected error processing warranty replacement.');
     } finally {
@@ -259,8 +377,9 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
 
   const dynamicPrintStyles = useMemo(() => {
     if (docFormat === 'thermal') {
-      const rollMm = is58mmRoll ? '58mm' : '80mm';
-      const safeWarrantyMm = is58mmRoll ? '46mm' : '67mm';
+      const rollMm = is58mmRoll ? '48mm' : '72mm';
+      const safeWarrantyMm = is58mmRoll ? '45mm' : '68mm';
+      const warrantyRollCls = is58mmRoll ? '.roll-58mm' : '.roll-80mm';
       return `
         @media print {
           @page {
@@ -278,15 +397,16 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
             overflow: visible !important;
             background: #ffffff !important;
           }
-          #printable-receipt.thermal-format {
+          #printable-receipt.thermal-format,
+          #printable-receipt.thermal-format${warrantyRollCls} {
             width: ${safeWarrantyMm} !important;
             max-width: ${safeWarrantyMm} !important;
             min-width: ${safeWarrantyMm} !important;
             height: auto !important;
             min-height: 0 !important;
             max-height: none !important;
-            margin: 0mm !important;
-            padding: 1mm ${is58mmRoll ? '1.5mm' : '2mm'} !important;
+            margin: 0 auto !important;
+            padding: 1mm 1mm !important;
             box-sizing: border-box !important;
             overflow: hidden !important;
           }
@@ -447,47 +567,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
 
   const handleWhatsAppShare = async () => {
     if (!activeDocRecord) return;
-    const normalized = normalizeWhatsAppNumber(activeDocRecord.customerPhone);
-    if (!normalized.isValid) {
-      setDocNotice(
-        normalized.errorMessage || 'No valid customer WhatsApp phone saved on this invoice.'
-      );
-      return;
-    }
-
-    const message = buildWarrantyReplacementWhatsAppText({
-      record: activeDocRecord,
-      allReplacementsForItem: docHistory,
-      originalSale: sale,
-      fallbackSaleItem: saleItem,
-      settings,
-    });
-
-    if (settings.whatsappAutoDownloadPdf !== false) {
-      try {
-        const blob = await generateWarrantyReplacementPdfBlob({
-          record: activeDocRecord,
-          allReplacementsForItem: docHistory,
-          originalSale: sale,
-          fallbackSaleItem: saleItem,
-          settings,
-          format: 'a4',
-        });
-        triggerBlobDownload(
-          blob,
-          `Warranty_Replacement_${activeDocRecord.replacementDocumentNumber}_A4.pdf`
-        );
-      } catch {
-        // continue to WhatsApp chat even if PDF fallback skipped
-      }
-    }
-
-    const waUrl = `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(
-      message
-    )}`;
-    openExternalUrlSafely(waUrl);
-    setDocNotice(`Opened WhatsApp for ${normalized.displayPhone}`);
-    setTimeout(() => setDocNotice(null), 4000);
+    await sendReplacementWhatsApp(activeDocRecord, activeDocRecord.customerPhone);
   };
 
   const nextOrdinalNumber = existingReplacementsForItem.length + 1;
@@ -537,7 +617,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
         </div>
 
         {viewMode === 'process' ? (
-          <form onSubmit={handleSubmitReplacement} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
+          <form ref={processFormRef} onSubmit={(e) => handleSubmitReplacement(e, false)} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
             {/* Immutable Original Warranty Summary */}
             <div className="p-4 rounded-xl border border-violet-200 bg-violet-50/60 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -672,7 +752,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
             )}
 
             {/* Replacement Form Fields */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   Replacement Date
@@ -705,6 +785,26 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                     )
                   }
                   className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-violet-500 focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                  Customer WhatsApp (+973)
+                </label>
+                <input
+                  type="text"
+                  value={customerPhone}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomerPhone(val);
+                    if (val.trim().length >= 6 && !quickSendAfterConfirm) {
+                      setQuickSendAfterConfirm(true);
+                    }
+                  }}
+                  placeholder="+973 36XX XXXX"
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:border-emerald-500 focus:outline-hidden"
                 />
               </div>
 
@@ -877,30 +977,56 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
               </div>
             )}
 
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2 text-xs font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={
-                  isSubmitting ||
-                  ((!schedule.hasWarranty || schedule.isExpired) &&
-                    (!canOverrideExpired || !isAuthorizedException))
-                }
-                className="px-5 py-2 text-xs font-black text-white bg-violet-700 hover:bg-violet-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer"
-              >
-                {isSubmitting ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                )}
-                <span>Confirm &amp; Issue Replacement Document</span>
-              </button>
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200">
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-emerald-900 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={quickSendAfterConfirm}
+                  onChange={(e) => setQuickSendAfterConfirm(e.target.checked)}
+                  className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                />
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Auto Quick Send Replacement Token to WhatsApp</span>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSubmitReplacement(undefined, true)}
+                  disabled={
+                    isSubmitting ||
+                    ((!schedule.hasWarranty || schedule.isExpired) &&
+                      (!canOverrideExpired || !isAuthorizedException))
+                  }
+                  className="px-4 py-2 text-xs font-black text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-sm flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Confirm &amp; Quick Send</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={
+                    isSubmitting ||
+                    ((!schedule.hasWarranty || schedule.isExpired) &&
+                      (!canOverrideExpired || !isAuthorizedException))
+                  }
+                  className="px-5 py-2 text-xs font-black text-white bg-violet-700 hover:bg-violet-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-sm flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {isSubmitting ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>Confirm &amp; Issue Replacement Document</span>
+                </button>
+              </div>
             </div>
           </form>
         ) : (
@@ -977,11 +1103,12 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
 
                   <button
                     type="button"
-                    onClick={handleWhatsAppShare}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    disabled={isSendingWhatsApp}
+                    onClick={() => void handleWhatsAppShare()}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <MessageCircle className="w-3.5 h-3.5" />
-                    <span>Send WhatsApp</span>
+                    <span>{isSendingWhatsApp ? 'Sending...' : 'Quick Send WhatsApp'}</span>
                   </button>
 
                   <button

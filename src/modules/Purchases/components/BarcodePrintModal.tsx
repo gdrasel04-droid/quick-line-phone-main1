@@ -276,6 +276,7 @@ export function printMasterBarcodeStickers(params: {
   showBarcodeText: boolean;
   showPrice: boolean;
   jobTitle?: string;
+  directBarcodePrint?: boolean;
   onComplete?: () => void;
 }): void {
   const {
@@ -289,6 +290,7 @@ export function printMasterBarcodeStickers(params: {
     showBarcodeText,
     showPrice,
     jobTitle,
+    directBarcodePrint = true,
     onComplete,
   } = params;
 
@@ -500,7 +502,12 @@ export function printMasterBarcodeStickers(params: {
   // Silent Direct Desktop Print inside Electron App (routes strictly to Barcode Label Printer)
   const w = typeof window !== 'undefined' ? (window as any) : undefined;
   const barcodePrinter = getSavedBarcodePrinter();
-  if (w && hasDirectDesktopPrintBridge() && typeof w.electronAPI?.printBarcode === 'function') {
+  if (
+    w &&
+    directBarcodePrint !== false &&
+    hasDirectDesktopPrintBridge() &&
+    typeof w.electronAPI?.printBarcode === 'function'
+  ) {
     const cleanDesktopHtml = fullHtml.replace(/<script>[\s\S]*?<\/script>/gi, '');
     if (printIframe.parentNode) {
       printIframe.parentNode.removeChild(printIframe);

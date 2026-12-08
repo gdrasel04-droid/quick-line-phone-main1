@@ -12,7 +12,7 @@ import {
   User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth, db, isQuotaExceededError } from '../firebase';
 import { storage } from './storage';
 import { syncService } from './syncService';
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
@@ -91,8 +91,20 @@ export interface AuthResult {
 const SESSION_STORAGE_KEY = 'quickline_staff_auth_session_v1';
 let simulatedUser: FirebaseUser | null = null;
 const authListeners = new Set<(user: FirebaseUser | null, role: UserRole) => void>();
+let sharedFirebaseAuthUnsub: (() => void) | null = null;
+let lastResolvedAuthUser: FirebaseUser | null = null;
+let lastResolvedAuthRole: UserRole = 'cashier';
+let hasResolvedAuthOnce = false;
+let lastReloadedUid = '';
+let lastReloadedAtMs = 0;
+let lastCloudUserCheckUid = '';
+let lastCloudUserCheckAtMs = 0;
+let cachedCloudUserDoc: Record<string, any> | null = null;
 
 function notifyAuthListeners(u: FirebaseUser | null, r: UserRole) {
+  lastResolvedAuthUser = u;
+  lastResolvedAuthRole = r;
+  hasResolvedAuthOnce = true;
   authListeners.forEach((listener) => {
     try {
       listener(u, r);
@@ -822,6 +834,38 @@ export async function createStaffFirebaseAuthAccount(
   }
 }
 
+const USER_CLOUD_DIGEST_CACHE_KEY = 'quickline_user_cloud_digest_v1';
+
+function computeUserCloudDigest(userDoc: Record<string, any>): string {
+  const { updatedAt: _u, createdAt: _c, ...stable } = userDoc;
+  return JSON.stringify(stable);
+}
+
+function readCachedUserDigest(uid: string): string {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    const raw = localStorage.getItem(USER_CLOUD_DIGEST_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return typeof parsed?.[uid] === 'string' ? parsed[uid] : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeCachedUserDigest(uid: string, digest: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem(USER_CLOUD_DIGEST_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const safe = parsed && typeof parsed === 'object' ? parsed : {};
+    safe[uid] = digest;
+    const entries = Object.entries(safe).slice(-50);
+    localStorage.setItem(USER_CLOUD_DIGEST_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Centrally persists a user record in Firestore under collection `/users/{userId}`.
  * Allows any device or browser to discover the user's role and shop assignment on login.
@@ -848,6 +892,9 @@ export async function saveUserToCloud(
   if (syncService.isCircuitBreakerOpen()) {
     return { success: false, error: 'Blocked because Sync Circuit Breaker is active.' };
   }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { success: false, error: 'Offline: user cloud update deferred.' };
+  }
   const targetUid = uid || user.id;
   if (!targetUid) {
     return { success: false, error: 'Invalid user ID' };
@@ -870,10 +917,33 @@ export async function saveUserToCloud(
     updatedAt: new Date().toISOString(),
   });
 
+  const digest = computeUserCloudDigest(userDoc);
+  if (readCachedUserDigest(targetUid) === digest) {
+    return { success: true };
+  }
+
   try {
     await setDoc(doc(db, 'users', targetUid), userDoc, { merge: true });
+    writeCachedUserDigest(targetUid, digest);
     return { success: true };
   } catch (err: any) {
+    const code = String(err?.code || '').toLowerCase();
+    const msg = String(err?.message || '').toLowerCase();
+    if (isQuotaExceededError(err)) {
+      syncService.tripCircuitBreaker({
+        reason: 'quota_exceeded',
+        errorCode: code || 'resource-exhausted',
+        errorMessage: err?.message || 'Firestore daily quota exceeded.',
+        requiresManualReset: true,
+      });
+    } else if (code.includes('permission-denied') || msg.includes('insufficient permissions')) {
+      syncService.tripCircuitBreaker({
+        reason: 'permission_denied',
+        errorCode: code || 'permission-denied',
+        errorMessage: err?.message || 'Firestore permission denied.',
+        requiresManualReset: true,
+      });
+    }
     console.warn('saveUserToCloud error:', err);
     return { success: false, error: err?.message || 'Failed to save user in Firebase' };
   }
@@ -966,34 +1036,33 @@ export function getFirebaseUserRole(user?: FirebaseUser | null): UserRole {
 }
 
 /**
- * Subscribe to Firebase Authentication state changes.
+ * Ensure a single shared Firebase onAuthStateChanged observer runs across the entire app
+ * even when multiple components mount useFirebaseAuth().
  */
-export function subscribeToFirebaseAuthState(
-  callback: (user: FirebaseUser | null, role: UserRole) => void
-): () => void {
-  authListeners.add(callback);
+function ensureSharedFirebaseAuthSubscription(): void {
+  if (sharedFirebaseAuthUnsub) return;
 
-  // If Firebase Auth or stored session already has a user, emit initial state immediately
-  const initialUser = getCurrentFirebaseUser();
-  if (initialUser) {
-    const initialRole = getFirebaseUserRole(initialUser);
-    callback(initialUser, initialRole);
-  }
-
-  const unsubscribeFirebase = onAuthStateChanged(auth, async (u) => {
+  sharedFirebaseAuthUnsub = onAuthStateChanged(auth, async (u) => {
     if (u) {
       const email = (u.email || '').trim().toLowerCase();
       if (isRemovedBlockedEmail(email)) {
         await signOut(auth);
         clearLocalSession();
         setLastAuthError(REMOVED_ACCOUNT_ACCESS_DENIED_MESSAGE);
-        callback(null, 'cashier');
+        notifyAuthListeners(null, 'cashier');
         return;
       }
       const isSuper = isSuperAdminEmail(email);
 
-      // Non-blocking revocation check when online so cached offline launches open immediately
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      // Non-blocking revocation check (cooldown-throttled once per 60s and skipped when breaker is open)
+      const nowMs = Date.now();
+      if (
+        !syncService.isCircuitBreakerOpen() &&
+        (typeof navigator === 'undefined' || navigator.onLine) &&
+        (lastReloadedUid !== u.uid || nowMs - lastReloadedAtMs > 60_000)
+      ) {
+        lastReloadedUid = u.uid;
+        lastReloadedAtMs = nowMs;
         void (async () => {
           try {
             await u.reload();
@@ -1005,7 +1074,7 @@ export function subscribeToFirebaseAuthState(
               await signOut(auth);
               clearLocalSession();
               setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-              callback(null, 'cashier');
+              notifyAuthListeners(null, 'cashier');
             } else if (
               reloadErr?.code === 'auth/user-token-expired' ||
               reloadErr?.code === 'auth/invalid-user-token'
@@ -1013,7 +1082,7 @@ export function subscribeToFirebaseAuthState(
               await signOut(auth);
               clearLocalSession();
               setLastAuthError('Your Firebase session has expired or your password was changed. Please sign in again.');
-              callback(null, 'cashier');
+              notifyAuthListeners(null, 'cashier');
             }
           }
         })();
@@ -1047,20 +1116,26 @@ export function subscribeToFirebaseAuthState(
         });
         // Super Admin session is governed exclusively by Firebase Authentication persistence
         clearLocalSession();
-        callback(u, 'super_admin');
+        notifyAuthListeners(u, 'super_admin');
         return;
       }
 
-      // Non-super admins: Fetch cloud user document for cross-browser status & shop assignment (unless tripped)
-      let cloudUser: any = null;
+      // Non-super admins: Fetch cloud user document (cached 5 min per UID to eliminate duplicate auth-event reads)
+      let cloudUser: any = lastCloudUserCheckUid === u.uid ? cachedCloudUserDoc : null;
       try {
-        if (
+        const shouldFetchCloudUser =
           !syncService.isCircuitBreakerOpen() &&
-          (typeof navigator === 'undefined' || navigator.onLine)
-        ) {
+          (typeof navigator === 'undefined' || navigator.onLine) &&
+          (lastCloudUserCheckUid !== u.uid || Date.now() - lastCloudUserCheckAtMs > 5 * 60 * 1000);
+        if (shouldFetchCloudUser) {
           const uSnap = await getDoc(doc(db, 'users', u.uid));
+          lastCloudUserCheckUid = u.uid;
+          lastCloudUserCheckAtMs = Date.now();
           if (uSnap.exists()) {
             cloudUser = uSnap.data();
+            cachedCloudUserDoc = cloudUser;
+          } else {
+            cachedCloudUserDoc = null;
           }
         }
       } catch (uErr) {
@@ -1071,7 +1146,7 @@ export function subscribeToFirebaseAuthState(
         await signOut(auth);
         clearLocalSession();
         setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-        callback(null, 'cashier');
+        notifyAuthListeners(null, 'cashier');
         return;
       }
 
@@ -1102,7 +1177,7 @@ export function subscribeToFirebaseAuthState(
         signOut(auth);
         clearLocalSession();
         setLastAuthError('Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.');
-        callback(null, 'cashier');
+        notifyAuthListeners(null, 'cashier');
         return;
       }
 
@@ -1111,7 +1186,7 @@ export function subscribeToFirebaseAuthState(
         signOut(auth);
         clearLocalSession();
         setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-        callback(null, 'cashier');
+        notifyAuthListeners(null, 'cashier');
         return;
       }
 
@@ -1166,9 +1241,12 @@ export function subscribeToFirebaseAuthState(
       });
       persistLocalSession({ id: resolvedStaffId, email, role, shopId: assignedShop.id });
       simulatedUser = u;
-      callback(u, role);
+      notifyAuthListeners(u, role);
       return;
     } else {
+      lastReloadedUid = '';
+      lastCloudUserCheckUid = '';
+      cachedCloudUserDoc = null;
       // Firebase auth returned null. Check if there is an active valid local session
       let activeLocalSession: any = null;
       try {
@@ -1185,7 +1263,7 @@ export function subscribeToFirebaseAuthState(
           // Never restore Super Admin from localStorage without an active Firebase Auth session
           clearLocalSession();
           simulatedUser = null;
-          callback(null, 'cashier');
+          notifyAuthListeners(null, 'cashier');
           return;
         } else if (!storage.isUserShopDeactivated(clean)) {
           if (!simulatedUser) {
@@ -1200,20 +1278,47 @@ export function subscribeToFirebaseAuthState(
               storage.setActiveUser(activeLocalSession.id, true);
             }
           });
-          callback(simulatedUser, role);
+          notifyAuthListeners(simulatedUser, role);
           return;
         }
       }
 
       clearLocalSession();
       simulatedUser = null;
-      callback(null, 'cashier');
+      notifyAuthListeners(null, 'cashier');
     }
   });
+}
+
+/**
+ * Subscribe to Firebase Authentication state changes via the single shared app observer.
+ */
+export function subscribeToFirebaseAuthState(
+  callback: (user: FirebaseUser | null, role: UserRole) => void
+): () => void {
+  authListeners.add(callback);
+
+  // If Firebase Auth or stored session already resolved, emit initial state immediately
+  if (hasResolvedAuthOnce) {
+    callback(lastResolvedAuthUser, lastResolvedAuthRole);
+  } else {
+    const initialUser = getCurrentFirebaseUser();
+    if (initialUser) {
+      const initialRole = getFirebaseUserRole(initialUser);
+      callback(initialUser, initialRole);
+    }
+  }
+
+  ensureSharedFirebaseAuthSubscription();
 
   return () => {
     authListeners.delete(callback);
-    unsubscribeFirebase();
+    if (authListeners.size === 0 && sharedFirebaseAuthUnsub) {
+      try {
+        sharedFirebaseAuthUnsub();
+      } catch {}
+      sharedFirebaseAuthUnsub = null;
+    }
   };
 }
 

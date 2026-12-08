@@ -27,7 +27,8 @@ export type ModuleId =
   | 'audit_log'
   | 'owner_handover'
   | 'reminder_hub'
-  | 'customers_parties';
+  | 'customers_parties'
+  | 'business_transactions';
 
 // --- 18 DATABASE TABLES / COLLECTIONS ---
 
@@ -2040,6 +2041,7 @@ export type AuditActionType =
   | 'purchase_updated'
   | 'payment_received'
   | 'payment_made'
+  | 'payment_deleted'
   | 'expense_created'
   | 'expense_updated'
   | 'expense_deleted'

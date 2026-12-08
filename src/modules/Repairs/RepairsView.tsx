@@ -96,6 +96,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [devicePasscode, setDevicePasscode] = useState('');
   const [deviceColor, setDeviceColor] = useState('');
   const [issueDescription, setIssueDescription] = useState('');
+  const [newTicketPartsCost, setNewTicketPartsCost] = useState('');
   const [estimatedCost, setEstimatedCost] = useState('');
   const [advancePaid, setAdvancePaid] = useState('');
   const [technicianName, setTechnicianName] = useState('');
@@ -134,7 +135,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
         },
         paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
         shopId: resolvedShopId,
-        silentBackgroundOnly: isDesktopApp(),
+        silentBackgroundOnly: false,
       });
       if (res.status === 'sent') {
         emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
@@ -233,6 +234,8 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [editIssueDescription, setEditIssueDescription] = useState('');
   const [editTechnicianName, setEditTechnicianName] = useState('');
   const [editEstimatedCost, setEditEstimatedCost] = useState('');
+  const [editPartsCost, setEditPartsCost] = useState('');
+  const [editLaborCostField, setEditLaborCostField] = useState('');
   const [editFinalCost, setEditFinalCost] = useState('');
   const [editAdvancePaid, setEditAdvancePaid] = useState('');
   const [editStatus, setEditStatus] = useState<RepairStatus>('received');
@@ -449,15 +452,21 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
     return matchStatus && matchSearch;
   });
 
-  const submitNewTicket = (generateBarcodeAfterSave: boolean) => {
+  const submitNewTicket = (options: boolean | { generateBarcode?: boolean; quickSend?: boolean } = false) => {
     if (newTicketFormRef.current && !newTicketFormRef.current.reportValidity()) {
       return;
     }
     if (!customerName.trim() || !deviceModel.trim()) return;
 
+    const generateBarcodeAfterSave =
+      typeof options === 'boolean' ? options : Boolean(options.generateBarcode);
+    const quickSendAfterSave = typeof options === 'object' && Boolean(options.quickSend);
+
     const chosenBrand = (newBrandOption === 'Others' ? (newCustomBrand.trim() || 'Others') : newBrandOption).trim();
-    const estTotal = parseFloat(estimatedCost) || 0;
-    const deposit = parseFloat(advancePaid) || 0;
+    const partsVal = Math.max(0, parseFloat(newTicketPartsCost) || 0);
+    const laborVal = Math.max(0, parseFloat(estimatedCost) || 0);
+    const estTotal = partsVal + laborVal;
+    const deposit = Math.max(0, parseFloat(advancePaid) || 0);
 
     const created = storage.addRepairJob({
       customerName: customerName.trim(),
@@ -474,8 +483,8 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
       technicianNotes: newTicketNotes.trim() || undefined,
       status: 'received',
       estimatedCost: estTotal,
-      partsCost: 0,
-      laborCost: estTotal,
+      partsCost: partsVal,
+      laborCost: laborVal,
       finalCost: estTotal,
       advancePaid: deposit,
       balanceDue: Math.max(0, estTotal - deposit),
@@ -496,6 +505,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
     setNewTicketNotes('');
     setNewBrandOption('');
     setNewCustomBrand('');
+    setNewTicketPartsCost('');
     setEstimatedCost('');
     setAdvancePaid('');
     setTechnicianName('');
@@ -503,6 +513,9 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
     if (generateBarcodeAfterSave && onNavigate) {
       onNavigate('barcode_generator', created.id);
+    } else if (quickSendAfterSave) {
+      showRepairToast(`Ticket ${created.ticketNumber} created.`);
+      void handleQuickSentRepair(created);
     } else {
       // Prompt print
       setPrintClaimModal(created);
@@ -533,9 +546,13 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
     setEditDeviceImei(job.deviceImei || job.imeiOrSerial || '');
     setEditIssueDescription(job.issueDescription || '');
     setEditTechnicianName(job.technicianName || '');
-    setEditEstimatedCost((job.estimatedCost ?? 0).toString());
-
-    const currentFinal = job.finalCost ?? ((job.partsCost || 0) + (job.laborCost ?? job.estimatedCost ?? 0));
+    const currentParts = job.partsCost ?? 0;
+    const currentLabor =
+      job.laborCost ?? Math.max(0, (job.finalCost ?? job.estimatedCost ?? 0) - currentParts);
+    const currentFinal = job.finalCost ?? (currentParts + currentLabor);
+    setEditPartsCost(currentParts.toString());
+    setEditLaborCostField(currentLabor.toString());
+    setEditEstimatedCost((job.estimatedCost ?? currentFinal).toString());
     setEditFinalCost(currentFinal.toString());
     setEditAdvancePaid((job.advancePaid ?? 0).toString());
     setEditStatus(job.status || 'received');
@@ -548,13 +565,17 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
     if (!editingTicket) return;
 
     const brand = (editBrandOption === 'Others' ? (editCustomBrand.trim() || 'Others') : editBrandOption).trim();
-    const est = parseFloat(editEstimatedCost) || 0;
-    const finalVal = parseFloat(editFinalCost) || 0;
-    const adv = parseFloat(editAdvancePaid) || 0;
+    const partsVal = Math.max(0, parseFloat(editPartsCost) || 0);
+    const laborFieldVal = Math.max(0, parseFloat(editLaborCostField) || 0);
+    const parsedFinal = parseFloat(editFinalCost);
+    const finalVal = !isNaN(parsedFinal) ? Math.max(0, parsedFinal) : partsVal + laborFieldVal;
+    const est = parseFloat(editEstimatedCost) || finalVal;
+    const adv = Math.max(0, parseFloat(editAdvancePaid) || 0);
     const bal = Math.max(0, finalVal - adv);
 
-    const parts = editingTicket.partsCost || 0;
-    const labor = Math.max(0, finalVal - parts);
+    const labor = Math.abs(finalVal - (partsVal + laborFieldVal)) < 0.001
+      ? laborFieldVal
+      : Math.max(0, finalVal - partsVal);
 
     const wasCompletedOrHandedOver =
       editingTicket.status === 'ready' ||
@@ -580,6 +601,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
       issueDescription: editIssueDescription.trim(),
       technicianName: editTechnicianName.trim() || editingTicket.technicianName,
       estimatedCost: est,
+      partsCost: partsVal,
       finalCost: finalVal,
       laborCost: labor,
       advancePaid: adv,
@@ -1350,20 +1372,36 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                 />
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    Labor Charge / Service Fee (BHD) *
+                  <label className="block font-semibold text-purple-800 mb-1">
+                    Spare Part Price (BHD)
                   </label>
                   <input
                     type="number"
-                    step="0.5"
-                    required
+                    step="0.001"
+                    min="0"
+                    placeholder="0.000"
+                    value={newTicketPartsCost}
+                    onChange={(e) => setNewTicketPartsCost(e.target.value)}
+                    className="w-full px-3 py-2 border border-purple-200 bg-purple-50/30 rounded-xl font-mono font-bold tabular-nums"
+                  />
+                  <span className="text-[10px] text-slate-400">Replacement parts</span>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Labor Charge (BHD)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    min="0"
+                    placeholder="0.000"
                     value={estimatedCost}
                     onChange={(e) => setEstimatedCost(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold tabular-nums"
                   />
-                  <span className="text-[10px] text-slate-400">Technician service fee</span>
+                  <span className="text-[10px] text-slate-400">Service fee (hidden on slip)</span>
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
@@ -1371,10 +1409,12 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                   </label>
                   <input
                     type="number"
-                    step="0.5"
+                    step="0.001"
+                    min="0"
+                    placeholder="0.000"
                     value={advancePaid}
                     onChange={(e) => setAdvancePaid(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold tabular-nums"
                   />
                   <span className="text-[10px] text-emerald-600">Advance deposit paid</span>
                 </div>
@@ -1384,6 +1424,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                     type="text"
                     value={technicianName}
                     onChange={(e) => setTechnicianName(e.target.value)}
+                    placeholder="Technician name"
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                   />
                 </div>
@@ -1391,30 +1432,30 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
 
               {/* Automatic Calculation Preview */}
               {(() => {
-                const laborVal = parseFloat(estimatedCost) || 0;
-                const partsVal = 0;
+                const partsVal = Math.max(0, parseFloat(newTicketPartsCost) || 0);
+                const laborVal = Math.max(0, parseFloat(estimatedCost) || 0);
                 const finalVal = partsVal + laborVal;
-                const advanceVal = parseFloat(advancePaid) || 0;
+                const advanceVal = Math.max(0, parseFloat(advancePaid) || 0);
                 const balanceVal = Math.max(0, finalVal - advanceVal);
                 return (
                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-2">
                     <div className="flex items-center justify-between text-[11px] font-bold text-slate-700 border-b border-slate-200 pb-1">
                       <span>Automatic Cost Calculation Preview</span>
                       <span className="text-[10px] text-purple-700 font-mono">
-                        Final Cost = Parts + Labor | Balance Due = Final Cost - Advance
+                        Auto Total = Spare Part + Labor
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-[11px]">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono text-[11px] tabular-nums">
                       <div>
-                        <span className="text-slate-400 block text-[10px] font-sans">Spare Parts Cost</span>
-                        <span className="font-bold text-purple-700">0.000 BHD</span>
+                        <span className="text-slate-400 block text-[10px] font-sans">Spare Part Price</span>
+                        <span className="font-bold text-purple-700">{formatBHD(partsVal)}</span>
                       </div>
                       <div>
                         <span className="text-slate-400 block text-[10px] font-sans">Labor Charge</span>
                         <span className="font-bold text-slate-800">{formatBHD(laborVal)}</span>
                       </div>
                       <div>
-                        <span className="text-slate-400 block text-[10px] font-sans">Final Cost</span>
+                        <span className="text-slate-400 block text-[10px] font-sans">Auto Total</span>
                         <span className="font-black text-slate-900">{formatBHD(finalVal)}</span>
                       </div>
                       <div>
@@ -1434,20 +1475,30 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                 <button
                   type="button"
                   onClick={() => setNewTicketModalOpen(false)}
-                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold cursor-pointer"
+                  className="px-4 py-2 rounded-xl text-slate-600 hover:bg-slate-100 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
+                  onClick={() => submitNewTicket({ quickSend: true })}
+                  disabled={Boolean(quickSendingRepairId)}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold shadow-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  title="Save ticket & send customer slip to WhatsApp (shows total only, hides labor)"
+                >
+                  <MessageCircle className="w-3.5 h-3.5" />
+                  <span>Save &amp; Quick Send</span>
+                </button>
+                <button
                   type="submit"
-                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold shadow-xs cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Generate Ticket &amp; Slip
                 </button>
                 <button
                   type="button"
-                  onClick={() => submitNewTicket(true)}
-                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-xs flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => submitNewTicket({ generateBarcode: true })}
+                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Barcode className="w-3.5 h-3.5" />
                   <span>Save &amp; Generate Barcode</span>
@@ -2019,31 +2070,54 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                   <button
                     type="button"
                     onClick={() => {
-                      const parts = editingTicket.partsCost || 0;
-                      const est = parseFloat(editEstimatedCost) || 0;
-                      setEditFinalCost((parts + est).toFixed(3));
+                      const parts = parseFloat(editPartsCost) || 0;
+                      const labor = parseFloat(editLaborCostField) || 0;
+                      setEditFinalCost((parts + labor).toFixed(3));
                     }}
                     className="text-[11px] font-semibold text-blue-700 hover:text-blue-900 hover:underline"
-                    title="Auto-calculate Final Cost = Parts + Estimated Labor"
+                    title="Auto-calculate Final Cost = Parts + Labor"
                   >
                     Sync Final = Parts + Labor
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div>
-                    <label className="block font-semibold text-slate-700 mb-1">Estimated Cost (BHD)</label>
+                    <label className="block font-semibold text-purple-800 mb-1">Spare Part Price (BHD)</label>
                     <input
                       type="number"
                       step="0.001"
                       min="0"
-                      value={editEstimatedCost}
-                      onChange={(e) => setEditEstimatedCost(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                      value={editPartsCost}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditPartsCost(val);
+                        const parts = Math.max(0, parseFloat(val) || 0);
+                        const labor = Math.max(0, parseFloat(editLaborCostField) || 0);
+                        setEditFinalCost((parts + labor).toFixed(3));
+                      }}
+                      className="w-full px-3 py-2 border border-purple-200 bg-purple-50/30 rounded-xl font-mono font-bold tabular-nums focus:ring-2 focus:ring-purple-500 focus:outline-none"
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold text-purple-700 mb-1">Final Cost (BHD) *</label>
+                    <label className="block font-semibold text-slate-700 mb-1">Labor Charge (BHD)</label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      value={editLaborCostField}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setEditLaborCostField(val);
+                        const parts = Math.max(0, parseFloat(editPartsCost) || 0);
+                        const labor = Math.max(0, parseFloat(val) || 0);
+                        setEditFinalCost((parts + labor).toFixed(3));
+                      }}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono font-bold tabular-nums focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-purple-700 mb-1">Total Cost (BHD) *</label>
                     <input
                       type="number"
                       step="0.001"
@@ -2051,7 +2125,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       required
                       value={editFinalCost}
                       onChange={(e) => setEditFinalCost(e.target.value)}
-                      className="w-full px-3 py-2 border border-purple-300 bg-purple-50/40 rounded-xl font-mono font-bold text-purple-900 focus:ring-2 focus:ring-purple-500 focus:outline-none"
+                      className="w-full px-3 py-2 border border-purple-300 bg-purple-50/40 rounded-xl font-mono font-black text-purple-900 tabular-nums focus:ring-2 focus:ring-purple-500 focus:outline-none"
                     />
                   </div>
                   <div>
@@ -2062,26 +2136,30 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       min="0"
                       value={editAdvancePaid}
                       onChange={(e) => setEditAdvancePaid(e.target.value)}
-                      className="w-full px-3 py-2 border border-emerald-300 bg-emerald-50/40 rounded-xl font-mono font-bold text-emerald-900 focus:ring-2 focus:ring-emerald-500 focus:outline-none"
+                      className="w-full px-3 py-2 border border-emerald-300 bg-emerald-50/40 rounded-xl font-mono font-bold text-emerald-900 tabular-nums focus:ring-2 focus:ring-emerald-500 focus:outline-none"
                     />
                   </div>
                 </div>
 
                 {/* Calculation breakdown summary */}
                 {(() => {
-                  const partsVal = editingTicket.partsCost || 0;
-                  const finalVal = parseFloat(editFinalCost) || 0;
-                  const advVal = parseFloat(editAdvancePaid) || 0;
-                  const laborVal = Math.max(0, finalVal - partsVal);
+                  const partsVal = Math.max(0, parseFloat(editPartsCost) || 0);
+                  const laborFieldVal = Math.max(0, parseFloat(editLaborCostField) || 0);
+                  const finalVal = Math.max(0, parseFloat(editFinalCost) || 0);
+                  const advVal = Math.max(0, parseFloat(editAdvancePaid) || 0);
+                  const laborVal =
+                    Math.abs(finalVal - (partsVal + laborFieldVal)) < 0.001
+                      ? laborFieldVal
+                      : Math.max(0, finalVal - partsVal);
                   const balVal = Math.max(0, finalVal - advVal);
                   return (
-                    <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-1.5 font-mono text-xs">
+                    <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-1.5 font-mono text-xs tabular-nums">
                       <div className="flex justify-between text-slate-600">
-                        <span>Spare Parts Cost (from inventory):</span>
+                        <span>Spare Parts Cost:</span>
                         <span className="font-semibold text-purple-700">{formatBHD(partsVal)}</span>
                       </div>
                       <div className="flex justify-between text-slate-600">
-                        <span>Labor Charge (derived):</span>
+                        <span>Labor Charge:</span>
                         <span className="font-semibold text-slate-800">{formatBHD(laborVal)}</span>
                       </div>
                       <div className="flex justify-between font-bold text-slate-900 border-t border-slate-100 pt-1">
@@ -2392,7 +2470,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
             const repairShopLogo = (repairSettings.logoUrl || repairSettings.logo || '').trim();
             const showRepairLogo = Boolean(repairShopLogo && !repairLogoError);
             const is58mmRoll = repairThermalRoll === '58mm';
-            const rollMm = is58mmRoll ? '58mm' : '80mm';
+            const rollMm = is58mmRoll ? '48mm' : '72mm';
             const thermalLogoDims = getThermalLogoDimensions(repairSettings, is58mmRoll);
             const thermalDarkness = getThermalDarknessConfig(repairSettings);
             const headerMetaParts = [
@@ -2457,7 +2535,8 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
               }, 1000);
             };
 
-            const safeRepairMm = is58mmRoll ? '46mm' : '67mm';
+            const safeRepairMm = is58mmRoll ? '45mm' : '68mm';
+            const repairRollCls = is58mmRoll ? '.roll-58mm' : '.roll-80mm';
             const repairPrintCss =
               printSlipFormat === 'thermal'
                 ? `@media print {
@@ -2473,15 +2552,16 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                       overflow: visible !important;
                       background: #ffffff !important;
                     }
-                    #printable-receipt.thermal-format {
+                    #printable-receipt.thermal-format,
+                    #printable-receipt.thermal-format${repairRollCls} {
                       width: ${safeRepairMm} !important;
                       max-width: ${safeRepairMm} !important;
                       min-width: ${safeRepairMm} !important;
                       height: auto !important;
                       min-height: 0 !important;
                       max-height: none !important;
-                      margin: 0mm !important;
-                      padding: 1mm ${is58mmRoll ? '1.5mm' : '2mm'} !important;
+                      margin: 0 auto !important;
+                      padding: 1mm 1mm !important;
                       box-sizing: border-box !important;
                       overflow: hidden !important;
                     }
@@ -2770,61 +2850,35 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                             )}
                           </div>
 
-                          {/* Compact Spare Parts List */}
-                          <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
-                            {sparePartsList.length > 0 ? (
-                              <>
-                                <div className="font-black uppercase text-[8.5px] tracking-wide text-black">
-                                  Spare Parts ({sparePartsList.length})
-                                </div>
-                                {sparePartsList.map((sp, idx) => {
-                                  const qty = Number(sp.quantity) || 1;
-                                  const unitAmount = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
-                                  return (
-                                    <div
-                                      key={sp.id || idx}
-                                      className="flex items-start justify-between gap-1.5 leading-[1.15]"
-                                    >
-                                      <span className="text-black break-words [overflow-wrap:anywhere] min-w-0">
-                                        {sp.partName} x{qty}
-                                      </span>
-                                      <strong className="font-mono text-black shrink-0 text-right">
-                                        {formatBHD(unitAmount * qty)}
-                                      </strong>
-                                    </div>
-                                  );
-                                })}
-                              </>
-                            ) : (
-                              <div className="flex items-center justify-between gap-1.5">
-                                <span className="text-black">Spare Parts:</span>
-                                <strong className="font-mono text-black">None (0.000 BD)</strong>
+                          {/* Compact Replaced Components List (Customer view omits internal part/labor cost split) */}
+                          {sparePartsList.length > 0 && (
+                            <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
+                              <div className="font-black uppercase text-[8.5px] tracking-wide text-black">
+                                Replaced Parts ({sparePartsList.length})
                               </div>
-                            )}
-                          </div>
+                              {sparePartsList.map((sp, idx) => {
+                                const qty = Number(sp.quantity) || 1;
+                                return (
+                                  <div
+                                    key={sp.id || idx}
+                                    className="flex items-start justify-between gap-1.5 leading-[1.15]"
+                                  >
+                                    <span className="text-black break-words [overflow-wrap:anywhere] min-w-0">
+                                      • {sp.partName}
+                                    </span>
+                                    <strong className="font-mono text-black shrink-0 text-right">
+                                      x{qty}
+                                    </strong>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
 
-                          {/* Compact Cost & Payment Summary */}
+                          {/* Compact Cost & Payment Summary (Customer Slip shows Total Only — hides Labor Charge) */}
                           <div className="border-b border-dashed border-black py-1 space-y-0.5 print-avoid-break">
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-black">Estimated Cost:</span>
-                              <span className="font-mono text-black text-right">
-                                {formatBHD(estimatedCostValue)}
-                              </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-black">Spare Parts:</span>
-                              <span className="font-mono text-black text-right">
-                                {formatBHD(fin.partsCost)}
-                              </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-black">Labor:</span>
-                              <span className="font-mono text-black text-right">
-                                {formatBHD(fin.laborCost)}
-                              </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-1.5 border-t border-black pt-0.5 font-black text-[10.5px]">
-                              <strong className="font-black text-black">Final Cost:</strong>
+                            <div className="flex items-center justify-between gap-1.5 font-black text-[10.5px]">
+                              <strong className="font-black text-black">Total Cost:</strong>
                               <strong className="font-mono font-black text-black text-right">
                                 {formatBHD(fin.repairTotal)}
                               </strong>
@@ -3030,82 +3084,48 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                             </div>
                           </div>
 
-                          {/* Spare Parts Section */}
-                          <div className="border border-slate-300 rounded-lg p-3">
-                            <div className="font-bold text-slate-900 uppercase tracking-wider text-[10px] border-b border-slate-200 pb-1 mb-1.5">
-                              Spare Parts ({sparePartsList.length})
-                            </div>
-                            {sparePartsList.length > 0 ? (
+                          {/* Replaced Parts Section (Customer Slip omits internal cost breakdown) */}
+                          {sparePartsList.length > 0 && (
+                            <div className="border border-slate-300 rounded-lg p-3">
+                              <div className="font-bold text-slate-900 uppercase tracking-wider text-[10px] border-b border-slate-200 pb-1 mb-1.5">
+                                Replaced Parts ({sparePartsList.length})
+                              </div>
                               <table className="w-full table-fixed border-collapse text-left">
                                 <thead>
                                   <tr className="border-b border-slate-300 text-[10px] font-bold text-slate-600 uppercase">
-                                    <th className="py-1 pr-1 w-[52%] text-left">Part Name</th>
-                                    <th className="py-1 w-[14%] text-center">Qty</th>
-                                    <th className="py-1 w-[34%] text-right">Amount</th>
+                                    <th className="py-1 pr-1 w-[80%] text-left">Component</th>
+                                    <th className="py-1 w-[20%] text-right">Qty</th>
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-200">
                                   {sparePartsList.map((sp, idx) => {
                                     const qty = Number(sp.quantity) || 1;
-                                    const unitAmount = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
-                                    const lineAmount = unitAmount * qty;
                                     return (
                                       <tr key={sp.id || idx}>
                                         <td className="py-1.5 pr-1 font-medium text-slate-900 break-words [overflow-wrap:anywhere] align-top">
                                           {sp.partName}
                                         </td>
-                                        <td className="py-1.5 text-center font-mono text-slate-800 align-top">
+                                        <td className="py-1.5 text-right font-mono text-slate-800 align-top">
                                           {qty}
-                                        </td>
-                                        <td className="py-1.5 text-right font-mono font-semibold text-slate-900 align-top break-words [overflow-wrap:anywhere]">
-                                          {formatBHD(lineAmount)}
                                         </td>
                                       </tr>
                                     );
                                   })}
                                 </tbody>
                               </table>
-                            ) : (
-                              <div className="text-slate-600 py-1 font-medium">
-                                None (0.000 BD)
-                              </div>
-                            )}
-                          </div>
+                            </div>
+                          )}
 
-                          {/* Financial Breakdown: Estimated Cost, Spare Parts, Labor, Final Cost, Advance, Balance */}
+                          {/* Customer Cost & Payment Summary: Total Only (Labor Charge hidden on customer ticket) */}
                           <div className="border-2 border-slate-800 rounded-lg p-3 bg-slate-50/50 print-avoid-break">
                             <div className="font-bold text-slate-900 uppercase tracking-wider text-[10px] border-b border-slate-300 pb-1 mb-1.5">
                               Cost &amp; Payment Summary
                             </div>
                             <table className="w-full table-fixed border-collapse text-left">
                               <tbody>
-                                <tr className="border-b border-slate-200">
-                                  <td className="py-1 pr-2 font-semibold text-slate-700 w-[55%]">
-                                    Estimated Cost:
-                                  </td>
-                                  <td className="py-1 font-mono font-semibold text-slate-900 text-right">
-                                    {formatBHD(estimatedCostValue)}
-                                  </td>
-                                </tr>
-                                <tr className="border-b border-slate-200">
-                                  <td className="py-1 pr-2 font-semibold text-slate-700">
-                                    Spare Parts:
-                                  </td>
-                                  <td className="py-1 font-mono font-semibold text-slate-900 text-right">
-                                    {formatBHD(fin.partsCost)}
-                                  </td>
-                                </tr>
-                                <tr className="border-b border-slate-200">
-                                  <td className="py-1 pr-2 font-semibold text-slate-700">
-                                    Labor:
-                                  </td>
-                                  <td className="py-1 font-mono font-semibold text-slate-900 text-right">
-                                    {formatBHD(fin.laborCost)}
-                                  </td>
-                                </tr>
                                 <tr className="border-b border-slate-300 bg-slate-100/80">
-                                  <td className="py-1.5 pr-2 font-black text-slate-950">
-                                    Final Cost:
+                                  <td className="py-1.5 pr-2 font-black text-slate-950 w-[55%]">
+                                    Total Cost:
                                   </td>
                                   <td className="py-1.5 font-mono font-black text-slate-950 text-right">
                                     {formatBHD(fin.repairTotal)}

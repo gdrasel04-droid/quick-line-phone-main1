@@ -25,6 +25,7 @@ import {
   CheckCircle2,
   History,
   Repeat,
+  MessageCircle,
 } from 'lucide-react';
 import { Sale, SaleItem, Product, ModuleId, WarrantyReplacementRecord } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -33,10 +34,14 @@ import { generateInvoicePdfBlob, triggerBlobDownload } from '../../utils/invoice
 import {
   buildItemReplacementSummary,
   buildOriginalInvoiceWarrantyRemarks,
+  buildWarrantyReplacementWhatsAppText,
   calculateOriginalWarrantySchedule,
   formatDisplayDateDMY,
   getReplacementOrdinalLabel,
 } from '../../utils/warrantyReplacementService';
+import { executeOneClickWhatsAppSend, normalizeWhatsAppNumber } from '../../utils/whatsappInvoiceService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
+import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
 import { WarrantyReplacementModal } from './components/WarrantyReplacementModal';
 
 interface WarrantyLookupViewProps {
@@ -748,21 +753,89 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                                   )}
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setReplacementModalState({
-                                    mode: 'document',
-                                    sale: rec.sale,
-                                    saleItem: rec.item,
-                                    saleItemIndex: rec.itemIndex,
-                                    record: rep,
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded-lg bg-violet-700 hover:bg-violet-800 text-white text-[10.5px] font-bold shrink-0 cursor-pointer"
-                              >
-                                Replacement Doc
-                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const phone = (rep.customerPhone || rec.sale.customerPhone || '').trim();
+                                    const norm = normalizeWhatsAppNumber(phone);
+                                    if (!norm.isValid) {
+                                      emitWhatsAppToast(
+                                        'error',
+                                        norm.errorMessage || 'No valid customer WhatsApp phone on this replacement.'
+                                      );
+                                      return;
+                                    }
+                                    const rShopId = rec.sale.shopId || storage.getActiveShopId();
+                                    const rSettings = storage.getShopSettings(rShopId);
+                                    const linkedCust =
+                                      state.customers.find(
+                                        (c) =>
+                                          (rec.sale.customerId && c.id === rec.sale.customerId) ||
+                                          (phone && c.phone === phone)
+                                      ) || null;
+                                    const msg = buildWarrantyReplacementWhatsAppText({
+                                      record: rep,
+                                      allReplacementsForItem: rec.replacements,
+                                      originalSale: rec.sale,
+                                      fallbackSaleItem: rec.item,
+                                      settings: rSettings,
+                                    });
+                                    const rawDt = rep.createdAt || rep.replacementDate || new Date().toISOString();
+                                    const splitDt = splitDateTime12h(rawDt);
+                                    const sendRes = await executeOneClickWhatsAppSend({
+                                      overridePhone: phone,
+                                      settings: rSettings,
+                                      customerInfo: linkedCust,
+                                      customersList: state.customers,
+                                      format: 'a4',
+                                      invoiceDateTime: {
+                                        date: splitDt.date || rep.replacementDate,
+                                        time: splitDt.time || '',
+                                        full: formatDateTime12h(rawDt),
+                                      },
+                                      paymentInfo: { label: 'WARRANTY REPLACEMENT', short: 'REPLACEMENT', arabic: '' },
+                                      shopId: rShopId,
+                                      silentBackgroundOnly: false,
+                                      customCaption: msg,
+                                      reminderStatement: {
+                                        docNumber: rep.replacementDocumentNumber,
+                                        title: 'WARRANTY REPLACEMENT TOKEN',
+                                        customerName: rep.customerName,
+                                        customerPhone: phone,
+                                        messageText: msg,
+                                        outstandingDue: 0,
+                                        warrantyPeriod: rep.originalWarrantyDuration,
+                                      },
+                                    });
+                                    if (sendRes.status === 'sent') {
+                                      emitWhatsAppToast('success', 'Replacement Token Sent to WhatsApp');
+                                    } else {
+                                      emitWhatsAppToast('error', sendRes.errorMessage || 'WhatsApp Send Failed');
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                                  title="Quick Send Replacement Token to Customer WhatsApp"
+                                >
+                                  <MessageCircle className="w-3 h-3" />
+                                  <span>Quick Send</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setReplacementModalState({
+                                      mode: 'document',
+                                      sale: rec.sale,
+                                      saleItem: rec.item,
+                                      saleItemIndex: rec.itemIndex,
+                                      record: rep,
+                                    })
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-violet-700 hover:bg-violet-800 text-white text-[10.5px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  Replacement Doc
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>

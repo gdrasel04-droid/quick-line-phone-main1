@@ -25,6 +25,7 @@ import { useSyncStatus } from '../../hooks/useSyncStatus';
 import { syncService } from '../../services/syncService';
 import { formatBHD } from '../../services/storage';
 import firebaseConfig from '../../../firebase-applet-config.json';
+import { FIRESTORE_UPGRADE_URL, FIRESTORE_PRICING_URL } from '../../firebase';
 import { APP_MODE_CONFIG } from '../../config/appMode';
 
 interface FirebaseAuthModalProps {
@@ -377,9 +378,37 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
                 <Database className="w-4 h-4 text-blue-600" />
                 <span>Cloud Database:</span>
               </div>
-              <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-600">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                <span>Connected &amp; Active</span>
+              <div
+                className={`flex items-center gap-1.5 text-xs font-bold ${
+                  sync.circuitBreakerOpen
+                    ? 'text-amber-700'
+                    : sync.isSleeping
+                    ? 'text-slate-600'
+                    : sync.isOnline
+                    ? 'text-emerald-600'
+                    : 'text-rose-600'
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    sync.circuitBreakerOpen
+                      ? 'bg-amber-500'
+                      : sync.isSleeping
+                      ? 'bg-slate-400'
+                      : sync.isOnline
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-rose-500'
+                  }`}
+                ></span>
+                <span>
+                  {sync.circuitBreakerOpen
+                    ? 'Paused (Quota Guard)'
+                    : sync.isSleeping
+                    ? 'Sleep Mode (Reads Paused)'
+                    : sync.isOnline
+                    ? 'Connected & Active'
+                    : 'Offline'}
+                </span>
               </div>
             </div>
 
@@ -407,6 +436,10 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
                   {lastSyncFormatted}
                 </span>
               </div>
+
+              <div className="text-[10px] text-slate-500 pt-1 border-t border-slate-200/60">
+                Tab auto-sleeps after 2 minutes in background/idle to save cloud reads &bull; Edits batch automatically for 300+ daily invoices.
+              </div>
             </div>
 
             {sync.circuitBreakerOpen && (
@@ -422,6 +455,31 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
                 <p className="text-[10px] leading-relaxed text-amber-900">
                   {sync.circuitBreakerMessage || 'Background writes and automatic retry loops are paused to protect Firestore quota and preserve queued records.'}
                 </p>
+                {sync.circuitBreakerReason === 'quota_exceeded' && (
+                  <div className="text-[10px] text-slate-800 bg-white/80 rounded-lg p-2 border border-amber-200 space-y-1">
+                    <p>
+                      Daily free-tier limits reset at <strong>midnight Pacific Time</strong>. Local POS sales &amp; inventory continue saving in IndexedDB.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <a
+                        href={FIRESTORE_UPGRADE_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold text-blue-700 hover:underline"
+                      >
+                        Upgrade in Firebase Console
+                      </a>
+                      <a
+                        href={FIRESTORE_PRICING_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-slate-600 hover:underline"
+                      >
+                        Quota Limits Info
+                      </a>
+                    </div>
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={handleResetCircuitBreaker}

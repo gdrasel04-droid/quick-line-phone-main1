@@ -1,7 +1,11 @@
 import React, { Component, Suspense, lazy, useState, useEffect } from 'react';
-import { PublicInvoiceView } from './components/public/PublicInvoiceView';
 import { parsePublicInvoiceParamsFromLocation } from './utils/publicInvoiceLinks';
 
+const PublicInvoiceView = lazy(() =>
+  import('./components/public/PublicInvoiceView').then((m) => ({
+    default: m.PublicInvoiceView,
+  }))
+);
 const AuthenticatedApp = lazy(() => import('./AuthenticatedApp'));
 
 interface AppErrorBoundaryState {
@@ -80,10 +84,19 @@ export default function App() {
   if (publicInvoiceRoute?.publicInvoiceId) {
     return (
       <AppErrorBoundary>
-        <PublicInvoiceView
-          publicInvoiceId={publicInvoiceRoute.publicInvoiceId}
-          accessToken={publicInvoiceRoute.accessToken}
-        />
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4">
+              <div className="w-8 h-8 border-4 border-blue-500/20 border-t-blue-500 rounded-full animate-spin mb-3" />
+              <div className="text-slate-300 text-xs">Loading receipt...</div>
+            </div>
+          }
+        >
+          <PublicInvoiceView
+            publicInvoiceId={publicInvoiceRoute.publicInvoiceId}
+            accessToken={publicInvoiceRoute.accessToken}
+          />
+        </Suspense>
       </AppErrorBoundary>
     );
   }

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -160,6 +160,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
         icon: BarChart3,
         iconBoxClass: 'bg-violet-500/15 text-violet-400',
         items: [
+          { id: 'business_transactions', label: 'Business Transactions', icon: Layers },
           { id: 'cash_bank', label: 'Cash & Bank', icon: Landmark },
           { id: 'expenses', label: 'Expenses', icon: Receipt },
           {
@@ -213,7 +214,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
     [activeUser]
   );
 
-  // Track currently expanded accordion group (keeps sidebar compact, auto-opens active group)
+  // Single-open accordion state: opening one group automatically minimizes any other open group.
+  // Syncs strictly when currentModule actually changes (never hijacking user toggles on background re-renders).
   const [openGroupId, setOpenGroupId] = useState<string | null>(() => {
     const activeGroup = accordionGroups.find((g) =>
       g.items.some((item) => item.id === currentModule)
@@ -221,14 +223,40 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
     return activeGroup ? activeGroup.id : null;
   });
 
+  const accordionGroupsRef = useRef(accordionGroups);
+  accordionGroupsRef.current = accordionGroups;
+  const prevModuleRef = useRef<ModuleId>(currentModule);
+  const navRef = useRef<HTMLElement | null>(null);
+  const groupRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
   useEffect(() => {
-    const activeGroup = accordionGroups.find((g) =>
+    if (prevModuleRef.current === currentModule) return;
+    prevModuleRef.current = currentModule;
+    const activeGroup = accordionGroupsRef.current.find((g) =>
       g.items.some((item) => item.id === currentModule)
     );
-    if (activeGroup) {
-      setOpenGroupId(activeGroup.id);
-    }
-  }, [currentModule, accordionGroups]);
+    setOpenGroupId(activeGroup ? activeGroup.id : null);
+  }, [currentModule]);
+
+  useEffect(() => {
+    if (!openGroupId) return;
+    const timer = window.setTimeout(() => {
+      const navEl = navRef.current;
+      const groupEl = groupRefs.current[openGroupId];
+      if (!navEl || !groupEl) return;
+      const navRect = navEl.getBoundingClientRect();
+      const groupRect = groupEl.getBoundingClientRect();
+      if (groupRect.bottom > navRect.bottom) {
+        const delta = Math.min(groupRect.bottom - navRect.bottom + 8, groupRect.top - navRect.top);
+        if (delta > 0) {
+          navEl.scrollBy({ top: delta, behavior: 'smooth' });
+        }
+      } else if (groupRect.top < navRect.top) {
+        navEl.scrollBy({ top: groupRect.top - navRect.top - 8, behavior: 'smooth' });
+      }
+    }, 210);
+    return () => window.clearTimeout(timer);
+  }, [openGroupId]);
 
   const toggleGroup = (groupId: string) => {
     setOpenGroupId((prev) => (prev === groupId ? null : groupId));
@@ -254,7 +282,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
       </div>
 
       {/* Compact Shortcut & Accordion Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
+      <nav
+        ref={navRef}
+        className="flex-1 overflow-y-auto [overflow-anchor:none] px-3 py-3 space-y-2"
+      >
         <div className="px-2 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-blue-300/75">
           Shop Menu
         </div>
@@ -288,7 +319,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
           })}
         </div>
 
-        {/* Collapsible Category Accordions */}
+        {/* Collapsible Category Accordions (Auto-minimize single open with smooth grid transition) */}
         {accordionGroups.length > 0 && (
           <div className="pt-1.5 border-t border-slate-800/80 space-y-1.5">
             {accordionGroups.map((group) => {
@@ -299,7 +330,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
               return (
                 <div
                   key={group.id}
-                  className={`rounded-xl border transition-colors duration-150 overflow-hidden ${
+                  ref={(el) => {
+                    groupRefs.current[group.id] = el;
+                  }}
+                  className={`rounded-xl border transition-colors duration-200 overflow-hidden ${
                     hasActiveChild || isOpen
                       ? 'bg-slate-800/75 border-blue-500/35'
                       : 'bg-slate-800/45 border-slate-800/90 hover:border-slate-700/90'
@@ -309,7 +343,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
                     type="button"
                     onClick={() => toggleGroup(group.id)}
                     aria-expanded={isOpen}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left cursor-pointer hover:bg-slate-800/70 transition-colors"
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-left cursor-pointer hover:bg-slate-800/70 transition-colors duration-150"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <span
@@ -318,8 +352,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
                         <GroupIcon className="w-4 h-4" />
                       </span>
                       <span
-                        className={`text-xs font-bold truncate ${
-                          hasActiveChild ? 'text-white' : 'text-slate-200'
+                        className={`text-xs font-bold truncate transition-colors duration-150 ${
+                          hasActiveChild || isOpen ? 'text-white' : 'text-slate-200'
                         }`}
                       >
                         {group.label}
@@ -331,54 +365,64 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentModule, onNavigate }) =
                         {group.items.length}
                       </span>
                       <ChevronDown
-                        className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-150 ${
+                        className={`w-3.5 h-3.5 text-slate-400 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
                           isOpen ? 'rotate-180 text-slate-200' : ''
                         }`}
                       />
                     </div>
                   </button>
 
-                  {isOpen && (
-                    <div className="px-2 pb-2 pt-1 space-y-0.5 border-t border-slate-700/40 bg-slate-900/40">
-                      {group.items.map((item) => {
-                        const ItemIcon = item.icon;
-                        const isActive = currentModule === item.id;
-                        return (
-                          <button
-                            key={item.id}
-                            type="button"
-                            onClick={() => onNavigate(item.id)}
-                            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] font-semibold transition-colors cursor-pointer ${
-                              isActive
-                                ? 'bg-blue-600 text-white shadow-xs shadow-blue-600/25'
-                                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <ItemIcon
-                                className={`w-3.5 h-3.5 shrink-0 ${
-                                  isActive ? 'text-white' : 'text-slate-400'
-                                }`}
-                              />
-                              <span className="truncate">{item.label}</span>
-                            </div>
+                  <div
+                    aria-hidden={!isOpen}
+                    className={`grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none ${
+                      isOpen
+                        ? 'grid-rows-[1fr] opacity-100'
+                        : 'grid-rows-[0fr] opacity-0 pointer-events-none'
+                    }`}
+                  >
+                    <div className="overflow-hidden min-h-0">
+                      <div className="px-2 pb-2 pt-1 space-y-0.5 border-t border-slate-700/40 bg-slate-900/40">
+                        {group.items.map((item) => {
+                          const ItemIcon = item.icon;
+                          const isActive = currentModule === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              tabIndex={isOpen ? 0 : -1}
+                              onClick={() => onNavigate(item.id)}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] font-semibold transition-colors duration-150 cursor-pointer ${
+                                isActive
+                                  ? 'bg-blue-600 text-white shadow-xs shadow-blue-600/25'
+                                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <ItemIcon
+                                  className={`w-3.5 h-3.5 shrink-0 ${
+                                    isActive ? 'text-white' : 'text-slate-400'
+                                  }`}
+                                />
+                                <span className="truncate">{item.label}</span>
+                              </div>
 
-                            {item.badge && (
-                              <span
-                                className={`text-[9.5px] px-1.5 py-0.5 rounded font-mono tabular-nums font-bold border shrink-0 ${
-                                  isActive
-                                    ? 'bg-white/20 text-white border-white/30'
-                                    : item.badgeColor
-                                }`}
-                              >
-                                {item.badge}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                              {item.badge && (
+                                <span
+                                  className={`text-[9.5px] px-1.5 py-0.5 rounded font-mono tabular-nums font-bold border shrink-0 ${
+                                    isActive
+                                      ? 'bg-white/20 text-white border-white/30'
+                                      : item.badgeColor
+                                  }`}
+                                >
+                                  {item.badge}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  )}
+                  </div>
                 </div>
               );
             })}

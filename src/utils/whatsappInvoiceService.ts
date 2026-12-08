@@ -2230,39 +2230,21 @@ export async function generateInvoiceImageBlob(params: {
         }
         y += devBoxH + 12;
 
-        // 3B. Itemized Spare Parts & Labor Table (Matches Sales Invoice Table)
+        // 3B. Consolidated Repair Service & Replaced Components Table (Hides internal Labor vs Spare Part breakdown)
         const repRows: Array<{ desc: string; sub?: string; qty: number; rate: number; total: number }> = [];
         const partsList = Array.isArray(repairTicket.spareParts) ? repairTicket.spareParts : [];
-        partsList.forEach((sp) => {
-          const qty = Number(sp.quantity) || 1;
-          const rate = Number(sp.chargedPrice ?? sp.costPrice ?? 0);
-          const tot = rate * qty;
-          repRows.push({
-            desc: sp.partName || 'Spare Part',
-            sub: sp.sku ? `SKU: ${sp.sku}` : 'Replacement Part',
-            qty,
-            rate,
-            total: tot,
-          });
+        const partsSummary = partsList
+          .map((sp) => `${sp.partName || 'Part'} x${Number(sp.quantity) || 1}`)
+          .join(', ');
+        repRows.push({
+          desc: `Mobile Repair & Service — ${repairTicket.deviceBrand || ''} ${repairTicket.deviceModel || ''}`.trim(),
+          sub: partsSummary
+            ? `Ticket #${repairTicket.ticketNumber} • Parts: ${partsSummary}`
+            : `Job Ticket #${repairTicket.ticketNumber}`,
+          qty: 1,
+          rate: fin.repairTotal,
+          total: fin.repairTotal,
         });
-        if (partsList.length === 0 && fin.partsCost > 0) {
-          repRows.push({
-            desc: 'Replacement Spare Parts & Components',
-            sub: 'Workshop Inventory Parts',
-            qty: 1,
-            rate: fin.partsCost,
-            total: fin.partsCost,
-          });
-        }
-        if (fin.laborCost > 0 || repRows.length === 0) {
-          repRows.push({
-            desc: `Repair & Technical Labor Service — ${repairTicket.deviceBrand || ''} ${repairTicket.deviceModel || ''}`.trim(),
-            sub: `Job Ticket #${repairTicket.ticketNumber}`,
-            qty: 1,
-            rate: fin.laborCost > 0 ? fin.laborCost : fin.repairTotal,
-            total: fin.laborCost > 0 ? fin.laborCost : fin.repairTotal,
-          });
-        }
 
         const colNumW = Math.round(contentW * 0.06);
         const colDescW = Math.round(contentW * 0.50);
@@ -2352,7 +2334,7 @@ export async function generateInvoiceImageBlob(params: {
         ctx.font = '600 11px Inter, system-ui, sans-serif';
         const repWordsLines = wrapCanvasMultilineText(ctx, repWordsStr, cardW - 44);
         const repWordsBoxH = 26 + repWordsLines.length * 15;
-        const repTotalsH = 198 + repWordsBoxH;
+        const repTotalsH = 154 + repWordsBoxH;
 
         if (!dryRun) {
           if (repairTicket.notes || repairTicket.technicianNotes) {
@@ -2391,15 +2373,6 @@ export async function generateInvoiceImageBlob(params: {
             ctx.textAlign = 'left';
             rty += 22;
           };
-
-          drawRepRow('Spare Parts Cost:', formatBHD(fin.partsCost));
-          drawRepRow('Labor / Service Charge:', formatBHD(fin.laborCost));
-
-          ctx.strokeStyle = '#cbd5e1';
-          ctx.beginPath();
-          ctx.moveTo(rightCardX + 14, rty - 10);
-          ctx.lineTo(rightCardX + cardW - 14, rty - 10);
-          ctx.stroke();
 
           ctx.fillStyle = '#0f172a';
           ctx.font = '900 15px Inter, system-ui, sans-serif';

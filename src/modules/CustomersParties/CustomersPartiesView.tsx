@@ -86,6 +86,11 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
   const { state, storage, activeUser } = useStorage();
   const activeShopId = storage.getActiveShopId() || state.activeShopId || 'branch_1';
   const activeShopSettings = storage.getShopSettings(activeShopId);
+  const activePermissions = storage.getUserPermissions(activeUser);
+  const canDeleteAdvanceEntry =
+    activePermissions.isSuperAdmin ||
+    activePermissions.isAdmin ||
+    activePermissions.canDeleteRecords;
 
   const allowedTabs = useMemo(() => {
     const all: ActiveTab[] = ['customers', 'suppliers', 'ledger_advances'];
@@ -157,6 +162,17 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
     partyKind: 'customer' | 'supplier';
     id: string;
     name: string;
+  } | null>(null);
+
+  const [deletingAdvanceRow, setDeletingAdvanceRow] = useState<{
+    id: string;
+    partyKind: 'customer' | 'supplier';
+    partyName: string;
+    typeLabel: string;
+    amount: number;
+    date: string;
+    reference?: string;
+    status: string;
   } | null>(null);
 
   const notify = (text: string, tone: 'success' | 'info' | 'error' = 'success') => {
@@ -1618,44 +1634,67 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          {isEditable ? (
-                            <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex items-center justify-end gap-1">
+                            {isEditable ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAdvanceModalState({
+                                      partyKind: row.partyKind,
+                                      editingTransaction: {
+                                        partyKind: row.partyKind,
+                                        tx: rawTx,
+                                        mode: 'edit',
+                                      },
+                                    })
+                                  }
+                                  className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Edit3 className="w-3 h-3" /> Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAdvanceModalState({
+                                      partyKind: row.partyKind,
+                                      editingTransaction: {
+                                        partyKind: row.partyKind,
+                                        tx: rawTx,
+                                        mode: 'reverse',
+                                      },
+                                    })
+                                  }
+                                  className="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3 h-3" /> Reverse
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 mr-1">Audited</span>
+                            )}
+                            {canDeleteAdvanceEntry && (
                               <button
                                 type="button"
+                                title="Permanently delete this advance entry"
                                 onClick={() =>
-                                  setAdvanceModalState({
+                                  setDeletingAdvanceRow({
+                                    id: row.id,
                                     partyKind: row.partyKind,
-                                    editingTransaction: {
-                                      partyKind: row.partyKind,
-                                      tx: rawTx,
-                                      mode: 'edit',
-                                    },
+                                    partyName: row.partyName,
+                                    typeLabel: row.typeLabel,
+                                    amount: row.amount,
+                                    date: row.date,
+                                    reference: row.reference,
+                                    status: row.status,
                                   })
                                 }
-                                className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1"
+                                className="px-2 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300 border border-rose-500/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                               >
-                                <Edit3 className="w-3 h-3" /> Edit
+                                <Trash2 className="w-3 h-3" /> Delete
                               </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setAdvanceModalState({
-                                    partyKind: row.partyKind,
-                                    editingTransaction: {
-                                      partyKind: row.partyKind,
-                                      tx: rawTx,
-                                      mode: 'reverse',
-                                    },
-                                  })
-                                }
-                                className="px-2 py-1 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 text-[11px] font-semibold inline-flex items-center gap-1"
-                              >
-                                <RotateCcw className="w-3 h-3" /> Reverse
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-[10px] text-slate-500">Audited</span>
-                          )}
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1867,6 +1906,82 @@ export const CustomersPartiesView: React.FC<CustomersPartiesViewProps> = ({
           </div>
         );
       })()}
+
+      {deletingAdvanceRow && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-100 p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 bg-rose-500/20 text-rose-400">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="text-sm font-bold text-white">
+                  Permanently Delete Advance Entry?
+                </h3>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  You are about to permanently remove this{' '}
+                  <strong className="text-white">{deletingAdvanceRow.typeLabel}</strong> entry for{' '}
+                  <strong className="text-white">{deletingAdvanceRow.partyName}</strong>:
+                </p>
+                <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 text-xs space-y-1">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Amount:</span>
+                    <span className="font-mono font-bold text-rose-300">
+                      {formatBHD(deletingAdvanceRow.amount)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Date:</span>
+                    <span className="font-mono text-slate-200">{deletingAdvanceRow.date || '-'}</span>
+                  </div>
+                  {deletingAdvanceRow.reference && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Reference:</span>
+                      <span className="font-mono text-cyan-300">{deletingAdvanceRow.reference}</span>
+                    </div>
+                  )}
+                </div>
+                <p className="text-[11px] text-amber-300/90 leading-relaxed">
+                  This will permanently delete the record locally and in Firebase, remove any linked Cash/Bank voucher, and recalculate the party advance balance.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeletingAdvanceRow(null)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-300 bg-slate-800 hover:bg-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = deletingAdvanceRow;
+                  const res =
+                    target.partyKind === 'customer'
+                      ? storage.deleteCustomerAdvanceTransaction(target.id)
+                      : storage.deleteSupplierAdvanceTransaction(target.id);
+                  setDeletingAdvanceRow(null);
+                  if (!res.success) {
+                    notify(res.error || 'Failed to delete advance transaction.', 'error');
+                  } else {
+                    notify(
+                      `Permanently deleted ${target.typeLabel} (${formatBHD(target.amount)}) for ${target.partyName}${
+                        res.removedPaymentVoucher ? ` and linked voucher ${res.removedPaymentVoucher}` : ''
+                      }.`,
+                      'success'
+                    );
+                  }
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-500 cursor-pointer"
+              >
+                Delete Permanently
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

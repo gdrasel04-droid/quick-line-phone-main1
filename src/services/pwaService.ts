@@ -1,4 +1,7 @@
 import { registerSW } from 'virtual:pwa-register';
+import { isDesktopApp } from './desktopBridgeService';
+
+export type PWARuntimeContext = 'dev_preview' | 'desktop_app' | 'production_web';
 
 export interface PWAAssetChecks {
   indexHtml: boolean;
@@ -9,6 +12,7 @@ export interface PWAAssetChecks {
 }
 
 export interface PWAOfflineStatus {
+  runtimeContext: PWARuntimeContext;
   supported: boolean;
   registered: boolean;
   controllerActive: boolean;
@@ -71,35 +75,56 @@ function isCacheEligibleSameOriginPath(rawUrl: string): boolean {
   }
 }
 
+function resolveRuntimeContext(): PWARuntimeContext {
+  if (typeof window !== 'undefined') {
+    if (isDesktopApp() || window.location?.protocol === 'file:') {
+      return 'desktop_app';
+    }
+  }
+  if (import.meta.env.DEV) {
+    return 'dev_preview';
+  }
+  return 'production_web';
+}
+
 class PWAService {
+  private initialRuntimeContext: PWARuntimeContext = resolveRuntimeContext();
+
   private status: PWAOfflineStatus = {
+    runtimeContext: this.initialRuntimeContext,
     supported:
-      typeof window !== 'undefined' &&
-      'serviceWorker' in navigator &&
-      'caches' in window,
-    registered: false,
+      this.initialRuntimeContext === 'desktop_app' ||
+      (typeof window !== 'undefined' &&
+        'serviceWorker' in navigator &&
+        'caches' in window),
+    registered: this.initialRuntimeContext === 'desktop_app',
     controllerActive:
-      typeof navigator !== 'undefined' &&
-      'serviceWorker' in navigator &&
-      Boolean(navigator.serviceWorker?.controller),
-    offlineCacheReady: false,
+      this.initialRuntimeContext === 'desktop_app' ||
+      (typeof navigator !== 'undefined' &&
+        'serviceWorker' in navigator &&
+        Boolean(navigator.serviceWorker?.controller)),
+    offlineCacheReady: this.initialRuntimeContext === 'desktop_app',
     verificationStatus:
-      typeof window !== 'undefined' && 'serviceWorker' in navigator && 'caches' in window
+      this.initialRuntimeContext === 'desktop_app'
+        ? 'verified'
+        : typeof window !== 'undefined' && 'serviceWorker' in navigator && 'caches' in window
         ? 'unverified'
         : 'unsupported',
     cachedAssetCount: 0,
     cacheNames: [],
     assetChecks: {
-      indexHtml: false,
-      manifest: false,
-      appScripts: false,
-      styles: false,
-      icons: false,
+      indexHtml: this.initialRuntimeContext === 'desktop_app',
+      manifest: this.initialRuntimeContext === 'desktop_app',
+      appScripts: this.initialRuntimeContext === 'desktop_app',
+      styles: this.initialRuntimeContext === 'desktop_app',
+      icons: this.initialRuntimeContext === 'desktop_app',
     },
     missingAssets: [],
     updateAvailable: false,
     registrationState:
-      typeof window !== 'undefined' && 'serviceWorker' in navigator
+      this.initialRuntimeContext === 'desktop_app'
+        ? 'active'
+        : typeof window !== 'undefined' && 'serviceWorker' in navigator
         ? 'unregistered'
         : 'unsupported',
     lastCheckedAt: null,
@@ -149,30 +174,64 @@ class PWAService {
     if (this.initialized || typeof window === 'undefined') return;
     this.initialized = true;
 
-    if (!('serviceWorker' in navigator) || !('caches' in window)) {
+    const runtimeContext = resolveRuntimeContext();
+
+    if (runtimeContext === 'desktop_app') {
       this.status = {
         ...this.status,
-        supported: false,
-        verificationStatus: 'unsupported',
-        registrationState: 'unsupported',
+        runtimeContext: 'desktop_app',
+        supported: true,
+        registered: true,
+        controllerActive: true,
+        offlineCacheReady: true,
+        verificationStatus: 'verified',
+        cachedAssetCount: 0,
+        cacheNames: [],
+        assetChecks: {
+          indexHtml: true,
+          manifest: true,
+          appScripts: true,
+          styles: true,
+          icons: true,
+        },
+        missingAssets: [],
+        registrationState: 'active',
         lastCheckedAt: new Date().toISOString(),
+        error: null,
       };
       this.notify();
       return;
     }
 
-    if (import.meta.env.DEV) {
+    if (runtimeContext === 'dev_preview') {
       void this.cleanupDevServiceWorkers();
       this.status = {
         ...this.status,
+        runtimeContext: 'dev_preview',
         supported: true,
         registered: false,
         controllerActive: false,
         offlineCacheReady: false,
         verificationStatus: 'unverified',
+        cachedAssetCount: 0,
+        cacheNames: [],
+        missingAssets: [],
         registrationState: 'unregistered',
         lastCheckedAt: new Date().toISOString(),
-        error: 'Service Worker caching is disabled in development preview (active in production builds).',
+        error: null,
+      };
+      this.notify();
+      return;
+    }
+
+    if (!('serviceWorker' in navigator) || !('caches' in window)) {
+      this.status = {
+        ...this.status,
+        runtimeContext: 'production_web',
+        supported: false,
+        verificationStatus: 'unsupported',
+        registrationState: 'unsupported',
+        lastCheckedAt: new Date().toISOString(),
       };
       this.notify();
       return;
@@ -467,7 +526,11 @@ class PWAService {
   }
 
   public async warmAndVerifyOfflineCache(): Promise<PWAOfflineStatus> {
-    if (import.meta.env.DEV) {
+    const runtimeContext = resolveRuntimeContext();
+    if (runtimeContext === 'desktop_app') {
+      return await this.checkStatus();
+    }
+    if (runtimeContext === 'dev_preview') {
       await this.cleanupDevServiceWorkers();
       return await this.checkStatus();
     }
@@ -484,13 +547,43 @@ class PWAService {
   }
 
   public async checkStatus(): Promise<PWAOfflineStatus> {
-    if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('caches' in window)) {
+    if (typeof window === 'undefined') {
       return this.getStatus();
     }
 
-    if (import.meta.env.DEV) {
+    const runtimeContext = resolveRuntimeContext();
+
+    if (runtimeContext === 'desktop_app') {
       this.status = {
         ...this.status,
+        runtimeContext: 'desktop_app',
+        supported: true,
+        registered: true,
+        controllerActive: true,
+        offlineCacheReady: true,
+        verificationStatus: 'verified',
+        cachedAssetCount: 0,
+        cacheNames: [],
+        assetChecks: {
+          indexHtml: true,
+          manifest: true,
+          appScripts: true,
+          styles: true,
+          icons: true,
+        },
+        missingAssets: [],
+        registrationState: 'active',
+        lastCheckedAt: new Date().toISOString(),
+        error: null,
+      };
+      this.notify();
+      return this.getStatus();
+    }
+
+    if (runtimeContext === 'dev_preview') {
+      this.status = {
+        ...this.status,
+        runtimeContext: 'dev_preview',
         supported: true,
         registered: false,
         controllerActive: false,
@@ -501,9 +594,13 @@ class PWAService {
         missingAssets: [],
         registrationState: 'unregistered',
         lastCheckedAt: new Date().toISOString(),
-        error: 'Service Worker caching is disabled in development preview (active in production builds).',
+        error: null,
       };
       this.notify();
+      return this.getStatus();
+    }
+
+    if (!('serviceWorker' in navigator) || !('caches' in window)) {
       return this.getStatus();
     }
 
@@ -651,12 +748,16 @@ class PWAService {
   }
 
   public async refreshOfflineCache(): Promise<PWAOfflineStatus> {
-    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
-      return this.getStatus();
+    const runtimeContext = resolveRuntimeContext();
+    if (runtimeContext === 'desktop_app') {
+      return await this.checkStatus();
     }
-    if (import.meta.env.DEV) {
+    if (runtimeContext === 'dev_preview') {
       await this.cleanupDevServiceWorkers();
       return await this.checkStatus();
+    }
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
+      return this.getStatus();
     }
     try {
       const reg = this.swRegistration || (await navigator.serviceWorker.getRegistration('/'));

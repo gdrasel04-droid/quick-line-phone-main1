@@ -9,6 +9,7 @@ export const THERMAL_PRINTER_STORAGE_KEY = 'quickline_thermal_printer_v1';
 export const BARCODE_PRINTER_STORAGE_KEY = 'quickline_barcode_printer_v1';
 export const A4_PRINTER_STORAGE_KEY = 'quickline_a4_printer_v1';
 export const BARCODE_LABEL_SIZE_STORAGE_KEY = 'quickline_barcode_label_size_v1';
+export const DETECTED_PRINTERS_CACHE_KEY = 'quickline_detected_printers_cache_v1';
 
 export const DEFAULT_THERMAL_PRINTER = 'Gainscha GA-E200I';
 export const DEFAULT_BARCODE_PRINTER = 'Zebra ZD220 / GK420t Label Printer';
@@ -40,10 +41,13 @@ export function getLastThermalPrintJob(): ThermalPrintJobRecord | null {
   return lastThermalPrintJob;
 }
 
+export type SystemPrinterCategory = 'thermal_80mm' | 'barcode_label' | 'a4_standard' | 'virtual';
+
 export interface PrinterDeviceOption {
   name: string;
   label: string;
   type: 'thermal_80mm' | 'barcode_label' | 'a4_standard' | 'system_detected';
+  category?: SystemPrinterCategory;
   isDefault?: boolean;
 }
 
@@ -135,6 +139,35 @@ export const COMMON_BARCODE_LABEL_PRINTERS: PrinterDeviceOption[] = [
   },
 ];
 
+export const COMMON_A4_PRINTERS: PrinterDeviceOption[] = [
+  {
+    name: 'Standard A4 Laser / Inkjet Printer',
+    label: 'OS Default A4 Printer (Laser / Inkjet)',
+    type: 'a4_standard',
+    isDefault: true,
+  },
+  {
+    name: 'HP LaserJet / OfficeJet (A4)',
+    label: 'HP LaserJet / OfficeJet (A4 Sheet)',
+    type: 'a4_standard',
+  },
+  {
+    name: 'Canon PIXMA / i-SENSYS (A4)',
+    label: 'Canon PIXMA / i-SENSYS (A4 Sheet)',
+    type: 'a4_standard',
+  },
+  {
+    name: 'Epson EcoTank / WorkForce (A4)',
+    label: 'Epson EcoTank / WorkForce (A4 Sheet)',
+    type: 'a4_standard',
+  },
+  {
+    name: 'Brother HL / MFC Laser (A4)',
+    label: 'Brother HL / MFC Laser (A4 Sheet)',
+    type: 'a4_standard',
+  },
+];
+
 export function getSavedBarcodeLabelSize(
   settingsInput?: Partial<StoreSettings> | null
 ): { presetId: string; widthMm: number; heightMm: number } {
@@ -191,6 +224,23 @@ export function saveBarcodeLabelSizeToStorage(size: {
   }
 }
 
+const VIRTUAL_PRINTER_RE =
+  /microsoft print to pdf|xps document writer|onenote|send to onenote|fax|anydesk|adobe pdf|foxit|bullzip|cutepdf|dopdf|pdfcreator|snagit|save as pdf/i;
+
+const BARCODE_PRINTER_RE =
+  /zebra|zdesigner|zpl|barcode|sticker|label printer|tsc\b|te244|te344|ttp-?\d|godex|ez\d|g500|honeywell|pc42|xp-?36[05]|xp-?370|xp-?235|xp-?420|xp-?470|4bar|argox|datamax|sato|brother\s?ql|dymo/i;
+
+const THERMAL_PRINTER_RE =
+  /gainscha|ga-?e200|pos[\s_-]?80|pos[\s_-]?58|80\s?mm|58\s?mm|thermal|receipt|epson.*tm|tm-?t|xprinter|xp-?80|xp-?n160|xp-?q\d|xp-?c\d|rongta|rp\d|bixolon|srp-?\d|star\s?tsp|tsp\d|snbc|hprt|sewoo|citizen|munbyn|zywell|gprinter|gp-?80|hoin/i;
+
+const OFFICE_A4_PRINTER_RE =
+  /laserjet|deskjet|officejet|envy|pixma|i-sensys|ecotank|workforce|mfc-|hl-|dcp-|kyocera|ricoh|xerox|pantum|lexmark|\ba4\b/i;
+
+export function isVirtualPrinterName(candidatePrinter: string | undefined | null): boolean {
+  if (!candidatePrinter) return false;
+  return VIRTUAL_PRINTER_RE.test(candidatePrinter.trim());
+}
+
 /**
  * Checks whether a printer name belongs to the Barcode Label Printer so
  * 80mm thermal receipts are NEVER routed to the barcode sticker printer.
@@ -207,25 +257,7 @@ export function isBarcodePrinterName(
     return true;
   }
 
-  // Known dedicated barcode sticker printers
-  const barcodeKeywords = [
-    'zebra',
-    'zdesigner',
-    'zpl',
-    'barcode',
-    'xp-365',
-    'xp-370',
-    'zd220',
-    'zd421',
-    'gk420',
-    'zt230',
-    'te244',
-    'godex',
-    'pc42t',
-    'sticker printer',
-    'label printer',
-  ];
-  return barcodeKeywords.some((kw) => clean.includes(kw));
+  return BARCODE_PRINTER_RE.test(clean);
 }
 
 /**
@@ -244,23 +276,15 @@ export function isThermalReceiptPrinterName(
     return true;
   }
 
-  const thermalKeywords = [
-    'gainscha',
-    'ga-e200i',
-    'ga-e200',
-    'tm-t20',
-    'tm-t88',
-    'xp-n160',
-    'xp-80',
-    'pos-80',
-    'tsp100',
-    'tsp143',
-    'rp80',
-    'srp-350',
-    '80mm',
-    'receipt printer',
-  ];
-  return thermalKeywords.some((kw) => clean.includes(kw));
+  return THERMAL_PRINTER_RE.test(clean);
+}
+
+export function classifySystemPrinter(name: string | undefined | null): SystemPrinterCategory {
+  const clean = String(name || '').trim();
+  if (!clean || isVirtualPrinterName(clean)) return 'virtual';
+  if (BARCODE_PRINTER_RE.test(clean)) return 'barcode_label';
+  if (THERMAL_PRINTER_RE.test(clean)) return 'thermal_80mm';
+  return 'a4_standard';
 }
 
 function readRawBarcodePrinterFromStorage(settings?: Partial<StoreSettings> | null): string | null {
@@ -287,6 +311,21 @@ function readRawThermalPrinterFromStorage(settings?: Partial<StoreSettings> | nu
     return settings.thermalPrinterName.trim();
   }
   return null;
+}
+
+export function getSavedA4Printer(settings?: Partial<StoreSettings> | null): string {
+  try {
+    const dedicated = localStorage.getItem(A4_PRINTER_STORAGE_KEY);
+    if (dedicated && dedicated.trim()) {
+      return dedicated.trim();
+    }
+  } catch {
+    // ignore
+  }
+  if (settings?.a4PrinterName && settings.a4PrinterName.trim()) {
+    return settings.a4PrinterName.trim();
+  }
+  return DEFAULT_A4_PRINTER;
 }
 
 /**
@@ -393,6 +432,7 @@ export function hasDirectDesktopPrintBridge(): boolean {
   return Boolean(
     w.electronAPI?.printThermal ||
       w.electronAPI?.printBarcode ||
+      w.electronAPI?.printA4 ||
       w.electronAPI?.print ||
       w.electron?.printThermal ||
       w.electron?.printBarcode ||
@@ -410,6 +450,141 @@ export function hasDirectDesktopPrintBridge(): boolean {
           }
         })())
   );
+}
+
+export function getCachedDetectedPrinters(): PrinterDeviceOption[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(DETECTED_PRINTERS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function autoDetectBestPrinters(printers: PrinterDeviceOption[]): {
+  thermalPrinter: string | null;
+  barcodePrinter: string | null;
+  a4Printer: string | null;
+} {
+  if (!Array.isArray(printers) || printers.length === 0) {
+    return { thermalPrinter: null, barcodePrinter: null, a4Printer: null };
+  }
+
+  const physical = printers.filter((p) => classifySystemPrinter(p.name) !== 'virtual');
+  const barcodeMatches = physical.filter((p) => classifySystemPrinter(p.name) === 'barcode_label');
+  const thermalMatches = physical.filter((p) => classifySystemPrinter(p.name) === 'thermal_80mm');
+  const a4Matches = physical.filter((p) => classifySystemPrinter(p.name) === 'a4_standard');
+
+  const barcodePrinter =
+    (barcodeMatches.find((p) => p.isDefault) || barcodeMatches[0])?.name || null;
+
+  let thermalPrinter =
+    (thermalMatches.find((p) => p.isDefault) || thermalMatches[0])?.name || null;
+
+  // If no explicit thermal keyword matched, check non-barcode OS default provided it's not an office A4 inkjet/laser
+  if (!thermalPrinter) {
+    const defNonBarcode = physical.find(
+      (p) =>
+        p.isDefault &&
+        classifySystemPrinter(p.name) !== 'barcode_label' &&
+        !OFFICE_A4_PRINTER_RE.test(p.name)
+    );
+    if (defNonBarcode && physical.length <= 2) {
+      thermalPrinter = defNonBarcode.name;
+    }
+  }
+
+  const a4Printer =
+    (a4Matches.find((p) => p.isDefault && p.name !== thermalPrinter) ||
+      a4Matches.find((p) => OFFICE_A4_PRINTER_RE.test(p.name) && p.name !== thermalPrinter) ||
+      a4Matches.find((p) => p.name !== thermalPrinter))?.name || null;
+
+  return { thermalPrinter, barcodePrinter, a4Printer };
+}
+
+function printerExistsInList(candidate: string | undefined | null, printers: PrinterDeviceOption[]): string | null {
+  const clean = String(candidate || '').trim().toLowerCase();
+  if (!clean || printers.length === 0) return null;
+  const exact = printers.find((p) => p.name.toLowerCase() === clean);
+  if (exact) return exact.name;
+  return null;
+}
+
+/**
+ * Scans installed OS printers and auto-binds Thermal, Barcode & A4 printers locally for THIS PC
+ * whenever the current PC does not have the previously synced printer name installed (or when forceAutoBind is true).
+ */
+export async function syncLocalPrintersWithSystem(options?: {
+  settings?: Partial<StoreSettings> | null;
+  forceAutoBind?: boolean;
+}): Promise<{
+  detectedPrinters: PrinterDeviceOption[];
+  matched: { thermalPrinter: string | null; barcodePrinter: string | null; a4Printer: string | null };
+  resolved: { thermalPrinter: string; barcodePrinter: string; a4Printer: string };
+  updatedSlots: Array<'thermal' | 'barcode' | 'a4'>;
+}> {
+  const detectedPrinters = await detectSystemPrinters();
+  const matched = autoDetectBestPrinters(detectedPrinters);
+  const updatedSlots: Array<'thermal' | 'barcode' | 'a4'> = [];
+
+  let thermalPrinter = getSavedThermalPrinter(options?.settings);
+  let barcodePrinter = getSavedBarcodePrinter(options?.settings);
+  let a4Printer = getSavedA4Printer(options?.settings);
+
+  if (detectedPrinters.length > 0) {
+    const force = Boolean(options?.forceAutoBind);
+    const hasExactThermal = Boolean(printerExistsInList(thermalPrinter, detectedPrinters));
+    const hasExactBarcode = Boolean(printerExistsInList(barcodePrinter, detectedPrinters));
+    const hasExactA4 = Boolean(printerExistsInList(a4Printer, detectedPrinters));
+
+    const isThermalPlaceholder =
+      !thermalPrinter ||
+      COMMON_THERMAL_80MM_PRINTERS.some((c) => c.name === thermalPrinter && !hasExactThermal);
+    if (matched.thermalPrinter && (force || !hasExactThermal || isThermalPlaceholder)) {
+      if (thermalPrinter !== matched.thermalPrinter) {
+        thermalPrinter = matched.thermalPrinter;
+        updatedSlots.push('thermal');
+      }
+    }
+
+    const isBarcodePlaceholder =
+      !barcodePrinter ||
+      COMMON_BARCODE_LABEL_PRINTERS.some((c) => c.name === barcodePrinter && !hasExactBarcode);
+    if (matched.barcodePrinter && (force || !hasExactBarcode || isBarcodePlaceholder)) {
+      if (barcodePrinter !== matched.barcodePrinter) {
+        barcodePrinter = matched.barcodePrinter;
+        updatedSlots.push('barcode');
+      }
+    }
+
+    const isA4Placeholder =
+      !a4Printer ||
+      COMMON_A4_PRINTERS.some((c) => c.name === a4Printer && !hasExactA4);
+    if (matched.a4Printer && (force || !hasExactA4 || isA4Placeholder)) {
+      if (a4Printer !== matched.a4Printer) {
+        a4Printer = matched.a4Printer;
+        updatedSlots.push('a4');
+      }
+    }
+
+    if (updatedSlots.length > 0) {
+      savePrinterSelectionsToStorage({
+        thermalPrinterName: updatedSlots.includes('thermal') ? thermalPrinter : undefined,
+        barcodePrinterName: updatedSlots.includes('barcode') ? barcodePrinter : undefined,
+        a4PrinterName: updatedSlots.includes('a4') ? a4Printer : undefined,
+      });
+    }
+  }
+
+  return {
+    detectedPrinters,
+    matched,
+    resolved: { thermalPrinter, barcodePrinter, a4Printer },
+    updatedSlots,
+  };
 }
 
 /**
@@ -439,18 +614,36 @@ export async function detectSystemPrinters(): Promise<PrinterDeviceOption[]> {
     }
 
     if (Array.isArray(rawList) && rawList.length > 0) {
-      return rawList
+      const normalized = rawList
         .map((p): PrinterDeviceOption | null => {
           const name = typeof p === 'string' ? p : p?.name || p?.displayName || '';
           if (!name) return null;
+          const category = classifySystemPrinter(name);
+          const tag =
+            category === 'thermal_80mm'
+              ? ' [Thermal]'
+              : category === 'barcode_label'
+              ? ' [Barcode]'
+              : category === 'virtual'
+              ? ' [Virtual]'
+              : ' [A4/Office]';
           return {
             name,
-            label: `${name}${p?.isDefault ? ' (OS Default)' : ''}`,
+            label: `${name}${p?.isDefault ? ' (OS Default)' : ''}${tag}`,
             type: 'system_detected',
+            category,
             isDefault: Boolean(p?.isDefault),
           };
         })
         .filter((x): x is PrinterDeviceOption => x !== null);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(DETECTED_PRINTERS_CACHE_KEY, JSON.stringify(normalized));
+        }
+      } catch {
+        // ignore
+      }
+      return normalized;
     }
   } catch {
     // Fallback to standard presets + custom input
@@ -645,9 +838,10 @@ function enforceThermalPageRule(
 ): () => void {
   if (typeof document === 'undefined') return () => {};
   const is58mm = paperWidth === '58mm';
-  const rollMm = is58mm ? '58mm' : '80mm';
-  const safeContentMm = is58mm ? '46mm' : '67mm';
-  const printableRollMm = is58mm ? 43 : 63;
+  const rollMm = is58mm ? '48mm' : '72mm';
+  const rollClass = is58mm ? '.roll-58mm' : '.roll-80mm';
+  const safeContentMm = is58mm ? '45mm' : '68mm';
+  const printableRollMm = is58mm ? 42 : 64;
   const logoDims = getThermalLogoDimensions(settings as StoreSettings | undefined, is58mm);
   const qrDims = getQrCodeDimensions(settings as StoreSettings | undefined, is58mm);
   const darkness = getThermalDarknessConfig(settings);
@@ -680,15 +874,16 @@ function enforceThermalPageRule(
         color: #000000 !important;
         overflow: visible !important;
       }
-      #printable-receipt.thermal-format {
+      #printable-receipt.thermal-format,
+      #printable-receipt.thermal-format${rollClass} {
         width: ${safeContentMm} !important;
         max-width: ${safeContentMm} !important;
         min-width: ${safeContentMm} !important;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
-        margin: 0mm !important;
-        padding: 1mm ${is58mm ? '1.5mm' : '2mm'} !important;
+        margin: 0 auto !important;
+        padding: 1mm 1mm !important;
         box-sizing: border-box !important;
         overflow: hidden !important;
       }
@@ -863,8 +1058,8 @@ export async function executeThermal80mmPrint(options: {
       paperWidthMm,
       paperHeightMm: measuredHeightMm,
       printableWidthMm,
-      dpi: { horizontal: 203, vertical: 203 }, // Gainscha GA-E200I native 203 DPI
-      pageSize: { width: paperWidthMm * 1000, height: measuredHeightMm * 1000 }, // roll size in microns for Electron webContents.print
+      dpi: { horizontal: 203, vertical: 203 }, // Gainscha GA-E200I / POS80 native 203 DPI
+      pageSize: { width: printableWidthMm * 1000, height: measuredHeightMm * 1000 }, // match 72mm / 48mm driver printable width in microns
       margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
       scaleFactor: 100,
       docNumber: options.docNumber,
@@ -872,16 +1067,22 @@ export async function executeThermal80mmPrint(options: {
 
     try {
       if (typeof w.electronAPI?.printThermal === 'function') {
-        await w.electronAPI.printThermal(printPayload);
-        recordJob('direct_desktop');
-        cleanupPageRule();
-        return { success: true, method: 'direct_desktop', printerName: thermalPrinter };
+        const bridgeRes = await w.electronAPI.printThermal(printPayload);
+        const usedPrinter = bridgeRes?.printerName || thermalPrinter;
+        if (bridgeRes?.success !== false) {
+          recordJob('direct_desktop');
+          cleanupPageRule();
+          return { success: true, method: 'direct_desktop', printerName: usedPrinter };
+        }
       }
       if (typeof w.electronAPI?.print === 'function') {
-        await w.electronAPI.print(printPayload);
-        recordJob('direct_desktop');
-        cleanupPageRule();
-        return { success: true, method: 'direct_desktop', printerName: thermalPrinter };
+        const bridgeRes = await w.electronAPI.print(printPayload);
+        const usedPrinter = bridgeRes?.printerName || thermalPrinter;
+        if (bridgeRes?.success !== false) {
+          recordJob('direct_desktop');
+          cleanupPageRule();
+          return { success: true, method: 'direct_desktop', printerName: usedPrinter };
+        }
       }
       if (typeof w.electron?.printThermal === 'function') {
         await w.electron.printThermal(printPayload);
@@ -953,6 +1154,199 @@ export async function executeThermal80mmPrint(options: {
 }
 
 /**
+ * Executes a Standard A4 Full-Page Invoice print job:
+ * - Uses saved A4 Printer from Settings (never routes A4 sheets to Thermal or Barcode printers).
+ * - If Electron Desktop bridge is available and silent/auto A4 print is active, sends directly to the A4 printer.
+ * - Otherwise triggers native browser A4 print (@page { size: A4 portrait; margin: 7mm 8mm; }).
+ */
+export async function executeA4InvoicePrint(options: {
+  docNumber: string;
+  shopName: string;
+  settings?: Partial<StoreSettings> | null;
+  trigger?: 'button' | 'ctrl+p' | 'auto-sale-print';
+}): Promise<{
+  success: boolean;
+  method: 'direct_desktop' | 'native_browser';
+  printerName: string;
+}> {
+  const a4Printer = getSavedA4Printer(options.settings);
+  const w = typeof window !== 'undefined' ? (window as any) : undefined;
+
+  if (w && hasDirectDesktopPrintBridge()) {
+    const a4Payload = {
+      silent: true,
+      printBackground: true,
+      color: true,
+      deviceName: a4Printer,
+      printerName: a4Printer,
+      printerType: 'a4_invoice',
+      pageSize: 'A4',
+      margins: { marginType: 'default' },
+      docNumber: options.docNumber,
+    };
+    try {
+      if (typeof w.electronAPI?.printA4 === 'function') {
+        const res = await w.electronAPI.printA4(a4Payload);
+        if (res?.success !== false) {
+          return {
+            success: true,
+            method: 'direct_desktop',
+            printerName: res?.printerName || a4Printer,
+          };
+        }
+      }
+      if (typeof w.electronAPI?.print === 'function') {
+        const res = await w.electronAPI.print(a4Payload);
+        if (res?.success !== false) {
+          return {
+            success: true,
+            method: 'direct_desktop',
+            printerName: res?.printerName || a4Printer,
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('Direct desktop A4 print bridge fell back to native print:', err);
+    }
+  }
+
+  if (typeof window !== 'undefined') {
+    const origTitle = document.title;
+    document.title = `A4_Invoice_${options.docNumber || 'Invoice'}_${options.shopName || ''}`.replace(
+      /[\s/\\:]+/g,
+      '_'
+    );
+    window.focus();
+    window.print();
+    setTimeout(() => {
+      document.title = origTitle;
+    }, 1000);
+  }
+
+  return {
+    success: true,
+    method: 'native_browser',
+    printerName: a4Printer,
+  };
+}
+
+/**
+ * One-click Test Print for verifying Thermal 80mm, Barcode Label, or A4 Printer setup on any PC.
+ */
+export async function executeTestPrinterJob(options: {
+  type: 'thermal' | 'barcode' | 'a4';
+  printerName: string;
+  shopName?: string;
+}): Promise<{
+  success: boolean;
+  method: 'direct_desktop' | 'native_browser';
+  printerName: string;
+  error?: string;
+}> {
+  const shop = (options.shopName || 'QUICK BILL POS').replace(/[<>&"]/g, '');
+  const safeQueue = (options.printerName || 'OS Default').replace(/[<>&"]/g, '');
+  const nowStr = new Date().toLocaleString();
+
+  const htmlByType: Record<'thermal' | 'barcode' | 'a4', string> = {
+    thermal: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:72mm 140mm;margin:0}body{margin:0;padding:4mm;font-family:Arial,sans-serif;width:64mm;color:#000;text-align:center}h2{margin:0 0 4px;font-size:14px}p{margin:3px 0;font-size:11px;font-weight:700}.box{border:1.5px dashed #000;padding:6px;margin-top:8px;font-size:10px}</style></head><body><h2>${shop}</h2><p>80mm THERMAL TEST OK</p><div class="box">Queue: ${safeQueue}<br/>${nowStr}<br/>Paper: 80mm Roll (72mm Safe)</div></body></html>`,
+    barcode: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:50mm 25mm;margin:0}body{margin:0;padding:2mm;font-family:Arial,sans-serif;width:46mm;height:21mm;color:#000;text-align:center;display:flex;flex-direction:column;justify-content:center;align-items:center}strong{font-size:10px}span{font-size:8px;font-family:monospace;margin-top:2px}</style></head><body><strong>${shop}</strong><span>BARCODE LABEL TEST OK</span><span>${safeQueue}</span></body></html>`,
+    a4: `<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{size:A4 portrait;margin:15mm}body{font-family:Arial,sans-serif;color:#0f172a;padding:12px}h1{font-size:20px;margin-bottom:6px}.card{border:1px solid #cbd5e1;border-radius:8px;padding:14px;margin-top:12px}</style></head><body><h1>${shop} — A4 Printer Test Sheet</h1><p>This test page confirms your A4 invoice printer is configured properly.</p><div class="card"><strong>Assigned Queue:</strong> ${safeQueue}<br/><strong>Printed At:</strong> ${nowStr}</div></body></html>`,
+  };
+
+  const htmlContent = htmlByType[options.type];
+  const w = typeof window !== 'undefined' ? (window as any) : undefined;
+
+  if (w && hasDirectDesktopPrintBridge()) {
+    try {
+      if (options.type === 'thermal' && typeof w.electronAPI?.printThermal === 'function') {
+        const res = await w.electronAPI.printThermal({
+          silent: true,
+          deviceName: options.printerName,
+          printerName: options.printerName,
+          printableWidthMm: 72,
+          paperWidthMm: 80,
+          paperHeightMm: 140,
+          htmlContent,
+        });
+        return {
+          success: res?.success !== false,
+          method: 'direct_desktop',
+          printerName: res?.printerName || options.printerName,
+          error: res?.error,
+        };
+      }
+      if (options.type === 'barcode' && typeof w.electronAPI?.printBarcode === 'function') {
+        const res = await w.electronAPI.printBarcode({
+          silent: true,
+          deviceName: options.printerName,
+          printerName: options.printerName,
+          labelWidthMm: 50,
+          labelHeightMm: 25,
+          htmlContent,
+        });
+        return {
+          success: res?.success !== false,
+          method: 'direct_desktop',
+          printerName: res?.printerName || options.printerName,
+          error: res?.error,
+        };
+      }
+      if (options.type === 'a4' && typeof w.electronAPI?.printA4 === 'function') {
+        const res = await w.electronAPI.printA4({
+          silent: true,
+          deviceName: options.printerName,
+          printerName: options.printerName,
+          htmlContent,
+        });
+        return {
+          success: res?.success !== false,
+          method: 'direct_desktop',
+          printerName: res?.printerName || options.printerName,
+          error: res?.error,
+        };
+      }
+    } catch (err: any) {
+      return {
+        success: false,
+        method: 'direct_desktop',
+        printerName: options.printerName,
+        error: err?.message || 'Desktop test print failed',
+      };
+    }
+  }
+
+  // Browser iframe fallback test print
+  if (typeof document !== 'undefined') {
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (doc) {
+      doc.open();
+      doc.write(
+        htmlContent.replace(
+          '</body>',
+          '<script>window.onload=function(){window.focus();window.print();};</script></body>'
+        )
+      );
+      doc.close();
+    }
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    }, 3500);
+  }
+
+  return {
+    success: true,
+    method: 'native_browser',
+    printerName: options.printerName || 'Browser Print Dialog',
+  };
+}
+
+/**
  * Executes a Barcode Label print job (Single or Bulk):
  * - Strictly uses the saved Barcode Label Printer from Settings (never the 80mm Thermal Receipt Printer).
  * - If the PC/Electron/Nativefier environment supports direct silent printing, sends directly
@@ -1007,20 +1401,20 @@ export async function executeBarcodeLabelPrint(options: {
 
     try {
       if (typeof w.electronAPI?.printBarcode === 'function') {
-        await w.electronAPI.printBarcode(printPayload);
+        const bridgeRes = await w.electronAPI.printBarcode(printPayload);
         return {
-          success: true,
+          success: bridgeRes?.success !== false,
           method: 'direct_desktop',
-          printerName: barcodePrinter,
+          printerName: bridgeRes?.printerName || barcodePrinter,
           labelsPrinted: options.labelsCount,
         };
       }
       if (typeof w.electronAPI?.print === 'function') {
-        await w.electronAPI.print(printPayload);
+        const bridgeRes = await w.electronAPI.print(printPayload);
         return {
-          success: true,
+          success: bridgeRes?.success !== false,
           method: 'direct_desktop',
-          printerName: barcodePrinter,
+          printerName: bridgeRes?.printerName || barcodePrinter,
           labelsPrinted: options.labelsCount,
         };
       }

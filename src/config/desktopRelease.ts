@@ -48,57 +48,57 @@ export function getConfiguredGithubRepo(): string {
   if (normalizedEnv) {
     return normalizedEnv;
   }
-  if (typeof localStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof localStorage !== 'undefined') {
       const saved = String(localStorage.getItem(DESKTOP_REPO_STORAGE_KEY) || '').trim();
       const normalizedSaved = normalizeGithubRepoSlug(saved);
       if (normalizedSaved) {
         return normalizedSaved;
       }
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
   return DEFAULT_GITHUB_REPO;
 }
 
 export function saveConfiguredGithubRepo(repo: string): string {
   const clean = normalizeGithubRepoSlug(repo);
-  if (typeof localStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof localStorage !== 'undefined') {
       if (clean) localStorage.setItem(DESKTOP_REPO_STORAGE_KEY, clean);
       else localStorage.removeItem(DESKTOP_REPO_STORAGE_KEY);
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
   return clean || DEFAULT_GITHUB_REPO;
 }
 
 export function getConfiguredLiveWebUrl(): string {
-  if (typeof localStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof localStorage !== 'undefined') {
       const saved = String(localStorage.getItem(DESKTOP_LIVE_URL_STORAGE_KEY) || '').trim();
       const normalizedSaved = normalizeLiveWebUrl(saved);
       if (normalizedSaved) {
         return normalizedSaved;
       }
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
   return DEFAULT_LIVE_WEB_URL;
 }
 
 export function saveConfiguredLiveWebUrl(url: string): string {
   const clean = normalizeLiveWebUrl(url);
-  if (typeof localStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof localStorage !== 'undefined') {
       if (clean) localStorage.setItem(DESKTOP_LIVE_URL_STORAGE_KEY, clean);
       else localStorage.removeItem(DESKTOP_LIVE_URL_STORAGE_KEY);
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
   return clean || DEFAULT_LIVE_WEB_URL;
 }

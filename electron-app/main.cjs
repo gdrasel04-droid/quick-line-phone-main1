@@ -125,41 +125,113 @@ async function startLocalStaticServer() {
   });
 }
 
+const VIRTUAL_PRINTER_RE =
+  /microsoft print to pdf|xps document writer|onenote|send to onenote|fax|anydesk|adobe pdf|foxit|bullzip|cutepdf|dopdf|pdfcreator|snagit|save as pdf/i;
+const BARCODE_PRINTER_RE =
+  /zebra|zdesigner|zpl|barcode|sticker|label|tsc|te\d|ttp-?\d|godex|ez\d|g500|honeywell|pc42|xp-?36[05]|xp-?370|xp-?235|xp-?420|xp-?470|4bar|argox|datamax|sato|brother\s?ql|dymo/i;
+const THERMAL_PRINTER_RE =
+  /gainscha|ga-?e200|pos[\s_-]?80|pos[\s_-]?58|80\s?mm|58\s?mm|thermal|receipt|epson.*tm|tm-?t|xprinter|xp-?80|xp-?n160|xp-?q\d|xp-?c\d|rongta|rp\d|bixolon|srp-?\d|star\s?tsp|tsp\d|snbc|hprt|sewoo|citizen|munbyn|zywell|gprinter|gp-?80|hoin/i;
+const OFFICE_A4_PRINTER_RE =
+  /laserjet|deskjet|officejet|envy|pixma|ecotank|workforce|mfc-|hl-|dcp-|kyocera|ricoh|xerox|pantum|lexmark|\ba4\b/i;
+
+function classifyElectronPrinter(name) {
+  const n = String(name || '').trim();
+  if (!n) return 'unknown';
+  if (VIRTUAL_PRINTER_RE.test(n)) return 'virtual';
+  if (BARCODE_PRINTER_RE.test(n)) return 'barcode';
+  if (THERMAL_PRINTER_RE.test(n)) return 'thermal';
+  return 'a4';
+}
+
 async function resolveTargetPrinterName(requestedName, category) {
-  if (!mainWindow || mainWindow.isDestroyed()) return String(requestedName || '').trim();
+  if (!mainWindow || mainWindow.isDestroyed()) return { deviceName: '', autoDetected: false };
   try {
     const printers = await mainWindow.webContents.getPrintersAsync();
-    const reqClean = String(requestedName || '').trim();
-    if (!reqClean) return '';
-
-    const exact = printers.find((p) => p.name.toLowerCase() === reqClean.toLowerCase());
-    if (exact) return exact.name;
-
-    const reqTokens = reqClean
-      .toLowerCase()
-      .split(/[\s/\-_()]+/)
-      .filter((t) => t.length >= 3);
-    const partial = printers.find((p) => {
-      const n = p.name.toLowerCase();
-      return reqTokens.some((tok) => n.includes(tok));
-    });
-    if (partial) return partial.name;
-
-    // Never mix barcode & thermal categories if falling back to keyword match
-    if (category === 'barcode') {
-      const barcodeFallback = printers.find((p) => /zebra|zdesigner|zpl|barcode|label|tsc|godex|xp-365/i.test(p.name));
-      if (barcodeFallback) return barcodeFallback.name;
-    } else if (category === 'thermal') {
-      const thermalFallback = printers.find((p) => /gainscha|ga-e200|tm-t|80mm|pos-80|receipt|xprinter|xp-80|bixolon|rongta|star/i.test(p.name));
-      if (thermalFallback) return thermalFallback.name;
+    if (!Array.isArray(printers) || printers.length === 0) {
+      return { deviceName: '', autoDetected: false };
     }
-    return reqClean;
+    const reqClean = String(requestedName || '').trim();
+    const physicalPrinters = printers.filter((p) => classifyElectronPrinter(p.name) !== 'virtual');
+    const osDefault = printers.find((p) => p.isDefault) || null;
+
+    if (reqClean) {
+      const exact = printers.find((p) => p.name.toLowerCase() === reqClean.toLowerCase());
+      if (exact) {
+        const cls = classifyElectronPrinter(exact.name);
+        if (
+          !(category === 'thermal' && cls === 'barcode') &&
+          !(category === 'barcode' && cls === 'thermal')
+        ) {
+          return { deviceName: exact.name, autoDetected: false };
+        }
+      }
+
+      // Fuzzy token match within compatible installed physical printers
+      const reqTokens = reqClean
+        .toLowerCase()
+        .split(/[\s/\-_()]+/)
+        .filter((t) => t.length >= 3 && !['printer', 'series', 'driver', 'usb', 'class'].includes(t));
+      if (reqTokens.length > 0) {
+        const partial = physicalPrinters.find((p) => {
+          const cls = classifyElectronPrinter(p.name);
+          if (category === 'thermal' && cls === 'barcode') return false;
+          if (category === 'barcode' && cls === 'thermal') return false;
+          if (category === 'a4' && (cls === 'thermal' || cls === 'barcode')) return false;
+          const n = p.name.toLowerCase();
+          return reqTokens.some((tok) => n.includes(tok));
+        });
+        if (partial) return { deviceName: partial.name, autoDetected: true };
+      }
+    }
+
+    // Category-based auto-detection on ANY PC regardless of printer brand
+    if (category === 'barcode') {
+      const barcodeMatches = physicalPrinters.filter((p) => classifyElectronPrinter(p.name) === 'barcode');
+      const defMatch = barcodeMatches.find((p) => p.isDefault);
+      if (defMatch) return { deviceName: defMatch.name, autoDetected: true };
+      if (barcodeMatches.length > 0) return { deviceName: barcodeMatches[0].name, autoDetected: true };
+    } else if (category === 'thermal') {
+      const thermalMatches = physicalPrinters.filter((p) => classifyElectronPrinter(p.name) === 'thermal');
+      const defMatch = thermalMatches.find((p) => p.isDefault);
+      if (defMatch) return { deviceName: defMatch.name, autoDetected: true };
+      if (thermalMatches.length > 0) return { deviceName: thermalMatches[0].name, autoDetected: true };
+      if (
+        osDefault &&
+        classifyElectronPrinter(osDefault.name) !== 'virtual' &&
+        classifyElectronPrinter(osDefault.name) !== 'barcode' &&
+        !OFFICE_A4_PRINTER_RE.test(osDefault.name)
+      ) {
+        return { deviceName: osDefault.name, autoDetected: true };
+      }
+    } else if (category === 'a4') {
+      const a4Matches = physicalPrinters.filter(
+        (p) => classifyElectronPrinter(p.name) === 'a4'
+      );
+      const officePreferred = a4Matches.find((p) => OFFICE_A4_PRINTER_RE.test(p.name));
+      const defA4 = a4Matches.find((p) => p.isDefault);
+      if (defA4) return { deviceName: defA4.name, autoDetected: true };
+      if (officePreferred) return { deviceName: officePreferred.name, autoDetected: true };
+      if (a4Matches.length > 0) return { deviceName: a4Matches[0].name, autoDetected: true };
+      if (osDefault) return { deviceName: osDefault.name, autoDetected: true };
+    }
+
+    // Never pass an uninstalled printer name from another PC to Electron print() — let OS Default handle it cleanly
+    if (osDefault && classifyElectronPrinter(osDefault.name) !== 'virtual') {
+      const defCls = classifyElectronPrinter(osDefault.name);
+      if (
+        !(category === 'thermal' && defCls === 'barcode') &&
+        !(category === 'barcode' && defCls === 'thermal')
+      ) {
+        return { deviceName: osDefault.name, autoDetected: true };
+      }
+    }
+    return { deviceName: '', autoDetected: true };
   } catch {
-    return String(requestedName || '').trim();
+    return { deviceName: '', autoDetected: false };
   }
 }
 
-async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, color, dpi }) {
+async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, pageSize, color, dpi, margins, autoDetected }) {
   const printWin = new BrowserWindow({
     show: false,
     width: 800,
@@ -175,15 +247,16 @@ async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, col
     await new Promise((r) => setTimeout(r, 250));
 
     return await new Promise((resolve) => {
+      const resolvedPageSize = pageSize || pageSizeMicrons;
       const printOpts = {
         silent: true,
         printBackground: true,
         color: Boolean(color),
-        margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
+        margins: margins || { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
         scaleFactor: 100,
         ...(dpi ? { dpi } : {}),
         ...(deviceName ? { deviceName } : {}),
-        ...(pageSizeMicrons ? { pageSize: pageSizeMicrons } : {}),
+        ...(resolvedPageSize ? { pageSize: resolvedPageSize } : {}),
       };
       printWin.webContents.print(printOpts, (success, failureReason) => {
         try {
@@ -193,6 +266,7 @@ async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, col
           success: Boolean(success),
           error: success ? '' : String(failureReason || 'Print job failed'),
           printerName: deviceName || 'OS Default',
+          autoDetected: Boolean(autoDetected),
         });
       });
     });
@@ -200,30 +274,32 @@ async function printHtmlSilently({ htmlContent, deviceName, pageSizeMicrons, col
     try {
       if (!printWin.isDestroyed()) printWin.close();
     } catch {}
-    return { success: false, error: err?.message || 'Hidden print window error' };
+    return { success: false, error: err?.message || 'Hidden print window error', printerName: deviceName || 'OS Default' };
   }
 }
 
-async function printCurrentWindowSilently({ deviceName, pageSizeMicrons, color, dpi }) {
+async function printCurrentWindowSilently({ deviceName, pageSizeMicrons, pageSize, color, dpi, margins, autoDetected }) {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return { success: false, error: 'Main window is not active.' };
   }
   return await new Promise((resolve) => {
+    const resolvedPageSize = pageSize || pageSizeMicrons;
     const printOpts = {
       silent: true,
       printBackground: true,
       color: Boolean(color),
-      margins: { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
+      margins: margins || { marginType: 'custom', top: 0, bottom: 0, left: 0, right: 0 },
       scaleFactor: 100,
       ...(dpi ? { dpi } : {}),
       ...(deviceName ? { deviceName } : {}),
-      ...(pageSizeMicrons ? { pageSize: pageSizeMicrons } : {}),
+      ...(resolvedPageSize ? { pageSize: resolvedPageSize } : {}),
     };
     mainWindow.webContents.print(printOpts, (success, failureReason) => {
       resolve({
         success: Boolean(success),
         error: success ? '' : String(failureReason || 'Print job failed'),
         printerName: deviceName || 'OS Default',
+        autoDetected: Boolean(autoDetected),
       });
     });
   });
@@ -456,11 +532,11 @@ if (!gotSingleLock) {
     });
 
     ipcMain.handle('printer:print-thermal', async (_event, payload = {}) => {
-      const deviceName = await resolveTargetPrinterName(
+      const resolved = await resolveTargetPrinterName(
         payload.deviceName || payload.printerName,
         'thermal'
       );
-      const widthMm = Number(payload.paperWidthMm) || 80;
+      const widthMm = Number(payload.printableWidthMm || payload.paperWidthMm) || 72;
       const heightMm = Math.max(297, Number(payload.paperHeightMm) || 297);
       const pageSizeMicrons = payload.pageSize || {
         width: Math.round(widthMm * 1000),
@@ -470,22 +546,24 @@ if (!gotSingleLock) {
       if (payload.htmlContent) {
         return await printHtmlSilently({
           htmlContent: payload.htmlContent,
-          deviceName,
+          deviceName: resolved.deviceName,
           pageSizeMicrons,
           color: false,
           dpi,
+          autoDetected: resolved.autoDetected,
         });
       }
       return await printCurrentWindowSilently({
-        deviceName,
+        deviceName: resolved.deviceName,
         pageSizeMicrons,
         color: false,
         dpi,
+        autoDetected: resolved.autoDetected,
       });
     });
 
     ipcMain.handle('printer:print-barcode', async (_event, payload = {}) => {
-      const deviceName = await resolveTargetPrinterName(
+      const resolved = await resolveTargetPrinterName(
         payload.deviceName || payload.printerName,
         'barcode'
       );
@@ -498,15 +576,42 @@ if (!gotSingleLock) {
       if (payload.htmlContent) {
         return await printHtmlSilently({
           htmlContent: payload.htmlContent,
-          deviceName,
+          deviceName: resolved.deviceName,
           pageSizeMicrons,
           color: false,
+          autoDetected: resolved.autoDetected,
         });
       }
       return await printCurrentWindowSilently({
-        deviceName,
+        deviceName: resolved.deviceName,
         pageSizeMicrons,
         color: false,
+        autoDetected: resolved.autoDetected,
+      });
+    });
+
+    ipcMain.handle('printer:print-a4', async (_event, payload = {}) => {
+      const resolved = await resolveTargetPrinterName(
+        payload.deviceName || payload.printerName,
+        'a4'
+      );
+      const margins = payload.margins || { marginType: 'default' };
+      if (payload.htmlContent) {
+        return await printHtmlSilently({
+          htmlContent: payload.htmlContent,
+          deviceName: resolved.deviceName,
+          pageSize: 'A4',
+          color: true,
+          margins,
+          autoDetected: resolved.autoDetected,
+        });
+      }
+      return await printCurrentWindowSilently({
+        deviceName: resolved.deviceName,
+        pageSize: 'A4',
+        color: true,
+        margins,
+        autoDetected: resolved.autoDetected,
       });
     });
 

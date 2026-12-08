@@ -25,11 +25,31 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   </head>
-  <body>
-    <div id="root"></div>
+  <body style="margin:0;background:#0b1a3d;">
+    <div id="root">
+      <div id="qb-boot-splash" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;background:#0b1a3d;color:#f8fafc;font-family:'Plus Jakarta Sans',system-ui,-apple-system,sans-serif;text-align:center;">
+        <img src="/quick-bill-logo.png" alt="QUICK BILL" width="64" height="64" style="width:64px;height:64px;border-radius:16px;object-fit:contain;margin-bottom:16px;" />
+        <div style="font-size:15px;font-weight:700;letter-spacing:0.04em;color:#ffffff;">QUICK BILL</div>
+        <div id="qb-boot-status" style="font-size:12px;color:#94a3b8;margin-top:6px;">Starting application...</div>
+        <button id="qb-boot-reload" type="button" onclick="window.location.reload()" style="display:none;margin-top:16px;padding:8px 18px;border-radius:10px;border:1px solid #334155;background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;">Reload Preview</button>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
     <script>
       (function () {
+        try {
+          var timer = setTimeout(function () {
+            try {
+              var splash = document.getElementById('qb-boot-splash');
+              if (!splash) return;
+              var statusEl = document.getElementById('qb-boot-status');
+              var reloadBtn = document.getElementById('qb-boot-reload');
+              if (statusEl) statusEl.textContent = 'Still loading preview assets. Click Reload Preview if it stalls.';
+              if (reloadBtn) reloadBtn.style.display = 'inline-block';
+            } catch (e) {}
+          }, 15000);
+          window.__qbClearBootTimer = function () { clearTimeout(timer); };
+        } catch (e) {}
         try {
           var isDevEntry = !!document.querySelector('script[src*="/src/main.tsx"]');
           if (!isDevEntry || !('serviceWorker' in navigator)) return;
@@ -40,19 +60,24 @@
                 return r.unregister().catch(function () { return false; });
               })
             ).then(function () {
+              var clearAndReload = function () {
+                try {
+                  if (navigator.serviceWorker.controller && !sessionStorage.getItem('qb_dev_sw_cleaned')) {
+                    sessionStorage.setItem('qb_dev_sw_cleaned', '1');
+                    window.location.reload();
+                  }
+                } catch (e) {}
+              };
               if ('caches' in window) {
                 caches.keys().then(function (keys) {
                   return Promise.all(
                     keys.map(function (k) { return caches.delete(k).catch(function () { return false; }); })
                   );
-                }).finally(function () {
-                  if (navigator.serviceWorker.controller && !sessionStorage.getItem('qb_dev_sw_cleaned')) {
-                    sessionStorage.setItem('qb_dev_sw_cleaned', '1');
-                    window.location.reload();
-                  }
-                });
+                }).finally(clearAndReload);
+              } else {
+                clearAndReload();
               }
-            });
+            }).catch(function () {});
           }).catch(function () {});
         } catch (e) {}
       })();

@@ -287,12 +287,22 @@ async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
   if (!isProduction) {
+    // Ensure Vite middleware mode never starts a side-channel HMR WebSocket server (:24678)
+    // which is unreachable behind Cloud Run / AI Studio preview proxies.
+    process.env.DISABLE_HMR = 'true';
+
     const devCleanupSw = `
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
+self.addEventListener('fetch', (event) => {
+  event.respondWith(fetch(event.request));
+});
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
+    try {
+      await self.clients.claim();
+    } catch {}
     try {
       const keys = await caches.keys();
       await Promise.all(keys.map((k) => caches.delete(k)));
@@ -315,13 +325,99 @@ self.addEventListener('activate', (event) => {
 `;
     app.get(['/dev-sw.js', '/sw.js'], (_req: Request, res: Response) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
       res.send(devCleanupSw);
     });
 
+    // Prevent stale cached HTML in AI Studio preview and never serve index.html for missing hashed bundle assets
+    app.use((req: Request, res: Response, next) => {
+      const reqPath = (req.path || '').toLowerCase();
+      if (
+        reqPath.startsWith('/assets/') &&
+        !reqPath.startsWith('/assets/aistudio/') &&
+        /\.(js|mjs|css|map)$/i.test(reqPath)
+      ) {
+        res.status(404).type('text/plain').send('Not found in dev mode');
+        return;
+      }
+      if (reqPath === '/' || reqPath === '/index.html') {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+        res.setHeader('Clear-Site-Data', '"cache"');
+      }
+      next();
+    });
+
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.send(`
+const sheetsMap = new Map();
+if (typeof document !== 'undefined') {
+  document.querySelectorAll('style[data-vite-dev-id]').forEach((el) => {
+    sheetsMap.set(el.getAttribute('data-vite-dev-id'), el);
+  });
+}
+const cspNonce = typeof document !== 'undefined' ? document.querySelector('meta[property=csp-nonce]')?.nonce : undefined;
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (cspNonce) style.setAttribute('nonce', cspNonce);
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+    acceptDeps: noop,
+    decline: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, allowedHosts: true },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

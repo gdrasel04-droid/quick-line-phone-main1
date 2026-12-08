@@ -54,9 +54,10 @@ import {
 } from '../../utils/invoicePdfGenerator';
 import {
   getSavedThermalPrinter,
+  getSavedA4Printer,
   executeThermal80mmPrint,
+  executeA4InvoicePrint,
   getThermalDarknessConfig,
-  DEFAULT_A4_PRINTER,
 } from '../../utils/thermalPrintService';
 import {
   normalizeWhatsAppNumber,
@@ -190,11 +191,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   }, [addItemSearch, availableProductsForEdit, state.products]);
   const [format, setFormat] = useState<'thermal' | 'a4'>(() => {
     if (initialFormat) return initialFormat;
-    if (autoPrintThermal) return 'thermal';
     return invoiceSettings.thermalWidth === 'a4' ? 'a4' : 'thermal';
   });
   const [thermalRollWidth, setThermalRollWidth] = useState<'80mm' | '58mm'>(() => {
-    if (autoPrintThermal) return '80mm';
     return invoiceSettings.thermalWidth === '58mm' ? '58mm' : '80mm';
   });
   const [shareMenuOpen, setShareMenuOpen] = useState(false);
@@ -224,9 +223,9 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const autoPrintTriggeredRef = useRef<string | null>(null);
   const autoWhatsAppTriggeredRef = useRef<string | null>(null);
 
-  // Saved printers from Settings (Thermal Printer and Barcode Label Printer are stored separately)
+  // Saved printers from Settings (Thermal, Barcode, and A4 stored separately)
   const savedThermalPrinter = getSavedThermalPrinter(invoiceSettings);
-  const savedA4Printer = invoiceSettings.a4PrinterName || DEFAULT_A4_PRINTER;
+  const savedA4Printer = getSavedA4Printer(invoiceSettings);
   const invoiceTheme = useMemo(
     () => getInvoiceThemePalette(invoiceSettings),
     [invoiceSettings.invoiceTheme, invoiceSettings]
@@ -265,11 +264,13 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     ]
   );
 
-  // Sync default paper format if settings.thermalWidth changes (unless Sale & Print explicitly requested 80mm thermal)
+  // Sync default paper format with Settings (Thermal 80mm vs A4)
   useEffect(() => {
-    if (autoPrintThermal) {
-      setFormat('thermal');
-      setThermalRollWidth('80mm');
+    if (initialFormat) {
+      setFormat(initialFormat);
+      if (initialFormat === 'thermal') {
+        setThermalRollWidth('80mm');
+      }
       return;
     }
     if (invoiceSettings.thermalWidth === 'a4') {
@@ -277,11 +278,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     } else if (invoiceSettings.thermalWidth === '58mm') {
       setFormat('thermal');
       setThermalRollWidth('58mm');
-    } else if (invoiceSettings.thermalWidth === '80mm') {
+    } else {
       setFormat('thermal');
       setThermalRollWidth('80mm');
     }
-  }, [invoiceSettings.thermalWidth, autoPrintThermal]);
+  }, [invoiceSettings.thermalWidth, initialFormat]);
 
   // Mark body with has-active-print-modal while modal is open so @media print isolates the portal
   useEffect(() => {
@@ -301,9 +302,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const dynamicPrintStyles = useMemo(() => {
     if (format === 'thermal') {
       const is58 = thermalRollWidth === '58mm';
-      const rollSize = is58 ? '58mm 297mm' : '80mm 297mm';
-      const safeContentMm = is58 ? '46mm' : '67mm';
-      const printableRollMm = is58 ? 43 : 63;
+      const rollSize = is58 ? '48mm 297mm' : '72mm 297mm';
+      const rollCls = is58 ? '.roll-58mm' : '.roll-80mm';
+      const safeContentMm = is58 ? '45mm' : '68mm';
+      const printableRollMm = is58 ? 42 : 64;
       const maxLogoW = shopQrCode
         ? Math.max(12, Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm - qrCodeDims.printSizeMm - 3))
         : Math.min(thermalLogoDims.printMaxWidthMm, printableRollMm);
@@ -313,12 +315,13 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
             size: ${rollSize} !important;
             margin: 0mm !important;
           }
-          #printable-receipt.thermal-format {
+          #printable-receipt.thermal-format,
+          #printable-receipt.thermal-format${rollCls} {
             width: ${safeContentMm} !important;
             max-width: ${safeContentMm} !important;
             min-width: ${safeContentMm} !important;
-            margin: 0mm !important;
-            padding: 1mm ${is58 ? '1.5mm' : '2mm'} !important;
+            margin: 0 auto !important;
+            padding: 1mm 1mm !important;
             box-sizing: border-box !important;
             overflow: hidden !important;
           }
@@ -565,9 +568,28 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     };
   }, [
     isVatEnabled,
-    invoiceSettings,
+    invoiceSettings?.vatEnabled,
+    invoiceSettings?.enableVat,
+    invoiceSettings?.vatQrEnabled,
+    invoiceSettings?.enableVatQr,
+    invoiceSettings?.publicInvoiceBaseUrl,
+    invoiceSettings?.logoUrl,
+    invoiceSettings?.logo,
+    invoiceSettings?.address,
+    invoiceSettings?.location,
+    invoiceSettings?.phone,
+    invoiceSettings?.crNumber,
+    invoiceSettings?.email,
+    invoiceSettings?.tagline,
+    invoiceSettings?.invoiceFooter,
+    invoiceSettings?.receiptFooterText,
+    currentBranch?.id,
+    currentBranch?.name,
     isSale,
-    sale,
+    sale?.id,
+    sale?.shopId,
+    sale?.publicQrId,
+    sale?.publicQrToken,
     sale?.subtotal,
     sale?.discount,
     sale?.taxRate,
@@ -577,7 +599,10 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     sale?.dueAmount,
     sale?.customerName,
     sale?.invoiceNumber,
-    sale?.items,
+    sale?.updatedAt,
+    sale?.items?.length,
+    saleVatPresentation.taxRatePercent,
+    invoiceShopId,
     configuredTaxRate,
     shopVatNumber,
     shopName,
@@ -683,61 +708,76 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     }
   };
 
-  // Dedicated Standard A4 Invoice Print (Kept completely separate from Thermal Print)
-  const handlePrintA4Invoice = (triggerSource: 'button' | 'ctrl+p' = 'button') => {
-    const runA4Print = () => {
-      const origTitle = document.title;
-      document.title = `A4_Invoice_${docNumber || 'Invoice'}_${shopName}`.replace(/[\s/\\:]+/g, '_');
-      window.focus();
-      window.print();
-      setTimeout(() => {
-        document.title = origTitle;
-      }, 1000);
-      setShareSuccessNotice(`Standard A4 Invoice sent to "${savedA4Printer}"`);
-      setTimeout(() => setShareSuccessNotice(null), 4000);
-
-      if (
-        triggerSource === 'ctrl+p' &&
-        invoiceSettings.whatsappAutoSendOnCtrlP &&
-        canSendWhatsApp &&
-        normalizedCustomerWhatsApp.isValid
-      ) {
-        triggerOneClickWhatsApp({ silentBackgroundOnly: true });
-      }
-    };
-
+  // Dedicated Standard A4 Invoice Print (Uses saved A4 Printer; supports Desktop auto-print & browser spooler)
+  const handlePrintA4Invoice = async (
+    triggerSource: 'button' | 'ctrl+p' | 'auto-sale-print' = 'button'
+  ) => {
     if (format !== 'a4') {
-      setFormat('a4');
-      setTimeout(runA4Print, 120);
-      return;
+      try {
+        flushSync(() => {
+          setFormat('a4');
+        });
+      } catch {
+        setFormat('a4');
+      }
+      await new Promise((r) => setTimeout(r, 80));
     }
-    runA4Print();
+
+    const res = await executeA4InvoicePrint({
+      docNumber: docNumber || 'Invoice',
+      shopName,
+      settings: invoiceSettings,
+      trigger: triggerSource,
+    });
+
+    setShareSuccessNotice(
+      triggerSource === 'ctrl+p'
+        ? `A4 Invoice Print (Ctrl+P) routed to "${res.printerName || savedA4Printer}"`
+        : `Standard A4 Invoice sent to "${res.printerName || savedA4Printer}"`
+    );
+    setTimeout(() => setShareSuccessNotice(null), 4000);
+
+    if (
+      !silentExecution &&
+      triggerSource === 'ctrl+p' &&
+      invoiceSettings.whatsappAutoSendOnCtrlP &&
+      canSendWhatsApp &&
+      normalizedCustomerWhatsApp.isValid
+    ) {
+      triggerOneClickWhatsApp({ silentBackgroundOnly: true });
+    }
   };
 
   const handlePrint = () => {
     if (format === 'a4') {
-      handlePrintA4Invoice('button');
+      void handlePrintA4Invoice('button');
     } else {
-      handlePrintThermal80mm('button');
+      void handlePrintThermal80mm('button');
     }
   };
 
-  // Requirement E: For the existing "Save & Print" / "Sale & Print" workflow:
-  // 1. First save the sale (completed before modal opens).
-  // 2. Print the invoice directly to the saved thermal printer.
-  // 3. After printing, if the customer has a saved phone number, dispatch WhatsApp seamlessly.
-  // 4. When silentExecution is true (Desktop Ctrl+P), run invisibly offscreen and auto-close without opening a popup.
+  // For "Save & Print" / "Sale & Print" and Ctrl+P:
+  // Routes automatically to either 80mm Thermal Receipt (backend silent print) or Standard A4 Sheet according to Print Settings.
   useEffect(() => {
     const targetId = sale?.id || repairTicket?.id || docNumber;
     if ((autoPrintThermal || silentExecution) && targetId && autoPrintTriggeredRef.current !== targetId) {
       autoPrintTriggeredRef.current = targetId;
-      setFormat('thermal');
-      setThermalRollWidth('80mm');
+      const shouldPrintA4 = initialFormat
+        ? initialFormat === 'a4'
+        : invoiceSettings.thermalWidth === 'a4';
+      setFormat(shouldPrintA4 ? 'a4' : 'thermal');
+      if (!shouldPrintA4) {
+        setThermalRollWidth('80mm');
+      }
       const delayMs = silentExecution ? 240 : 150;
       const timer = setTimeout(async () => {
         try {
           if (autoPrintThermal) {
-            await handlePrintThermal80mm(silentExecution ? 'ctrl+p' : 'auto-sale-print');
+            if (shouldPrintA4) {
+              await handlePrintA4Invoice(silentExecution ? 'ctrl+p' : 'auto-sale-print');
+            } else {
+              await handlePrintThermal80mm(silentExecution ? 'ctrl+p' : 'auto-sale-print');
+            }
           }
           if (normalizedCustomerWhatsApp.isValid && autoWhatsAppTriggeredRef.current !== targetId) {
             autoWhatsAppTriggeredRef.current = targetId;
@@ -755,7 +795,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       }, delayMs);
       return () => clearTimeout(timer);
     }
-  }, [autoPrintThermal, autoSendWhatsApp, silentExecution, sale?.id, repairTicket?.id, docNumber, normalizedCustomerWhatsApp.isValid]);
+  }, [autoPrintThermal, autoSendWhatsApp, silentExecution, initialFormat, invoiceSettings.thermalWidth, sale?.id, repairTicket?.id, docNumber, normalizedCustomerWhatsApp.isValid]);
 
   // Invoice Edit Mode Handlers (Requirements B.25 & B.26: F2 edits quantity, F4 removes item & returns stock)
   const handleUpdateInvoiceItemQty = (idx: number, newQty: number) => {
@@ -1126,16 +1166,11 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
       const fin = getRepairFinancials(repairTicket);
       const partsList =
         repairTicket.spareParts && repairTicket.spareParts.length > 0
-          ? '\nSpare Parts:\n' +
+          ? '\nReplaced Parts:\n' +
             repairTicket.spareParts
-              .map(
-                (sp) =>
-                  `• ${sp.partName} x${sp.quantity || 1} (${formatBHD(
-                    (Number(sp.costPrice ?? sp.chargedPrice ?? 0)) * (Number(sp.quantity) || 1)
-                  )})`
-              )
+              .map((sp) => `• ${sp.partName} x${sp.quantity || 1}`)
               .join('\n')
-          : '\nSpare Parts: None (0.000 BD)';
+          : '';
 
       return (
         (customMsg1 ? `${customMsg1}\n\n` : '') +
@@ -1160,10 +1195,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         `Notes: ${repairTicket.technicianNotes || repairTicket.notes || 'None'}` +
         partsList +
         `\n----------------------------------------\n` +
-        `Estimated Cost: ${formatBHD(repairTicket.estimatedCost ?? fin.laborCost)}\n` +
-        `Spare Parts: ${formatBHD(fin.partsCost)}\n` +
-        `Labor: ${formatBHD(fin.laborCost)}\n` +
-        `Final Cost: ${formatBHD(fin.repairTotal)}\n` +
+        `Total Cost: ${formatBHD(fin.repairTotal)}\n` +
         `Advance: ${formatBHD(fin.advancePaid)}\n` +
         `*Balance: ${formatBHD(fin.balanceDue)}*\n` +
         `----------------------------------------\n` +
@@ -2978,21 +3010,20 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       {repairTicket.spareParts && repairTicket.spareParts.length > 0 && (
                         <div className="pt-0.5 print-avoid-break">
                           <div className="text-[9px] font-black text-black uppercase">
-                            Spare Parts ({repairTicket.spareParts.length})
+                            Replaced Parts ({repairTicket.spareParts.length})
                           </div>
                           {repairTicket.spareParts.map((sp, idx) => {
                             const qty = Number(sp.quantity) || 1;
-                            const unitAmt = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
                             return (
                               <div
                                 key={sp.id || idx}
                                 className="flex items-start justify-between gap-1 text-black font-black text-[9.5px]"
                               >
                                 <span className="break-words [overflow-wrap:anywhere] min-w-0">
-                                  {sp.partName} x{qty}
+                                  • {sp.partName}
                                 </span>
                                 <span className="font-mono shrink-0 font-black">
-                                  {formatBHD(unitAmt * qty)}
+                                  x{qty}
                                 </span>
                               </div>
                             );
@@ -3001,18 +3032,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       )}
 
                       <div className="pt-0.5 border-t border-black space-y-0 leading-[1.2] print-avoid-break">
-                        <div className="flex justify-between text-black font-black">
-                          <span>Estimated / Labor:</span>
-                          <span className="font-mono font-black">{formatBHD(estVal)} / {formatBHD(fin.laborCost)}</span>
-                        </div>
-                        {fin.partsCost > 0 && (
-                          <div className="flex justify-between text-black font-black">
-                            <span>Spare Parts:</span>
-                            <span className="font-mono font-black">{formatBHD(fin.partsCost)}</span>
-                          </div>
-                        )}
-                        <div className="flex justify-between font-black text-black text-[10.5px] border-t border-black pt-0.5">
-                          <span>Final Cost:</span>
+                        <div className="flex justify-between font-black text-black text-[10.5px] pt-0.5">
+                          <span>Total Cost:</span>
                           <span className="font-mono font-black text-black">
                             {formatBHD(fin.repairTotal)}
                           </span>
@@ -3989,65 +4010,40 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                       </div>
                     </div>
 
-                    {/* Spare Parts Table */}
-                    <div className="border border-slate-200 rounded-xl p-3 bg-white">
-                      <div className="font-bold text-xs text-slate-900 uppercase tracking-wider mb-2">
-                        Spare Parts ({repairTicket.spareParts?.length || 0})
-                      </div>
-                      {repairTicket.spareParts && repairTicket.spareParts.length > 0 ? (
+                    {/* Replaced Parts Table (Customer view hides internal part/labor cost split) */}
+                    {repairTicket.spareParts && repairTicket.spareParts.length > 0 && (
+                      <div className="border border-slate-200 rounded-xl p-3 bg-white">
+                        <div className="font-bold text-xs text-slate-900 uppercase tracking-wider mb-2">
+                          Replaced Parts ({repairTicket.spareParts.length})
+                        </div>
                         <table className="w-full table-fixed border-collapse text-left">
                           <thead className="bg-slate-100 text-slate-700 font-bold border-b border-slate-200 text-xs uppercase">
                             <tr>
-                              <th className="py-2 px-3 w-[60%] text-left">Spare Part Replaced / Installed</th>
-                              <th className="py-2 px-3 w-[15%] text-center">Qty</th>
-                              <th className="py-2 px-3 w-[25%] text-right">Amount (BHD)</th>
+                              <th className="py-2 px-3 w-[80%] text-left">Component Replaced / Installed</th>
+                              <th className="py-2 px-3 w-[20%] text-right">Qty</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-200 text-xs">
                             {repairTicket.spareParts.map((sp, idx) => {
                               const qty = Number(sp.quantity) || 1;
-                              const unitAmt = Number(sp.costPrice ?? sp.chargedPrice ?? 0);
                               return (
                                 <tr key={sp.id || idx}>
                                   <td className="py-2 px-3 font-medium text-slate-900 break-words [overflow-wrap:anywhere]">
                                     {sp.partName}
                                   </td>
-                                  <td className="py-2 px-3 text-center font-mono">{qty}</td>
-                                  <td className="py-2 px-3 text-right font-mono font-semibold">
-                                    {formatBHD(unitAmt * qty)}
-                                  </td>
+                                  <td className="py-2 px-3 text-right font-mono">{qty}</td>
                                 </tr>
                               );
                             })}
                           </tbody>
                         </table>
-                      ) : (
-                        <div className="text-xs text-slate-500 py-1">None (0.000 BD)</div>
-                      )}
-                    </div>
+                      </div>
+                    )}
 
-                    {/* Repair Financial Totals */}
+                    {/* Repair Financial Totals (Total Only — Labor Charge hidden on customer ticket) */}
                     <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 text-xs space-y-2 max-w-md ml-auto print-avoid-break">
-                      <div className="flex justify-between text-slate-600">
-                        <span>Estimated Cost:</span>
-                        <span className="font-mono font-semibold text-slate-900">
-                          {formatBHD(estVal)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-slate-600">
-                        <span>Spare Parts:</span>
-                        <span className="font-mono font-semibold text-slate-900">
-                          {formatBHD(fin.partsCost)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-slate-600">
-                        <span>Labor:</span>
-                        <span className="font-mono font-semibold text-slate-900">
-                          {formatBHD(fin.laborCost)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between font-bold text-slate-900 pt-1.5 border-t border-slate-200">
-                        <span>Final Cost:</span>
+                      <div className="flex justify-between font-bold text-slate-900">
+                        <span>Total Cost:</span>
                         <span className="font-mono font-black text-slate-900">
                           {formatBHD(fin.repairTotal)}
                         </span>

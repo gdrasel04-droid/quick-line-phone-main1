@@ -52,8 +52,9 @@ import {
 } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getRepairFinancials, isRepairRevenueRecognized } from '../../services/storage';
-import { formatDateTime12h } from '../../utils/dateUtils';
-import { BusinessTransactionsModal } from './components/BusinessTransactionsModal';
+import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
+import { executeOneClickWhatsAppSend } from '../../utils/whatsappInvoiceService';
+import { emitWhatsAppToast } from '../../utils/whatsappToast';
 
 interface DashboardViewProps {
   onNavigate: (module: ModuleId) => void;
@@ -108,7 +109,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [selectedProductDetail, setSelectedProductDetail] = useState<Product | null>(null);
 
   // Quick Action Modal States
-  const [businessTransactionsOpen, setBusinessTransactionsOpen] = useState(false);
   const [quickRepairOpen, setQuickRepairOpen] = useState(false);
   const [quickCustomerOpen, setQuickCustomerOpen] = useState(false);
   const [quickExpenseOpen, setQuickExpenseOpen] = useState(false);
@@ -120,8 +120,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [repairDeviceBrand, setRepairDeviceBrand] = useState('');
   const [repairDeviceModel, setRepairDeviceModel] = useState('');
   const [repairIssue, setRepairIssue] = useState('');
-  const [repairCost, setRepairCost] = useState('');
+  const [repairPartsCost, setRepairPartsCost] = useState('');
+  const [repairLaborCost, setRepairLaborCost] = useState('');
   const [repairAdvance, setRepairAdvance] = useState('');
+  const [repairQuickSendSending, setRepairQuickSendSending] = useState(false);
 
   // Quick Customer Form State
   const [custName, setCustName] = useState('');
@@ -308,15 +310,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [globalSearchTerm, state]);
 
   // Handlers for Quick Action Modals
-  const handleCreateQuickRepair = (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitQuickRepair = async (andQuickSend: boolean) => {
     if (!repairCustomerName.trim() || !repairDeviceModel.trim() || !repairIssue.trim()) {
       triggerToast('Please fill in customer name, device model, and issue description.');
       return;
     }
 
-    const estimated = parseFloat(repairCost) || 0;
-    const advance = parseFloat(repairAdvance) || 0;
+    const partsVal = Number((parseFloat(repairPartsCost) || 0).toFixed(3));
+    const laborVal = Number((parseFloat(repairLaborCost) || 0).toFixed(3));
+    const totalCost = Number((partsVal + laborVal).toFixed(3));
+    const advance = Number((parseFloat(repairAdvance) || 0).toFixed(3));
 
     const newTicket = storage.addRepairTicket({
       customerName: repairCustomerName.trim(),
@@ -324,12 +327,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       deviceBrand: repairDeviceBrand || 'Other',
       deviceModel: repairDeviceModel.trim(),
       issueDescription: repairIssue.trim(),
-      estimatedCost: estimated,
-      laborCost: estimated,
-      partsCost: 0,
-      finalCost: estimated,
+      estimatedCost: totalCost,
+      laborCost: laborVal,
+      partsCost: partsVal,
+      finalCost: totalCost,
       advancePaid: advance,
-      balanceDue: Math.max(0, estimated - advance),
+      balanceDue: Math.max(0, Number((totalCost - advance).toFixed(3))),
       status: 'received',
       technicianName: activeUser?.name || 'Lead Technician',
       spareParts: [],
@@ -341,12 +344,61 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setRepairDeviceBrand('');
     setRepairDeviceModel('');
     setRepairIssue('');
-    setRepairCost('');
+    setRepairPartsCost('');
+    setRepairLaborCost('');
     setRepairAdvance('');
     setQuickRepairOpen(false);
 
+    if (andQuickSend) {
+      setRepairQuickSendSending(true);
+      try {
+        const resolvedShopId = newTicket.shopId || state.activeShopId || 'branch_1';
+        const settings = storage.getShopSettings(resolvedShopId);
+        const customerInfo =
+          state.customers.find(
+            (c) =>
+              (newTicket.customerId && c.id === newTicket.customerId) ||
+              (newTicket.customerPhone && c.phone === newTicket.customerPhone)
+          ) || null;
+        const rawDate = newTicket.receivedDate || newTicket.createdAt || new Date().toISOString();
+        const splitDt = splitDateTime12h(rawDate);
+        const res = await executeOneClickWhatsAppSend({
+          repairTicket: newTicket,
+          settings,
+          customerInfo,
+          customersList: state.customers,
+          format: 'a4',
+          invoiceDateTime: {
+            date: splitDt.date || '',
+            time: splitDt.time || '',
+            full: formatDateTime12h(rawDate),
+          },
+          paymentInfo: { label: 'CASH', short: 'CASH', arabic: '' },
+          shopId: resolvedShopId,
+          silentBackgroundOnly: false,
+        });
+        if (res.status === 'sent') {
+          emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+          triggerToast(`Repair Ticket ${newTicket.ticketNumber} created & sent on WhatsApp!`);
+        } else {
+          emitWhatsAppToast('error', res.errorMessage || 'WhatsApp Send Failed');
+          triggerToast(res.errorMessage || `Ticket ${newTicket.ticketNumber} created, but WhatsApp could not be sent.`);
+        }
+      } catch {
+        emitWhatsAppToast('error', 'WhatsApp Send Failed');
+      } finally {
+        setRepairQuickSendSending(false);
+      }
+      return;
+    }
+
     triggerToast(`Repair Ticket ${newTicket.ticketNumber} created successfully!`);
     onViewRepairTicket(newTicket);
+  };
+
+  const handleCreateQuickRepair = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitQuickRepair(false);
   };
 
   const handleCreateQuickCustomer = (e: React.FormEvent) => {
@@ -435,17 +487,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {/* Business Transactions Action Button */}
-            <button
-              type="button"
-              onClick={() => setBusinessTransactionsOpen(true)}
-              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-2 shadow-sm transition-all active:scale-95 cursor-pointer border border-blue-400/30"
-              title="Open Business Transactions (Credit Note, Payment In, Payment Out, Sale Order, Proforma Invoice)"
-            >
-              <Layers className="w-4 h-4 text-blue-200" />
-              <span>Business Transactions</span>
-            </button>
-
             <div className="bg-slate-800/80 backdrop-blur-xs border border-slate-700/80 rounded-xl px-3.5 py-2 text-right">
               <div className="text-[10px] text-slate-400 font-medium uppercase">Active Staff</div>
               <div className="text-xs font-bold text-slate-100 flex items-center justify-end gap-1.5 mt-0.5">
@@ -1156,33 +1197,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Quick Actions
           </h2>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setBusinessTransactionsOpen(true)}
-              className="px-2.5 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-violet-800 text-[11px] font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>Business Transactions (5)</span>
-            </button>
             <span className="text-[11px] text-slate-400 hidden sm:inline">Instant workflow shortcuts</span>
           </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          {/* 0. Business Transactions */}
-          <button
-            type="button"
-            onClick={() => setBusinessTransactionsOpen(true)}
-            className="flex items-center gap-2.5 p-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs shadow-xs transition-all active:scale-95 text-left group"
-          >
-            <div className="p-2 rounded-lg bg-violet-700/60 group-hover:bg-violet-700 transition-colors shrink-0">
-              <Layers className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="font-extrabold text-sm">Transactions</div>
-              <div className="text-[10px] text-violet-200 truncate">5 Suite Workflows</div>
-            </div>
-          </button>
           {/* 1. New Sale & Quick Sale */}
           {permissions.canProcessPOS && (
             <>
@@ -2575,27 +2594,43 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 ></textarea>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Estimated / Final Cost (BD)
+                    Spare Part Price (BD)
                   </label>
                   <input
                     type="number"
                     step="0.100"
-                    value={repairCost}
-                    onChange={(e) => setRepairCost(e.target.value)}
+                    min="0"
+                    value={repairPartsCost}
+                    onChange={(e) => setRepairPartsCost(e.target.value)}
                     placeholder="0.000"
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Advance Payment Collected (BD)
+                    Labor Charge (BD)
                   </label>
                   <input
                     type="number"
                     step="0.100"
+                    min="0"
+                    value={repairLaborCost}
+                    onChange={(e) => setRepairLaborCost(e.target.value)}
+                    placeholder="0.000"
+                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Advance Paid (BD)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.100"
+                    min="0"
                     value={repairAdvance}
                     onChange={(e) => setRepairAdvance(e.target.value)}
                     placeholder="0.000"
@@ -2604,20 +2639,52 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              {(() => {
+                const pVal = parseFloat(repairPartsCost) || 0;
+                const lVal = parseFloat(repairLaborCost) || 0;
+                const totVal = Number((pVal + lVal).toFixed(3));
+                const advVal = parseFloat(repairAdvance) || 0;
+                const balVal = Math.max(0, Number((totVal - advVal).toFixed(3)));
+                return (
+                  <div className="grid grid-cols-3 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono">
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500">Auto Total</span>
+                      <strong className="text-slate-900">{formatBHD(totVal)}</strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500">Advance</span>
+                      <strong className="text-emerald-700">{formatBHD(advVal)}</strong>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] font-sans text-slate-500">Balance Due</span>
+                      <strong className="text-amber-700">{formatBHD(balVal)}</strong>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100 flex-wrap">
                 <button
                   type="button"
                   onClick={() => setQuickRepairOpen(false)}
-                  className="px-3 py-2 text-xs font-medium text-slate-500 hover:text-slate-700 rounded-xl"
+                  className="px-3 py-2 text-xs font-medium text-slate-500 hover:text-slate-700 rounded-xl whitespace-nowrap shrink-0"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
+                  disabled={repairQuickSendSending}
+                  onClick={() => void submitQuickRepair(true)}
+                  className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <span>{repairQuickSendSending ? 'Sending...' : 'Save & Quick Send'}</span>
+                </button>
+                <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-500 rounded-xl shadow-xs transition-colors flex items-center gap-1.5"
+                  className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-500 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Wrench className="w-3.5 h-3.5" />
-                  <span>Book & Print Claim Ticket</span>
+                  <span>Book &amp; Print Claim Ticket</span>
                 </button>
               </div>
             </form>
@@ -3549,11 +3616,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* Business Transactions Suite Modal (Credit Note, Payment In, Payment Out, Sale Order, Proforma Invoice) */}
-      <BusinessTransactionsModal
-        isOpen={businessTransactionsOpen}
-        onClose={() => setBusinessTransactionsOpen(false)}
-      />
     </div>
   );
 };

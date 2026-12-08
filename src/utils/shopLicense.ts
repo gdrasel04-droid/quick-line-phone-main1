@@ -75,10 +75,10 @@ export function updateTrustedServerClock(serverDateMs: number): void {
 }
 
 function persistMonotonicFloor(candidateMs: number): number {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
-    return candidateMs;
-  }
   try {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+      return candidateMs;
+    }
     const raw = localStorage.getItem(MONOTONIC_CLOCK_STORAGE_KEY);
     const prevFloor = raw ? Number(raw) : 0;
     const nextFloor = Math.max(

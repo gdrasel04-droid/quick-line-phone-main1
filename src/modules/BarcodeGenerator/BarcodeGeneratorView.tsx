@@ -42,6 +42,9 @@ import {
   saveBarcodeLabelSizeToStorage,
   savePrinterSelectionsToStorage,
   isThermalReceiptPrinterName,
+  detectSystemPrinters,
+  getCachedDetectedPrinters,
+  PrinterDeviceOption,
 } from '../../utils/thermalPrintService';
 import {
   MasterBarcodeSticker,
@@ -1125,6 +1128,15 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
   // Saved Barcode Label Printer (stored separately from Thermal Receipt Printer)
   const savedBarcodePrinter = getSavedBarcodePrinter(state.settings);
   const savedThermalPrinter = getSavedThermalPrinter(state.settings);
+  const [detectedPrinters, setDetectedPrinters] = useState<PrinterDeviceOption[]>(() =>
+    getCachedDetectedPrinters()
+  );
+
+  useEffect(() => {
+    void detectSystemPrinters().then((found) => {
+      if (found.length > 0) setDetectedPrinters(found);
+    });
+  }, []);
 
   // Isolate barcode print portal during window.print() so #root never adds blank pages or clips bulk labels
   useEffect(() => {
@@ -1210,6 +1222,7 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
         showBarcodeText,
         showPrice,
         jobTitle,
+        directBarcodePrint: state.settings?.directBarcodePrint !== false,
       });
 
       setSaveSuccessNotice(
@@ -2904,6 +2917,7 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
                 <select
                   id="barcode-generator-printer-select"
                   value={
+                    detectedPrinters.some((p) => p.name === savedBarcodePrinter) ||
                     COMMON_BARCODE_LABEL_PRINTERS.some((p) => p.name === savedBarcodePrinter)
                       ? savedBarcodePrinter
                       : DEFAULT_BARCODE_PRINTER
@@ -2911,14 +2925,28 @@ export const BarcodeGeneratorView: React.FC<BarcodeGeneratorViewProps> = ({
                   onChange={(e) => handleSelectBarcodePrinter(e.target.value)}
                   className="w-full px-2.5 py-1.5 bg-white border border-purple-300 rounded-lg text-xs font-semibold text-slate-900 focus:outline-hidden focus:border-purple-600"
                 >
-                  {COMMON_BARCODE_LABEL_PRINTERS.map((p) => (
-                    <option key={p.name} value={p.name}>
-                      {p.label}
-                    </option>
-                  ))}
-                  {!COMMON_BARCODE_LABEL_PRINTERS.some((p) => p.name === savedBarcodePrinter) && (
-                    <option value={savedBarcodePrinter}>{savedBarcodePrinter}</option>
+                  {detectedPrinters.length > 0 && (
+                    <optgroup label="Detected System Printers on This PC">
+                      {detectedPrinters
+                        .filter((p) => !isThermalReceiptPrinterName(p.name, savedThermalPrinter))
+                        .map((p) => (
+                          <option key={`bg-det-${p.name}`} value={p.name}>
+                            {p.label}
+                          </option>
+                        ))}
+                    </optgroup>
                   )}
+                  <optgroup label="Common Barcode Label Printers">
+                    {COMMON_BARCODE_LABEL_PRINTERS.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {!detectedPrinters.some((p) => p.name === savedBarcodePrinter) &&
+                    !COMMON_BARCODE_LABEL_PRINTERS.some((p) => p.name === savedBarcodePrinter) && (
+                      <option value={savedBarcodePrinter}>{savedBarcodePrinter}</option>
+                    )}
                 </select>
                 <div className="text-[10px] text-slate-500 flex items-center justify-between">
                   <span>Active Barcode Printer: <strong className="text-purple-800">{savedBarcodePrinter}</strong></span>

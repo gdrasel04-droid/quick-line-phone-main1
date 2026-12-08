@@ -61,13 +61,28 @@ interface BusinessTransactionsModalProps {
   initialOption?: 'credit_note' | 'payment_in' | 'payment_out' | 'sale_order' | 'proforma_invoice' | null;
 }
 
-export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps> = ({
-  isOpen,
+interface BusinessTransactionsContentProps {
+  isOpen?: boolean;
+  onClose?: () => void;
+  initialOption?: 'credit_note' | 'payment_in' | 'payment_out' | 'sale_order' | 'proforma_invoice' | null;
+  inline?: boolean;
+}
+
+const BusinessTransactionsContent: React.FC<BusinessTransactionsContentProps> = ({
+  isOpen = true,
   onClose,
   initialOption,
+  inline = false,
 }) => {
   const { state, storage, activeUser } = useStorage();
   const permissions = storage.getUserPermissions(activeUser);
+  const canDeleteHistoryItem = Boolean(
+    permissions.isAdmin ||
+      permissions.isSuperAdmin ||
+      permissions.canDeleteRecords ||
+      permissions.actions?.delete ||
+      permissions.actions?.create
+  );
 
   // Active view: 'menu' (shows 5 options) or one of the 5 options
   const [activeView, setActiveView] = useState<
@@ -298,11 +313,8 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
       setIncludeProductReturn(false);
       setReturnItems([]);
 
-      // Switch to history tab after 1 second so the user can see their newly created Credit Note
-      setTimeout(() => {
-        setCreditTab('history');
-        setFeedbackMessage(null);
-      }, 1800);
+      // Switch to history tab immediately so the user sees the newly recorded Credit Note right away
+      setCreditTab('history');
     } catch (err: any) {
       setFeedbackMessage({ type: 'error', text: err?.message || 'Unexpected error creating credit note.' });
     } finally {
@@ -534,12 +546,18 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
   };
 
   const [pendingDeleteTarget, setPendingDeleteTarget] = useState<
+    | { type: 'credit_note'; creditNote: CreditNote }
     | { type: 'payment'; payment: BusinessPaymentTransaction }
     | { type: 'order'; doc: BusinessOrderDocument }
     | null
   >(null);
   const [isDeletingRecord, setIsDeletingRecord] = useState(false);
   const deletingRecordRef = useRef(false);
+
+  // Handle Credit Note deletion
+  const handleDeleteCreditNote = (creditNote: CreditNote) => {
+    setPendingDeleteTarget({ type: 'credit_note', creditNote });
+  };
 
   // Handle Payment In / Out deletion
   const handleDeletePayment = (payment: BusinessPaymentTransaction) => {
@@ -1103,7 +1121,19 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
     deletingRecordRef.current = true;
     setIsDeletingRecord(true);
     try {
-      if (pendingDeleteTarget.type === 'payment') {
+      if (pendingDeleteTarget.type === 'credit_note') {
+        const cn = pendingDeleteTarget.creditNote;
+        const ok = storage.deleteCreditNote(cn.id);
+        if (ok) {
+          setFeedbackMessage({
+            type: 'success',
+            text: `Credit Note ${cn.creditNoteNumber} deleted and customer balance/stock reversed successfully.`,
+          });
+          setPendingDeleteTarget(null);
+        } else {
+          setFeedbackMessage({ type: 'error', text: 'Failed to delete Credit Note.' });
+        }
+      } else if (pendingDeleteTarget.type === 'payment') {
         const payment = pendingDeleteTarget.payment;
         const res = storage.deleteBusinessPayment(payment.id);
         if (res.success) {
@@ -1134,55 +1164,63 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
     }
   };
 
-  if (!isOpen) return null;
+  if (!inline && !isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/70 backdrop-blur-xs animate-in fade-in overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-4xl w-full text-slate-800 animate-in zoom-in-95 my-4 flex flex-col max-h-[92vh] overflow-hidden">
-        
-        {/* Modal Header */}
-        <div className="bg-slate-900 text-white p-4 sm:p-5 flex items-center justify-between shrink-0">
+    <div
+      className={
+        inline
+          ? 'space-y-5 pb-10'
+          : 'fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/70 backdrop-blur-xs animate-in fade-in overflow-y-auto'
+      }
+    >
+      <div
+        className={
+          inline
+            ? 'bg-white rounded-2xl shadow-sm border border-slate-200 w-full text-slate-800 flex flex-col overflow-hidden'
+            : 'bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-4xl w-full text-slate-800 animate-in zoom-in-95 my-4 flex flex-col max-h-[92vh] overflow-hidden'
+        }
+      >
+        {/* Header */}
+        <div className="bg-slate-900 text-white p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-blue-600/30 border border-blue-400/30 flex items-center justify-center text-blue-400 shrink-0">
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-base sm:text-lg font-black tracking-tight text-white">
-                  Business Transactions
-                </h2>
-                <span className="px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 text-[10px] font-bold uppercase tracking-wider border border-blue-400/30">
-                  Quick Bill Hub
-                </span>
-              </div>
+              <h2 className="text-base sm:text-lg font-black tracking-tight text-white">
+                Business Transactions
+              </h2>
               <p className="text-xs text-slate-400 font-medium">
-                Standard commercial transaction workflows &amp; adjustments
+                Credit Notes, Payment In / Out, Sale Orders &amp; Proforma Invoices
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {activeView !== 'menu' && (
               <button
                 type="button"
                 onClick={() => setActiveView('menu')}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <span>&larr; Back to Hub</span>
+                <span>&larr; All Transactions</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            {!inline && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Modal Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/50">
+        {/* Body */}
+        <div className={inline ? 'p-4 sm:p-6 bg-slate-50/40' : 'flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50/50'}>
 
           {/* Feedback Banner */}
           {feedbackMessage && (
@@ -1905,6 +1943,7 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                             <th className="py-2.5 px-3">Reason &amp; Notes</th>
                             <th className="py-2.5 px-3 text-center">Type</th>
                             <th className="py-2.5 px-3 text-right">Credit Amount</th>
+                            <th className="py-2.5 px-3 text-center">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-slate-700 text-[11px]">
@@ -1950,6 +1989,18 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                               </td>
                               <td className="py-2 px-3 text-right font-mono font-bold text-rose-700 whitespace-nowrap">
                                 -{formatBHD(cn.amount)}
+                              </td>
+                              <td className="py-2 px-3 text-center whitespace-nowrap">
+                                {canDeleteHistoryItem && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteCreditNote(cn)}
+                                    title="Delete Credit Note & Reverse Balance"
+                                    className="p-1 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </td>
                             </tr>
                           ))}
@@ -2490,7 +2541,7 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                                   >
                                     <Printer className="w-3.5 h-3.5" />
                                   </button>
-                                  {permissions.canManageSettings && (
+                                  {canDeleteHistoryItem && (
                                     <button
                                       type="button"
                                       onClick={() => handleDeletePayment(bp)}
@@ -3040,7 +3091,7 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
                                   >
                                     <Printer className="w-3.5 h-3.5" />
                                   </button>
-                                  {permissions.canManageSettings && (
+                                  {canDeleteHistoryItem && (
                                     <button
                                       type="button"
                                       onClick={() => handleDeletePayment(bp)}
@@ -4823,17 +4874,23 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
         <ConfirmDeleteModal
           isOpen={Boolean(pendingDeleteTarget)}
           title={
-            pendingDeleteTarget?.type === 'payment'
+            pendingDeleteTarget?.type === 'credit_note'
+              ? 'Delete Credit Note?'
+              : pendingDeleteTarget?.type === 'payment'
               ? `Delete ${pendingDeleteTarget.payment.direction === 'in' ? 'Payment In' : 'Payment Out'}?`
               : `Delete ${pendingDeleteTarget?.doc.docType === 'sale_order' ? 'Sale Order' : 'Proforma Invoice'}?`
           }
           itemName={
-            pendingDeleteTarget?.type === 'payment'
+            pendingDeleteTarget?.type === 'credit_note'
+              ? `${pendingDeleteTarget.creditNote.creditNoteNumber} (${formatBHD(pendingDeleteTarget.creditNote.amount)})`
+              : pendingDeleteTarget?.type === 'payment'
               ? `${pendingDeleteTarget.payment.paymentNumber} (${formatBHD(pendingDeleteTarget.payment.amount)})`
               : pendingDeleteTarget?.doc.docNumber
           }
           details={
-            pendingDeleteTarget?.type === 'payment'
+            pendingDeleteTarget?.type === 'credit_note'
+              ? 'This will reverse the customer credit adjustment and any returned stock.'
+              : pendingDeleteTarget?.type === 'payment'
               ? `This will reverse the ${pendingDeleteTarget.payment.destinationSource === 'cash' ? 'Shop Cash' : 'Bank'} balance.`
               : undefined
           }
@@ -4846,3 +4903,26 @@ export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps>
     </div>
   );
 };
+
+export const BusinessTransactionsModal: React.FC<BusinessTransactionsModalProps> = ({
+  isOpen,
+  onClose,
+  initialOption,
+}) => (
+  <BusinessTransactionsContent
+    isOpen={isOpen}
+    onClose={onClose}
+    initialOption={initialOption}
+    inline={false}
+  />
+);
+
+export const BusinessTransactionsView: React.FC<{
+  initialOption?: 'credit_note' | 'payment_in' | 'payment_out' | 'sale_order' | 'proforma_invoice' | null;
+}> = ({ initialOption }) => (
+  <BusinessTransactionsContent
+    isOpen={true}
+    initialOption={initialOption}
+    inline={true}
+  />
+);

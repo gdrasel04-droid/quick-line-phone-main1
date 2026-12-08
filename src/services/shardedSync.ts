@@ -1,9 +1,10 @@
 import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
 export const FIRESTORE_HARD_DOC_LIMIT_BYTES = 1_048_576;
-// Target ~700 KB payload envelope ceiling so Firestore document serialization (doc path + field tags + metadata)
-// always stays comfortably under ~780 KB — leaving >260 KB safety buffer below the 1 MB hard limit.
+// Target ~700 KB payload envelope ceiling for single config/settings objects while keeping
+// array entity shards compact (~20 KB tail-append) so 300+ daily POS sales only write tiny changed chunks.
 export const TARGET_SHARD_MAX_BYTES = 700_000;
+export const ARRAY_SHARD_TARGET_BYTES = 20_000;
 export const SHARD_SCHEMA_VERSION = 2;
 
 export interface ShardMetaEntry {
@@ -209,12 +210,22 @@ export function computeShortChecksum(input: any): string {
 }
 
 const LOGICAL_SHARD_GROUPS: Array<{ group: string; keys: string[] }> = [
-  { group: 'config', keys: ['settings', 'deleted_markers'] },
+  { group: 'config', keys: ['settings'] },
+  { group: 'tombstones', keys: ['deleted_markers'] },
   { group: 'org', keys: ['branches', 'subscription_plans', 'custom_roles', 'users', 'salesmen', 'product_categories', 'product_brands'] },
-  { group: 'inventory', keys: ['products', 'product_imei', 'accessories', 'stock_movements', 'godowns', 'stock_transfers'] },
-  { group: 'parties', keys: ['customers', 'customer_advances', 'suppliers', 'supplier_advances', 'reminder_templates'] },
-  { group: 'sales', keys: ['sales', 'sale_items', 'invoices', 'heldCarts', 'staff_assignment_logs'] },
-  { group: 'purchases', keys: ['purchases', 'purchase_items', 'payments', 'expenses'] },
+  { group: 'products', keys: ['products'] },
+  { group: 'product_imei', keys: ['product_imei'] },
+  { group: 'stock_movements', keys: ['stock_movements'] },
+  { group: 'inventory_misc', keys: ['accessories', 'godowns', 'stock_transfers'] },
+  { group: 'customers', keys: ['customers'] },
+  { group: 'parties_misc', keys: ['customer_advances', 'suppliers', 'supplier_advances', 'reminder_templates'] },
+  { group: 'sales', keys: ['sales'] },
+  { group: 'sale_items', keys: ['sale_items'] },
+  { group: 'invoices', keys: ['invoices'] },
+  { group: 'sales_misc', keys: ['heldCarts', 'staff_assignment_logs'] },
+  { group: 'purchases', keys: ['purchases', 'purchase_items'] },
+  { group: 'payments', keys: ['payments'] },
+  { group: 'expenses', keys: ['expenses'] },
   {
     group: 'services',
     keys: [
@@ -245,6 +256,33 @@ const LOGICAL_SHARD_GROUPS: Array<{ group: string; keys: string[] }> = [
   },
 ];
 
+const CHRONOLOGICAL_APPEND_COLLECTIONS = new Set<string>([
+  'sales',
+  'sale_items',
+  'invoices',
+  'stock_movements',
+  'payments',
+  'expenses',
+  'purchases',
+  'purchase_items',
+  'repairs',
+  'repair_parts',
+  'warranty_replacements',
+  'consignment_sales',
+  'consignment_settlements',
+  'consignment_logs',
+  'credit_notes',
+  'business_payments',
+  'business_orders',
+  'staff_assignment_logs',
+  'owner_handover_purchases',
+  'owner_handover_expenses',
+  'owner_handover_records',
+  'staff_commission_payments',
+  'staff_commission_adjustments',
+  'deleted_markers',
+]);
+
 function buildSafeShardDocId(
   cleanScope: string,
   groupKey: string,
@@ -266,7 +304,27 @@ function makeShardRecord(
   collections: Record<string, any>
 ): GeneratedShard {
   const sanitizedCollections = sanitizeForFirestore(collections);
-  const checksum = computeShortChecksum(sanitizedCollections);
+  // Canonicalize top-level entity array ordering before hashing so unshift/merge order differences
+  // never produce false checksum mismatches and redundant Firestore shard writes.
+  const canonicalForChecksum: Record<string, any> = {};
+  for (const [colKey, colVal] of Object.entries(sanitizedCollections)) {
+    if (Array.isArray(colVal) && colVal.length > 1) {
+      canonicalForChecksum[colKey] = [...colVal].sort((a, b) => {
+        const keyA =
+          colKey === 'deleted_markers'
+            ? `${a?.collection || ''}_${a?.shopId || ''}_${a?.id || ''}`
+            : String(a?.id ?? a?.invoiceNumber ?? '');
+        const keyB =
+          colKey === 'deleted_markers'
+            ? `${b?.collection || ''}_${b?.shopId || ''}_${b?.id || ''}`
+            : String(b?.id ?? b?.invoiceNumber ?? '');
+        return keyA.localeCompare(keyB);
+      });
+    } else {
+      canonicalForChecksum[colKey] = colVal;
+    }
+  }
+  const checksum = computeShortChecksum(canonicalForChecksum);
   const docId = buildSafeShardDocId(cleanScope, groupKey, partIndex, checksum);
   const envelopeEstimate = estimateFirestoreDocBytes(
     {
@@ -330,10 +388,24 @@ function splitCollectionEntriesToShards(
     return [makeShardRecord(cleanScope, collectionKey, 0, { [collectionKey]: [] })];
   }
 
-  // Deterministic ordering keeps shard boundaries stable across sync cycles
+  // Chronological append ordering keeps historical chunks (p0..pN-1) byte-identical across new sales
+  // while static catalog tables sort deterministically by ID.
+  const isChrono = CHRONOLOGICAL_APPEND_COLLECTIONS.has(collectionKey);
   const sorted = [...value].sort((a, b) => {
-    const idA = String(a?.id ?? a?.invoiceNumber ?? '');
-    const idB = String(b?.id ?? b?.invoiceNumber ?? '');
+    if (isChrono) {
+      const timeA = String(a?.createdAt ?? a?.deletedAt ?? a?.originalDate ?? a?.date ?? '');
+      const timeB = String(b?.createdAt ?? b?.deletedAt ?? b?.originalDate ?? b?.date ?? '');
+      const cmp = timeA.localeCompare(timeB);
+      if (cmp !== 0) return cmp;
+    }
+    const idA =
+      collectionKey === 'deleted_markers'
+        ? `${a?.collection || ''}_${a?.shopId || ''}_${a?.id || ''}`
+        : String(a?.id ?? a?.invoiceNumber ?? '');
+    const idB =
+      collectionKey === 'deleted_markers'
+        ? `${b?.collection || ''}_${b?.shopId || ''}_${b?.id || ''}`
+        : String(b?.id ?? b?.invoiceNumber ?? '');
     return idA.localeCompare(idB);
   });
 
@@ -387,6 +459,8 @@ export function buildShardedSnapshotPlan(
   const generatedShards: GeneratedShard[] = [];
   const handledKeys = new Set<string>(['shopId', '_syncMeta']);
 
+  const emptyCollectionsPayload: Record<string, any> = {};
+
   for (const groupDef of LOGICAL_SHARD_GROUPS) {
     const groupPayload: Record<string, any> = {};
     for (const key of groupDef.keys) {
@@ -397,16 +471,42 @@ export function buildShardedSnapshotPlan(
     }
     if (Object.keys(groupPayload).length === 0) continue;
 
-    // Fast path: if entire logical group fits in one shard (~ <= 700 KB), emit single compact shard
+    // Pack empty array groups (0 records) together into one lightweight empty_collections shard
+    // so an empty or single-shop store only syncs ~3-4 compact docs instead of 19 separate docs.
+    const isAllEmptyArrays =
+      groupDef.group !== 'config' &&
+      Object.values(groupPayload).every((v) => Array.isArray(v) && v.length === 0);
+    if (isAllEmptyArrays) {
+      for (const [colKey, colVal] of Object.entries(groupPayload)) {
+        emptyCollectionsPayload[colKey] = colVal;
+      }
+      continue;
+    }
+
+    // Fast path: non-array config/settings fit up to maxBytes (700 KB);
+    // array groups stay under ARRAY_SHARD_TARGET_BYTES (~20 KB) so historical chunks remain cached/unchanged.
+    const groupVals = Object.values(groupPayload);
+    const hasArrayValues = groupVals.some((v) => Array.isArray(v));
+    const effectiveGroupLimit = hasArrayValues
+      ? Math.min(maxBytes, ARRAY_SHARD_TARGET_BYTES)
+      : maxBytes;
+
     const combinedShard = makeShardRecord(cleanScope, groupDef.group, 0, groupPayload);
-    if (combinedShard.estimatedBytes <= maxBytes) {
+    if (combinedShard.estimatedBytes <= effectiveGroupLimit) {
       generatedShards.push(combinedShard);
       continue;
     }
 
     // Group exceeded ceiling: split each collection in the group cleanly
     for (const [colKey, colVal] of Object.entries(groupPayload)) {
-      const splitShards = splitCollectionEntriesToShards(cleanScope, colKey, colVal, maxBytes);
+      if (Array.isArray(colVal) && colVal.length === 0) {
+        emptyCollectionsPayload[colKey] = colVal;
+        continue;
+      }
+      const colLimit = Array.isArray(colVal)
+        ? Math.min(maxBytes, ARRAY_SHARD_TARGET_BYTES)
+        : maxBytes;
+      const splitShards = splitCollectionEntriesToShards(cleanScope, colKey, colVal, colLimit);
       generatedShards.push(...splitShards);
     }
   }
@@ -418,18 +518,37 @@ export function buildShardedSnapshotPlan(
   if (extraKeys.length > 0) {
     const extraPayload: Record<string, any> = {};
     for (const k of extraKeys) {
-      extraPayload[k] = shopData[k];
-    }
-    const combinedExtra = makeShardRecord(cleanScope, 'extra', 0, extraPayload);
-    if (combinedExtra.estimatedBytes <= maxBytes) {
-      generatedShards.push(combinedExtra);
-    } else {
-      for (const [colKey, colVal] of Object.entries(extraPayload)) {
-        generatedShards.push(
-          ...splitCollectionEntriesToShards(cleanScope, colKey, colVal, maxBytes)
-        );
+      const val = shopData[k];
+      if (Array.isArray(val) && val.length === 0) {
+        emptyCollectionsPayload[k] = val;
+      } else {
+        extraPayload[k] = val;
       }
     }
+    if (Object.keys(extraPayload).length > 0) {
+      const extraHasArray = Object.values(extraPayload).some((v) => Array.isArray(v));
+      const extraLimit = extraHasArray
+        ? Math.min(maxBytes, ARRAY_SHARD_TARGET_BYTES)
+        : maxBytes;
+      const combinedExtra = makeShardRecord(cleanScope, 'extra', 0, extraPayload);
+      if (combinedExtra.estimatedBytes <= extraLimit) {
+        generatedShards.push(combinedExtra);
+      } else {
+        for (const [colKey, colVal] of Object.entries(extraPayload)) {
+          const colLimit = Array.isArray(colVal)
+            ? Math.min(maxBytes, ARRAY_SHARD_TARGET_BYTES)
+            : maxBytes;
+          generatedShards.push(
+            ...splitCollectionEntriesToShards(cleanScope, colKey, colVal, colLimit)
+          );
+        }
+      }
+    }
+  }
+
+  if (Object.keys(emptyCollectionsPayload).length > 0) {
+    const combinedEmpty = makeShardRecord(cleanScope, 'empty_collections', 0, emptyCollectionsPayload);
+    generatedShards.push(combinedEmpty);
   }
 
   let totalEstimatedBytes = 0;

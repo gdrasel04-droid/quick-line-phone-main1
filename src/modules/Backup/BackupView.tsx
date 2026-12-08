@@ -13,6 +13,7 @@ import {
   WifiOff,
   Layers,
   ShieldCheck,
+  ShieldAlert,
   Lock,
 } from 'lucide-react';
 import { useStorage } from '../../hooks/useStorage';
@@ -21,6 +22,8 @@ import { syncService } from '../../services/syncService';
 import { idbStorage, IDBDiagnostics } from '../../services/idbStorage';
 import { pwaService, PWAOfflineStatus } from '../../services/pwaService';
 import { PWAInstallButton } from '../../components/common/PWAInstallButton';
+import { CleanOldCloudModal } from '../../components/modals/CleanOldCloudModal';
+import { FIRESTORE_UPGRADE_URL, FIRESTORE_PRICING_URL } from '../../firebase';
 
 export const BackupView: React.FC = () => {
   const { state, storage } = useStorage();
@@ -38,6 +41,7 @@ export const BackupView: React.FC = () => {
   const [idbDiag, setIdbDiag] = useState<IDBDiagnostics>(() => idbStorage.getDiagnostics());
   const [pwaStatus, setPwaStatus] = useState<PWAOfflineStatus>(() => pwaService.getStatus());
   const [checkingCache, setCheckingCache] = useState(false);
+  const [showCleanOldCloudModal, setShowCleanOldCloudModal] = useState(false);
 
   useEffect(() => {
     const unsubIdb = idbStorage.subscribe((diag) => setIdbDiag(diag));
@@ -342,11 +346,31 @@ export const BackupView: React.FC = () => {
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="flex items-center gap-1.5 font-bold text-slate-800">
-                <ShieldCheck className={`w-4 h-4 ${pwaStatus.offlineCacheReady ? 'text-emerald-600' : 'text-amber-600'}`} />
+                <ShieldCheck
+                  className={`w-4 h-4 ${
+                    pwaStatus.runtimeContext === 'desktop_app' || pwaStatus.offlineCacheReady
+                      ? 'text-emerald-600'
+                      : pwaStatus.runtimeContext === 'dev_preview'
+                      ? 'text-sky-600'
+                      : 'text-amber-600'
+                  }`}
+                />
                 <span>
                   Offline App Shell &amp; Service Worker:{' '}
-                  <span className={pwaStatus.offlineCacheReady ? 'text-emerald-700' : 'text-amber-700'}>
-                    {!pwaStatus.supported
+                  <span
+                    className={
+                      pwaStatus.runtimeContext === 'desktop_app' || pwaStatus.offlineCacheReady
+                        ? 'text-emerald-700'
+                        : pwaStatus.runtimeContext === 'dev_preview'
+                        ? 'text-sky-700'
+                        : 'text-amber-700'
+                    }
+                  >
+                    {pwaStatus.runtimeContext === 'desktop_app'
+                      ? 'Verified Ready (Desktop App Bundled Shell)'
+                      : pwaStatus.runtimeContext === 'dev_preview'
+                      ? 'Preview Mode (Active in Production Builds)'
+                      : !pwaStatus.supported
                       ? 'Unsupported Browser Context'
                       : pwaStatus.offlineCacheReady
                       ? `Verified Ready (${pwaStatus.cachedAssetCount} cached assets)`
@@ -355,9 +379,23 @@ export const BackupView: React.FC = () => {
                 </span>
               </div>
               <div className="text-[11px] text-slate-500">
-                SW Controller: {pwaStatus.controllerActive ? 'Controlling page' : 'Not yet active (reload once if freshly installed)'}
-                {pwaStatus.lastCheckedAt ? ` • Verified: ${new Date(pwaStatus.lastCheckedAt).toLocaleTimeString()}` : ''}
-                {pwaStatus.error ? ` • Notice: ${pwaStatus.error}` : ''}
+                {pwaStatus.runtimeContext === 'desktop_app' ? (
+                  <>
+                    Desktop bundled offline resources active
+                    {pwaStatus.lastCheckedAt ? ` • Verified: ${new Date(pwaStatus.lastCheckedAt).toLocaleTimeString()}` : ''}
+                  </>
+                ) : pwaStatus.runtimeContext === 'dev_preview' ? (
+                  <>
+                    Service Worker caching is intentionally paused in development preview so live edits load cleanly, and activates automatically in production builds.
+                    {pwaStatus.lastCheckedAt ? ` • Checked: ${new Date(pwaStatus.lastCheckedAt).toLocaleTimeString()}` : ''}
+                  </>
+                ) : (
+                  <>
+                    SW Controller: {pwaStatus.controllerActive ? 'Controlling page' : 'Not yet active (reload once if freshly installed)'}
+                    {pwaStatus.lastCheckedAt ? ` • Verified: ${new Date(pwaStatus.lastCheckedAt).toLocaleTimeString()}` : ''}
+                    {pwaStatus.error ? ` • Notice: ${pwaStatus.error}` : ''}
+                  </>
+                )}
               </div>
             </div>
 
@@ -372,7 +410,7 @@ export const BackupView: React.FC = () => {
             </button>
           </div>
 
-          {pwaStatus.supported && (
+          {pwaStatus.supported && pwaStatus.runtimeContext !== 'dev_preview' && (
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70 text-[11px]">
               {[
                 { label: 'HTML Shell', ok: pwaStatus.assetChecks.indexHtml },
@@ -395,7 +433,7 @@ export const BackupView: React.FC = () => {
             </div>
           )}
 
-          {pwaStatus.missingAssets.length > 0 && (
+          {pwaStatus.runtimeContext === 'production_web' && pwaStatus.missingAssets.length > 0 && (
             <div className="text-[11px] font-mono text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 break-all">
               Missing essential cached resources: {pwaStatus.missingAssets.slice(0, 6).join(', ')}
               {pwaStatus.missingAssets.length > 6 ? ` (+${pwaStatus.missingAssets.length - 6} more)` : ''}
@@ -455,6 +493,9 @@ export const BackupView: React.FC = () => {
               <span className="px-2 py-0.5 rounded bg-white/80 border border-slate-200 font-bold">
                 Tab Role: {sync.isLeaderTab ? 'Leader Tab' : 'Standby Tab'}
               </span>
+              <span className="px-2 py-0.5 rounded bg-white/80 border border-slate-200 font-bold">
+                {sync.isSleeping ? 'Auto-Sleep: ON (Saving Reads)' : 'Auto-Sleep: 2m Idle'}
+              </span>
               {sync.pendingQueueCount > 0 && (
                 <span className="px-2 py-0.5 rounded bg-white/80 border border-amber-300 font-bold text-amber-900">
                   {sync.pendingQueueCount} Queued
@@ -473,6 +514,32 @@ export const BackupView: React.FC = () => {
                   </span>
                 )}
               </div>
+              {sync.circuitBreakerReason === 'quota_exceeded' && (
+                <div className="p-2.5 rounded-lg bg-white/90 border border-amber-300 text-[11px] text-slate-800 space-y-1.5">
+                  <p className="leading-relaxed">
+                    <strong>Firestore Daily Free-Tier Write Quota Reached:</strong> All local sales, stock, and invoices continue saving safely in IndexedDB. Free daily Spark limits reset at{' '}
+                    <strong>midnight Pacific Time</strong>.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <a
+                      href={FIRESTORE_UPGRADE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-bold text-blue-700 hover:text-blue-800 underline"
+                    >
+                      Upgrade Firestore Database in Firebase Console
+                    </a>
+                    <a
+                      href={FIRESTORE_PRICING_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-slate-600 hover:text-slate-800 underline"
+                    >
+                      Spark Plan Quota Limits
+                    </a>
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-amber-900">
                   All background periodic timers, auto-retries, and real-time write cascades are halted.
@@ -511,22 +578,55 @@ export const BackupView: React.FC = () => {
               sync.circuitBreakerReason !== 'timeout' &&
               sync.circuitBreakerReason !== 'repeated_failures';
             return (
-              <button
-                type="button"
-                disabled={isHardBreakerLock}
-                onClick={handleTestCloudSync}
-                className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0"
-              >
-                {isHardBreakerLock
-                  ? 'Sync Paused (Circuit Breaker Open)'
-                  : sync.circuitBreakerOpen
-                  ? 'Retry Sync Now'
-                  : 'Check Sync Health / Sync Now'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={sync.isSyncing}
+                  onClick={() => setShowCleanOldCloudModal(true)}
+                  title="Open date-range protected cleanup tool for historical Invoices or Inventory Stock"
+                  className="px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:bg-slate-100 disabled:border-slate-200 disabled:text-slate-400 text-amber-900 text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed flex items-center gap-1.5"
+                >
+                  <ShieldAlert className="w-3.5 h-3.5" />
+                  <span>Clean Old Cloud</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isHardBreakerLock}
+                  onClick={handleTestCloudSync}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-600 text-white text-xs font-bold transition-all cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {isHardBreakerLock
+                    ? 'Sync Paused (Circuit Breaker Open)'
+                    : sync.circuitBreakerOpen
+                    ? 'Retry Sync Now'
+                    : 'Check Sync Health / Sync Now'}
+                </button>
+              </div>
             );
           })()}
         </div>
+        <p className="text-[11px] text-slate-500">
+          <strong>Clean Old Cloud</strong> lets you permanently delete old Invoices or Inventory Stock separately by Date Range with step-by-step confirmation warnings.
+        </p>
       </div>
+
+      {/* Protected Clean Old Cloud Wizard (Entry Warning -> Separate Invoice/Stock -> Date Range -> 2 Final Warnings) */}
+      <CleanOldCloudModal
+        isOpen={showCleanOldCloudModal}
+        isSuperAdmin={storage.isSuperAdmin()}
+        onClose={() => setShowCleanOldCloudModal(false)}
+        onDownloadBackup={handleDownloadBackup}
+        onCompleted={(msg) => {
+          setErrorMessage(null);
+          setRestoreMessage(msg);
+          setSyncStatus(msg);
+          void idbStorage.refreshDiagnostics();
+        }}
+        onError={(errMsg) => {
+          setErrorMessage(errMsg);
+          setSyncStatus(errMsg);
+        }}
+      />
 
     </div>
   );

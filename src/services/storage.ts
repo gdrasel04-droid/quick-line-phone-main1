@@ -117,8 +117,14 @@ import {
   formatDisplayDateDMY,
   parseCanonicalIsoDate,
 } from '../utils/warrantyReplacementService';
-import { createRandomPublicQrCredentials } from '../utils/publicInvoiceLinks';
-import { publishPublicInvoiceForSale } from './publicInvoiceService';
+import {
+  createRandomPublicQrCredentials,
+  resolvePublicInvoiceCredentials,
+} from '../utils/publicInvoiceLinks';
+import {
+  deletePublicInvoicesFromCloud,
+  publishPublicInvoiceForSale,
+} from './publicInvoiceService';
 import {
   computeConsignmentPurchaseVat,
   computeConsignmentSellingVat,
@@ -159,9 +165,7 @@ import {
   initialStoreSettings,
   initialCloudConfig,
 } from './mockData';
-import { doc, runTransaction, setDoc } from 'firebase/firestore';
-import { db, auth } from '../firebase';
-import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
+import { auth } from '../firebase';
 import { idbStorage } from './idbStorage';
 import { APP_MODE_CONFIG } from '../config/appMode';
 import {
@@ -374,12 +378,17 @@ export function sanitizeReminderTemplate(raw: any): ReminderCustomTemplate | nul
  * garbage collection of obsolete logs, and graceful quota recovery.
  */
 export function safeLocalStorageSet(key: string, value: string): boolean {
-  const storageObj =
-    typeof window !== 'undefined' && window.localStorage
-      ? window.localStorage
-      : typeof localStorage !== 'undefined'
-      ? localStorage
-      : null;
+  let storageObj: Storage | null = null;
+  try {
+    storageObj =
+      typeof window !== 'undefined' && window.localStorage
+        ? window.localStorage
+        : typeof localStorage !== 'undefined'
+        ? localStorage
+        : null;
+  } catch {
+    return false;
+  }
   if (!storageObj) return false;
 
   try {
@@ -1469,6 +1478,7 @@ export function isModuleAllowedForUser(
               moduleId === 'warranty_lookup' ||
               moduleId === 'price_stock_checker' ||
               moduleId === 'cash_bank' ||
+              moduleId === 'business_transactions' ||
               moduleId === 'expenses' ||
               moduleId === 'payments' ||
               moduleId === 'invoices' ||
@@ -2426,7 +2436,7 @@ export class StorageRepository {
 
       startupStateMutated = !hasPrimaryLocalStorage || beforeSig !== afterSig;
       if (startupStateMutated) {
-        this.persist({ skipRevisionBump: true });
+        this.persist({ skipRevisionBump: true, skipSyncEnqueue: true });
       }
     } finally {
       this.internalHydrationActive = false;
@@ -2488,6 +2498,9 @@ export class StorageRepository {
       'quickline_pending_sync_v1',
       'quickline_sync_arch_meta_v2',
       'quickline_pending_public_invoices_v1',
+      'quickline_pending_public_invoice_deletes_v1',
+      'quickline_pub_inv_created_v1',
+      'quickline_pub_inv_orphan_sweep_v1',
       'quickline_pre_cleanup_backup_v1',
       'quickline_latest_backup_recovery_v1',
       'quickline_backup_before_demo_cleanup',
@@ -2586,8 +2599,8 @@ export class StorageRepository {
    * while strictly preserving Firebase Authentication (firebaseLocalStorageDb) and saved subscription plans.
    */
   private runFreshRebuildV4Cutover(): void {
-    if (typeof localStorage === 'undefined') return;
     try {
+      if (typeof localStorage === 'undefined') return;
       if (localStorage.getItem(FRESH_REBUILD_V4_DONE_KEY)) {
         return;
       }
@@ -2923,7 +2936,11 @@ export class StorageRepository {
 
         const defaultShopId = 'branch_1';
         const initialShopId = branchesList.find((b) => b.isMain)?.id || branchesList[0]?.id || 'branch_1';
-        const savedActiveShopId = localStorage.getItem('quickline_active_shop_id_v1') || parsed.activeShopId || initialShopId;
+        let savedActiveShopFromStorage: string | null = null;
+        try {
+          savedActiveShopFromStorage = localStorage.getItem('quickline_active_shop_id_v1');
+        } catch {}
+        const savedActiveShopId = savedActiveShopFromStorage || parsed.activeShopId || initialShopId;
 
         const isDeleted = (id?: string, collection?: string, secKey?: string, itemShopId?: string, itemTimestamp?: string): boolean => {
           if (!id && !secKey) return false;
@@ -3973,7 +3990,7 @@ export class StorageRepository {
         JSON.stringify(this.state.staff_assignment_logs || [])
       );
       if (Array.isArray(this.state.deleted_markers)) {
-        safeLocalStorageSet(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers.slice(-200)));
+        safeLocalStorageSet(DELETED_MARKERS_KEY, JSON.stringify(this.state.deleted_markers.slice(-500)));
       }
     } catch (err) {
       console.warn('Managed state persistence notice:', err);
@@ -4129,7 +4146,7 @@ export class StorageRepository {
       map.set(k, marker);
     }
 
-    const updated = Array.from(map.values()).slice(0, 5000);
+    const updated = Array.from(map.values()).slice(-5000);
     if (this.state) {
       this.state.deleted_markers = updated;
     }
@@ -4176,7 +4193,7 @@ export class StorageRepository {
         this.state.deleted_markers = filtered;
       }
       try {
-        localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(filtered.slice(-200)));
+        localStorage.setItem(DELETED_MARKERS_KEY, JSON.stringify(filtered.slice(-500)));
       } catch {}
       this.scheduleIdbPersist();
     }
@@ -4234,11 +4251,25 @@ export class StorageRepository {
     return clean;
   }
 
-  private sanitizeBranchForSync(branch: ShopBranch): ShopBranch {
+  private sanitizeBranchForSync(
+    branch: ShopBranch,
+    options?: { stripDuplicateMedia?: boolean }
+  ): ShopBranch {
     if (!branch) return branch;
     const cleanBranch: ShopBranch = { ...branch };
+    if (options?.stripDuplicateMedia) {
+      delete cleanBranch.logo;
+      delete cleanBranch.logoUrl;
+    }
     if (cleanBranch.settings) {
-      cleanBranch.settings = this.sanitizeSettingsForSync(cleanBranch.settings);
+      const sanitized = this.sanitizeSettingsForSync(cleanBranch.settings);
+      if (options?.stripDuplicateMedia) {
+        delete sanitized.logoUrl;
+        delete sanitized.logo;
+        delete sanitized.qrCodeUrl;
+        delete sanitized.qrCode;
+      }
+      cleanBranch.settings = sanitized;
     }
     return cleanBranch;
   }
@@ -4257,12 +4288,14 @@ export class StorageRepository {
     };
 
     // Requirement 3: Make each shop's snapshot include only that shop's private data.
-    // Do not bundle all branches, unrelated shop settings, or other shops' Base64 logos/QR codes into every shop snapshot.
+    // Do not duplicate Base64 logos/QR codes inside both `branches[i].settings` and top-level `settings`.
     const currentBranch = raw.branches.find((b) => b.id === targetShopId);
     const syncBranches = isAll
-      ? raw.branches.map((b) => this.sanitizeBranchForSync(b))
+      ? raw.branches.map((b) =>
+          this.sanitizeBranchForSync(b, { stripDuplicateMedia: raw.branches.length <= 1 })
+        )
       : currentBranch
-      ? [this.sanitizeBranchForSync(currentBranch)]
+      ? [this.sanitizeBranchForSync(currentBranch, { stripDuplicateMedia: true })]
       : [];
 
     const payload: Record<string, any> = {
@@ -4320,8 +4353,8 @@ export class StorageRepository {
       ),
     };
 
-    // Requirement 6: Keep shared/global catalogs in snapshot_all without copying them repeatedly into every shop snapshot
-    if (isAll) {
+    // Include shared catalogs in 'all' OR in the primary shop snapshot when running single-shop
+    if (isAll || raw.branches.length <= 1) {
       payload.product_categories = raw.product_categories;
       payload.product_brands = raw.product_brands;
     }
@@ -4798,56 +4831,70 @@ export class StorageRepository {
       } catch {}
     }
     if (Array.isArray(cloudData.subscription_plans) && cloudData.subscription_plans.length > 0) {
+      const prevPlans = sanitizeSubscriptionPlansList(this.state.subscription_plans);
       const mergedPlans = mergeRecords(
         'subscription_plans',
-        sanitizeSubscriptionPlansList(this.state.subscription_plans),
+        prevPlans,
         cloudData.subscription_plans,
         (pl) => pl.id
       );
-      this.state.subscription_plans = sanitizeSubscriptionPlansList(mergedPlans);
-      try {
-        safeLocalStorageSet(SUBSCRIPTION_PLANS_KEY, JSON.stringify(this.state.subscription_plans));
-      } catch {}
-      updatedCount++;
+      const nextPlans = sanitizeSubscriptionPlansList(mergedPlans);
+      if (JSON.stringify(nextPlans) !== JSON.stringify(prevPlans)) {
+        this.state.subscription_plans = nextPlans;
+        try {
+          safeLocalStorageSet(SUBSCRIPTION_PLANS_KEY, JSON.stringify(this.state.subscription_plans));
+        } catch {}
+        updatedCount++;
+      }
     }
     if (Array.isArray(cloudData.custom_roles) && cloudData.custom_roles.length > 0) {
+      const prevRoles = this.state.custom_roles || [];
       const mergedRoles = mergeRecords(
         'custom_roles',
-        this.state.custom_roles || [],
+        prevRoles,
         cloudData.custom_roles
           .map((cr: any) => sanitizeCustomRole(cr))
           .filter((cr: CustomRole | null): cr is CustomRole => Boolean(cr)),
         (cr) => `${shopPrefix(cr)}_${cr.id}`
       );
-      this.state.custom_roles = mergedRoles
+      const nextRoles = mergedRoles
         .map((cr) => sanitizeCustomRole(cr))
         .filter((cr): cr is CustomRole => Boolean(cr));
-      try {
-        safeLocalStorageSet(CUSTOM_ROLES_KEY, JSON.stringify(this.state.custom_roles));
-      } catch {}
-      updatedCount++;
+      if (JSON.stringify(nextRoles) !== JSON.stringify(prevRoles)) {
+        this.state.custom_roles = nextRoles;
+        try {
+          safeLocalStorageSet(CUSTOM_ROLES_KEY, JSON.stringify(this.state.custom_roles));
+        } catch {}
+        updatedCount++;
+      }
     }
     if (Array.isArray(cloudData.reminder_templates) && cloudData.reminder_templates.length > 0) {
+      const prevTemplates = this.state.reminder_templates || [];
       const mergedTemplates = mergeRecords(
         'reminder_templates',
-        this.state.reminder_templates || [],
+        prevTemplates,
         cloudData.reminder_templates
           .map((rt: any) => sanitizeReminderTemplate(rt))
           .filter((rt: ReminderCustomTemplate | null): rt is ReminderCustomTemplate => Boolean(rt)),
         (rt) => `${shopPrefix(rt)}_${rt.id}`
       );
-      this.state.reminder_templates = mergedTemplates
+      const nextTemplates = mergedTemplates
         .map((rt) => sanitizeReminderTemplate(rt))
         .filter((rt): rt is ReminderCustomTemplate => Boolean(rt));
-      try {
-        safeLocalStorageSet(REMINDER_TEMPLATES_KEY, JSON.stringify(this.state.reminder_templates));
-      } catch {}
-      updatedCount++;
+      if (JSON.stringify(nextTemplates) !== JSON.stringify(prevTemplates)) {
+        this.state.reminder_templates = nextTemplates;
+        try {
+          safeLocalStorageSet(REMINDER_TEMPLATES_KEY, JSON.stringify(this.state.reminder_templates));
+        } catch {}
+        updatedCount++;
+      }
     }
     if (cloudData.shopId && cloudData.settings && cloudData.shopId !== 'all') {
       const targetId = cloudData.shopId;
       let targetBranch = (this.state.branches || []).find((b) => b.id === targetId);
+      let branchWasCreated = false;
       if (!targetBranch) {
+        branchWasCreated = true;
         targetBranch = {
           id: targetId,
           name: cloudData.settings.shopName || cloudData.settings.storeName || `Shop ${targetId}`,
@@ -4864,12 +4911,13 @@ export class StorageRepository {
       }
 
       // Ensure both logoUrl and logo, qrCodeUrl and qrCode are mutually set
-      const s = cloudData.settings;
+      const s = { ...cloudData.settings };
       if (s.logoUrl && !s.logo) s.logo = s.logoUrl;
       if (s.logo && !s.logoUrl) s.logoUrl = s.logo;
       if (s.qrCodeUrl && !s.qrCode) s.qrCode = s.qrCodeUrl;
       if (s.qrCode && !s.qrCodeUrl) s.qrCodeUrl = s.qrCode;
 
+      const prevBranchSerialized = branchWasCreated ? '' : JSON.stringify(targetBranch);
       const mergedBranchSettings = mergeSettingsSafely(targetBranch.settings || {}, s);
       targetBranch.settings = mergedBranchSettings as StoreSettings;
       if (mergedBranchSettings.storeName || mergedBranchSettings.shopName) {
@@ -4882,14 +4930,20 @@ export class StorageRepository {
       if (mergedBranchSettings.email !== undefined) targetBranch.email = mergedBranchSettings.email;
       if (mergedBranchSettings.crNumber !== undefined) targetBranch.crNumber = mergedBranchSettings.crNumber;
       if (mergedBranchSettings.vatNumber !== undefined) targetBranch.vatNumber = mergedBranchSettings.vatNumber;
-      try {
-        localStorage.setItem(`quickline_shop_settings_${targetId}_v1`, JSON.stringify(targetBranch.settings));
-        localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
-      } catch {}
+      if (mergedBranchSettings.logoUrl) {
+        targetBranch.logoUrl = mergedBranchSettings.logoUrl;
+        targetBranch.logo = mergedBranchSettings.logoUrl;
+      }
       if (targetId === 'branch_1') {
         this.state.settings = mergeSettingsSafely(this.state.settings, mergedBranchSettings) as StoreSettings;
       }
-      updatedCount++;
+      if (branchWasCreated || JSON.stringify(targetBranch) !== prevBranchSerialized) {
+        try {
+          localStorage.setItem(`quickline_shop_settings_${targetId}_v1`, JSON.stringify(targetBranch.settings));
+          localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+        } catch {}
+        updatedCount++;
+      }
     }
     if (cloudData.product_categories) {
       this.state.product_categories = mergeRecords('product_categories', this.state.product_categories || [], cloudData.product_categories, (c) => (c.name ? c.name.trim().toLowerCase() : undefined));
@@ -5091,7 +5145,10 @@ export class StorageRepository {
     }
 
     if (updatedCount > 0) {
-      this.persist();
+      this.persist({ skipRevisionBump: true, skipSyncEnqueue: true });
+      if (!this.internalHydrationActive) {
+        this.scheduleIdbPersist(false);
+      }
     }
 
     return { updated: updatedCount > 0, count: updatedCount };
@@ -5714,6 +5771,9 @@ export class StorageRepository {
           ? { ...existing.settings, ...(cloudShop.settings || {}) }
           : cloudShop.settings,
       };
+      if (JSON.stringify(existing) === JSON.stringify(merged)) {
+        return;
+      }
       this.state.branches = current.map((b, idx) => (idx === existingIdx ? merged : b));
     } else {
       this.state.branches = [
@@ -5744,7 +5804,7 @@ export class StorageRepository {
     } catch {}
 
     this.scheduleIdbPersist();
-    this.notify();
+    this.notify({ skipSyncEnqueue: true });
   }
 
   public isModuleAllowed(moduleId: ModuleId, user?: UserStaff | null): boolean {
@@ -5878,15 +5938,27 @@ export class StorageRepository {
   }
 
   public deleteStockMovement(idOrReference: string): boolean {
-    const prevLen = (this.state.stock_movements || []).length;
-    this.state.stock_movements = (this.state.stock_movements || []).filter(
-      (m) => m.id !== idOrReference && m.referenceNumber !== idOrReference && m.referenceId !== idOrReference
+    const matches = (this.state.stock_movements || []).filter(
+      (m) => m.id === idOrReference || m.referenceNumber === idOrReference || m.referenceId === idOrReference
     );
-    if (this.state.stock_movements.length !== prevLen) {
-      this.persist();
-      return true;
+    if (matches.length === 0) {
+      return false;
     }
-    return false;
+    this.recordDeletions(
+      matches.map((m) => ({
+        id: m.id,
+        collection: 'stock_movements',
+        shopId: m.shopId || this.getActiveShopId() || 'branch_1',
+        secondaryKey:
+          m.referenceId && m.productId
+            ? `${m.shopId || 'branch_1'}_${m.referenceId}_${m.productId}_${m.movementType}`
+            : undefined,
+      }))
+    );
+    const matchIds = new Set(matches.map((m) => m.id));
+    this.state.stock_movements = (this.state.stock_movements || []).filter((m) => !matchIds.has(m.id));
+    this.persist();
+    return true;
   }
 
   // ==========================================
@@ -6370,6 +6442,7 @@ export class StorageRepository {
       this.state.imeiPhones = this.state.product_imei;
     }
     this.persist();
+    return true;
   }
 
   /**
@@ -9014,10 +9087,10 @@ export class StorageRepository {
   }
 
   /**
-   * Concurrently-safe atomic invoice acquisition.
+   * Concurrently-safe local-first invoice acquisition.
    * Called ONLY at the final moment of completing and saving a sale.
-   * Serializes per-shop calls on this client AND uses Firestore atomic runTransaction when online
-   * to guarantee no two devices or concurrent tabs in the same shop get the same invoice number.
+   * Resolves immediately from local IndexedDB/localStorage state & sequence tracker
+   * (zero Firestore reads/writes per checkout) while guaranteeing collision-free numbering.
    */
   public async acquireNextInvoiceNumber(targetShopId?: string): Promise<string> {
     const activeShopId = targetShopId || this.getActiveShopId() || 'branch_1';
@@ -9044,68 +9117,18 @@ export class StorageRepository {
         if (raw) savedLocalSeq = parseInt(raw, 10) || 0;
       } catch {}
 
-      let assignedNumber = 0;
-
-      // Try Firestore atomic transaction if online and db is initialized (bounded by 3500ms timeout)
-      if (typeof navigator !== 'undefined' && navigator.onLine && db) {
-        try {
-          const seqDocRef = doc(db, 'store_sequences', `invoice_${safeShopDocId}`);
-          const txPromise = runTransaction(db, async (transaction) => {
-            const seqSnap = await transaction.get(seqDocRef);
-            let currentVal = 0;
-            if (seqSnap.exists()) {
-              const data = seqSnap.data();
-              currentVal = Number(data?.lastSeq) || 0;
-            }
-            const base = Math.max(1000, highestLocal, savedLocalSeq, currentVal);
-            let nextVal = base + 1;
-            while (this.hasShopInvoiceSequenceCollision(cleanShopId, prefix, nextVal)) {
-              nextVal++;
-            }
-
-            const ownerId = auth.currentUser?.uid || `staff_${safeShopDocId}`;
-            transaction.set(
-              seqDocRef,
-              sanitizeForFirestore({
-                id: `invoice_${safeShopDocId}`,
-                shopId: cleanShopId,
-                ownerId: ownerId,
-                prefix,
-                lastSeq: nextVal,
-                updatedAt: new Date().toISOString(),
-              }),
-              { merge: true }
-            );
-            return nextVal;
-          });
-          const timeoutPromise = new Promise<number>((_, reject) =>
-            setTimeout(() => reject(new Error('sequence transaction timeout (>3500ms)')), 3500)
-          );
-          assignedNumber = await Promise.race([txPromise, timeoutPromise]);
-        } catch (cloudErr) {
-          console.warn('Firestore sequence transaction unavailable, using atomic local sequence fallback:', cloudErr);
-        }
-      }
-
-      // Offline or fallback handling
-      if (!assignedNumber || assignedNumber < 1001) {
-        const base = Math.max(1000, highestLocal, savedLocalSeq);
-        assignedNumber = base + 1;
-      }
-
-      // Verify against existing local sales/invoices in case of collision
-      let candidate = assignedNumber;
+      const base = Math.max(1000, highestLocal, savedLocalSeq);
+      let candidate = base + 1;
       while (this.hasShopInvoiceSequenceCollision(cleanShopId, prefix, candidate)) {
         candidate++;
       }
-      assignedNumber = candidate;
 
-      // Persist to local sequence tracker
+      // Persist immediately to local sequence tracker
       try {
-        localStorage.setItem(lastIssuedKey, String(assignedNumber));
+        localStorage.setItem(lastIssuedKey, String(candidate));
       } catch {}
 
-      return formatShopInvoiceNumber(prefix, assignedNumber);
+      return formatShopInvoiceNumber(prefix, candidate);
     } finally {
       releaseLock();
       if (this.invoiceAcquireLocks.get(safeShopDocId) === chained) {
@@ -9142,6 +9165,25 @@ export class StorageRepository {
         return existing;
       }
     } else {
+      // Rapid double-submit guard when invoiceNumber wasn't pre-acquired
+      const nowMs = Date.now();
+      const reqItemsSig = (saleData.items || [])
+        .map((it) => `${it.productId}:${it.quantity}:${Number(it.total || 0).toFixed(3)}`)
+        .join('|');
+      const recentDup = (this.state.sales || []).find((s) => {
+        if ((s.shopId || 'branch_1').trim() !== resolvedSaleShopId) return false;
+        if ((s.customerId || '') !== (saleData.customerId || '')) return false;
+        if (Math.abs((s.grandTotal || 0) - (saleData.grandTotal || 0)) > 0.001) return false;
+        const createdMs = s.createdAt ? Date.parse(s.createdAt) : NaN;
+        if (isNaN(createdMs) || nowMs - createdMs > 5000) return false;
+        const sItemsSig = (s.items || [])
+          .map((it) => `${it.productId}:${it.quantity}:${Number(it.total || 0).toFixed(3)}`)
+          .join('|');
+        return sItemsSig === reqItemsSig;
+      });
+      if (recentDup) {
+        return recentDup;
+      }
       invoiceNumber = this.peekNextInvoiceNumber(resolvedSaleShopId);
     }
 
@@ -10532,11 +10574,47 @@ export class StorageRepository {
         shopId: si.shopId || saleShopId,
       });
     }
+    const deletedPublicIdsSet = new Set<string>();
+    if (sale.publicQrId) {
+      deletedPublicIdsSet.add(sale.publicQrId);
+    }
+    if (sale.invoiceNumber) {
+      const { publicQrId } = resolvePublicInvoiceCredentials({
+        shopId: saleShopId,
+        saleId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+        dateSeed: sale.createdAt || sale.date || '',
+        publicQrId: sale.publicQrId,
+        publicQrToken: sale.publicQrToken,
+      });
+      if (publicQrId) {
+        deletedPublicIdsSet.add(publicQrId);
+      }
+      // Also include legacy un-seeded credential derivation in case older public doc lacks saved publicQrId
+      const fallbackCreds = resolvePublicInvoiceCredentials({
+        shopId: saleShopId,
+        saleId: sale.id,
+        invoiceNumber: sale.invoiceNumber,
+      });
+      if (fallbackCreds.publicQrId) {
+        deletedPublicIdsSet.add(fallbackCreds.publicQrId);
+      }
+    }
+    const deletedPublicIds = Array.from(deletedPublicIdsSet);
+
     for (const ca of linkedCustomerAdvances) {
       saleMarkers.push({
         id: ca.id,
         collection: 'customer_advances',
         shopId: ca.shopId || saleShopId,
+      });
+    }
+    for (const pubId of deletedPublicIds) {
+      saleMarkers.push({
+        id: pubId,
+        collection: 'public_invoices',
+        shopId: saleShopId,
+        secondaryKey: sale.id,
       });
     }
     this.recordDeletions(saleMarkers);
@@ -10573,14 +10651,17 @@ export class StorageRepository {
       (ca) => ca.invoiceId !== sale.id && ca.invoiceNumber !== sale.invoiceNumber
     );
 
-    // 8. Remove sale from sales table (Table 7)
+    // 8. Remove sale from sales table (Table 7) and delete published public receipt snapshot in Firestore
     this.state.sales = this.state.sales.filter((s) => s.id !== saleId);
 
     // 9. Reconcile customer dues across all active unpaid invoices
     this.reconcileCustomerDues();
 
-    // 10. Persist changes
+    // 10. Persist changes & clean up Firestore public_invoices receipt document
     this.persist();
+    if (deletedPublicIds.length > 0) {
+      void deletePublicInvoicesFromCloud(deletedPublicIds);
+    }
 
     const saleCost = getSaleCost(sale);
     const saleProfit = sale.grandTotal - saleCost;
@@ -10600,6 +10681,560 @@ export class StorageRepository {
 
   public voidSaleInvoice(saleId: string) {
     return this.deleteSale(saleId);
+  }
+
+  private extractRecordYmd(primary?: string | null, fallback?: string | null): string {
+    const candidates = [primary, fallback];
+    for (const rawVal of candidates) {
+      const raw = String(rawVal || '').trim();
+      if (!raw) continue;
+      // Direct YYYY-MM-DD prefix (covers 'YYYY-MM-DD', 'YYYY-MM-DDTHH:mm:ss', 'YYYY-MM-DD HH:mm')
+      const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (isoMatch) {
+        return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
+      }
+      // DD/MM/YYYY format
+      const dmyMatch = raw.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+      if (dmyMatch) {
+        return `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}`;
+      }
+      const parsed = new Date(raw);
+      if (!Number.isNaN(parsed.getTime())) {
+        const y = parsed.getFullYear();
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const d = String(parsed.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      }
+    }
+    return '';
+  }
+
+  public previewHistoricalPurge(params: {
+    target: 'invoices' | 'stock';
+    fromDate: string;
+    toDate: string;
+    includeDueInvoices?: boolean;
+    stockTargets?: {
+      stockMovements?: boolean;
+      soldImeiHistory?: boolean;
+      zeroStockProducts?: boolean;
+    };
+  }): {
+    validRange: boolean;
+    fromDate: string;
+    toDate: string;
+    matchingInvoices: number;
+    skippedDueInvoices: number;
+    totalInvoiceAmount: number;
+    matchingStockMovements: number;
+    matchingSoldImeis: number;
+    matchingZeroStockProducts: number;
+    totalSelectedStockRecords: number;
+  } {
+    const fromDate = this.extractRecordYmd(params.fromDate);
+    const toDate = this.extractRecordYmd(params.toDate);
+    const validRange = Boolean(fromDate && toDate && fromDate <= toDate);
+
+    if (!validRange) {
+      return {
+        validRange: false,
+        fromDate,
+        toDate,
+        matchingInvoices: 0,
+        skippedDueInvoices: 0,
+        totalInvoiceAmount: 0,
+        matchingStockMovements: 0,
+        matchingSoldImeis: 0,
+        matchingZeroStockProducts: 0,
+        totalSelectedStockRecords: 0,
+      };
+    }
+
+    const activeShop = this.getActiveShopId();
+    const isAllShops = this.isSuperAdmin() && activeShop === 'all';
+    const matchesShop = (shopId?: string) => isAllShops || (shopId || 'branch_1') === activeShop;
+    const inRange = (ymd: string) => Boolean(ymd && ymd >= fromDate && ymd <= toDate);
+
+    if (params.target === 'invoices') {
+      let matchingInvoices = 0;
+      let skippedDueInvoices = 0;
+      let totalInvoiceAmount = 0;
+
+      for (const s of this.state.sales || []) {
+        if (!s || !matchesShop(s.shopId)) continue;
+        const ymd = this.extractRecordYmd(s.date, s.createdAt);
+        if (!inRange(ymd)) continue;
+        const hasDue = (Number(s.dueAmount) || 0) > 0.001 && s.status !== 'refunded';
+        if (hasDue && !params.includeDueInvoices) {
+          skippedDueInvoices += 1;
+          continue;
+        }
+        matchingInvoices += 1;
+        totalInvoiceAmount += Number(s.grandTotal) || 0;
+      }
+
+      return {
+        validRange: true,
+        fromDate,
+        toDate,
+        matchingInvoices,
+        skippedDueInvoices,
+        totalInvoiceAmount: Number(totalInvoiceAmount.toFixed(3)),
+        matchingStockMovements: 0,
+        matchingSoldImeis: 0,
+        matchingZeroStockProducts: 0,
+        totalSelectedStockRecords: 0,
+      };
+    }
+
+    const opts = params.stockTargets || {
+      stockMovements: true,
+      soldImeiHistory: true,
+      zeroStockProducts: false,
+    };
+
+    const matchingStockMovements = opts.stockMovements
+      ? (this.state.stock_movements || []).filter(
+          (m) => m && matchesShop(m.shopId) && inRange(this.extractRecordYmd(m.createdAt, (m as any).date))
+        ).length
+      : 0;
+
+    const matchingSoldImeis = opts.soldImeiHistory
+      ? (this.state.product_imei || []).filter(
+          (i) =>
+            i &&
+            i.status !== 'in_stock' &&
+            matchesShop(i.shopId) &&
+            inRange(this.extractRecordYmd(i.soldDate, i.createdAt))
+        ).length
+      : 0;
+
+    const activeImeiProductIds = new Set(
+      (this.state.product_imei || [])
+        .filter((i) => i && i.status === 'in_stock' && i.productId)
+        .map((i) => String(i.productId))
+    );
+
+    const matchingZeroStockProducts = opts.zeroStockProducts
+      ? (this.state.products || []).filter(
+          (p) =>
+            p &&
+            (Number(p.stock) || 0) <= 0 &&
+            !activeImeiProductIds.has(p.id) &&
+            matchesShop(p.shopId) &&
+            inRange(this.extractRecordYmd(p.updatedAt, p.createdAt))
+        ).length
+      : 0;
+
+    return {
+      validRange: true,
+      fromDate,
+      toDate,
+      matchingInvoices: 0,
+      skippedDueInvoices: 0,
+      totalInvoiceAmount: 0,
+      matchingStockMovements,
+      matchingSoldImeis,
+      matchingZeroStockProducts,
+      totalSelectedStockRecords:
+        matchingStockMovements + matchingSoldImeis + matchingZeroStockProducts,
+    };
+  }
+
+  /**
+   * Permanently deletes old Sales Invoices inside [fromDate, toDate] from local state
+   * and queues Firestore deletions WITHOUT altering current Inventory Stock or IMEI stock.
+   */
+  public purgeInvoicesByDateRange(params: {
+    fromDate: string;
+    toDate: string;
+    includeDueInvoices?: boolean;
+  }): {
+    success: boolean;
+    deletedSalesCount: number;
+    skippedDueCount: number;
+    deletedPublicIds: string[];
+    message: string;
+    error?: string;
+  } {
+    const activeUser = this.getActiveUser();
+    const perms = activeUser ? this.getUserPermissions(activeUser) : null;
+    const canDeleteSale = !perms || perms.isSuperAdmin || perms.isAdmin || perms.canDeleteRecords;
+    if (!canDeleteSale) {
+      return {
+        success: false,
+        deletedSalesCount: 0,
+        skippedDueCount: 0,
+        deletedPublicIds: [],
+        message: 'Access Denied: Your role does not have permission to delete sales invoices.',
+        error: 'Unauthorized',
+      };
+    }
+
+    const fromDate = this.extractRecordYmd(params.fromDate);
+    const toDate = this.extractRecordYmd(params.toDate);
+    if (!fromDate || !toDate || fromDate > toDate) {
+      return {
+        success: false,
+        deletedSalesCount: 0,
+        skippedDueCount: 0,
+        deletedPublicIds: [],
+        message: 'Please select a valid From Date and To Date range.',
+        error: 'Invalid date range',
+      };
+    }
+
+    const activeShop = this.getActiveShopId();
+    const isAllShops = this.isSuperAdmin() && activeShop === 'all';
+    const matchesShop = (shopId?: string) => isAllShops || (shopId || 'branch_1') === activeShop;
+    const inRange = (ymd: string) => Boolean(ymd && ymd >= fromDate && ymd <= toDate);
+
+    const targetSales: Sale[] = [];
+    let skippedDueCount = 0;
+
+    for (const s of this.state.sales || []) {
+      if (!s || !matchesShop(s.shopId)) continue;
+      const ymd = this.extractRecordYmd(s.date, s.createdAt);
+      if (!inRange(ymd)) continue;
+      const hasDue = (Number(s.dueAmount) || 0) > 0.001 && s.status !== 'refunded';
+      if (hasDue && !params.includeDueInvoices) {
+        skippedDueCount += 1;
+        continue;
+      }
+      targetSales.push(s);
+    }
+
+    if (targetSales.length === 0) {
+      return {
+        success: true,
+        deletedSalesCount: 0,
+        skippedDueCount,
+        deletedPublicIds: [],
+        message:
+          skippedDueCount > 0
+            ? `No settled invoices found between ${fromDate} and ${toDate} (${skippedDueCount} unpaid due invoice(s) protected).`
+            : `No invoices found between ${fromDate} and ${toDate}.`,
+      };
+    }
+
+    const targetSaleIds = new Set(targetSales.map((s) => s.id));
+    const targetInvoiceNumbers = new Set(
+      targetSales.map((s) => s.invoiceNumber).filter((x): x is string => Boolean(x))
+    );
+    const deletedPublicIdsSet = new Set<string>();
+    const saleMarkers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [];
+
+    for (const s of targetSales) {
+      const sShop = s.shopId || activeShop || 'branch_1';
+      saleMarkers.push({
+        id: s.id,
+        collection: 'sales',
+        shopId: sShop,
+        secondaryKey: s.invoiceNumber ? `${sShop}_${s.invoiceNumber}` : undefined,
+      });
+      if (s.invoiceNumber) {
+        saleMarkers.push({
+          id: s.invoiceNumber,
+          collection: 'sales',
+          shopId: sShop,
+          secondaryKey: s.invoiceNumber,
+        });
+      }
+      if (s.publicQrId) deletedPublicIdsSet.add(s.publicQrId);
+      if (s.invoiceNumber) {
+        const seeded = resolvePublicInvoiceCredentials({
+          shopId: sShop,
+          saleId: s.id,
+          invoiceNumber: s.invoiceNumber,
+          dateSeed: s.createdAt || s.date || '',
+          publicQrId: s.publicQrId,
+          publicQrToken: s.publicQrToken,
+        });
+        if (seeded.publicQrId) deletedPublicIdsSet.add(seeded.publicQrId);
+        const fallback = resolvePublicInvoiceCredentials({
+          shopId: sShop,
+          saleId: s.id,
+          invoiceNumber: s.invoiceNumber,
+        });
+        if (fallback.publicQrId) deletedPublicIdsSet.add(fallback.publicQrId);
+      }
+    }
+
+    for (const pubId of deletedPublicIdsSet) {
+      saleMarkers.push({
+        id: pubId,
+        collection: 'public_invoices',
+        shopId: activeShop || 'branch_1',
+      });
+    }
+
+    for (const si of this.state.sale_items || []) {
+      if (targetSaleIds.has(si.saleId) || (si.invoiceNumber && targetInvoiceNumbers.has(si.invoiceNumber))) {
+        saleMarkers.push({
+          id: si.id,
+          collection: 'sale_items',
+          shopId: si.shopId || activeShop || 'branch_1',
+        });
+      }
+    }
+
+    for (const inv of this.state.invoices || []) {
+      if (
+        (inv.referenceId && targetSaleIds.has(inv.referenceId)) ||
+        (inv.invoiceNumber && targetInvoiceNumbers.has(inv.invoiceNumber))
+      ) {
+        saleMarkers.push({
+          id: inv.id,
+          collection: 'invoices',
+          shopId: inv.shopId || activeShop || 'branch_1',
+          secondaryKey: `${inv.shopId || activeShop || 'branch_1'}_${inv.invoiceNumber}`,
+        });
+      }
+    }
+
+    const removedPaymentIds = new Set<string>();
+    const adjustedPaymentUpdates = new Map<
+      string,
+      { amount: number; invoiceAllocations: Array<{ invoiceNumber: string; amount: number }> }
+    >();
+    for (const p of this.state.payments || []) {
+      if (p.referenceInvoice && targetInvoiceNumbers.has(p.referenceInvoice)) {
+        removedPaymentIds.add(p.id);
+        saleMarkers.push({
+          id: p.id,
+          collection: 'payments',
+          shopId: p.shopId || activeShop || 'branch_1',
+          secondaryKey: p.voucherNo ? `${p.shopId || activeShop || 'branch_1'}_${p.voucherNo}` : undefined,
+        });
+        continue;
+      }
+      const allocs = (p as any).invoiceAllocations as
+        | Array<{ invoiceNumber: string; amount: number }>
+        | undefined;
+      if (Array.isArray(allocs) && allocs.some((a) => targetInvoiceNumbers.has(a.invoiceNumber))) {
+        const keptAllocs = allocs.filter((a) => !targetInvoiceNumbers.has(a.invoiceNumber));
+        const keptAmt = Number(keptAllocs.reduce((sum, a) => sum + (Number(a.amount) || 0), 0).toFixed(3));
+        if (keptAllocs.length === 0 || keptAmt <= 0.0001) {
+          removedPaymentIds.add(p.id);
+          saleMarkers.push({
+            id: p.id,
+            collection: 'payments',
+            shopId: p.shopId || activeShop || 'branch_1',
+            secondaryKey: p.voucherNo ? `${p.shopId || activeShop || 'branch_1'}_${p.voucherNo}` : undefined,
+          });
+        } else {
+          adjustedPaymentUpdates.set(p.id, { amount: keptAmt, invoiceAllocations: keptAllocs });
+        }
+      }
+    }
+
+    for (const ca of this.state.customer_advances || []) {
+      if (
+        (ca.invoiceId && targetSaleIds.has(ca.invoiceId)) ||
+        (ca.invoiceNumber && targetInvoiceNumbers.has(ca.invoiceNumber))
+      ) {
+        saleMarkers.push({
+          id: ca.id,
+          collection: 'customer_advances',
+          shopId: ca.shopId || activeShop || 'branch_1',
+        });
+      }
+    }
+
+    this.recordDeletions(saleMarkers);
+
+    this.state.sales = (this.state.sales || []).filter((s) => !targetSaleIds.has(s.id));
+    this.state.sale_items = (this.state.sale_items || []).filter(
+      (si) => !targetSaleIds.has(si.saleId) && !(si.invoiceNumber && targetInvoiceNumbers.has(si.invoiceNumber))
+    );
+    this.state.invoices = (this.state.invoices || []).filter(
+      (inv) =>
+        !(inv.referenceId && targetSaleIds.has(inv.referenceId)) &&
+        !(inv.invoiceNumber && targetInvoiceNumbers.has(inv.invoiceNumber))
+    );
+    this.state.payments = (this.state.payments || [])
+      .filter((p) => !removedPaymentIds.has(p.id))
+      .map((p) => {
+        const adj = adjustedPaymentUpdates.get(p.id);
+        return adj ? { ...p, amount: adj.amount, invoiceAllocations: adj.invoiceAllocations } : p;
+      });
+    this.state.customer_advances = (this.state.customer_advances || []).filter(
+      (ca) =>
+        !(ca.invoiceId && targetSaleIds.has(ca.invoiceId)) &&
+        !(ca.invoiceNumber && targetInvoiceNumbers.has(ca.invoiceNumber))
+    );
+
+    if (params.includeDueInvoices) {
+      this.reconcileCustomerDues();
+    }
+
+    const deletedPublicIds = Array.from(deletedPublicIdsSet);
+    this.persist();
+    if (deletedPublicIds.length > 0) {
+      void deletePublicInvoicesFromCloud(deletedPublicIds);
+    }
+
+    return {
+      success: true,
+      deletedSalesCount: targetSales.length,
+      skippedDueCount,
+      deletedPublicIds,
+      message: `Deleted ${targetSales.length} local/synced invoice(s) from ${fromDate} to ${toDate} without altering inventory stock.${
+        skippedDueCount > 0 ? ` (${skippedDueCount} unpaid due invoice(s) preserved.)` : ''
+      }`,
+    };
+  }
+
+  /**
+   * Permanently cleans old Inventory Stock history/records inside [fromDate, toDate]
+   * WITHOUT touching Sales Invoices, Payments, or Customers.
+   */
+  public purgeInventoryStockByDateRange(params: {
+    fromDate: string;
+    toDate: string;
+    targets: {
+      stockMovements?: boolean;
+      soldImeiHistory?: boolean;
+      zeroStockProducts?: boolean;
+    };
+  }): {
+    success: boolean;
+    deletedMovements: number;
+    deletedSoldImeis: number;
+    deletedZeroProducts: number;
+    totalDeleted: number;
+    message: string;
+    error?: string;
+  } {
+    const activeUser = this.getActiveUser();
+    const perms = activeUser ? this.getUserPermissions(activeUser) : null;
+    const canDelete = !perms || perms.isSuperAdmin || perms.isAdmin || perms.canDeleteRecords;
+    if (!canDelete) {
+      return {
+        success: false,
+        deletedMovements: 0,
+        deletedSoldImeis: 0,
+        deletedZeroProducts: 0,
+        totalDeleted: 0,
+        message: 'Access Denied: Your role does not have permission to delete inventory records.',
+        error: 'Unauthorized',
+      };
+    }
+
+    const fromDate = this.extractRecordYmd(params.fromDate);
+    const toDate = this.extractRecordYmd(params.toDate);
+    if (!fromDate || !toDate || fromDate > toDate) {
+      return {
+        success: false,
+        deletedMovements: 0,
+        deletedSoldImeis: 0,
+        deletedZeroProducts: 0,
+        totalDeleted: 0,
+        message: 'Please select a valid From Date and To Date range.',
+        error: 'Invalid date range',
+      };
+    }
+
+    const activeShop = this.getActiveShopId();
+    const isAllShops = this.isSuperAdmin() && activeShop === 'all';
+    const matchesShop = (shopId?: string) => isAllShops || (shopId || 'branch_1') === activeShop;
+    const inRange = (ymd: string) => Boolean(ymd && ymd >= fromDate && ymd <= toDate);
+
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [];
+    let deletedMovements = 0;
+    let deletedSoldImeis = 0;
+    let deletedZeroProducts = 0;
+
+    if (params.targets?.stockMovements) {
+      const keptMovements: typeof this.state.stock_movements = [];
+      for (const m of this.state.stock_movements || []) {
+        if (m && matchesShop(m.shopId) && inRange(this.extractRecordYmd(m.createdAt, (m as any).date))) {
+          const mShop = m.shopId || activeShop || 'branch_1';
+          const sk =
+            m.referenceId && m.productId
+              ? `${mShop}_${m.referenceId}_${m.productId}_${m.movementType}`
+              : m.referenceNumber && m.productId
+              ? `${mShop}_${m.referenceNumber}_${m.productId}_${m.movementType}`
+              : `${mShop}_${m.id}`;
+          markers.push({ id: m.id, collection: 'stock_movements', shopId: mShop, secondaryKey: sk });
+          deletedMovements += 1;
+        } else if (m) {
+          keptMovements.push(m);
+        }
+      }
+      this.state.stock_movements = keptMovements;
+    }
+
+    if (params.targets?.soldImeiHistory) {
+      const keptImeis: typeof this.state.product_imei = [];
+      for (const imei of this.state.product_imei || []) {
+        if (
+          imei &&
+          imei.status !== 'in_stock' &&
+          matchesShop(imei.shopId) &&
+          inRange(this.extractRecordYmd(imei.soldDate, imei.createdAt))
+        ) {
+          const iShop = imei.shopId || activeShop || 'branch_1';
+          const sk = imei.imei1 ? imei.imei1.replace(/\D/g, '') : `${iShop}_${imei.id}`;
+          markers.push({ id: imei.id, collection: 'product_imei', shopId: iShop, secondaryKey: sk });
+          deletedSoldImeis += 1;
+        } else if (imei) {
+          keptImeis.push(imei);
+        }
+      }
+      this.state.product_imei = keptImeis;
+      this.state.imeiPhones = keptImeis;
+    }
+
+    if (params.targets?.zeroStockProducts) {
+      const activeImeiProductIds = new Set(
+        (this.state.product_imei || [])
+          .filter((i) => i && i.status === 'in_stock' && i.productId)
+          .map((i) => String(i.productId))
+      );
+      const keptProducts: typeof this.state.products = [];
+      for (const p of this.state.products || []) {
+        if (
+          p &&
+          (Number(p.stock) || 0) <= 0 &&
+          !activeImeiProductIds.has(p.id) &&
+          matchesShop(p.shopId) &&
+          inRange(this.extractRecordYmd(p.updatedAt, p.createdAt))
+        ) {
+          const pShop = p.shopId || activeShop || 'branch_1';
+          const sk = `${pShop}_${p.barcode || p.sku || p.id}`;
+          markers.push({ id: p.id, collection: 'products', shopId: pShop, secondaryKey: sk });
+          deletedZeroProducts += 1;
+        } else if (p) {
+          keptProducts.push(p);
+        }
+      }
+      this.state.products = keptProducts;
+    }
+
+    const totalDeleted = deletedMovements + deletedSoldImeis + deletedZeroProducts;
+    if (totalDeleted === 0) {
+      return {
+        success: true,
+        deletedMovements: 0,
+        deletedSoldImeis: 0,
+        deletedZeroProducts: 0,
+        totalDeleted: 0,
+        message: `No matching inventory records found between ${fromDate} and ${toDate}.`,
+      };
+    }
+
+    this.recordDeletions(markers);
+    this.persist();
+
+    return {
+      success: true,
+      deletedMovements,
+      deletedSoldImeis,
+      deletedZeroProducts,
+      totalDeleted,
+      message: `Cleaned ${totalDeleted} inventory record(s) from ${fromDate} to ${toDate} (${deletedMovements} stock movement(s), ${deletedSoldImeis} sold IMEI log(s), ${deletedZeroProducts} zero-stock item(s)). Invoices untouched.`,
+    };
   }
 
   public updateSaleItems(
@@ -13043,6 +13678,173 @@ export class StorageRepository {
     return { success: true, replacementTransaction: replacementTx, customer: updatedCust };
   }
 
+  /**
+   * Permanently deletes a Customer Advance Ledger transaction, removes any linked Cash/Bank payment voucher,
+   * reconciles the customer's advance balance & remaining chronological history, and records Firebase tombstones.
+   */
+  public deleteCustomerAdvanceTransaction(transactionId: string): {
+    success: boolean;
+    error?: string;
+    deletedTransaction?: CustomerAdvanceTransaction;
+    removedPaymentVoucher?: string;
+    customer?: Customer;
+  } {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return {
+          success: false,
+          error: 'Access Denied: Admin or Delete Records permission is required to permanently delete advance entries.',
+        };
+      }
+    }
+
+    const tx = (this.state.customer_advances || []).find((t) => t.id === transactionId);
+    if (!tx) {
+      return { success: false, error: 'Customer advance transaction not found.' };
+    }
+    if (!this.isItemAccessible(tx.shopId)) {
+      return { success: false, error: 'Forbidden: Access denied to advance entry from another shop.' };
+    }
+
+    const cust = this.state.customers.find((c) => c.id === tx.customerId);
+    const txShopId = tx.shopId || cust?.shopId || this.getActiveShopId() || 'branch_1';
+    const nowIso = new Date().toISOString();
+
+    const replayAdvanceRows = (rows: CustomerAdvanceTransaction[], startingBal = 0) => {
+      const sorted = [...rows].sort((a, b) => {
+        const tsA = (a.createdAt || a.date || '').localeCompare(b.createdAt || b.date || '');
+        return tsA !== 0 ? tsA : a.id.localeCompare(b.id);
+      });
+      let bal = startingBal;
+      const replayed = new Map<string, { previousBalance: number; balanceAfter: number }>();
+      for (const r of sorted) {
+        const prev = Number(Math.max(0, bal).toFixed(3));
+        if (r.type === 'deposit') {
+          bal = Number((prev + (Number(r.amount) || 0)).toFixed(3));
+        } else if (r.type === 'deduction' || r.type === 'refund') {
+          bal = Number(Math.max(0, prev - (Number(r.amount) || 0)).toFixed(3));
+        } else if (r.type === 'correction') {
+          bal = Number(Math.max(0, Number(r.balanceAfter) || 0).toFixed(3));
+        }
+        replayed.set(r.id, { previousBalance: prev, balanceAfter: bal });
+      }
+      return { finalBalance: Number(Math.max(0, bal).toFixed(3)), replayed };
+    };
+
+    const allCustRowsBefore = (this.state.customer_advances || []).filter((t) => t.customerId === tx.customerId);
+    const beforeReplay = replayAdvanceRows(allCustRowsBefore, 0);
+    const currentPartyBal = Number(Math.max(0, cust?.advanceBalance || 0).toFixed(3));
+    const legacyOpeningOffset = Number(
+      Math.max(0, currentPartyBal - beforeReplay.finalBalance).toFixed(3)
+    );
+
+    // Find linked Cash/Bank payment voucher if this was a deposit, refund, or reversal
+    const expectedRefTypes = tx.isReversal
+      ? ['advance_reversal']
+      : tx.type === 'deposit'
+      ? ['advance_deposit']
+      : tx.type === 'refund'
+      ? ['advance_refund']
+      : [];
+
+    const matchedPayment =
+      expectedRefTypes.length > 0
+        ? (this.state.payments || []).find(
+            (p) =>
+              p.partyId === tx.customerId &&
+              expectedRefTypes.includes(String(p.referenceType || '')) &&
+              Math.abs((Number(p.amount) || 0) - (Number(tx.amount) || 0)) <= 0.001 &&
+              p.date === tx.date
+          )
+        : undefined;
+
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: tx.id,
+        collection: 'customer_advances',
+        shopId: txShopId,
+        secondaryKey: tx.reference || tx.invoiceNumber,
+      },
+    ];
+    if (matchedPayment) {
+      markers.push({
+        id: matchedPayment.id,
+        collection: 'payments',
+        shopId: matchedPayment.shopId || txShopId,
+        secondaryKey: matchedPayment.voucherNo ? `${matchedPayment.shopId || txShopId}_${matchedPayment.voucherNo}` : undefined,
+      });
+    }
+    this.recordDeletions(markers);
+
+    if (matchedPayment) {
+      this.state.payments = (this.state.payments || []).filter((p) => p.id !== matchedPayment.id);
+    }
+
+    // Remove the deleted row and restore any original row pointer if we just deleted its reversal entry
+    let nextAdvances = (this.state.customer_advances || []).filter((t) => t.id !== tx.id);
+    if (tx.isReversal && tx.reversedTransactionId) {
+      nextAdvances = nextAdvances.map((t) =>
+        t.id === tx.reversedTransactionId && t.reversedByTransactionId === tx.id
+          ? {
+              ...t,
+              status: 'active' as const,
+              reversedByTransactionId: undefined,
+              auditReason: undefined,
+              updatedAt: nowIso,
+            }
+          : t
+      );
+    }
+
+    const remainingCustRows = nextAdvances.filter((t) => t.customerId === tx.customerId);
+    const afterReplay = replayAdvanceRows(remainingCustRows, legacyOpeningOffset);
+
+    this.state.customer_advances = nextAdvances.map((t) => {
+      if (t.customerId !== tx.customerId) return t;
+      const calc = afterReplay.replayed.get(t.id);
+      if (!calc) return t;
+      return {
+        ...t,
+        previousBalance: calc.previousBalance,
+        balanceAfter: calc.balanceAfter,
+        updatedAt: t.id === tx.reversedTransactionId ? nowIso : t.updatedAt,
+      };
+    });
+
+    if (cust) {
+      this.updateCustomer(cust.id, { advanceBalance: afterReplay.finalBalance });
+    }
+
+    const actor = activeUser || this.getActiveUser();
+    recordAuditEvent({
+      shopId: txShopId,
+      shopName: this.getShopSettings(txShopId).shopName || 'QUICK BILL',
+      userId: actor.id,
+      userName: actor.name,
+      userRole: actor.role,
+      action: 'payment_deleted',
+      actionLabel: 'Customer Advance Deleted',
+      actionCategory: 'payments',
+      reference: tx.reference || tx.invoiceNumber || tx.id,
+      referenceId: tx.id,
+      amount: tx.amount,
+      beforeValue: `Advance ${formatBHD(currentPartyBal)}`,
+      afterValue: `Advance ${formatBHD(afterReplay.finalBalance)}`,
+      details: `Permanently deleted customer advance ${tx.type} (${formatBHD(tx.amount)}) for ${tx.customerName}`,
+    });
+
+    this.persist();
+    const updatedCust = cust ? this.state.customers.find((c) => c.id === cust.id) : undefined;
+    return {
+      success: true,
+      deletedTransaction: tx,
+      removedPaymentVoucher: matchedPayment?.voucherNo,
+      customer: updatedCust,
+    };
+  }
+
   // ==========================================
   // TABLE 10: SUPPLIERS
   // ==========================================
@@ -14102,6 +14904,171 @@ export class StorageRepository {
     return { success: true, replacementTransaction: replacementTx, supplier: updatedSup };
   }
 
+  /**
+   * Permanently deletes a Supplier Advance Ledger transaction, removes any linked Cash/Bank payment voucher,
+   * reconciles the supplier's advance balance & remaining chronological history, and records Firebase tombstones.
+   */
+  public deleteSupplierAdvanceTransaction(transactionId: string): {
+    success: boolean;
+    error?: string;
+    deletedTransaction?: SupplierAdvanceTransaction;
+    removedPaymentVoucher?: string;
+    supplier?: Supplier;
+  } {
+    const activeUser = this.getActiveUser();
+    if (activeUser) {
+      const perms = this.getUserPermissions(activeUser);
+      if (!perms.isSuperAdmin && !perms.isAdmin && !perms.canDeleteRecords) {
+        return {
+          success: false,
+          error: 'Access Denied: Admin or Delete Records permission is required to permanently delete supplier advance entries.',
+        };
+      }
+    }
+
+    const tx = (this.state.supplier_advances || []).find((t) => t.id === transactionId);
+    if (!tx) {
+      return { success: false, error: 'Supplier advance transaction not found.' };
+    }
+    if (!this.isItemAccessible(tx.shopId)) {
+      return { success: false, error: 'Forbidden: Access denied to supplier advance entry from another shop.' };
+    }
+
+    const sup = this.state.suppliers.find((s) => s.id === tx.supplierId);
+    const txShopId = tx.shopId || sup?.shopId || this.getActiveShopId() || 'branch_1';
+    const nowIso = new Date().toISOString();
+
+    const replayAdvanceRows = (rows: SupplierAdvanceTransaction[], startingBal = 0) => {
+      const sorted = [...rows].sort((a, b) => {
+        const tsA = (a.createdAt || a.date || '').localeCompare(b.createdAt || b.date || '');
+        return tsA !== 0 ? tsA : a.id.localeCompare(b.id);
+      });
+      let bal = startingBal;
+      const replayed = new Map<string, { previousBalance: number; balanceAfter: number }>();
+      for (const r of sorted) {
+        const prev = Number(Math.max(0, bal).toFixed(3));
+        if (r.type === 'deposit') {
+          bal = Number((prev + (Number(r.amount) || 0)).toFixed(3));
+        } else if (r.type === 'deduction' || r.type === 'refund') {
+          bal = Number(Math.max(0, prev - (Number(r.amount) || 0)).toFixed(3));
+        } else if (r.type === 'correction') {
+          bal = Number(Math.max(0, Number(r.balanceAfter) || 0).toFixed(3));
+        }
+        replayed.set(r.id, { previousBalance: prev, balanceAfter: bal });
+      }
+      return { finalBalance: Number(Math.max(0, bal).toFixed(3)), replayed };
+    };
+
+    const allSupRowsBefore = (this.state.supplier_advances || []).filter((t) => t.supplierId === tx.supplierId);
+    const beforeReplay = replayAdvanceRows(allSupRowsBefore, 0);
+    const currentPartyBal = Number(Math.max(0, sup?.advanceBalance || 0).toFixed(3));
+    const legacyOpeningOffset = Number(
+      Math.max(0, currentPartyBal - beforeReplay.finalBalance).toFixed(3)
+    );
+
+    const expectedRefTypes = tx.isReversal
+      ? ['advance_reversal']
+      : tx.type === 'deposit'
+      ? ['supplier_advance_deposit']
+      : tx.type === 'refund'
+      ? ['supplier_advance_refund']
+      : [];
+
+    const matchedPayment =
+      expectedRefTypes.length > 0
+        ? (this.state.payments || []).find(
+            (p) =>
+              p.partyId === tx.supplierId &&
+              expectedRefTypes.includes(String(p.referenceType || '')) &&
+              Math.abs((Number(p.amount) || 0) - (Number(tx.amount) || 0)) <= 0.001 &&
+              p.date === tx.date
+          )
+        : undefined;
+
+    const markers: Array<{ id: string; collection: string; shopId: string; secondaryKey?: string }> = [
+      {
+        id: tx.id,
+        collection: 'supplier_advances',
+        shopId: txShopId,
+        secondaryKey: tx.reference || tx.purchaseNumber,
+      },
+    ];
+    if (matchedPayment) {
+      markers.push({
+        id: matchedPayment.id,
+        collection: 'payments',
+        shopId: matchedPayment.shopId || txShopId,
+        secondaryKey: matchedPayment.voucherNo ? `${matchedPayment.shopId || txShopId}_${matchedPayment.voucherNo}` : undefined,
+      });
+    }
+    this.recordDeletions(markers);
+
+    if (matchedPayment) {
+      this.state.payments = (this.state.payments || []).filter((p) => p.id !== matchedPayment.id);
+    }
+
+    let nextAdvances = (this.state.supplier_advances || []).filter((t) => t.id !== tx.id);
+    if (tx.isReversal && tx.reversedTransactionId) {
+      nextAdvances = nextAdvances.map((t) =>
+        t.id === tx.reversedTransactionId && t.reversedByTransactionId === tx.id
+          ? {
+              ...t,
+              status: 'active' as const,
+              reversedByTransactionId: undefined,
+              auditReason: undefined,
+              updatedAt: nowIso,
+            }
+          : t
+      );
+    }
+
+    const remainingSupRows = nextAdvances.filter((t) => t.supplierId === tx.supplierId);
+    const afterReplay = replayAdvanceRows(remainingSupRows, legacyOpeningOffset);
+
+    this.state.supplier_advances = nextAdvances.map((t) => {
+      if (t.supplierId !== tx.supplierId) return t;
+      const calc = afterReplay.replayed.get(t.id);
+      if (!calc) return t;
+      return {
+        ...t,
+        previousBalance: calc.previousBalance,
+        balanceAfter: calc.balanceAfter,
+        updatedAt: t.id === tx.reversedTransactionId ? nowIso : t.updatedAt,
+      };
+    });
+
+    if (sup) {
+      this.updateSupplier(sup.id, { advanceBalance: afterReplay.finalBalance });
+    }
+
+    const actor = activeUser || this.getActiveUser();
+    recordAuditEvent({
+      shopId: txShopId,
+      shopName: this.getShopSettings(txShopId).shopName || 'QUICK BILL',
+      userId: actor.id,
+      userName: actor.name,
+      userRole: actor.role,
+      action: 'payment_deleted',
+      actionLabel: 'Supplier Advance Deleted',
+      actionCategory: 'payments',
+      reference: tx.reference || tx.purchaseNumber || tx.id,
+      referenceId: tx.id,
+      amount: tx.amount,
+      beforeValue: `Advance ${formatBHD(currentPartyBal)}`,
+      afterValue: `Advance ${formatBHD(afterReplay.finalBalance)}`,
+      details: `Permanently deleted supplier advance ${tx.type} (${formatBHD(tx.amount)}) for ${tx.supplierName}`,
+    });
+
+    this.persist();
+    const updatedSup = sup ? this.state.suppliers.find((s) => s.id === sup.id) : undefined;
+    return {
+      success: true,
+      deletedTransaction: tx,
+      removedPaymentVoucher: matchedPayment?.voucherNo,
+      supplier: updatedSup,
+    };
+  }
+
   // ==========================================
   // TABLE 11 & 12: REPAIRS & REPAIR PARTS
   // ==========================================
@@ -14355,6 +15322,23 @@ export class StorageRepository {
   }
 
   public addRepairTicket(ticket: Omit<RepairTicket, 'id' | 'ticketNumber' | 'receivedDate'>): RepairTicket {
+    const resolvedInputShopId = this.isSuperAdmin()
+      ? (ticket.shopId || this.resolveNewItemShopId())
+      : this.getActiveShopId();
+    // Prevent rapid double-click duplicate repair tickets
+    const recentRepDup = (this.state.repairs || []).find((r) => {
+      if ((r.shopId || 'branch_1') !== resolvedInputShopId) return false;
+      if ((r.customerName || '').trim().toLowerCase() !== (ticket.customerName || '').trim().toLowerCase()) return false;
+      if ((r.deviceBrand || '').trim().toLowerCase() !== (ticket.deviceBrand || '').trim().toLowerCase()) return false;
+      if ((r.deviceModel || '').trim().toLowerCase() !== (ticket.deviceModel || '').trim().toLowerCase()) return false;
+      const rMs = r.receivedDate ? Date.parse(r.receivedDate.replace(' ', 'T')) : NaN;
+      return !isNaN(rMs) && Math.abs(Date.now() - rMs) < 5000 &&
+        (r.issueDescription || '').trim().toLowerCase() === (ticket.issueDescription || '').trim().toLowerCase();
+    });
+    if (recentRepDup) {
+      return recentRepDup;
+    }
+
     const year = new Date().getFullYear();
     const existingNums = this.state.repairs.map((r) => {
       const m = (r.ticketNumber || '').match(/REP-\d{4}-(\d+)/);
@@ -15354,6 +16338,20 @@ export class StorageRepository {
       }
     }
 
+    // Prevent rapid double-click duplicate expense submissions within 5 seconds
+    const nowMs = Date.now();
+    const recentExpDup = (this.state.expenses || []).find((e) => {
+      if ((e.shopId || 'branch_1') !== assignedShopId) return false;
+      if ((e.title || '').trim().toLowerCase() !== (exp.title || '').trim().toLowerCase()) return false;
+      if (Math.abs((e.amount || 0) - (exp.amount || 0)) > 0.001) return false;
+      if (e.category !== exp.category) return false;
+      const createdMs = e.createdAt ? Date.parse(e.createdAt) : NaN;
+      return !isNaN(createdMs) && nowMs - createdMs < 5000;
+    });
+    if (recentExpDup) {
+      return recentExpDup;
+    }
+
     const seed = voucherNo || (exp.referenceNo ? `${assignedShopId}_${exp.category}_${exp.amount}_${exp.referenceNo}` : (exp.title ? `${assignedShopId}_${exp.category}_${exp.amount}_${exp.title}` : undefined));
     const newExp: Expense = {
       ...exp,
@@ -16051,7 +17049,7 @@ export class StorageRepository {
       updatedAt: new Date().toISOString(),
     };
 
-    this.state.credit_notes.unshift(newCreditNote);
+    this.state.credit_notes = [newCreditNote, ...(this.state.credit_notes || [])];
     this.persist();
 
     return { success: true, creditNote: newCreditNote };
@@ -16063,6 +17061,129 @@ export class StorageRepository {
     if (!target || !this.isItemAccessible(target.shopId)) return false;
 
     const cnShopId = target.shopId || this.getActiveShopId() || 'branch_1';
+    const creditAmount = Number((Number(target.amount) || 0).toFixed(3));
+
+    // 1. Reverse customer advance / due balance & totalPurchases if linked to a customer
+    if (target.customerId && creditAmount > 0) {
+      const cust = (this.state.customers || []).find((c) => c.id === target.customerId);
+      if (cust) {
+        const curAdvance = Number(Math.max(0, cust.advanceBalance || 0).toFixed(3));
+        const curDue = Number(Math.max(0, cust.dueBalance ?? cust.balanceDue ?? 0).toFixed(3));
+        const advReversed = Math.min(curAdvance, creditAmount);
+        const dueRestored = Number((creditAmount - advReversed).toFixed(3));
+        const nextAdvance = Number(Math.max(0, curAdvance - advReversed).toFixed(3));
+        const nextDue = Number((curDue + dueRestored).toFixed(3));
+        const nextPurchases = Number(((cust.totalPurchases || 0) + creditAmount).toFixed(3));
+
+        this.updateCustomer(cust.id, {
+          dueBalance: nextDue,
+          balanceDue: nextDue,
+          advanceBalance: nextAdvance,
+          totalPurchases: nextPurchases,
+        });
+      }
+    }
+
+    // 2. Restore linked invoice / sale dueAmount if applicable
+    if ((target.invoiceId || target.invoiceNumber) && creditAmount > 0) {
+      this.state.invoices = (this.state.invoices || []).map((inv) => {
+        const matched =
+          (target.invoiceId && inv.id === target.invoiceId) ||
+          (target.invoiceNumber && inv.invoiceNumber === target.invoiceNumber);
+        if (!matched) return inv;
+        const maxPossibleDue = Math.max(0, Number(((inv.grandTotal || 0) - (inv.paidAmount || 0)).toFixed(3)));
+        const restoredDue = Math.min(maxPossibleDue, Number(((inv.dueAmount || 0) + creditAmount).toFixed(3)));
+        return { ...inv, dueAmount: restoredDue };
+      });
+      this.state.sales = (this.state.sales || []).map((s) => {
+        const matched =
+          (target.invoiceId && s.id === target.invoiceId) ||
+          (target.invoiceNumber && s.invoiceNumber === target.invoiceNumber);
+        if (!matched) return s;
+        const maxPossibleDue = Math.max(0, Number(((s.grandTotal || 0) - (s.paidAmount || 0)).toFixed(3)));
+        const restoredDue = Math.min(maxPossibleDue, Number(((s.dueAmount || 0) + creditAmount).toFixed(3)));
+        return { ...s, dueAmount: restoredDue };
+      });
+    }
+
+    // 3. Reverse returned stock if product return was recorded on this Credit Note
+    if (target.hasProductReturn && Array.isArray(target.items) && target.items.length > 0) {
+      const currentUser = this.getActiveUser();
+      target.items.forEach((item) => {
+        if (item.returnToStock !== false && item.quantity > 0) {
+          const isConsignmentReturn =
+            item.stockType === 'consignment' || Boolean(item.consignmentStockId);
+          if (isConsignmentReturn) {
+            const targetIdx = (this.state.consignment_stocks || []).findIndex(
+              (cs) =>
+                (item.consignmentStockId && cs.id === item.consignmentStockId) ||
+                (item.productId &&
+                  cs.productId === item.productId &&
+                  (!item.consignmentSupplierId || cs.supplierId === item.consignmentSupplierId))
+            );
+            if (targetIdx !== -1) {
+              const cur = this.state.consignment_stocks[targetIdx];
+              const deductQty = Math.min(cur.remainingQuantity || 0, item.quantity);
+              this.state.consignment_stocks[targetIdx] = {
+                ...cur,
+                soldQuantity: (cur.soldQuantity || 0) + deductQty,
+                remainingQuantity: Math.max(0, (cur.remainingQuantity || 0) - deductQty),
+                updatedAt: new Date().toISOString().replace('T', ' ').slice(0, 16),
+              };
+            }
+            return;
+          }
+          if (item.productId) {
+            const product = (this.state.products || []).find((p) => p.id === item.productId);
+            if (product) {
+              const oldStock = product.stock || product.quantity || 0;
+              const restockLocId = isMainShowroomId((item as any).sourceLocationId)
+                ? MAIN_SHOWROOM_ID
+                : String((item as any).sourceLocationId);
+              const restockLocName = resolveLocationName(
+                restockLocId,
+                this.state.godowns || [],
+                (item as any).sourceLocationName
+              );
+              const locDeltaRes = applyLocationStockDelta(product, restockLocId, -item.quantity);
+              const newStock = Math.max(0, locDeltaRes.newTotalStock);
+              product.stock = newStock;
+              product.quantity = newStock;
+              product.locationStocks = locDeltaRes.locationStocks;
+              product.updatedAt = new Date().toISOString();
+
+              const smId = generateStableUniqueId('sm', `del_cn_${target.creditNoteNumber}_${item.productId}_${Date.now()}`);
+              this.state.stock_movements = [
+                {
+                  id: smId,
+                  productId: product.id,
+                  productName: product.name,
+                  sku: product.sku || product.barcode || '',
+                  movementType: 'adjustment_out',
+                  quantity: item.quantity,
+                  previousStock: oldStock,
+                  newStock,
+                  locationId: restockLocId,
+                  locationName: restockLocName,
+                  unitCost: product.costPrice || product.purchasePrice || 0,
+                  unitPrice: item.unitPrice || product.sellingPrice || 0,
+                  referenceType: 'adjustment',
+                  referenceNumber: target.creditNoteNumber,
+                  referenceId: target.id,
+                  notes: `Stock reversed after deleting Credit Note ${target.creditNoteNumber}`,
+                  performedByName: currentUser.name,
+                  performedById: currentUser.id,
+                  shopId: cnShopId,
+                  createdAt: getBahrainNowDateTime(),
+                },
+                ...(this.state.stock_movements || []),
+              ];
+            }
+          }
+        }
+      });
+    }
+
     this.recordDeletion({
       id: target.id,
       collection: 'credit_notes',
@@ -16185,7 +17306,7 @@ export class StorageRepository {
       updatedAt: new Date().toISOString(),
     };
 
-    this.state.business_payments.unshift(newPayment);
+    this.state.business_payments = [newPayment, ...(this.state.business_payments || [])];
     this.persist();
 
     return { success: true, payment: newPayment };
@@ -16440,7 +17561,7 @@ export class StorageRepository {
       updatedAt: new Date().toISOString(),
     };
 
-    this.state.business_orders.unshift(newOrder);
+    this.state.business_orders = [newOrder, ...(this.state.business_orders || [])];
     this.persist();
 
     return { success: true, order: newOrder };
@@ -16459,12 +17580,18 @@ export class StorageRepository {
       return { success: false, error: 'Cannot modify a document that has already been converted to Sale.' };
     }
 
-    order.status = status;
-    if (status === 'cancelled') {
-      order.cancelledAt = new Date().toISOString();
-      order.cancelledReason = cancelReason?.trim() || undefined;
-    }
-    order.updatedAt = new Date().toISOString();
+    const updatedOrder: BusinessOrderDocument = {
+      ...order,
+      status,
+      ...(status === 'cancelled'
+        ? {
+            cancelledAt: new Date().toISOString(),
+            cancelledReason: cancelReason?.trim() || undefined,
+          }
+        : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.business_orders = list.map((o) => (o.id === id ? updatedOrder : o));
     this.persist();
     return { success: true };
   }
@@ -16607,13 +17734,19 @@ export class StorageRepository {
         status: saleStatus,
       });
 
-      // 4. Mark original order document as converted
-      order.status = 'converted';
-      order.convertedSaleId = sale.id;
-      order.convertedInvoiceNumber = sale.invoiceNumber;
-      order.convertedDate = dateOnly;
-      order.convertedAt = new Date().toISOString();
-      order.updatedAt = new Date().toISOString();
+      // 4. Mark original order document as converted immutably so UI updates immediately
+      const convertedOrder: BusinessOrderDocument = {
+        ...order,
+        status: 'converted',
+        convertedSaleId: sale.id,
+        convertedInvoiceNumber: sale.invoiceNumber,
+        convertedDate: dateOnly,
+        convertedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      this.state.business_orders = (this.state.business_orders || []).map((o) =>
+        o.id === order.id ? convertedOrder : o
+      );
 
       this.persist();
 
@@ -18254,6 +19387,10 @@ export class StorageRepository {
   // MULTI-SHOP / BRANCH LOCATIONS (Super Admin)
   // ==========================================
 
+  public getAllSalesRaw(): Sale[] {
+    return [...(this.state.sales || [])];
+  }
+
   public getAllShopsRaw(): ShopBranch[] {
     let deletedIds = new Set<string>();
     try {
@@ -18947,13 +20084,19 @@ export class StorageRepository {
       nextList.push(p);
     }
 
-    this.state.subscription_plans = sanitizeSubscriptionPlansList(nextList);
+    const sanitizedNext = sanitizeSubscriptionPlansList(nextList);
+    const prevPlans = sanitizeSubscriptionPlansList(this.state.subscription_plans);
+    if (JSON.stringify(prevPlans) === JSON.stringify(sanitizedNext)) {
+      return;
+    }
+
+    this.state.subscription_plans = sanitizedNext;
     try {
       safeLocalStorageSet(SUBSCRIPTION_PLANS_KEY, JSON.stringify(this.state.subscription_plans));
       safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
     } catch {}
     this.scheduleIdbPersist();
-    this.notify();
+    this.notify({ skipSyncEnqueue: true });
   }
 
   public createCustomSubscriptionPlan(params: {
@@ -19301,6 +20444,30 @@ export class StorageRepository {
     }
 
     // 3. Remove its shop-scoped business data according to the existing deletion architecture
+    const deletedShopPublicIdsSet = new Set<string>();
+    for (const s of this.state.sales || []) {
+      if (!s || s.shopId !== id) continue;
+      if (s.publicQrId) deletedShopPublicIdsSet.add(s.publicQrId);
+      if (s.invoiceNumber) {
+        const seeded = resolvePublicInvoiceCredentials({
+          shopId: id,
+          saleId: s.id,
+          invoiceNumber: s.invoiceNumber,
+          dateSeed: s.createdAt || s.date || '',
+          publicQrId: s.publicQrId,
+          publicQrToken: s.publicQrToken,
+        });
+        if (seeded.publicQrId) deletedShopPublicIdsSet.add(seeded.publicQrId);
+        const fallback = resolvePublicInvoiceCredentials({
+          shopId: id,
+          saleId: s.id,
+          invoiceNumber: s.invoiceNumber,
+        });
+        if (fallback.publicQrId) deletedShopPublicIdsSet.add(fallback.publicQrId);
+      }
+    }
+    const deletedShopPublicIds = Array.from(deletedShopPublicIdsSet);
+
     this.state.products = (this.state.products || []).filter((p) => p.shopId !== id);
     this.state.product_imei = (this.state.product_imei || []).filter((i) => i.shopId !== id);
     this.state.imeiPhones = (this.state.imeiPhones || []).filter((i) => i.shopId !== id);
@@ -19372,6 +20539,9 @@ export class StorageRepository {
     } catch {}
 
     this.persist();
+    if (deletedShopPublicIds.length > 0) {
+      void deletePublicInvoicesFromCloud(deletedShopPublicIds);
+    }
     return true;
   }
 
@@ -19860,6 +21030,15 @@ export class StorageRepository {
     const rawTargetShopId = targetShopId || this.getActiveShopId();
     const shops = [...this.getAllShopsRaw()];
     if (shops.length === 0) {
+      const incomingKeys = Object.keys(settings || {}).filter((k) => k !== 'updatedAt');
+      const hasLegacyChanges = incomingKeys.some(
+        (k) =>
+          JSON.stringify((this.state.settings as any)?.[k] ?? null) !==
+          JSON.stringify((settings as any)?.[k] ?? null)
+      );
+      if (!hasLegacyChanges) {
+        return true;
+      }
       this.state.settings = {
         ...this.state.settings,
         ...settings,
@@ -20012,19 +21191,8 @@ export class StorageRepository {
         ? settings.cardFeePercentage
         : (typeof existingSettings.cardFeePercentage === 'number' ? existingSettings.cardFeePercentage : 2.5);
 
-    // 6. Update ShopBranch identity
-    targetShop.name = cleanShopName;
-    targetShop.location = cleanAddress;
-    targetShop.phone = cleanPhone;
-    targetShop.email = cleanEmail;
-    targetShop.crNumber = cleanCrNumber;
-    targetShop.vatNumber = cleanVatNumber;
-    targetShop.logo = cleanLogoUrl;
-    targetShop.logoUrl = cleanLogoUrl;
-    targetShop.updatedAt = new Date().toISOString();
-
-    // 7. Assemble updated settings
-    const updatedShopSettings: StoreSettings = {
+    // 6. Assemble candidate settings first and skip no-op mutations to protect Firestore quota
+    const candidateSettingsWithoutTimestamp: StoreSettings = {
       ...existingSettings,
       ...settings,
       storeName: cleanShopName,
@@ -20053,7 +21221,44 @@ export class StorageRepository {
       benefitPayIban: cleanBenefitPayIban,
       cardFeeEnabled: cleanCardFeeEnabled,
       cardFeePercentage: cleanCardFeePercentage,
-      updatedAt: new Date().toISOString(),
+      updatedAt: existingSettings.updatedAt || '',
+    };
+
+    const existingWithoutTimestamp = { ...existingSettings, updatedAt: '' };
+    const candidateCompare = { ...candidateSettingsWithoutTimestamp, updatedAt: '' };
+    const shopIdentityUnchanged =
+      (targetShop.name || '') === cleanShopName &&
+      (targetShop.location || '') === cleanAddress &&
+      (targetShop.phone || '') === cleanPhone &&
+      (targetShop.email || '') === cleanEmail &&
+      (targetShop.crNumber || '') === cleanCrNumber &&
+      (targetShop.vatNumber || '') === cleanVatNumber &&
+      (targetShop.logo || '') === cleanLogoUrl &&
+      (targetShop.logoUrl || '') === cleanLogoUrl;
+
+    if (
+      shopIdentityUnchanged &&
+      JSON.stringify(candidateCompare) === JSON.stringify(existingWithoutTimestamp)
+    ) {
+      return true;
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // 7. Update ShopBranch identity
+    targetShop.name = cleanShopName;
+    targetShop.location = cleanAddress;
+    targetShop.phone = cleanPhone;
+    targetShop.email = cleanEmail;
+    targetShop.crNumber = cleanCrNumber;
+    targetShop.vatNumber = cleanVatNumber;
+    targetShop.logo = cleanLogoUrl;
+    targetShop.logoUrl = cleanLogoUrl;
+    targetShop.updatedAt = nowIso;
+
+    const updatedShopSettings: StoreSettings = {
+      ...candidateSettingsWithoutTimestamp,
+      updatedAt: nowIso,
     };
 
     targetShop.settings = updatedShopSettings;
@@ -20133,6 +21338,7 @@ export class StorageRepository {
         details: `Updated Balance Sheet opening capital / equity / manual asset & liability items for ${cleanShopName}`,
       });
     }
+    return true;
   }
 
   public getAiExtractionSettings(targetShopId?: string): AiExtractionSettings {
@@ -27202,6 +28408,7 @@ export class StorageRepository {
     newSerialImei?: string;
     defectiveDisposition?: DefectiveUnitDisposition;
     replacementNotes?: string;
+    customerPhone?: string;
     isAuthorizedException?: boolean;
     exceptionReason?: string;
     clientRequestId?: string;
@@ -27668,7 +28875,7 @@ export class StorageRepository {
       originalWarrantyExpiryDate: originalSchedule.expiryDateStr || originalSaleIso, // Immutable
       customerId: sale.customerId,
       customerName: sale.customerName || 'Walk-in Customer',
-      customerPhone: sale.customerPhone || '',
+      customerPhone: (params.customerPhone ?? sale.customerPhone ?? '').trim(),
       replacementNumber: nextReplacementNumber,
       replacementDate,
       replacementDateTime,
