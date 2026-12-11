@@ -9,6 +9,7 @@ import {
   executeToolCall,
   getPrioritizedAskQuickBillModels,
   markAskQuickBillModelCooldown,
+  sanitizeAskQuickBillAnswerText,
   sanitizeAskQuickBillHistory,
   type AskQuickBillAction,
   type AskQuickBillHistoryMessage,
@@ -147,7 +148,11 @@ export async function runAskQuickBillAssistant(params: {
       const modelContent = response?.candidates?.[0]?.content;
 
       if (fnCalls.length === 0) {
-        const finalAnswer = String(response?.text || '').trim();
+        const finalAnswer = sanitizeAskQuickBillAnswerText(
+          String(response?.text || ''),
+          message,
+          snapshot
+        );
         return {
           ok: true,
           answerText:

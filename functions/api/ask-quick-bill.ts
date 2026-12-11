@@ -7,6 +7,7 @@ import {
   executeToolCall,
   getPrioritizedAskQuickBillModels,
   markAskQuickBillModelCooldown,
+  sanitizeAskQuickBillAnswerText,
   sanitizeAskQuickBillHistory,
   type AskQuickBillAction,
   type AskQuickBillHistoryMessage,
@@ -205,10 +206,11 @@ export const onRequestPost = async (context: CfAskContext): Promise<Response> =>
           .map((p: any) => p.functionCall);
 
         if (fnCalls.length === 0) {
-          const textOutput = parts
-            .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-            .join('')
-            .trim();
+          const textOutput = sanitizeAskQuickBillAnswerText(
+            parts.map((p: any) => (typeof p?.text === 'string' ? p.text : '')).join(''),
+            message,
+            snapshot
+          );
           return jsonResponse(
             {
               ok: true,

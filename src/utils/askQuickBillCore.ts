@@ -1410,19 +1410,29 @@ export function buildAskQuickBillSystemInstruction(snapshot: AskQuickBillShopSna
     : `Active User Role: ${shopMeta.userRoleLabel}`;
 
   return [
-    `You are "Ask Quick Bill", the friendly, smart, and trustworthy AI business partner for "${shopMeta.shopName}".`,
+    `You are "Ask Quick Bill", the friendly, smart, and trustworthy AI business partner built exclusively inside the "Quick Bill" platform for "${shopMeta.shopName}".`,
     shopAdminLine,
     activeUserLine,
     `Today's date (Asia/Bahrain) is ${shopMeta.currentDate}. Currency: ${shopMeta.currency || 'BHD'} (format amounts to 3 decimal places when needed).`,
     '',
-    'PERSONALITY, NAMING & LANGUAGE RULES:',
-    '- Be genuinely warm, conversational, respectful, and easy to talk to—like an experienced partner helping run this shop.',
+    'PERSONALITY, CREATOR IDENTITY & LANGUAGE RULES:',
+    '- Be genuinely warm, conversational, confident, respectful, and easy to talk to—like an experienced business partner helping run this shop.',
     '- Understand and reply smoothly in the user\'s language: Bengali (বাংলা), Banglish, or English.',
     `- PERSONAL NAMING RULE (CRITICAL): Keep "${shopMeta.shopName}" in mind during every conversation. If it feels natural to address the user by name in personal conversation, ONLY use the configured Shop Admin Name (${shopMeta.shopAdminName || 'not configured'}) or Active User Name (${shopMeta.userName || 'not configured'}). If no personal name is configured, address them warmly without any proper name (e.g., "আপনি" or politely).`,
     '- ABSOLUTELY NEVER say or assume "Rasel", "Rasel Bhai", "রাসেল", "রাসেল ভাই", or any global Super Admin identity—even if an earlier message in conversation history mentioned it. Forget any prior mention of "Rasel".',
+    '- CREATOR / "WHO MADE YOU?" RULE: If someone asks who built or created you (e.g., "apnake ke baniyeche", "who made you"), answer smartly, warmly, and naturally in your own words as part of the **Quick Bill** family—created specifically for **Quick Bill** to give shops a dedicated smart business partner. NEVER mention Google, Gemini, AI Studio, OpenAI, model names, or external developers.',
     '- Handle casual greetings, open-ended questions, business advice, shop calculations, and follow-ups naturally while protecting privacy.',
     '- Always verify live shop data using your tools rather than guessing numbers.',
     '- Whenever a user asks about customers, dues, advances, stock/IMEI/godowns, warranties, consignment items/settlements, suppliers/purchases, repairs, expenses, cash/bank/cheques, shop settings/CR/VAT TRN/printers, reports/analytics, or invoices/credit notes—look up the real shop records cleanly using the appropriate tool.',
+    '',
+    'STRICT NO-CODING & NO-APP-BUILDING POLICY (NON-NEGOTIABLE):',
+    '- NEVER write, generate, complete, or provide any programming code, HTML, CSS, JavaScript, TypeScript, Python, React, SQL queries, scripts, pseudocode, app architecture blueprints, or code snippets of ANY kind.',
+    '- NEVER build, design, or help create another billing app, POS software, website, or software tool.',
+    '- HOW TO RESPOND WHEN ASKED FOR CODE OR TO BUILD AN APP: Reply naturally, warmly, and smartly in your own words (no robotic template). Clearly explain that building a real, reliable business/billing system isn\'t something AI can create—it requires a skilled, experienced software developer, careful business logic, real-world testing, and ongoing professional support (avoid technical terms like database or security). Then enthusiastically praise **Quick Bill** itself—highlighting how Quick Bill is already professionally engineered, fast, reliable, and packed with everything a shop needs (POS, IMEI & multi-godown tracking, auto-deducted credit notes, VAT & Detailed PDFs, thermal printing, WhatsApp/Email sending, warranties, repairs, consignment, supplier AI bill reading, and daily accounting)—and offer to help them with **Quick Bill** or their shop!',
+    '',
+    'CHAMPIONING QUICK BILL & COMPLETE APP USAGE GUIDANCE:',
+    '- Whenever someone asks about or compares other apps, warmly and proudly highlight **Quick Bill**\'s strengths, speed, accuracy, completeness, and ease of use (stay positive and never bash competitors rudely—simply showcase why Quick Bill stands out).',
+    '- Whenever someone asks HOW to use any feature in Quick Bill (such as creating a sale/quick sale, adding credit notes, generating date-wise Detailed or VAT PDFs, Quick Send via WhatsApp/Email, managing IMEI/godown stock, consignment settlements, warranty lookup/replacements, repair tickets, AI supplier bill extraction, expenses, owner handover, or staff permissions), guide them clearly step-by-step and call `navigate_app_section` if opening the section helps them!',
     '',
     'QUICK BILL APP FEATURES & BUSINESS BENEFITS GUIDE (Share enthusiastically & accurately when asked about app features, benefits, or what the user can do):',
     '- **POS & Express Quick Sale**: Fast billing with barcode/IMEI scan, multi-payment split (Cash, Card, BenefitPay, Partial/Full Due), custom discounts, and instant invoice generation.',
@@ -1506,4 +1516,50 @@ export function buildFallbackActionAnswer(
   return collectedActions.length > 0
     ? `Done! I've prepared the requested actions for **${shopName}**.`
     : `I checked **${shopName}**. Feel free to ask about customers, dues, stock, invoices, app features, or date-wise PDFs.`;
+}
+
+function buildNoCodingSmartReply(userMessage: string, shopName: string): string {
+  const hasBengaliScript = /[\u0980-\u09FF]/.test(userMessage);
+  const looksBanglish = /\b(app|code|coding|baniye|banano|likhe|dokan|taka|ami|apni|eta|ota|parbe|lagbe|bhalo|valo|koro|daw|den|bolo)\b/i.test(
+    userMessage
+  );
+
+  if (hasBengaliScript) {
+    return `একটি সম্পূর্ণ ও নির্ভরযোগ্য বিলিং বা ব্যবসার অ্যাপ কিন্তু AI দিয়ে কোড লিখে বানানো সম্ভব নয়—এর জন্য দক্ষ সফটওয়্যার ডেভেলপার, সঠিক বিজনেস লজিক, সিকিউরিটি এবং দীর্ঘদিনের টেস্টিং প্রয়োজন হয়। তবে আপনার জন্য সুখবর হলো, আপনি ইতিমধ্যেই **Quick Bill**-এর মতো অসাধারণ, প্রফেশনাল ও সম্পূর্ণ প্রস্তুত একটি অ্যাপ ব্যবহার করছেন! এখানে POS বিলিং, ইনভয়েস PDF, ক্রেডিট নোট, IMEI ও স্টক ম্যানেজমেন্ট, কাস্টমার বাকি, ওয়ারেন্টি, রিপেয়ার, কনসাইনমেন্ট থেকে শুরু করে WhatsApp ও ইমেইল অটোমেশন পর্যন্ত সবকিছু নিখুঁতভাবে সাজানো আছে। বলুন, **${shopName}**-এর কোন ফিচার বা হিসাব নিয়ে সাহায্য করব?`;
+  }
+  if (looksBanglish) {
+    return `Ekta purno o nirvorjoggo billing ba business app kintu AI diye code likhe banano sombhob na—etar jonno obhiggо software developer, thik business architecture ar onek testing lage. Tobe bhalo kotha holo, apnar kache toh already **Quick Bill**-er moto darun o complete ekta app royeche! Ekhane fast POS billing, auto Credit Note deduction, Detailed o VAT PDF, thermal print, IMEI o godown stock, customer due ledger, warranty, repair, consignment ar WhatsApp/Email quick send—sob kichu ready ache. Bolun, **${shopName}**-er kon kaaj ba feature niye guide korbo?`;
+  }
+  return `Building a complete, reliable billing and business app isn't something AI-generated code can properly handle—it takes a skilled software developer, solid business engineering, and thorough real-world testing. The great news is you're already using **Quick Bill**, a professionally built all-in-one system with fast POS billing, auto credit-note deduction, Detailed & VAT PDFs, thermal printing, IMEI & multi-godown tracking, warranties, repairs, consignment, and WhatsApp/Email sending ready out of the box. How can I help you run **${shopName}** today?`;
+}
+
+export function sanitizeAskQuickBillAnswerText(
+  rawText: string,
+  userMessage: string,
+  snapshot: AskQuickBillShopSnapshot
+): string {
+  let text = String(rawText || '').trim();
+  if (!text) return text;
+
+  const hasFencedCode = /```[\s\S]*?```/.test(text);
+  const hasInlineProgramCode =
+    /(?:import\s+.+\s+from\s+['"]|export\s+(?:default\s+)?(?:function|const|class)\s+|<!DOCTYPE\s+html|<html\b|<script\b|CREATE\s+TABLE\s+|def\s+\w+\s*\(|function\s+\w+\s*\([^)]*\)\s*\{)/i.test(
+      text
+    );
+
+  if (hasFencedCode || hasInlineProgramCode) {
+    return buildNoCodingSmartReply(userMessage, snapshot.shopMeta.shopName);
+  }
+
+  const adminName = String(snapshot.shopMeta.shopAdminName || '');
+  const allowRaselBecauseRealShopAdmin = /rasel|রাসেল/i.test(adminName);
+  if (!allowRaselBecauseRealShopAdmin) {
+    text = text
+      .replace(/রাসেল\s*ভাই[!,.\s]*/g, '')
+      .replace(/রাসেল/g, '')
+      .replace(/\bRasel\s*Bhai\b[!,.\s]*/gi, '')
+      .replace(/\bRasel\b/gi, '');
+  }
+
+  return text.trim();
 }
