@@ -229,10 +229,11 @@ export const AskQuickBillDrawer: React.FC<AskQuickBillDrawerProps> = ({
     setIsSending(true);
 
     try {
+      const liveState = storage.getState ? storage.getState() : state;
       const result = await sendAskQuickBillMessage({
         message: query,
         history: historyForApi,
-        state,
+        state: liveState,
         storage,
         activeUser,
       });

@@ -145,6 +145,66 @@ function recordMatchesShop(
   return recordShopId === targetShopId;
 }
 
+function normalizePhoneDigitsForMatch(raw?: string | null): string {
+  const clean = String(raw || '').trim();
+  if (!clean) return '';
+  const digits = clean.replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00973') && digits.length > 5) return digits.slice(5);
+  if (digits.startsWith('973') && (digits.length > 8 || clean.startsWith('+973'))) {
+    return digits.slice(3);
+  }
+  return digits;
+}
+
+function isGenericWalkInCustomerName(raw?: string | null): boolean {
+  const clean = String(raw || '').trim().toLowerCase();
+  return (
+    !clean ||
+    clean === 'walk-in' ||
+    clean === 'walkin' ||
+    clean === 'walk-in customer' ||
+    clean === 'walk in customer' ||
+    clean === 'walk-in customer (general)' ||
+    clean === 'general customer'
+  );
+}
+
+function getSaleSortTimestampMs(
+  sale: Pick<Sale, 'date' | 'createdAt' | 'updatedAt'>,
+  fallbackToday: string
+): number {
+  const isoDate = parseCanonicalIsoDate(sale.date, '');
+  const rawDate = String(sale.date || '').trim();
+  let dateTimeMs = 0;
+  if (isoDate) {
+    const timeMatch = rawDate.match(/(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+    if (timeMatch) {
+      let hh = parseInt(timeMatch[1], 10);
+      const mm = parseInt(timeMatch[2], 10);
+      const meridiem = (timeMatch[3] || '').toUpperCase();
+      if (meridiem === 'PM' && hh < 12) hh += 12;
+      if (meridiem === 'AM' && hh === 12) hh = 0;
+      const ts = Date.parse(
+        `${isoDate}T${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:00`
+      );
+      if (!Number.isNaN(ts)) dateTimeMs = ts;
+    }
+    if (!dateTimeMs) {
+      const ts = Date.parse(`${isoDate}T00:00:00`);
+      if (!Number.isNaN(ts)) dateTimeMs = ts;
+    }
+  }
+  const createdMs = Date.parse(String(sale.createdAt || sale.updatedAt || ''));
+  if (!Number.isNaN(createdMs) && createdMs > 0) {
+    if (!dateTimeMs || parseCanonicalIsoDate(sale.createdAt, fallbackToday) === isoDate) {
+      return createdMs;
+    }
+    return dateTimeMs;
+  }
+  return dateTimeMs || 0;
+}
+
 export function buildAskQuickBillShopSnapshot(
   state: DatabaseState,
   storage: StorageRepository,
@@ -210,8 +270,121 @@ export function buildAskQuickBillShopSnapshot(
       }
     : null;
 
-  const customers: AskQuickBillCustomerRecord[] = (state.customers || [])
-    .filter((c) => belongs(c.shopId) && c.status !== 'archived')
+  const shopCustomersRaw = (state.customers || []).filter(
+    (c) => belongs(c.shopId) && c.status !== 'archived'
+  );
+  const customerById = new Map<string, (typeof shopCustomersRaw)[number]>();
+  const customerByPhone = new Map<string, (typeof shopCustomersRaw)[number]>();
+  for (const c of shopCustomersRaw) {
+    customerById.set(c.id, c);
+    const normDigits = normalizePhoneDigitsForMatch(c.phone);
+    if (normDigits) {
+      if (!customerByPhone.has(normDigits)) customerByPhone.set(normDigits, c);
+      if (normDigits.length >= 8) {
+        const last8 = normDigits.slice(-8);
+        if (!customerByPhone.has(last8)) customerByPhone.set(last8, c);
+      }
+    }
+  }
+
+  const shopInvoicesRaw = (state.invoices || []).filter((inv) => belongs(inv.shopId));
+  const invoiceBySaleId = new Map<string, (typeof shopInvoicesRaw)[number]>();
+  const invoiceByNumber = new Map<string, (typeof shopInvoicesRaw)[number]>();
+  for (const inv of shopInvoicesRaw) {
+    if (inv.referenceId) invoiceBySaleId.set(inv.referenceId, inv);
+    if (inv.invoiceNumber) invoiceByNumber.set(inv.invoiceNumber.trim().toLowerCase(), inv);
+  }
+
+  const imeiCustomerByInv = new Map<string, string>();
+  for (const im of state.imeiPhones || []) {
+    if (!belongs(im.shopId) || !im.soldInvoiceNo) continue;
+    if (!isGenericWalkInCustomerName(im.soldCustomerName)) {
+      imeiCustomerByInv.set(im.soldInvoiceNo.trim().toLowerCase(), im.soldCustomerName!.trim());
+    }
+  }
+
+  const paymentCustomerByInv = new Map<string, string>();
+  for (const p of state.payments || []) {
+    if (!belongs(p.shopId) || p.type !== 'customer_receipt' || !p.referenceInvoice) continue;
+    if (!isGenericWalkInCustomerName(p.partyName)) {
+      paymentCustomerByInv.set(p.referenceInvoice.trim().toLowerCase(), p.partyName.trim());
+    }
+  }
+
+  const resolveSaleCustomer = (s: Sale) => {
+    const invKey = String(s.invoiceNumber || '').trim().toLowerCase();
+    const matchedInv = invoiceBySaleId.get(s.id) || (invKey ? invoiceByNumber.get(invKey) : undefined);
+    const phoneDigits = normalizePhoneDigitsForMatch(s.customerPhone || matchedInv?.customerPhone);
+    const matchedCust =
+      (s.customerId && s.customerId !== 'cust_walkin' ? customerById.get(s.customerId) : undefined) ||
+      (matchedInv?.customerId && matchedInv.customerId !== 'cust_walkin'
+        ? customerById.get(matchedInv.customerId)
+        : undefined) ||
+      (phoneDigits
+        ? customerByPhone.get(phoneDigits) ||
+          (phoneDigits.length >= 8 ? customerByPhone.get(phoneDigits.slice(-8)) : undefined)
+        : undefined);
+
+    let resolvedName = '';
+    if (!isGenericWalkInCustomerName(s.customerName)) {
+      resolvedName = s.customerName.trim();
+    } else if (matchedCust && !isGenericWalkInCustomerName(matchedCust.name)) {
+      resolvedName = matchedCust.name.trim();
+    } else if (matchedInv && !isGenericWalkInCustomerName(matchedInv.customerName)) {
+      resolvedName = matchedInv.customerName.trim();
+    } else if (invKey && imeiCustomerByInv.get(invKey)) {
+      resolvedName = imeiCustomerByInv.get(invKey)!;
+    } else if (invKey && paymentCustomerByInv.get(invKey)) {
+      resolvedName = paymentCustomerByInv.get(invKey)!;
+    } else {
+      resolvedName = String(s.customerName || '').trim() || 'Walk-in Customer';
+    }
+
+    const resolvedPhone =
+      String(s.customerPhone || matchedCust?.phone || matchedInv?.customerPhone || '').trim() ||
+      undefined;
+    const resolvedCustomerId =
+      (s.customerId && s.customerId !== 'cust_walkin' ? s.customerId : undefined) ||
+      matchedCust?.id ||
+      (matchedInv?.customerId && matchedInv.customerId !== 'cust_walkin'
+        ? matchedInv.customerId
+        : undefined);
+
+    return {
+      customerId: resolvedCustomerId,
+      customerName: resolvedName,
+      customerPhone: resolvedPhone,
+    };
+  };
+
+  const shopSalesSorted = (state.sales || [])
+    .filter((s) => belongs(s.shopId))
+    .sort((a, b) => getSaleSortTimestampMs(b, today) - getSaleSortTimestampMs(a, today));
+
+  const recentSaleCustomerIds = new Set<string>();
+  const recentSaleInvoices = shopSalesSorted.slice(0, 400);
+  const resolvedSaleCustomers = new Map<string, ReturnType<typeof resolveSaleCustomer>>();
+  for (const s of recentSaleInvoices) {
+    const resolved = resolveSaleCustomer(s);
+    resolvedSaleCustomers.set(s.id, resolved);
+    if (resolved.customerId) recentSaleCustomerIds.add(resolved.customerId);
+  }
+
+  const customers: AskQuickBillCustomerRecord[] = [...shopCustomersRaw]
+    .sort((a, b) => {
+      const aRecent = recentSaleCustomerIds.has(a.id) ? 1 : 0;
+      const bRecent = recentSaleCustomerIds.has(b.id) ? 1 : 0;
+      if (aRecent !== bRecent) return bRecent - aRecent;
+      const bTs = Math.max(
+        Date.parse(b.lastVisit || '') || 0,
+        Date.parse(b.createdAt || '') || 0
+      );
+      const aTs = Math.max(
+        Date.parse(a.lastVisit || '') || 0,
+        Date.parse(a.createdAt || '') || 0
+      );
+      return bTs - aTs;
+    })
     .slice(0, 600)
     .map((c) => ({
       id: c.id,
@@ -276,20 +449,17 @@ export function buildAskQuickBillShopSnapshot(
       return rec;
     });
 
-  const shopSalesSorted = (state.sales || [])
-    .filter((s) => belongs(s.shopId))
-    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-
-  const sales: AskQuickBillSaleRecord[] = shopSalesSorted.slice(0, 400).map((s) => {
+  const sales: AskQuickBillSaleRecord[] = recentSaleInvoices.map((s) => {
     const canonicalDate = parseCanonicalIsoDate(s.date, today);
+    const custInfo = resolvedSaleCustomers.get(s.id) || resolveSaleCustomer(s);
     const rec: AskQuickBillSaleRecord = {
       id: s.id,
       invoiceNumber: s.invoiceNumber,
       date: canonicalDate,
       dateTimeDisplay: formatDateTime12h(s.date),
-      customerId: s.customerId || undefined,
-      customerName: s.customerName || 'Walk-in Customer',
-      customerPhone: s.customerPhone || undefined,
+      customerId: custInfo.customerId,
+      customerName: custInfo.customerName,
+      customerPhone: custInfo.customerPhone,
       grandTotal: Number(s.grandTotal || 0),
       paidAmount: Number(s.paidAmount || 0),
       dueAmount: Number(s.dueAmount || 0),
@@ -335,6 +505,7 @@ export function buildAskQuickBillShopSnapshot(
   const warranties: AskQuickBillWarrantyRecord[] = [];
   for (const s of shopSalesSorted) {
     if (s.status === 'refunded') continue;
+    const custInfo = resolvedSaleCustomers.get(s.id) || resolveSaleCustomer(s);
     const saleDateIso = parseCanonicalIsoDate(s.date, today);
     const items = Array.isArray(s.items) ? s.items : [];
     items.forEach((it, itemIdx) => {
@@ -357,8 +528,8 @@ export function buildAskQuickBillShopSnapshot(
         saleId: s.id,
         invoiceNumber: s.invoiceNumber,
         saleDate: saleDateIso,
-        customerName: s.customerName || 'Walk-in Customer',
-        customerPhone: s.customerPhone || undefined,
+        customerName: custInfo.customerName,
+        customerPhone: custInfo.customerPhone,
         productName: it.productName,
         imeiOrSerial: imeiList,
         warrantyTerm: schedule.durationLabel,

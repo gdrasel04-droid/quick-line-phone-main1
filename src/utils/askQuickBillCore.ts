@@ -758,6 +758,21 @@ export function executeToolCall(
           amount: cn.amount,
           reason: cn.reason,
         })),
+        recentInvoices: periodSales.slice(0, 20).map((s) => ({
+          invoiceNumber: s.invoiceNumber,
+          date: s.date,
+          dateTimeDisplay: s.dateTimeDisplay,
+          customerId: s.customerId || null,
+          customerName: s.customerName || 'Walk-in Customer',
+          customerPhone: s.customerPhone || null,
+          grandTotal: s.grandTotal,
+          paidAmount: s.paidAmount,
+          dueAmount: s.dueAmount,
+          paymentMethod: s.paymentMethod,
+          status: s.status,
+          salesmanName: s.salesmanName || null,
+          itemsSummary: s.itemsSummary,
+        })),
       };
 
       if (shopMeta.canViewProfitAndCost) {
@@ -895,7 +910,9 @@ export function executeToolCall(
       const end = args.endDate ? clampDate(args.endDate, start || today) : start;
       const [startDate, endDate] =
         start && end ? (start <= end ? [start, end] : [end, start]) : ['', ''];
-      const q = normalizeQuery(args.searchQuery);
+      const rawQ = normalizeQuery(args.searchQuery).replace(/^#+/, '');
+      const q = /^(latest|last|recent|all|newest)$/i.test(rawQ) ? '' : rawQ;
+      const qDigits = q.replace(/\D/g, '');
       const status = normalizeQuery(args.statusFilter || 'all');
 
       const matchedSales = (snapshot.sales || []).filter((s) => {
@@ -904,10 +921,12 @@ export function executeToolCall(
         if (status === 'completed' && s.status !== 'completed') return false;
         if (status === 'refunded' && s.status !== 'refunded') return false;
         if (!q) return true;
+        const phoneDigits = (s.customerPhone || '').replace(/\D/g, '');
         return (
           s.invoiceNumber.toLowerCase().includes(q) ||
           s.customerName.toLowerCase().includes(q) ||
           (s.customerPhone || '').toLowerCase().includes(q) ||
+          (qDigits.length >= 4 && phoneDigits.includes(qDigits)) ||
           (s.itemsSummary || []).some(
             (it) =>
               it.productName.toLowerCase().includes(q) ||
@@ -934,6 +953,12 @@ export function executeToolCall(
       const creditTotal = matchedCredits.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
       const netTotal = Math.max(0, grossTotal - creditTotal);
 
+      const topInvoices = matchedSales.slice(0, 25);
+      const relatedCustIds = new Set(topInvoices.map((s) => s.customerId).filter(Boolean));
+      const matchedCustomers = (snapshot.customers || [])
+        .filter((c) => relatedCustIds.has(c.id))
+        .slice(0, 25);
+
       return {
         currency,
         matchedInvoicesCount: matchedSales.length,
@@ -941,7 +966,8 @@ export function executeToolCall(
         creditNotesCount: matchedCredits.length,
         creditNotesDeducted: Number(creditTotal.toFixed(3)),
         netInvoicesTotal: Number(netTotal.toFixed(3)),
-        invoices: matchedSales.slice(0, 25),
+        invoices: topInvoices,
+        matchedCustomers,
         creditNotes: matchedCredits.slice(0, 15),
       };
     }
@@ -1341,7 +1367,7 @@ export function executeToolCall(
     }
 
     case 'prepare_single_invoice_pdf': {
-      const q = normalizeQuery(args.invoiceNumber);
+      const q = normalizeQuery(args.invoiceNumber).replace(/^#+/, '');
       const found =
         (snapshot.sales || []).find((s) => s.invoiceNumber.toLowerCase() === q) ||
         (snapshot.sales || []).find((s) => s.invoiceNumber.toLowerCase().includes(q));
@@ -1459,6 +1485,7 @@ export function buildAskQuickBillSystemInstruction(snapshot: AskQuickBillShopSna
     '',
     'OPERATIONAL & PDF RULES:',
     '- Net sales for a date/period ALWAYS equal Gross Invoices Total minus Credit Notes Deducted on that date/period.',
+    '- INVOICE DETAILS & CUSTOMER NAME RULE (CRITICAL): Whenever asked for details of a sale or invoice (including the most recent sale), ALWAYS call `query_invoices` and include the exact `customerName` (and `customerPhone` if present), `invoiceNumber`, date/time, items, payment method, paid amount, due amount, and grand total. If the customer record on the invoice is `Walk-in Customer`, explicitly state `Walk-in Customer`—never say you could not find the customer name.',
     '- When the user asks to prepare/ready/download a date-based invoice PDF (Detailed PDF or Sales VAT PDF) or a single invoice PDF, ALWAYS call prepare_invoices_pdf or prepare_single_invoice_pdf so the ready PDF download card appears immediately.',
     '- When the user asks to open a module or start a new sale/quick sale/purchase, call navigate_app_section.',
   ].join('\n');
@@ -1554,11 +1581,32 @@ export function sanitizeAskQuickBillAnswerText(
   const adminName = String(snapshot.shopMeta.shopAdminName || '');
   const allowRaselBecauseRealShopAdmin = /rasel|রাসেল/i.test(adminName);
   if (!allowRaselBecauseRealShopAdmin) {
-    text = text
-      .replace(/রাসেল\s*ভাই[!,.\s]*/g, '')
-      .replace(/রাসেল/g, '')
-      .replace(/\bRasel\s*Bhai\b[!,.\s]*/gi, '')
-      .replace(/\bRasel\b/gi, '');
+    const hasRaselInShopRecords =
+      (snapshot.customers || []).some((c) => /rasel|রাসেল/i.test(c.name || '')) ||
+      (snapshot.sales || []).some((s) => /rasel|রাসেল/i.test(s.customerName || '')) ||
+      (snapshot.repairs || []).some((r) => /rasel|রাসেল/i.test(r.customerName || '')) ||
+      (snapshot.suppliers || []).some(
+        (sp) => /rasel|রাসেল/i.test(sp.companyName || '') || /rasel|রাসেল/i.test(sp.contactPerson || '')
+      ) ||
+      (snapshot.salesmen || []).some((sm) => /rasel|রাসেল/i.test(sm.name || '')) ||
+      (snapshot.creditNotes || []).some((cn) => /rasel|রাসেল/i.test(cn.customerName || '')) ||
+      (snapshot.payments || []).some((p) => /rasel|রাসেল/i.test(p.partyName || '')) ||
+      (snapshot.warranties || []).some((w) => /rasel|রাসেল/i.test(w.customerName || ''));
+
+    if (hasRaselInShopRecords) {
+      // Preserve real customer/party names in invoice details while still blocking user-addressing as Super Admin
+      text = text
+        .replace(/(?:প্রিয়|হ্যালো|হাই|আসসালামু\s+আলাইকুম|জি|বলুন\s+তো)[,:\s]+রাসেল\s*(?:ভাই)?[!,.\s]*/g, '')
+        .replace(/রাসেল\s*ভাই[!,.\s]*/g, '')
+        .replace(/\b(?:hello|hi|hey|dear|welcome|mr\.?|bhai)[,:\s]+rasel(?:\s+bhai)?[!,.\s]*/gi, '')
+        .replace(/\bRasel\s*Bhai\b[!,.\s]*/gi, '');
+    } else {
+      text = text
+        .replace(/রাসেল\s*ভাই[!,.\s]*/g, '')
+        .replace(/রাসেল/g, '')
+        .replace(/\bRasel\s*Bhai\b[!,.\s]*/gi, '')
+        .replace(/\bRasel\b/gi, '');
+    }
   }
 
   return text.trim();

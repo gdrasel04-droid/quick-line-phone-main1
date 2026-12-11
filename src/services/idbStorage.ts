@@ -569,22 +569,35 @@ class IndexedDBStorageManager {
     return all.filter((item) => item && typeof item.key === 'string' && item.key.startsWith('watermark_'));
   }
 
-  public async getCachedShard(docId: string): Promise<Record<string, any> | null> {
+  public async getCachedShard(
+    docId: string,
+    expectedChecksum?: string
+  ): Promise<Record<string, any> | null> {
     const database = await this.openDatabase();
     if (!database) return null;
     const rec = await this.getFromStore<{
       key: string;
       docId: string;
       shopScope: string;
+      checksum?: string;
       collections: Record<string, any>;
     }>(database, IDB_STORES.SYNC_META, `shard_cache_${docId}`);
-    return rec?.collections || null;
+    if (!rec?.collections) return null;
+    if (expectedChecksum) {
+      if (rec.checksum) {
+        if (rec.checksum !== expectedChecksum) return null;
+      } else if (!docId.endsWith(`_${expectedChecksum}`)) {
+        return null;
+      }
+    }
+    return rec.collections;
   }
 
   public async saveCachedShard(
     shopScope: string,
     docId: string,
-    collections: Record<string, any>
+    collections: Record<string, any>,
+    checksum?: string
   ): Promise<boolean> {
     const database = await this.openDatabase();
     if (!database) return false;
@@ -592,6 +605,7 @@ class IndexedDBStorageManager {
       key: `shard_cache_${docId}`,
       docId,
       shopScope,
+      ...(checksum ? { checksum } : {}),
       collections,
       cachedAt: new Date().toISOString(),
     });

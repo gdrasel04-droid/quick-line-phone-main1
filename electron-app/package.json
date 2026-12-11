@@ -1,6 +1,6 @@
 {
   "name": "quick-bill-desktop",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "QUICK BILL Desktop POS — Silent Dual Printing, WhatsApp QR & Background Email",
   "main": "main.cjs",
   "author": "QUICK BILL",

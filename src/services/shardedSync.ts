@@ -2,9 +2,9 @@ import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
 export const FIRESTORE_HARD_DOC_LIMIT_BYTES = 1_048_576;
 // Target ~700 KB payload envelope ceiling for single config/settings objects while keeping
-// array entity shards compact (~100 KB) so daily POS sales minimize shard writes and avoid churn.
+// array entity shards compact (~12 KB) so daily POS sales minimize Firestore Enterprise KiB write units.
 export const TARGET_SHARD_MAX_BYTES = 700_000;
-export const ARRAY_SHARD_TARGET_BYTES = 100_000;
+export const ARRAY_SHARD_TARGET_BYTES = 12_000;
 export const SHARD_SCHEMA_VERSION = 2;
 
 export interface ShardMetaEntry {
@@ -268,6 +268,8 @@ const CHRONOLOGICAL_APPEND_COLLECTIONS = new Set<string>([
   'repairs',
   'repair_parts',
   'warranty_replacements',
+  'consignment_stocks',
+  'consignment_batches',
   'consignment_sales',
   'consignment_settlements',
   'consignment_logs',
@@ -281,20 +283,31 @@ const CHRONOLOGICAL_APPEND_COLLECTIONS = new Set<string>([
   'staff_commission_payments',
   'staff_commission_adjustments',
   'deleted_markers',
+  'products',
+  'customers',
+  'product_imei',
+  'accessories',
+  'suppliers',
+  'customer_advances',
+  'supplier_advances',
+  'heldCarts',
+  'bank_accounts',
+  'cheques',
+  'godowns',
+  'stock_transfers',
 ]);
 
 function buildSafeShardDocId(
   cleanScope: string,
   groupKey: string,
-  partIndex: number,
-  checksum: string
+  partIndex: number
 ): string {
   const safeGroup = groupKey.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 24);
-  const raw = `shard_v4_${cleanScope}_${safeGroup}_p${partIndex}_${checksum}`;
+  const raw = `shard_v4_${cleanScope}_${safeGroup}_p${partIndex}`;
   if (raw.length <= 120) return raw;
   const trimmedScope = cleanScope.slice(0, 24);
   const trimmedGroup = safeGroup.slice(0, 16);
-  return `shard_v4_${trimmedScope}_${trimmedGroup}_p${partIndex}_${checksum}`;
+  return `shard_v4_${trimmedScope}_${trimmedGroup}_p${partIndex}`;
 }
 
 function makeShardRecord(
@@ -325,7 +338,7 @@ function makeShardRecord(
     }
   }
   const checksum = computeShortChecksum(canonicalForChecksum);
-  const docId = buildSafeShardDocId(cleanScope, groupKey, partIndex, checksum);
+  const docId = buildSafeShardDocId(cleanScope, groupKey, partIndex);
   const envelopeEstimate = estimateFirestoreDocBytes(
     {
       id: docId,

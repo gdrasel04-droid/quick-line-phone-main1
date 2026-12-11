@@ -169,11 +169,12 @@ class SyncService {
   private primedManifestScopes: Set<string> = new Set();
   private cachedOwnerIdByDoc: Map<string, string> = new Map();
   private remoteManifestShardIdsByScope: Map<string, Set<string>> = new Map();
+  private remoteManifestShardChecksumsByScope: Map<string, Map<string, string>> = new Map();
   private manifestExistsByScope: Map<string, boolean> = new Map();
   private lastSyncedRevisionByScope: Map<string, number> = new Map();
   private lastPulledManifestSigByScope: Map<string, string> = new Map();
   private lastHandledStorageRevision: number = 0;
-  private inMemoryShardCache: Map<string, Record<string, any>> = new Map();
+  private inMemoryShardCache: Map<string, { checksum?: string; collections: Record<string, any> }> = new Map();
   private lastBootUid: string | null = null;
   private syncCoordChannel: BroadcastChannel | null = null;
   private circuitBreakerState: SyncCircuitBreakerState | null = null;
@@ -646,7 +647,8 @@ class SyncService {
     shardIds: Set<string>,
     manifestExists: boolean,
     revision?: number,
-    pulledManifestSig?: string
+    pulledManifestSig?: string,
+    shardChecksums?: Map<string, string>
   ) {
     try {
       if (typeof localStorage === 'undefined') return;
@@ -654,8 +656,17 @@ class SyncService {
       const map = raw ? JSON.parse(raw) : {};
       const safeMap = map && typeof map === 'object' ? map : {};
       const prevEntry = safeMap[cleanScope] && typeof safeMap[cleanScope] === 'object' ? safeMap[cleanScope] : {};
+      const resolvedChecksums =
+        shardChecksums || this.remoteManifestShardChecksumsByScope.get(cleanScope);
+      const checksumObj =
+        resolvedChecksums && resolvedChecksums.size > 0
+          ? Object.fromEntries(resolvedChecksums.entries())
+          : prevEntry.shardChecksums && typeof prevEntry.shardChecksums === 'object'
+          ? prevEntry.shardChecksums
+          : {};
       safeMap[cleanScope] = {
         shardIds: Array.from(shardIds),
+        shardChecksums: checksumObj,
         manifestExists,
         revision: Number(revision ?? this.lastSyncedRevisionByScope.get(cleanScope) ?? 0),
         pulledSig: pulledManifestSig ?? this.lastPulledManifestSigByScope.get(cleanScope) ?? prevEntry.pulledSig ?? '',
@@ -675,6 +686,17 @@ class SyncService {
       for (const [scope, entry] of Object.entries<any>(parsed)) {
         if (entry && Array.isArray(entry.shardIds) && entry.shardIds.length > 0) {
           this.remoteManifestShardIdsByScope.set(scope, new Set(entry.shardIds.filter(Boolean)));
+        }
+        if (entry && entry.shardChecksums && typeof entry.shardChecksums === 'object') {
+          const checksumMap = new Map<string, string>();
+          for (const [docId, cs] of Object.entries<any>(entry.shardChecksums)) {
+            if (docId && typeof cs === 'string' && cs) {
+              checksumMap.set(docId, cs);
+            }
+          }
+          if (checksumMap.size > 0) {
+            this.remoteManifestShardChecksumsByScope.set(scope, checksumMap);
+          }
         }
         if (entry && typeof entry.manifestExists === 'boolean') {
           this.manifestExistsByScope.set(scope, entry.manifestExists);
@@ -721,6 +743,7 @@ class SyncService {
       this.largestShardBytes = 0;
       this.migratedLegacySnapshot = false;
       this.remoteManifestShardIdsByScope.clear();
+      this.remoteManifestShardChecksumsByScope.clear();
       this.manifestExistsByScope.clear();
       this.lastSyncedRevisionByScope.clear();
     } else {
@@ -1209,11 +1232,24 @@ class SyncService {
       for (const w of watermarks) {
         if (!w?.shopId) continue;
         const wClean = cleanSyncScopeId(w.shopId);
-        if (Array.isArray(w.shardsMeta) && w.shardsMeta.length > 0 && !this.remoteManifestShardIdsByScope.has(wClean)) {
-          const idSet = new Set(w.shardsMeta.map((s) => s.docId).filter(Boolean));
-          if (idSet.size > 0) {
-            this.remoteManifestShardIdsByScope.set(wClean, idSet);
-            this.manifestExistsByScope.set(wClean, true);
+        if (Array.isArray(w.shardsMeta) && w.shardsMeta.length > 0) {
+          if (!this.remoteManifestShardIdsByScope.has(wClean)) {
+            const idSet = new Set(w.shardsMeta.map((s) => s.docId).filter(Boolean));
+            if (idSet.size > 0) {
+              this.remoteManifestShardIdsByScope.set(wClean, idSet);
+              this.manifestExistsByScope.set(wClean, true);
+            }
+          }
+          if (!this.remoteManifestShardChecksumsByScope.has(wClean)) {
+            const csMap = new Map<string, string>();
+            for (const s of w.shardsMeta) {
+              if (s?.docId && s?.checksum) {
+                csMap.set(s.docId, s.checksum);
+              }
+            }
+            if (csMap.size > 0) {
+              this.remoteManifestShardChecksumsByScope.set(wClean, csMap);
+            }
           }
         }
         if (typeof w.lastSyncedRevision === 'number' && w.lastSyncedRevision > 0) {
@@ -1453,8 +1489,14 @@ class SyncService {
 
     const shardsMeta: ShardMetaEntry[] = payload.shardsMeta;
     const remoteShardIdSet = new Set(shardsMeta.map((s) => s.docId).filter(Boolean));
+    const remoteShardChecksums = new Map<string, string>();
+    for (const s of shardsMeta) {
+      if (s?.docId && s?.checksum) {
+        remoteShardChecksums.set(s.docId, s.checksum);
+      }
+    }
     const manifestSig = `${Number(payload.revision) || 0}:${shardsMeta
-      .map((s) => s.docId)
+      .map((s) => `${s.docId}:${s.checksum || ''}`)
       .filter(Boolean)
       .join(',')}`;
     const alreadySyncedExactManifest =
@@ -1463,8 +1505,9 @@ class SyncService {
       (typeof localStorage === 'undefined' || Boolean(localStorage.getItem('quickline_phone_db_v1')));
 
     this.remoteManifestShardIdsByScope.set(cleanScope, remoteShardIdSet);
+    this.remoteManifestShardChecksumsByScope.set(cleanScope, remoteShardChecksums);
     this.manifestExistsByScope.set(cleanScope, true);
-    this.persistSyncedShardIds(cleanScope, remoteShardIdSet, true, undefined, manifestSig);
+    this.persistSyncedShardIds(cleanScope, remoteShardIdSet, true, undefined, manifestSig, remoteShardChecksums);
 
     if (manifestData.ownerId) {
       this.cachedOwnerIdByDoc.set(getManifestDocId(targetScopeId), manifestData.ownerId);
@@ -1491,14 +1534,22 @@ class SyncService {
     for (const meta of shardsMeta) {
       if (!meta?.docId) continue;
       const memHit = this.inMemoryShardCache.get(meta.docId);
-      if (memHit) {
-        shardPayloads.push(memHit);
+      const memMatches =
+        memHit &&
+        (!meta.checksum ||
+          memHit.checksum === meta.checksum ||
+          (!memHit.checksum && meta.docId.endsWith(`_${meta.checksum}`)));
+      if (memMatches && memHit) {
+        shardPayloads.push(memHit.collections);
         this.skippedRedundantReads += 1;
         continue;
       }
-      const idbHit = await idbStorage.getCachedShard(meta.docId);
+      const idbHit = await idbStorage.getCachedShard(meta.docId, meta.checksum);
       if (idbHit) {
-        this.inMemoryShardCache.set(meta.docId, idbHit);
+        this.inMemoryShardCache.set(meta.docId, {
+          checksum: meta.checksum,
+          collections: idbHit,
+        });
         shardPayloads.push(idbHit);
         this.skippedRedundantReads += 1;
         continue;
@@ -1530,8 +1581,12 @@ class SyncService {
         const sData = entry.snap.exists() ? entry.snap.data() : null;
         const collections = sData?.payload?.collections;
         if (collections && typeof collections === 'object') {
-          this.inMemoryShardCache.set(entry.meta.docId, collections);
-          void idbStorage.saveCachedShard(cleanScope, entry.meta.docId, collections);
+          const resolvedChecksum = entry.meta.checksum || sData?.payload?.checksum;
+          this.inMemoryShardCache.set(entry.meta.docId, {
+            checksum: resolvedChecksum,
+            collections,
+          });
+          void idbStorage.saveCachedShard(cleanScope, entry.meta.docId, collections, resolvedChecksum);
           shardPayloads.push(collections);
         }
       }
@@ -1573,7 +1628,7 @@ class SyncService {
     });
 
     this.lastPulledManifestSigByScope.set(cleanScope, manifestSig);
-    this.persistSyncedShardIds(cleanScope, remoteShardIdSet, true, undefined, manifestSig);
+    this.persistSyncedShardIds(cleanScope, remoteShardIdSet, true, undefined, manifestSig, remoteShardChecksums);
 
     this.isMergingFromCloud = true;
     try {
@@ -1654,14 +1709,22 @@ class SyncService {
     }
 
     let previousRemoteShardIds = this.remoteManifestShardIdsByScope.get(cleanScope);
-    if (!previousRemoteShardIds) {
+    let previousRemoteChecksums = this.remoteManifestShardChecksumsByScope.get(cleanScope);
+    if (!previousRemoteShardIds || !previousRemoteChecksums || previousRemoteChecksums.size === 0) {
       const watermark = await idbStorage.getSyncWatermark(cleanScope).catch(() => null);
       if (watermark && Array.isArray(watermark.shardsMeta) && watermark.shardsMeta.length > 0) {
         previousRemoteShardIds = new Set(watermark.shardsMeta.map((s) => s.docId).filter(Boolean));
+        previousRemoteChecksums = new Map<string, string>();
+        for (const s of watermark.shardsMeta) {
+          if (s?.docId && s?.checksum) {
+            previousRemoteChecksums.set(s.docId, s.checksum);
+          }
+        }
         this.remoteManifestShardIdsByScope.set(cleanScope, previousRemoteShardIds);
+        this.remoteManifestShardChecksumsByScope.set(cleanScope, previousRemoteChecksums);
         this.manifestExistsByScope.set(cleanScope, true);
       } else {
-        // One lightweight manifest lookup prevents blind 14-shard rewrites when RAM metadata was cleared
+        // One lightweight manifest lookup prevents blind shard rewrites when RAM metadata was cleared
         try {
           const existingManifestSnap = await getDoc(doc(db, 'store_sync', manifestDocId));
           this.sessionCloudReads += 1;
@@ -1673,9 +1736,25 @@ class SyncService {
               ? mPayload.shardsMeta.map((s: any) => s?.docId).filter(Boolean)
               : [];
             previousRemoteShardIds = new Set(ids);
+            previousRemoteChecksums = new Map<string, string>();
+            if (Array.isArray(mPayload?.shardsMeta)) {
+              for (const s of mPayload.shardsMeta) {
+                if (s?.docId && s?.checksum) {
+                  previousRemoteChecksums.set(s.docId, s.checksum);
+                }
+              }
+            }
             this.remoteManifestShardIdsByScope.set(cleanScope, previousRemoteShardIds);
+            this.remoteManifestShardChecksumsByScope.set(cleanScope, previousRemoteChecksums);
             this.manifestExistsByScope.set(cleanScope, true);
-            this.persistSyncedShardIds(cleanScope, previousRemoteShardIds, true);
+            this.persistSyncedShardIds(
+              cleanScope,
+              previousRemoteShardIds,
+              true,
+              undefined,
+              undefined,
+              previousRemoteChecksums
+            );
           } else {
             this.manifestExistsByScope.set(cleanScope, false);
           }
@@ -1688,20 +1767,33 @@ class SyncService {
       }
     }
 
-    const shardsToWrite = previousRemoteShardIds
-      ? plan.shards.filter((s) => !previousRemoteShardIds!.has(s.docId))
-      : plan.shards;
+    const shardsToWrite =
+      previousRemoteShardIds && previousRemoteChecksums && previousRemoteChecksums.size > 0
+        ? plan.shards.filter((s) => previousRemoteChecksums!.get(s.docId) !== s.checksum)
+        : plan.shards;
 
     const manifestAlreadyKnown = this.manifestExistsByScope.get(cleanScope) === true;
     const sameShardsAsRemote =
       Boolean(previousRemoteShardIds) &&
+      Boolean(previousRemoteChecksums && previousRemoteChecksums.size > 0) &&
       shardsToWrite.length === 0 &&
       previousRemoteShardIds!.size === plan.shards.length &&
-      plan.shards.every((s) => previousRemoteShardIds!.has(s.docId));
+      plan.shards.every(
+        (s) =>
+          previousRemoteShardIds!.has(s.docId) &&
+          previousRemoteChecksums!.get(s.docId) === s.checksum
+      );
 
     if (sameShardsAsRemote && manifestAlreadyKnown) {
       this.lastSyncedRevisionByScope.set(cleanScope, revision);
-      this.persistSyncedShardIds(cleanScope, previousRemoteShardIds!, true, revision);
+      this.persistSyncedShardIds(
+        cleanScope,
+        previousRemoteShardIds!,
+        true,
+        revision,
+        undefined,
+        previousRemoteChecksums
+      );
       return {
         shardsCount: plan.totalShards,
         maxShardBytes: plan.maxShardEstimatedBytes,
@@ -1709,8 +1801,11 @@ class SyncService {
     }
 
     const committedShardIds = new Set<string>(previousRemoteShardIds ? Array.from(previousRemoteShardIds) : []);
+    const committedChecksums = new Map<string, string>(
+      previousRemoteChecksums ? Array.from(previousRemoteChecksums.entries()) : []
+    );
 
-    // Step 1: Write all new/changed shards BEFORE updating manifest, persisting progress incrementally
+    // Step 1: Write ONLY changed/new shards IN PLACE BEFORE updating manifest, persisting progress incrementally
     for (let i = 0; i < shardsToWrite.length; i += SHARD_WRITE_CONCURRENCY) {
       if (this.isCircuitBreakerOpen() || wasQuotaErrorObservedRecently(120_000)) {
         throw new Error(getLastQuotaObservedMessage() || 'Aborted sharded push because Sync Circuit Breaker activated.');
@@ -1752,15 +1847,22 @@ class SyncService {
             this.sessionCloudWrites += 1;
             this.recordAutoSyncWriteBytes(verifiedBytes);
             committedShardIds.add(shard.docId);
+            committedChecksums.set(shard.docId, shard.checksum);
             this.remoteManifestShardIdsByScope.set(cleanScope, new Set(committedShardIds));
+            this.remoteManifestShardChecksumsByScope.set(cleanScope, new Map(committedChecksums));
             this.persistSyncedShardIds(
               cleanScope,
               committedShardIds,
               this.manifestExistsByScope.get(cleanScope) === true,
-              this.lastSyncedRevisionByScope.get(cleanScope)
+              this.lastSyncedRevisionByScope.get(cleanScope),
+              undefined,
+              committedChecksums
             );
-            this.inMemoryShardCache.set(shard.docId, shard.collections);
-            void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections);
+            this.inMemoryShardCache.set(shard.docId, {
+              checksum: shard.checksum,
+              collections: shard.collections,
+            });
+            void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections, shard.checksum);
           } catch (err) {
             const classified = this.classifySyncFailure(err);
             if (classified.immediateTrip || classified.reason === 'timeout') {
@@ -1774,9 +1876,13 @@ class SyncService {
 
     // Cache skipped unchanged shard collections locally too
     for (const shard of plan.shards) {
-      if (!this.inMemoryShardCache.has(shard.docId)) {
-        this.inMemoryShardCache.set(shard.docId, shard.collections);
-        void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections);
+      const mem = this.inMemoryShardCache.get(shard.docId);
+      if (!mem || mem.checksum !== shard.checksum) {
+        this.inMemoryShardCache.set(shard.docId, {
+          checksum: shard.checksum,
+          collections: shard.collections,
+        });
+        void idbStorage.saveCachedShard(cleanScope, shard.docId, shard.collections, shard.checksum);
       }
     }
 
@@ -1871,12 +1977,18 @@ class SyncService {
       }
     }
 
-    const pushedManifestSig = `${revision}:${plan.shards.map((s) => s.docId).join(',')}`;
+    const pushedManifestSig = `${revision}:${plan.shards
+      .map((s) => `${s.docId}:${s.checksum}`)
+      .join(',')}`;
+    const activeChecksums = new Map<string, string>(
+      plan.shards.map((s) => [s.docId, s.checksum])
+    );
     this.remoteManifestShardIdsByScope.set(cleanScope, activeSet);
+    this.remoteManifestShardChecksumsByScope.set(cleanScope, activeChecksums);
     this.manifestExistsByScope.set(cleanScope, true);
     this.lastSyncedRevisionByScope.set(cleanScope, revision);
     this.lastPulledManifestSigByScope.set(cleanScope, pushedManifestSig);
-    this.persistSyncedShardIds(cleanScope, activeSet, true, revision, pushedManifestSig);
+    this.persistSyncedShardIds(cleanScope, activeSet, true, revision, pushedManifestSig, activeChecksums);
     void idbStorage.pruneCachedShardsForScope(cleanScope, activeSet);
 
     await idbStorage.saveSyncWatermark({
@@ -2216,37 +2328,43 @@ class SyncService {
   ) {
     if (storage.shouldSuppressSyncEnqueue()) return;
     this.hasPendingChanges = true;
+    const mutatedShops = storage.consumeMutatedShopScopes();
     const activeShopId = storage.getActiveShopId() || 'branch_1';
-    const cleanScope = cleanSyncScopeId(activeShopId);
+    const targetShopsToQueue =
+      cleanSyncScopeId(activeShopId) === 'all' && mutatedShops.length > 0
+        ? mutatedShops
+        : [activeShopId];
     const revision = storage.getLocalRevision();
     const nowIso = new Date().toISOString();
-    // Single coalesced queue operation per shop scope so multiple mutations don't bloat the queue (1 -> 2 -> 4)
-    const opId = `pending_scope_${cleanScope}`;
 
-    this.pendingQueueCount = Math.max(1, this.pendingQueueCount);
+    this.pendingQueueCount = Math.max(targetShopsToQueue.length, this.pendingQueueCount);
     try {
       localStorage.setItem('quickline_pending_sync_v1', 'true');
     } catch {}
     this.notify();
 
     // Persist operation durably in IndexedDB sync_queue so it survives full app restart offline
-    void idbStorage
-      .enqueueSyncOperation({
-        id: opId,
-        shopId: activeShopId,
-        actionType,
-        summary,
-        revision,
-        queuedAt: nowIso,
-        updatedAt: nowIso,
-        attempts: 0,
-        status: 'pending',
+    void Promise.all(
+      targetShopsToQueue.map((shopScope) => {
+        const cleanScope = cleanSyncScopeId(shopScope);
+        const opId = `pending_scope_${cleanScope}`;
+        return idbStorage.enqueueSyncOperation({
+          id: opId,
+          shopId: shopScope,
+          actionType,
+          summary,
+          revision,
+          queuedAt: nowIso,
+          updatedAt: nowIso,
+          attempts: 0,
+          status: 'pending',
+        });
       })
-      .then(async () => {
-        const queued = await idbStorage.getPendingSyncQueue();
-        this.pendingQueueCount = queued.length + getPendingPublicInvoiceCountSync();
-        this.notify();
-      });
+    ).then(async () => {
+      const queued = await idbStorage.getPendingSyncQueue();
+      this.pendingQueueCount = queued.length + getPendingPublicInvoiceCountSync();
+      this.notify();
+    });
 
     if (this.isOnline && !this.isCircuitBreakerOpen()) {
       this.triggerSync(actionType === 'deletion' ? 10_000 : AUTO_BATCH_DEBOUNCE_MS);
@@ -2589,12 +2707,12 @@ class SyncService {
       const registeredShops = storage.getAllShopsRaw();
       const hasExplicitGlobalQueueOp = queuedBeforeSync.some((q) => {
         const sc = cleanSyncScopeId(q.shopId || '');
-        return sc === 'all' || q.actionType === 'deletion';
+        return sc === 'all' || q.actionType === 'deletion' || q.actionType === 'full_sync';
       });
       const shouldPushGlobalScope =
         isSuper &&
         (hasExplicitGlobalQueueOp ||
-          cleanShopId === 'all' ||
+          this.manifestExistsByScope.get('all') !== true ||
           (manualUserTrigger && registeredShops.length > 1));
       const hasAnyDataOrChanges =
         hadPendingChanges ||
@@ -2620,7 +2738,7 @@ class SyncService {
             pendingShopIds.add(activeShopId);
           }
         }
-        if (pendingShopIds.size === 0 && cleanShopId === 'all' && manualUserTrigger && registeredShops.length > 0) {
+        if (pendingShopIds.size === 0 && cleanShopId === 'all' && (hadPendingChanges || manualUserTrigger) && registeredShops.length > 0) {
           const fallbackShop = storage.resolveNewItemShopId();
           if (fallbackShop && registeredShops.some((b) => b.id === fallbackShop)) {
             pendingShopIds.add(fallbackShop);

@@ -747,7 +747,7 @@ export async function publishPublicInvoiceForSale(params: {
 
     const isKnownNewSale =
       !params.force &&
-      !params.sale.updatedAt &&
+      (!params.sale.updatedAt || params.sale.updatedAt === params.sale.createdAt) &&
       !lastPublishedDigestById.has(receipt.id);
 
     const job = writePublicInvoiceToFirestore(receipt, { isKnownNewSale }).finally(() => {

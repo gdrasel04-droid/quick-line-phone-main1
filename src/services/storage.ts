@@ -2362,6 +2362,8 @@ export class StorageRepository {
   private invoiceAcquireLocks: Map<string, Promise<void>> = new Map();
   private pendingFreshRebuildIdbWipe: boolean = false;
   private freshRebuildCutoverPerformed: boolean = false;
+  private pendingMutatedShopScopes: Set<string> = new Set();
+  private activeScopedMutationShopId: string | null = null;
   private resolveIdbReady: (() => void) | null = null;
   private idbReadyPromise: Promise<void>;
 
@@ -2633,6 +2635,22 @@ export class StorageRepository {
 
   public shouldSuppressSyncEnqueue(): boolean {
     return this.internalHydrationActive || this.suppressNextSyncEnqueue;
+  }
+
+  public recordMutatedShopScope(shopId?: string): void {
+    const clean = (shopId || '').trim();
+    if (clean && clean !== 'all') {
+      this.pendingMutatedShopScopes.add(clean);
+    }
+  }
+
+  public consumeMutatedShopScopes(): string[] {
+    const set = new Set<string>(this.pendingMutatedShopScopes);
+    if (this.activeScopedMutationShopId && this.activeScopedMutationShopId !== 'all') {
+      set.add(this.activeScopedMutationShopId);
+    }
+    this.pendingMutatedShopScopes.clear();
+    return Array.from(set);
   }
 
   public runWithInternalHydration<T>(fn: () => T): T {
@@ -9677,6 +9695,11 @@ export class StorageRepository {
       notes: finalNotes,
     };
 
+    const prevScopedMutationShopId = this.activeScopedMutationShopId;
+    if (resolvedSaleShopId && resolvedSaleShopId !== 'all') {
+      this.activeScopedMutationShopId = resolvedSaleShopId;
+    }
+    try {
     // 3. INVENTORY DEDUCTION & STOCK MOVEMENT TRACEABILITY
     let updatedConsignmentCostTotal = 0;
     newSale.items.forEach((item, itemIdx) => {
@@ -10011,9 +10034,13 @@ export class StorageRepository {
 
     this.state.sales = [newSale, ...this.state.sales];
     this.reconcileCustomerDues();
+    this.recordMutatedShopScope(resolvedSaleShopId);
     this.persist();
     this.publishSalePublicInvoice(newSale);
     return newSale;
+    } finally {
+      this.activeScopedMutationShopId = prevScopedMutationShopId;
+    }
   }
 
   public publishSalePublicInvoice(sale: Sale, force: boolean = false): void {
