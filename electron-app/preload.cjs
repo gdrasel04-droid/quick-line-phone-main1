@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   whatsappGetStatus: (shopId) => ipcRenderer.invoke('whatsapp:get-status', { shopId }),
   whatsappDisconnect: (shopId) => ipcRenderer.invoke('whatsapp:disconnect', { shopId }),
   whatsappSendPng: (payload) => ipcRenderer.invoke('whatsapp:send-png', payload),
+  whatsappSendPdf: (payload) => ipcRenderer.invoke('whatsapp:send-pdf', payload),
   onWhatsappEvent: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, data) => callback(data);

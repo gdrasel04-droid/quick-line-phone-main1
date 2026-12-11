@@ -1328,7 +1328,7 @@ class SyncService {
    */
   public async fetchShopFromCloud(
     shopId: string,
-    options?: { fromServer?: boolean; force?: boolean }
+    options?: { fromServer?: boolean; force?: boolean; purgeIfMissing?: boolean }
   ): Promise<ShopBranch | null> {
     if (!shopId || shopId === 'all') return null;
     if (this.isCircuitBreakerOpen()) {
@@ -1356,9 +1356,11 @@ class SyncService {
         await this.verifyServerClock();
         const shopRef = doc(db, 'shops', shopId);
         let snap;
+        let confirmedFromServer = false;
         if (options?.fromServer && (typeof navigator === 'undefined' || navigator.onLine)) {
           try {
             snap = await getDocFromServer(shopRef);
+            confirmedFromServer = true;
           } catch {
             snap = await getDoc(shopRef);
           }
@@ -1368,6 +1370,14 @@ class SyncService {
         this.sessionCloudReads += 1;
         this.lastShopFetchAtMs.set(shopId, Date.now());
         if (!snap.exists()) {
+          if (
+            options?.purgeIfMissing &&
+            shopId !== 'branch_1' &&
+            (confirmedFromServer || !snap.metadata?.fromCache)
+          ) {
+            storage.handleRemoteShopDeleted(shopId);
+            return null;
+          }
           return storage.getAllShopsRaw().find((s) => s.id === shopId) || null;
         }
         const data = snap.data() as Partial<ShopBranch>;
@@ -1939,7 +1949,23 @@ class SyncService {
           (snap) => {
             this.sessionCloudReads += 1;
             this.lastShopFetchAtMs.set(activeShopId, Date.now());
-            if (!snap.exists()) return;
+            const fromCache = Boolean(snap.metadata?.fromCache);
+            if (!snap.exists()) {
+              if (!isSuper && activeShopId && activeShopId !== 'branch_1' && !fromCache) {
+                storage.handleRemoteShopDeleted(activeShopId);
+                this.cleanupRealtimeListeners();
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(
+                    new CustomEvent('quickbill-force-revoke-session', {
+                      detail: {
+                        reason: 'Access Denied: This shop has been deleted or removed by the Super Admin.',
+                      },
+                    })
+                  );
+                }
+              }
+              return;
+            }
             const data = snap.data() as Partial<ShopBranch>;
             const prevInfo = storage.getShopLicenseInfo(activeShopId);
             this.isMergingFromCloud = true;
@@ -1953,6 +1979,18 @@ class SyncService {
               // Shop renewed remotely — automatically re-attach business sync listeners
               this.setupRealtimeListeners();
               this.triggerSync(150);
+            } else if (!isSuper && nextInfo.blockReason === 'deactivated') {
+              this.cleanupRealtimeListeners();
+              if (typeof window !== 'undefined') {
+                window.dispatchEvent(
+                  new CustomEvent('quickbill-force-revoke-session', {
+                    detail: {
+                      reason:
+                        'Access Denied: This shop is currently deactivated. Please contact your system administrator.',
+                    },
+                  })
+                );
+              }
             } else if (!isSuper && !prevInfo.isBlocked && nextInfo.isBlocked) {
               // Shop expired/suspended remotely — detach store_sync listeners cleanly
               if (this.unsubscribeSnapshot) {
@@ -1966,7 +2004,8 @@ class SyncService {
           },
           (err) => {
             const classified = this.classifySyncFailure(err);
-            if (classified.immediateTrip) {
+            const activeBlocked = !storage.isSuperAdmin() && Boolean(storage.getBlockedShopLicenseForUser()?.isBlocked);
+            if (classified.immediateTrip && auth.currentUser && !activeBlocked) {
               this.tripCircuitBreaker({
                 reason: classified.reason,
                 errorCode: classified.code,
@@ -2060,7 +2099,8 @@ class SyncService {
         },
         (error) => {
           const classified = this.classifySyncFailure(error);
-          if (classified.immediateTrip) {
+          const activeBlocked = !storage.isSuperAdmin() && Boolean(storage.getBlockedShopLicenseForUser()?.isBlocked);
+          if (classified.immediateTrip && auth.currentUser && !activeBlocked) {
             this.tripCircuitBreaker({
               reason: classified.reason,
               errorCode: classified.code,
@@ -2486,6 +2526,49 @@ class SyncService {
               this.manifestExistsByScope.set('all', false);
             }
           }
+
+          // When Super Admin is actively viewing Global Overview ('all'), pull any unprimed branch manifests
+          // so all shops' sales/repairs/inventory remain visible even though manifest_v4_all stays lean.
+          if (cleanShopId === 'all') {
+            const extraBranches = storage.getAllShopsRaw().filter((b) => b.id && b.id !== 'all');
+            for (const br of extraBranches) {
+              if (this.isCircuitBreakerOpen()) break;
+              const brClean = cleanSyncScopeId(br.id);
+              const brKnownOwner = this.cachedOwnerIdByDoc.get(getManifestDocId(br.id));
+              const brAlreadyPrimed =
+                !forcePull &&
+                this.primedManifestScopes.has(brClean) &&
+                (this.manifestExistsByScope.get(brClean) === false ||
+                  (Boolean(brKnownOwner) && this.remoteManifestShardIdsByScope.has(brClean)));
+              if (brAlreadyPrimed) {
+                this.skippedRedundantReads += 1;
+                continue;
+              }
+              try {
+                const brSnap = await this.withTimeout(
+                  getDoc(doc(db, 'store_sync', getManifestDocId(br.id))),
+                  FIRESTORE_OP_TIMEOUT_MS,
+                  `Branch manifest read (${br.id})`
+                );
+                this.sessionCloudReads += 1;
+                this.primedManifestScopes.add(brClean);
+                if (brSnap.exists()) {
+                  this.manifestExistsByScope.set(brClean, true);
+                  const brData = brSnap.data();
+                  if (brData) {
+                    await this.pullShardsFromManifest(br.id, brData, {
+                      protectLocalSettings: hadPendingChanges,
+                      hasPendingLocalChanges: hadPendingChanges,
+                    });
+                  }
+                } else {
+                  this.manifestExistsByScope.set(brClean, false);
+                }
+              } catch (brErr) {
+                console.warn(`Branch pull skipped for ${br.id}:`, brErr);
+              }
+            }
+          }
         }
       } catch (pullErr: any) {
         pullSuccessful = false;
@@ -2501,19 +2584,24 @@ class SyncService {
         return { success: false, error: 'Sync aborted because Circuit Breaker is active.' };
       }
 
-      // 2. PUSH SHARDED V4 SNAPSHOTS TO FIRESTORE
+      // 2. PUSH SHARDED V4 SNAPSHOTS TO FIRESTORE (STRICT ENTRY-ONLY WRITES)
+      // Never auto-push on boot, login, empty/reset store, or idle visibility changes when no local entry occurred.
       const registeredShops = storage.getAllShopsRaw();
+      const hasExplicitGlobalQueueOp = queuedBeforeSync.some((q) => {
+        const sc = cleanSyncScopeId(q.shopId || '');
+        return sc === 'all' || q.actionType === 'deletion';
+      });
       const shouldPushGlobalScope =
-        isSuper && (registeredShops.length > 1 || cleanShopId === 'all');
+        isSuper &&
+        (hasExplicitGlobalQueueOp ||
+          cleanShopId === 'all' ||
+          (manualUserTrigger && registeredShops.length > 1));
       const hasAnyDataOrChanges =
-        manualUserTrigger ||
         hadPendingChanges ||
-        registeredShops.length > 1 ||
-        storage.getCleanDataVerificationCounts().totalBusinessRecords > 0;
-      const shouldPush =
-        pullSuccessful &&
-        hasAnyDataOrChanges &&
-        (hadPendingChanges || !shopManifestExists || (shouldPushGlobalScope && !globalManifestExists));
+        (manualUserTrigger &&
+          (registeredShops.length > 1 ||
+            storage.getCleanDataVerificationCounts().totalBusinessRecords > 0));
+      const shouldPush = pullSuccessful && hasAnyDataOrChanges && (hadPendingChanges || manualUserTrigger);
 
       if (shouldPush && auth.currentUser) {
         const currentUid = auth.currentUser.uid;
@@ -2532,7 +2620,7 @@ class SyncService {
             pendingShopIds.add(activeShopId);
           }
         }
-        if (pendingShopIds.size === 0 && cleanShopId === 'all' && registeredShops.length > 0) {
+        if (pendingShopIds.size === 0 && cleanShopId === 'all' && manualUserTrigger && registeredShops.length > 0) {
           const fallbackShop = storage.resolveNewItemShopId();
           if (fallbackShop && registeredShops.some((b) => b.id === fallbackShop)) {
             pendingShopIds.add(fallbackShop);
@@ -2555,7 +2643,7 @@ class SyncService {
         // Flush shop queue items immediately before publishing global overview
         await flushClearedQueuedScopes();
 
-        // Publish global consolidated 'all' snapshot ONLY when multiple branches exist or explicitly on 'all' scope
+        // Publish lean shared org/catalog/tombstones 'all' snapshot ONLY when global/multi-shop action occurred
         if (shouldPushGlobalScope) {
           const resolvedGlobalOwner = existingGlobalOwnerId || ownerId;
           await this.pushShardedScope({
@@ -2750,6 +2838,47 @@ class SyncService {
         console.warn('Note deleting legacy shop snapshot doc:', err);
       }
 
+      // Delete all Firestore /users and /custom_roles belonging to this deleted shop
+      // so the shop's Admin and Staff accounts immediately lose cloud authorization across all devices
+      try {
+        const shopUsersQ = query(
+          collection(db, 'users'),
+          where('shopId', '==', shopId),
+          limit(200)
+        );
+        const shopUsersSnap = await getDocs(shopUsersQ);
+        this.sessionCloudReads += Math.max(1, shopUsersSnap.size);
+        for (const uDoc of shopUsersSnap.docs) {
+          const uData = uDoc.data();
+          const uEmail = String(uData?.email || '').trim().toLowerCase();
+          if (uEmail === 'gdrasel04@gmail.com' || uData?.role === 'super_admin') continue;
+          try {
+            await deleteDoc(doc(db, 'users', uDoc.id));
+            this.sessionCloudWrites += 1;
+          } catch {}
+        }
+      } catch (uDelErr) {
+        console.warn('Note deleting cloud users for deleted shop:', uDelErr);
+      }
+
+      try {
+        const shopRolesQ = query(
+          collection(db, 'custom_roles'),
+          where('shopId', '==', shopId),
+          limit(200)
+        );
+        const shopRolesSnap = await getDocs(shopRolesQ);
+        this.sessionCloudReads += Math.max(1, shopRolesSnap.size);
+        for (const rDoc of shopRolesSnap.docs) {
+          try {
+            await deleteDoc(doc(db, 'custom_roles', rDoc.id));
+            this.sessionCloudWrites += 1;
+          } catch {}
+        }
+      } catch (rDelErr) {
+        console.warn('Note deleting cloud custom roles for deleted shop:', rDelErr);
+      }
+
       // Update global consolidated manifest_all via sharded sync
       await this.pushShardedScope({
         targetShopId: 'all',
@@ -2825,6 +2954,9 @@ class SyncService {
         createdAt: String(shop.createdAt || nowIso.split('T')[0]).slice(0, 60),
         updatedAt: nowIso,
       };
+      if (typeof shop.slotNumber === 'number' && shop.slotNumber >= 1 && shop.slotNumber <= 10) {
+        shopPayload.slotNumber = Math.floor(shop.slotNumber);
+      }
       if (shop.phone) shopPayload.phone = String(shop.phone).slice(0, 50);
       if (shop.email) shopPayload.email = String(shop.email).slice(0, 200);
       if (shop.crNumber) shopPayload.crNumber = String(shop.crNumber).slice(0, 50);
@@ -3014,7 +3146,6 @@ class SyncService {
       });
       await setDoc(doc(db, 'subscription_plans', plan.id), cleanPlan);
       this.sessionCloudWrites += 1;
-      this.triggerSync(150);
       return { success: true };
     } catch (err: any) {
       const classified = this.classifySyncFailure(err);
@@ -3042,7 +3173,6 @@ class SyncService {
     try {
       await deleteDoc(doc(db, 'subscription_plans', planId));
       this.sessionCloudWrites += 1;
-      this.triggerSync(150);
       return { success: true };
     } catch (err: any) {
       const classified = this.classifySyncFailure(err);

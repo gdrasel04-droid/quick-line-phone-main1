@@ -21,7 +21,7 @@ import {
   AlertCircle,
   Percent,
 } from 'lucide-react';
-import { Sale, Expense, PurchaseOrder, Customer, Supplier, RepairTicket, Product } from '../../../types';
+import { Sale, Expense, PurchaseOrder, Customer, Supplier, RepairTicket, Product, CreditNote } from '../../../types';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD, getSaleRevenue, getSaleCost } from '../../../services/storage';
 import { formatDateTime12h } from '../../../utils/dateUtils';
@@ -43,6 +43,7 @@ interface PrintReportModalProps {
   repairs: RepairTicket[];
   products: Product[];
   imeiRecords?: any[];
+  creditNotes?: CreditNote[];
 }
 
 export const PrintReportModal: React.FC<PrintReportModalProps> = ({
@@ -62,6 +63,7 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
   repairs,
   products,
   imeiRecords = [],
+  creditNotes = [],
 }) => {
   const { state, storage } = useStorage();
   const canViewCostAndProfit = storage.hasSpecialPermission('viewProfitAndCost');
@@ -92,9 +94,11 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
 
   const reportDocNumber = `REP-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
 
-  // 1. Sales Calculations (excluding refunded/voided invoices)
+  // 1. Sales Calculations (excluding refunded/voided invoices, deducting period credit notes)
   const activeSales = sales.filter((s) => s.status !== 'refunded');
-  const totalRevenue = activeSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  const grossSalesBeforeCredits = activeSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  const totalCreditNotesAmount = (creditNotes || []).reduce((acc, cn) => acc + (Number(cn.amount) || 0), 0);
+  const totalRevenue = Math.max(0, grossSalesBeforeCredits - totalCreditNotesAmount);
   const totalCost = activeSales.reduce((acc, s) => acc + getSaleCost(s), 0);
   const grossProfit = totalRevenue - totalCost;
   const grossMargin = totalRevenue > 0 ? (grossProfit / totalRevenue) * 100 : 0;
@@ -478,12 +482,17 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
               <div className={`grid grid-cols-2 ${canViewCostAndProfit ? 'sm:grid-cols-4' : 'sm:grid-cols-2'} gap-2.5`}>
                 {/* Gross Revenue */}
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <div className="text-[10px] uppercase font-bold text-slate-500">Gross Sales Revenue</div>
+                  <div className="text-[10px] uppercase font-bold text-slate-500">Net Sales Revenue</div>
                   <div className="text-base font-black font-mono text-slate-900 mt-1">
                     {formatBHD(totalRevenue)}
                   </div>
                   <div className="text-[10px] text-slate-500 mt-0.5">
                     {sales.length} orders ({totalItemsSold} pcs)
+                    {totalCreditNotesAmount > 0 && (
+                      <div className="text-[9.5px] font-mono font-bold text-rose-700">
+                        Gross: {formatBHD(grossSalesBeforeCredits)} • CN: -{formatBHD(totalCreditNotesAmount)}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -854,6 +863,28 @@ export const PrintReportModal: React.FC<PrintReportModalProps> = ({
                             {formatBHD(displayedSales.reduce((acc, s) => acc + (s.dueAmount || 0), 0))}
                           </td>
                         </tr>
+                        {creditNotes.length > 0 && (
+                          <>
+                            <tr className="border-t border-rose-200 bg-rose-50/60 text-rose-800 font-bold">
+                              <td colSpan={5} className="py-1 px-1.5">
+                                Less: Credit Notes ({creditNotes.length}) — {creditNotes.map((cn) => `${cn.creditNoteNumber} (${formatBHD(cn.amount)})`).join(', ')}
+                              </td>
+                              <td className="py-1 px-1.5 text-right font-mono">
+                                -{formatBHD(totalCreditNotesAmount)}
+                              </td>
+                              <td colSpan={2} />
+                            </tr>
+                            <tr className="border-t border-slate-400 bg-slate-100 font-black text-slate-950">
+                              <td colSpan={5} className="py-1 px-1.5">
+                                Net Period Sales Total (After Credit Notes):
+                              </td>
+                              <td className="py-1 px-1.5 text-right font-mono">
+                                {formatBHD(Math.max(0, displayedSales.reduce((acc, s) => acc + s.grandTotal, 0) - totalCreditNotesAmount))}
+                              </td>
+                              <td colSpan={2} />
+                            </tr>
+                          </>
+                        )}
                       </tfoot>
                     </table>
                   </div>

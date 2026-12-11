@@ -14,12 +14,14 @@ export interface AppModeConfig {
   readonly superAdminEmail: string;
   readonly singleShopUiConversionEnabled: boolean;
   readonly preparedForSingleShop: boolean;
+  readonly maxExtraShopSlots: number;
 }
 
 export const APP_MODE_CONFIG: AppModeConfig = {
   primaryShopId: 'branch_1',
   primaryShopName: 'Quick Line Phone',
   superAdminEmail: 'gdrasel04@gmail.com',
-  singleShopUiConversionEnabled: true,
-  preparedForSingleShop: true,
+  singleShopUiConversionEnabled: false,
+  preparedForSingleShop: false,
+  maxExtraShopSlots: 10,
 };

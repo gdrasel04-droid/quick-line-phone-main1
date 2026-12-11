@@ -36,6 +36,7 @@ import {
   Barcode,
   Download,
   MessageCircle,
+  Mail,
 } from 'lucide-react';
 import { RepairJob, RepairStatus, RepairPaymentStatus, PaymentMethod, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -45,11 +46,12 @@ import { formatDateTime12h, getCurrentTime12h, splitDateTime12h } from '../../ut
 import { SparePartsCatalogModal } from './components/SparePartsCatalogModal';
 import { isSparePartProduct } from '../Inventory/components/SparePartsView';
 import { ConfirmDeleteModal } from '../../components/common/ConfirmDeleteModal';
+import { SendEmailModal } from '../../components/common/SendEmailModal';
 import {
   executeThermal80mmPrint,
   getThermalDarknessConfig,
 } from '../../utils/thermalPrintService';
-import { getThermalLogoDimensions } from '../../utils/invoicePdfGenerator';
+import { getThermalLogoDimensions, generateInvoicePdfBlob } from '../../utils/invoicePdfGenerator';
 import { executeOneClickWhatsAppSend } from '../../utils/whatsappInvoiceService';
 import { emitWhatsAppToast } from '../../utils/whatsappToast';
 import { isDesktopApp } from '../../services/desktopBridgeService';
@@ -106,12 +108,17 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
   const [repairThermalRoll, setRepairThermalRoll] = useState<'80mm' | '58mm'>('80mm');
   const [repairLogoError, setRepairLogoError] = useState(false);
   const [quickSendingRepairId, setQuickSendingRepairId] = useState<string | null>(null);
+  const [emailRepairJob, setEmailRepairJob] = useState<RepairJob | null>(null);
 
   const handleQuickSentRepair = async (job: RepairJob) => {
     if (quickSendingRepairId) return;
+    const resolvedShopId = job.shopId || state.activeShopId || 'branch_1';
+    if (!storage.hasFeatureAccess('special.auto_backend_whatsapp', resolvedShopId)) {
+      emitWhatsAppToast('error', 'Auto Backend WhatsApp Message is disabled on this shop plan.');
+      return;
+    }
     setQuickSendingRepairId(job.id);
     try {
-      const resolvedShopId = job.shopId || state.activeShopId || 'branch_1';
       const settings = storage.getShopSettings(resolvedShopId);
       const customerInfo =
         state.customers.find(
@@ -136,6 +143,7 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
         paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
         shopId: resolvedShopId,
         silentBackgroundOnly: false,
+        requireBackendSend: true,
       });
       if (res.status === 'sent') {
         emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
@@ -1129,20 +1137,22 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                         <Printer className="w-3.5 h-3.5" />
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => void handleQuickSentRepair(job)}
-                        disabled={quickSendingRepairId === job.id}
-                        className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
-                        title={
-                          job.customerPhone
-                            ? `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp to ${job.customerPhone}`
-                            : `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp`
-                        }
-                      >
-                        <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
-                        <span>{quickSendingRepairId === job.id ? 'Sending...' : 'Quick Sent'}</span>
-                      </button>
+                      {storage.hasFeatureAccess('special.auto_backend_whatsapp', job.shopId || state.activeShopId || 'branch_1') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickSentRepair(job)}
+                          disabled={quickSendingRepairId === job.id}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                          title={
+                            job.customerPhone
+                              ? `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp to ${job.customerPhone}`
+                              : `Send Repair Invoice ${job.ticketNumber} PNG via WhatsApp`
+                          }
+                        >
+                          <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                          <span>{quickSendingRepairId === job.id ? 'Sending...' : 'Quick Sent'}</span>
+                        </button>
+                      )}
 
                       <PortalActionMenu
                         buttonTitle="Repair Actions (Status/Cost, Barcode, Cancel, Delete)"
@@ -1169,6 +1179,15 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                               setTechnicianNotes(job.technicianNotes || '');
                               setStatusUpdateModalOpen(true);
                             },
+                          },
+                          {
+                            id: 'send_email',
+                            label: 'Send Email (PDF)',
+                            sublabel: 'Send Repair PDF via Shop Email',
+                            icon: <Mail className="w-3.5 h-3.5" />,
+                            tone: 'blue',
+                            hidden: !storage.hasFeatureAccess('special.email_message_pdf', job.shopId || state.activeShopId || 'branch_1'),
+                            onClick: () => setEmailRepairJob(job),
                           },
                           {
                             id: 'barcode',
@@ -1479,16 +1498,18 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                 >
                   Cancel
                 </button>
-                <button
-                  type="button"
-                  onClick={() => submitNewTicket({ quickSend: true })}
-                  disabled={Boolean(quickSendingRepairId)}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold shadow-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  title="Save ticket & send customer slip to WhatsApp (shows total only, hides labor)"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>Save &amp; Quick Send</span>
-                </button>
+                {storage.hasFeatureAccess('special.auto_backend_whatsapp', state.activeShopId || 'branch_1') && (
+                  <button
+                    type="button"
+                    onClick={() => submitNewTicket({ quickSend: true })}
+                    disabled={Boolean(quickSendingRepairId)}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold shadow-xs flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Save ticket & send customer slip to WhatsApp (shows total only, hides labor)"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>Save &amp; Quick Send</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
@@ -2644,18 +2665,20 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                           </button>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickSentRepair(activePrintTicket)}
-                          disabled={quickSendingRepairId === activePrintTicket.id}
-                          className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
-                          title="Send Repair Invoice PNG via WhatsApp"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5 fill-current" />
-                          <span>
-                            {quickSendingRepairId === activePrintTicket.id ? 'Sending...' : 'Quick Sent (PNG)'}
-                          </span>
-                        </button>
+                        {storage.hasFeatureAccess('special.auto_backend_whatsapp', activePrintTicket.shopId || state.activeShopId || 'branch_1') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickSentRepair(activePrintTicket)}
+                            disabled={quickSendingRepairId === activePrintTicket.id}
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs cursor-pointer"
+                            title="Send Repair Invoice PNG via WhatsApp"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                            <span>
+                              {quickSendingRepairId === activePrintTicket.id ? 'Sending...' : 'Quick Sent (PNG)'}
+                            </span>
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -2669,6 +2692,24 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
                               : 'Print Slip'}
                           </span>
                         </button>
+
+                        {storage.hasFeatureAccess('special.email_message_pdf', activePrintTicket.shopId || state.activeShopId || 'branch_1') && (
+                          <PortalActionMenu
+                            dark
+                            buttonTitle="More Repair Ticket Actions"
+                            header={{ title: activePrintTicket.ticketNumber }}
+                            items={[
+                              {
+                                id: 'send_email',
+                                label: 'Send Email (PDF)',
+                                sublabel: 'Send Repair PDF via Shop Email',
+                                icon: <Mail className="w-3.5 h-3.5" />,
+                                tone: 'blue',
+                                onClick: () => setEmailRepairJob(activePrintTicket),
+                              },
+                            ]}
+                          />
+                        )}
 
                         <button
                           type="button"
@@ -3823,6 +3864,61 @@ export const RepairsView: React.FC<RepairsViewProps> = ({ onNavigate }) => {
         onCancel={() => setPartToRemove(null)}
         onConfirm={handleConfirmRemovePart}
       />
+
+      {/* Send Email (PDF Attachment) Modal opened from 3-Dot Menu */}
+      {emailRepairJob && (() => {
+        const emailShopId = emailRepairJob.shopId || state.activeShopId || 'branch_1';
+        const emailSettings = storage.getShopSettings(emailShopId);
+        const linkedCustomer =
+          state.customers.find(
+            (c) =>
+              (emailRepairJob.customerId && c.id === emailRepairJob.customerId) ||
+              (emailRepairJob.customerPhone && c.phone === emailRepairJob.customerPhone)
+          ) || null;
+        const rawDt =
+          emailRepairJob.completedDate ||
+          emailRepairJob.receivedDate ||
+          emailRepairJob.createdAt ||
+          new Date().toISOString();
+        const splitDt = splitDateTime12h(rawDt);
+        const payLabel = (emailRepairJob.paymentMethod || 'cash').replace(/_/g, ' ').toUpperCase();
+        const emailShopName = emailSettings.shopName || emailSettings.storeName || 'QUICK BILL';
+        return (
+          <SendEmailModal
+            isOpen={Boolean(emailRepairJob)}
+            onClose={() => setEmailRepairJob(null)}
+            shopId={emailShopId}
+            shopName={emailShopName}
+            shopEmail={emailSettings.email || ''}
+            defaultToEmail={linkedCustomer?.email || ''}
+            recipientLabel="Customer"
+            subject={`Repair Ticket ${emailRepairJob.ticketNumber} — ${emailShopName}`}
+            bodyText={`Dear ${emailRepairJob.customerName},\n\nPlease find attached your Repair Ticket (${emailRepairJob.ticketNumber}).\n\nThank you for your business!\nRegards,\n${emailShopName}`}
+            pdfFilename={`Repair_${emailRepairJob.ticketNumber}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+            generatePdf={() =>
+              generateInvoicePdfBlob({
+                repairTicket: emailRepairJob,
+                settings: emailSettings,
+                customerInfo: linkedCustomer,
+                customers: state.customers,
+                sales: state.sales,
+                salesmen: state.salesmen,
+                format: 'a4',
+                thermalRollWidth: emailSettings.thermalWidth === '58mm' ? '58mm' : '80mm',
+                invoiceDateTime: {
+                  date: splitDt.date || '',
+                  time: splitDt.time || '',
+                  full: formatDateTime12h(rawDt),
+                },
+                paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+              })
+            }
+            onSentSuccess={(toEmail) => {
+              emitWhatsAppToast('success', `Repair PDF sent to ${toEmail}`);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

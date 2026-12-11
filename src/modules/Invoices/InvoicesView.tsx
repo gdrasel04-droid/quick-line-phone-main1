@@ -32,8 +32,11 @@ import {
   MoreVertical,
   RefreshCw,
   Clock,
+  Mail,
+  Send,
+  Loader2,
 } from 'lucide-react';
-import { Sale, SaleItem, PaymentMethod, Customer, Product } from '../../types';
+import { Sale, SaleItem, PaymentMethod, Customer, Product, CreditNote } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { formatBHD, getSaleRevenue, getSaleCost, getSaleProfit, getSaleAttributionDate, getUnifiedSalesAndRepairInvoices } from '../../services/storage';
 import { formatDateTime12h, splitDateTime12h } from '../../utils/dateUtils';
@@ -42,6 +45,7 @@ import { generateSalesVatInvoicesPdfBlob } from '../../utils/vatInvoicePdfGenera
 import { CollectDueModal } from '../PaymentsDue/CollectDueModal';
 import { DetailedInvoiceReportModal } from './components/DetailedInvoiceReportModal';
 import { PortalActionMenu } from '../../components/common/PortalActionMenu';
+import { SendEmailModal } from '../../components/common/SendEmailModal';
 import {
   recalculateSaleItemWithDiscount,
   resolveSaleVatPresentation,
@@ -53,9 +57,11 @@ import {
   normalizeVatRatePercent,
 } from '../../utils/consignmentVat';
 import { buildOriginalInvoiceWarrantyRemarks } from '../../utils/warrantyReplacementService';
-import { executeOneClickWhatsAppSend } from '../../utils/whatsappInvoiceService';
+import {
+  executeOneClickWhatsAppSend,
+  executeInvoiceListQuickSend,
+} from '../../utils/whatsappInvoiceService';
 import { emitWhatsAppToast } from '../../utils/whatsappToast';
-import { isDesktopApp } from '../../services/desktopBridgeService';
 
 interface InvoicesViewProps {
   onPrintInvoice: (sale: Sale, options?: { autoSendWhatsApp?: boolean }) => void;
@@ -130,12 +136,23 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [actionSuccessNotice, setActionSuccessNotice] = useState<string>('');
   const [permissionNotice, setPermissionNotice] = useState<string>('');
   const [quickSendingSaleId, setQuickSendingSaleId] = useState<string | null>(null);
+  const [emailInvoice, setEmailInvoice] = useState<Sale | null>(null);
+
+  // Invoice List Download Section Quick Sent Modal (always prompts for phone number on every click)
+  const [listQuickSendModalOpen, setListQuickSendModalOpen] = useState<boolean>(false);
+  const [listQuickSendPhone, setListQuickSendPhone] = useState<string>('');
+  const [listQuickSendError, setListQuickSendError] = useState<string>('');
+  const [isListQuickSending, setIsListQuickSending] = useState<boolean>(false);
 
   const handleQuickSentWhatsApp = async (sale: Sale) => {
     if (quickSendingSaleId) return;
+    const resolvedShopId = sale.shopId || state.activeShopId || 'branch_1';
+    if (!storage.hasFeatureAccess('special.auto_backend_whatsapp', resolvedShopId)) {
+      emitWhatsAppToast('error', 'Auto Backend WhatsApp Message is disabled on this shop plan.');
+      return;
+    }
     setQuickSendingSaleId(sale.id);
     try {
-      const resolvedShopId = sale.shopId || state.activeShopId || 'branch_1';
       const settings = storage.getShopSettings(resolvedShopId);
       const customerInfo =
         state.customers.find(
@@ -162,12 +179,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         invoiceDateTime,
         paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
         shopId: resolvedShopId,
-        silentBackgroundOnly: isDesktopApp(),
+        silentBackgroundOnly: false,
+        requireBackendSend: true,
       });
       if (res.status === 'sent') {
         emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
       } else {
-        emitWhatsAppToast('error', 'WhatsApp Send Failed');
+        emitWhatsAppToast('error', res.errorMessage || 'WhatsApp Send Failed');
       }
     } catch {
       emitWhatsAppToast('error', 'WhatsApp Send Failed');
@@ -744,6 +762,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           : 'branch_1';
       const resolvedSettings = storage.getShopSettings(refShopId);
       const activeShopObj = (state.shops || []).find((sh) => sh.id === refShopId);
+      const vatCreditNotes = invoiceRef
+        ? periodCreditNotes.filter(
+            (cn) =>
+              (targetSales[0]?.id && cn.invoiceId === targetSales[0].id) ||
+              (targetSales[0]?.invoiceNumber && cn.invoiceNumber === targetSales[0].invoiceNumber)
+          )
+        : filteredCreditNotes;
       const blob = await generateSalesVatInvoicesPdfBlob({
         sales: targetSales,
         settings: resolvedSettings,
@@ -759,6 +784,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         salesmen: state.salesmen || [],
         imeiPhones: state.imeiPhones || [],
         searchQuery: invoiceRef ? '' : searchTerm,
+        creditNotes: vatCreditNotes,
       });
       const filename = invoiceRef
         ? `${invoiceRef.replace(/[^a-zA-Z0-9_-]+/g, '_')}_Sales_VAT.pdf`
@@ -1030,26 +1056,60 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     return allSalesAndRepairInvoices.filter((sale) => isSaleInPeriod(sale));
   }, [allSalesAndRepairInvoices, dateFilter, customStartDate, customEndDate, todayStr, yesterdayStr, startOfWeekStr, endOfWeekStr, thisMonthStr]);
 
-  // Financial summary metrics for the selected period (Requirement 5)
+  // Credit Notes matching the exact selected entry date / range
+  const isCreditNoteInPeriod = (cn: CreditNote): boolean => {
+    const raw = String(cn.date || cn.createdAt || '').trim();
+    if (!raw) return false;
+    const d = raw.split('T')[0].split(' ')[0].slice(0, 10);
+    if (!d) return false;
+    if (dateFilter === 'today') return d === todayStr;
+    if (dateFilter === 'yesterday') return d === yesterdayStr;
+    if (dateFilter === 'this_week') return d >= startOfWeekStr && d <= endOfWeekStr;
+    if (dateFilter === 'this_month') return d.startsWith(thisMonthStr);
+    if (dateFilter === 'custom') {
+      if (customStartDate && d < customStartDate) return false;
+      if (customEndDate && d > customEndDate) return false;
+      return true;
+    }
+    return true;
+  };
+
+  const periodCreditNotes = useMemo(() => {
+    return storage.getCreditNotes().filter((cn) => isCreditNoteInPeriod(cn));
+  }, [storage, state.credit_notes, state.activeShopId, dateFilter, customStartDate, customEndDate, todayStr, yesterdayStr, startOfWeekStr, endOfWeekStr, thisMonthStr]);
+
+  // Financial summary metrics for the selected period (Requirement 5 + Credit Note deduction)
   const summaryMetrics = useMemo(() => {
     const validSales = periodSales.filter((s) => s.status !== 'refunded');
 
     const totalInvoices = periodSales.length;
-    const totalSales = validSales.reduce((sum, s) => sum + getSaleRevenue(s), 0);
+    const grossSalesBeforeCredits = Number(
+      validSales.reduce((sum, s) => sum + getSaleRevenue(s), 0).toFixed(3)
+    );
+    const creditNotesCount = periodCreditNotes.length;
+    const creditNotesAmount = Number(
+      periodCreditNotes.reduce((sum, cn) => sum + (Number(cn.amount) || 0), 0).toFixed(3)
+    );
+    const totalSales = Number(
+      Math.max(0, grossSalesBeforeCredits - creditNotesAmount).toFixed(3)
+    );
     const totalCost = validSales.reduce((sum, s) => sum + getSaleCost(s), 0);
-    const grossProfit = totalSales - totalCost;
+    const grossProfit = Number((totalSales - totalCost).toFixed(3));
     const totalPaid = validSales.reduce((sum, s) => sum + s.paidAmount, 0);
     const totalDue = validSales.reduce((sum, s) => sum + s.dueAmount, 0);
 
     return {
       totalInvoices,
+      grossSalesBeforeCredits,
+      creditNotesCount,
+      creditNotesAmount,
       totalSales,
       totalCost,
       grossProfit,
       totalPaid,
       totalDue,
     };
-  }, [periodSales]);
+  }, [periodSales, periodCreditNotes]);
 
   // Secondary text & status filter for table
   const filteredSales = useMemo(() => {
@@ -1077,6 +1137,123 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       return matchStatus && matchMethod && matchSearch;
     });
   }, [periodSales, statusFilter, methodFilter, searchTerm]);
+
+  // Filtered credit notes matching search term
+  const filteredCreditNotes = useMemo(() => {
+    const q = searchTerm.toLowerCase().trim();
+    if (!q) return periodCreditNotes;
+    return periodCreditNotes.filter(
+      (cn) =>
+        (cn.creditNoteNumber && cn.creditNoteNumber.toLowerCase().includes(q)) ||
+        (cn.customerName && cn.customerName.toLowerCase().includes(q)) ||
+        (cn.customerPhone && cn.customerPhone.includes(q)) ||
+        (cn.invoiceNumber && cn.invoiceNumber.toLowerCase().includes(q)) ||
+        (cn.reason && cn.reason.toLowerCase().includes(q)) ||
+        (cn.notes && cn.notes.toLowerCase().includes(q))
+    );
+  }, [periodCreditNotes, searchTerm]);
+
+  const filteredTableTotals = useMemo(() => {
+    const validFiltered = filteredSales.filter((s) => s.status !== 'refunded');
+    const grossTotal = Number(
+      validFiltered.reduce((sum, s) => sum + getSaleRevenue(s), 0).toFixed(3)
+    );
+    const creditTotal = Number(
+      filteredCreditNotes.reduce((sum, cn) => sum + (Number(cn.amount) || 0), 0).toFixed(3)
+    );
+    const netTotal = Number(Math.max(0, grossTotal - creditTotal).toFixed(3));
+    const costTotal = validFiltered.reduce((sum, s) => sum + getSaleCost(s), 0);
+    const profitTotal = Number((netTotal - costTotal).toFixed(3));
+    const paidTotal = validFiltered.reduce((sum, s) => sum + s.paidAmount, 0);
+    const dueTotal = validFiltered.reduce((sum, s) => sum + s.dueAmount, 0);
+    return {
+      grossTotal,
+      creditTotal,
+      netTotal,
+      costTotal,
+      profitTotal,
+      paidTotal,
+      dueTotal,
+    };
+  }, [filteredSales, filteredCreditNotes]);
+
+  // Opens fresh empty phone-entry popup every time Invoice List Quick Sent is clicked
+  const handleOpenListQuickSend = () => {
+    setListQuickSendPhone('');
+    setListQuickSendError('');
+    setListQuickSendModalOpen(true);
+  };
+
+  const handleConfirmListQuickSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isListQuickSending) return;
+    setListQuickSendError('');
+    setIsListQuickSending(true);
+    try {
+      const resolvedShopId =
+        state.activeShopId && state.activeShopId !== 'all' ? state.activeShopId : 'branch_1';
+      const resolvedSettings = storage.getShopSettings(resolvedShopId);
+      const validFiltered = filteredSales.filter((s) => s.status !== 'refunded');
+      const totalDiscount = validFiltered.reduce((sum, s) => sum + (s.discount || 0), 0);
+      const totalVAT = validFiltered.reduce((sum, s) => sum + (s.taxAmount || 0), 0);
+      const totalItemsCount = validFiltered.reduce(
+        (acc, s) => acc + (s.items || []).reduce((sum, item) => sum + (Number(item.quantity) || 0), 0),
+        0
+      );
+
+      const res = await executeInvoiceListQuickSend({
+        overridePhone: listQuickSendPhone,
+        periodLabel,
+        dateFilter,
+        customStartDate,
+        customEndDate,
+        sales: filteredSales,
+        creditNotes: filteredCreditNotes,
+        summary: {
+          totalInvoices: filteredSales.length,
+          grossSalesBeforeCredits: filteredTableTotals.grossTotal,
+          creditNotesAmount: filteredTableTotals.creditTotal,
+          creditNotesCount: filteredCreditNotes.length,
+          totalSales: filteredTableTotals.netTotal,
+          totalCOGS: filteredTableTotals.costTotal,
+          grossProfit: filteredTableTotals.profitTotal,
+          grossMargin:
+            filteredTableTotals.netTotal > 0
+              ? (filteredTableTotals.profitTotal / filteredTableTotals.netTotal) * 100
+              : 0,
+          totalPaid: filteredTableTotals.paidTotal,
+          totalDue: filteredTableTotals.dueTotal,
+          totalDiscount,
+          totalVAT,
+          totalItemsCount,
+        },
+        settings: resolvedSettings,
+        customers: state.customers,
+        products: state.products,
+        salesmen: state.salesmen,
+        imeiPhones: state.imeiPhones,
+        payments: state.payments,
+        shopId: resolvedShopId,
+        canViewProfitAndCost,
+      });
+
+      if (res.status === 'sent') {
+        emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
+        setActionSuccessNotice(
+          `Invoice List Report (${periodLabel}) sent via WhatsApp to ${listQuickSendPhone.trim()}.`
+        );
+        setListQuickSendModalOpen(false);
+        setListQuickSendPhone('');
+        setTimeout(() => setActionSuccessNotice(''), 4500);
+      } else {
+        setListQuickSendError(res.errorMessage || 'Failed to send Invoice List Report via WhatsApp.');
+      }
+    } catch (err: any) {
+      setListQuickSendError(err?.message || 'Failed to send Invoice List Report via WhatsApp.');
+    } finally {
+      setIsListQuickSending(false);
+    }
+  };
 
   const handleProcessRefund = (sale: Sale) => {
     setSelectedInvoice(null);
@@ -1226,6 +1403,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <Download className="w-4 h-4" />
             <span>{isGeneratingSalesVatPdf ? 'Generating...' : 'Sales VAT PDF'}</span>
           </button>
+
+          {/* Invoice List Download Section Quick Sent (always prompts for phone number on click) */}
+          <button
+            type="button"
+            onClick={handleOpenListQuickSend}
+            className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+            title="Send active period Invoice List Report via WhatsApp (always asks for recipient phone number)"
+          >
+            <MessageCircle className="w-3.5 h-3.5 fill-current" />
+            <span>Quick Sent</span>
+          </button>
         </div>
       </div>
 
@@ -1289,6 +1477,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               <Download className="w-3.5 h-3.5" />
               <span>Download Detailed PDF</span>
             </button>
+            <button
+              type="button"
+              onClick={handleOpenListQuickSend}
+              className="px-2.5 py-1 text-xs font-bold text-emerald-700 hover:text-emerald-900 bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition-colors flex items-center gap-1 cursor-pointer"
+              title="Send active period Invoice List Report via WhatsApp (prompts for phone number)"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>Quick Sent</span>
+            </button>
           </div>
         </div>
 
@@ -1304,15 +1501,19 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             <div className="text-[10px] text-slate-400 mt-0.5">Orders generated</div>
           </div>
 
-          {/* 2. Total Sales */}
+          {/* 2. Total / Net Sales */}
           <div className="bg-white p-3.5 rounded-xl border border-blue-200 bg-blue-50/20 shadow-xs">
             <div className="text-[11px] font-semibold text-blue-700 uppercase tracking-wider">
-              Total Sales
+              {summaryMetrics.creditNotesAmount > 0 ? 'Net Sales' : 'Total Sales'}
             </div>
             <div className="text-lg font-black text-blue-900 font-mono mt-1">
               {formatBHD(summaryMetrics.totalSales)}
             </div>
-            <div className="text-[10px] text-blue-600 mt-0.5">Revenue before costs</div>
+            <div className={`text-[10px] mt-0.5 ${summaryMetrics.creditNotesAmount > 0 ? 'text-rose-700 font-semibold font-mono' : 'text-blue-600'}`}>
+              {summaryMetrics.creditNotesAmount > 0
+                ? `Gross ${formatBHD(summaryMetrics.grossSalesBeforeCredits)} • CN -${formatBHD(summaryMetrics.creditNotesAmount)}`
+                : 'Revenue before costs'}
+            </div>
           </div>
 
           {canViewProfitAndCost && (
@@ -1568,20 +1769,22 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         </button>
 
                         {/* Dedicated Backend Quick Sent Button outside 3-dot menu */}
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickSentWhatsApp(sale)}
-                          disabled={quickSendingSaleId === sale.id}
-                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
-                          title={
-                            sale.customerPhone
-                              ? `Send Invoice ${sale.invoiceNumber} via WhatsApp in background to ${sale.customerPhone}`
-                              : `Send Invoice ${sale.invoiceNumber} via WhatsApp in background`
-                          }
-                        >
-                          <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
-                          <span>{quickSendingSaleId === sale.id ? 'Sending...' : 'Quick Sent'}</span>
-                        </button>
+                        {storage.hasFeatureAccess('special.auto_backend_whatsapp', sale.shopId || state.activeShopId || 'branch_1') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickSentWhatsApp(sale)}
+                            disabled={quickSendingSaleId === sale.id}
+                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                            title={
+                              sale.customerPhone
+                                ? `Send Invoice ${sale.invoiceNumber} via WhatsApp in background to ${sale.customerPhone}`
+                                : `Send Invoice ${sale.invoiceNumber} via WhatsApp in background`
+                            }
+                          >
+                            <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                            <span>{quickSendingSaleId === sale.id ? 'Sending...' : 'Quick Sent'}</span>
+                          </button>
+                        )}
 
                         {/* Three-Dot Portal Menu (never clipped inside table scroll box) */}
                         <PortalActionMenu
@@ -1636,6 +1839,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               icon: <FileText className="w-3.5 h-3.5" />,
                               tone: 'blue',
                               onClick: () => handleOpenDownloadPdf(sale),
+                            },
+                            {
+                              id: 'send_email',
+                              label: 'Send Email (PDF)',
+                              sublabel: 'Send A4 PDF via Shop Email',
+                              icon: <Mail className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              hidden: !storage.hasFeatureAccess('special.email_message_pdf', sale.shopId || state.activeShopId || 'branch_1'),
+                              onClick: () => setEmailInvoice(sale),
                             },
                             {
                               id: 'direct_a4_pdf',
@@ -1711,6 +1923,96 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             </div>
           )}
         </div>
+
+        {/* Bottom Credit Notes Table + Invoice Total Deduction Summary (always shown at very bottom of Invoice List) */}
+        {(filteredCreditNotes.length > 0 || filteredSales.length > 0) && (
+          <div className="space-y-3 pt-2">
+            {filteredCreditNotes.length > 0 && (
+              <div className="rounded-xl border border-rose-200 overflow-hidden bg-rose-50/25">
+                <div className="bg-rose-50 px-3.5 py-2 border-b border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-extrabold text-rose-800 uppercase tracking-wider">
+                    Credit Notes ({filteredCreditNotes.length}) — Deducted for {periodLabel}
+                  </span>
+                  <span className="font-mono font-black text-rose-700">
+                    Total Credit Deducted: -{formatBHD(filteredTableTotals.creditTotal)}
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-rose-100/60 border-b border-rose-200 text-[10.5px] font-bold text-rose-900 uppercase tracking-wider">
+                        <th className="p-2.5">Credit Note #</th>
+                        <th className="p-2.5">Entry Date</th>
+                        <th className="p-2.5">Customer</th>
+                        <th className="p-2.5">Ref Invoice</th>
+                        <th className="p-2.5">Reason / Notes</th>
+                        <th className="p-2.5 text-right">Amount (-)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-rose-100 bg-white">
+                      {filteredCreditNotes.map((cn) => {
+                        const cnDate = String(cn.date || cn.createdAt || '')
+                          .trim()
+                          .split('T')[0]
+                          .split(' ')[0]
+                          .slice(0, 10);
+                        return (
+                          <tr key={cn.id} className="hover:bg-rose-50/40">
+                            <td className="p-2.5 font-mono font-bold text-rose-700 whitespace-nowrap">
+                              {cn.creditNoteNumber}
+                            </td>
+                            <td className="p-2.5 font-mono text-slate-600 whitespace-nowrap">
+                              {cnDate}
+                            </td>
+                            <td className="p-2.5 font-semibold text-slate-900">
+                              {cn.customerName || 'Walk-in / Shop Credit'}
+                              {cn.customerPhone && (
+                                <span className="block font-mono text-[10px] font-normal text-slate-500">
+                                  {cn.customerPhone}
+                                </span>
+                              )}
+                            </td>
+                            <td className="p-2.5 font-mono text-slate-600 whitespace-nowrap">
+                              {cn.invoiceNumber || '—'}
+                            </td>
+                            <td className="p-2.5 text-slate-700">
+                              {cn.reason}
+                              {cn.notes ? ` — ${cn.notes}` : ''}
+                            </td>
+                            <td className="p-2.5 text-right font-mono font-black text-rose-700 whitespace-nowrap">
+                              -{formatBHD(Number(cn.amount) || 0)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* Net Invoice Total Reconciliation Bar */}
+            <div className="rounded-xl bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-4">
+                <span>
+                  Gross Invoices Total:{' '}
+                  <strong className="text-blue-200">{formatBHD(filteredTableTotals.grossTotal)}</strong>
+                </span>
+                {filteredTableTotals.creditTotal > 0 && (
+                  <span>
+                    Less Credit Notes ({filteredCreditNotes.length}):{' '}
+                    <strong className="text-rose-300">
+                      -{formatBHD(filteredTableTotals.creditTotal)}
+                    </strong>
+                  </span>
+                )}
+              </div>
+              <div className="text-sm font-black text-emerald-300">
+                Net Invoice Total: {formatBHD(filteredTableTotals.netTotal)}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Invoice Breakdown & Edit Modal */}
@@ -2911,8 +3213,181 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           customStartDate={customStartDate}
           customEndDate={customEndDate}
           sales={periodSales}
+          creditNotes={periodCreditNotes}
         />
       )}
+
+      {/* Invoice List Download Section Quick Sent Phone Modal (prompts fresh on every click) */}
+      {listQuickSendModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/65 backdrop-blur-xs">
+          <form
+            onSubmit={handleConfirmListQuickSend}
+            className="bg-white rounded-2xl p-5 max-w-md w-full shadow-2xl border border-slate-200 space-y-4 animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-teal-100 text-teal-700 flex items-center justify-center">
+                  <MessageCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900">Quick Sent Invoice List Report</h3>
+                  <p className="text-[11px] text-slate-500">
+                    Period: <strong className="text-slate-700">{periodLabel}</strong>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setListQuickSendModalOpen(false);
+                  setListQuickSendPhone('');
+                  setListQuickSendError('');
+                }}
+                className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1 font-mono">
+              <div className="flex justify-between">
+                <span className="text-slate-500 font-sans">Invoices Included:</span>
+                <strong className="text-slate-900">{filteredSales.length}</strong>
+              </div>
+              {filteredTableTotals.creditTotal > 0 && (
+                <>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500 font-sans">Gross Invoices Total:</span>
+                    <strong className="text-slate-800">{formatBHD(filteredTableTotals.grossTotal)}</strong>
+                  </div>
+                  <div className="flex justify-between text-rose-700">
+                    <span className="font-sans">
+                      Credit Notes ({filteredCreditNotes.length}):
+                    </span>
+                    <strong>-{formatBHD(filteredTableTotals.creditTotal)}</strong>
+                  </div>
+                </>
+              )}
+              <div className="flex justify-between pt-1 border-t border-slate-200 text-emerald-800">
+                <span className="font-sans font-bold">Net Invoice Total:</span>
+                <strong>{formatBHD(filteredTableTotals.netTotal)}</strong>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                Enter Recipient WhatsApp Number *
+              </label>
+              <input
+                type="tel"
+                value={listQuickSendPhone}
+                onChange={(e) => {
+                  setListQuickSendPhone(e.target.value);
+                  if (listQuickSendError) setListQuickSendError('');
+                }}
+                placeholder="e.g. +973 3456 7890 or 34567890"
+                autoFocus
+                required
+                className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-teal-500 focus:border-teal-500 focus:outline-none"
+              />
+              <p className="text-[11px] text-slate-400 mt-1">
+                Asks for a phone number every click; saved customer invoice numbers stay unchanged.
+              </p>
+            </div>
+
+            {listQuickSendError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-center gap-2 font-medium">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{listQuickSendError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setListQuickSendModalOpen(false);
+                  setListQuickSendPhone('');
+                  setListQuickSendError('');
+                }}
+                disabled={isListQuickSending}
+                className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isListQuickSending}
+                className="px-4 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                {isListQuickSending ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Sending...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Send Report Now</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Send Email (PDF Attachment) Modal opened from 3-Dot Action Menu */}
+      {emailInvoice && (() => {
+        const emailShopId = emailInvoice.shopId || state.activeShopId || 'branch_1';
+        const emailSettings = storage.getShopSettings(emailShopId);
+        const linkedCustomer =
+          state.customers.find(
+            (c) =>
+              (emailInvoice.customerId && c.id === emailInvoice.customerId) ||
+              (emailInvoice.customerPhone && c.phone === emailInvoice.customerPhone)
+          ) || null;
+        const splitDt = splitDateTime12h(emailInvoice.date || emailInvoice.createdAt || '');
+        const payLabel = (emailInvoice.paymentMethod || 'cash').replace(/_/g, ' ').toUpperCase();
+        const emailShopName = emailSettings.shopName || emailSettings.storeName || 'QUICK BILL';
+        const isVat = resolveSaleVatPresentation(emailInvoice, emailSettings).isVatApplied;
+        return (
+          <SendEmailModal
+            isOpen={Boolean(emailInvoice)}
+            onClose={() => setEmailInvoice(null)}
+            shopId={emailShopId}
+            shopName={emailShopName}
+            shopEmail={emailSettings.email || ''}
+            defaultToEmail={linkedCustomer?.email || ''}
+            recipientLabel="Customer"
+            subject={`${isVat ? 'Tax Invoice' : 'Sales Invoice'} ${emailInvoice.invoiceNumber} — ${emailShopName}`}
+            bodyText={`Dear ${emailInvoice.customerName},\n\nPlease find attached your Invoice (${emailInvoice.invoiceNumber}).\n\nThank you for your business!\nRegards,\n${emailShopName}`}
+            pdfFilename={`Invoice_${emailInvoice.invoiceNumber}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+            generatePdf={() =>
+              generateInvoicePdfBlob({
+                sale: emailInvoice,
+                settings: emailSettings,
+                customerInfo: linkedCustomer,
+                customers: state.customers,
+                sales: state.sales,
+                salesmen: state.salesmen,
+                format: 'a4',
+                thermalRollWidth: emailSettings.thermalWidth === '58mm' ? '58mm' : '80mm',
+                invoiceDateTime: {
+                  date: splitDt.date || '',
+                  time: splitDt.time || '',
+                  full: formatDateTime12h(emailInvoice.date || emailInvoice.createdAt),
+                },
+                paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
+              })
+            }
+            onSentSuccess={(toEmail) => {
+              setActionSuccessNotice(`Invoice PDF sent silently to ${toEmail}!`);
+              setTimeout(() => setActionSuccessNotice(''), 5000);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

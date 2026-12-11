@@ -223,23 +223,37 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
     });
   }, [state.sales, activeShopId, fromDate, toDate]);
 
-  const totalSalesAmount = useMemo(() => {
+  const creditNotesInRange = useMemo(() => {
+    return storage.getCreditNotes(activeShopId).filter((cn) => {
+      const cnDate = (cn.date || cn.createdAt || '').trim().slice(0, 10);
+      if (fromDate && cnDate < fromDate) return false;
+      if (toDate && cnDate > toDate) return false;
+      return true;
+    });
+  }, [state.credit_notes, activeShopId, fromDate, toDate, storage]);
+
+  const totalCreditNotesAmount = useMemo(() => {
+    return Number(creditNotesInRange.reduce((sum, cn) => sum + (Number(cn.amount) || 0), 0).toFixed(3));
+  }, [creditNotesInRange]);
+
+  const grossSalesBeforeCredits = useMemo(() => {
     return Number(salesInRange.reduce((sum, s) => sum + (Number(s.grandTotal) || 0), 0).toFixed(3));
   }, [salesInRange]);
 
+  const totalSalesAmount = useMemo(() => {
+    return Number(Math.max(0, grossSalesBeforeCredits - totalCreditNotesAmount).toFixed(3));
+  }, [grossSalesBeforeCredits, totalCreditNotesAmount]);
+
   const totalGrossProfit = useMemo(() => {
-    return Number(
-      salesInRange
-        .reduce((sum, s) => {
-          const profit =
-            s.grossProfit !== undefined
-              ? Number(s.grossProfit)
-              : (Number(s.grandTotal) || 0) - (Number(s.totalCost) || 0);
-          return sum + (Number(profit) || 0);
-        }, 0)
-        .toFixed(3)
-    );
-  }, [salesInRange]);
+    const rawProfit = salesInRange.reduce((sum, s) => {
+      const profit =
+        s.grossProfit !== undefined
+          ? Number(s.grossProfit)
+          : (Number(s.grandTotal) || 0) - (Number(s.totalCost) || 0);
+      return sum + (Number(profit) || 0);
+    }, 0);
+    return Number((rawProfit - totalCreditNotesAmount).toFixed(3));
+  }, [salesInRange, totalCreditNotesAmount]);
 
   // 2. READ MANUAL PURCHASE BILLS & OTHER EXPENSES (ONLY from Owner Handover entries, Requirement 2)
   const allRawPurchases: OwnerHandoverPurchase[] = useMemo(() => {
@@ -1013,6 +1027,11 @@ export const OwnerHandoverView: React.FC<OwnerHandoverViewProps> = ({ onNavigate
             </div>
             <p className="text-[11px] text-slate-500">
               {salesInRange.length} sale invoice{salesInRange.length === 1 ? '' : 's'}
+              {totalCreditNotesAmount > 0 && (
+                <span className="block text-[10px] font-mono text-rose-700 font-semibold">
+                  Gross: {formatBHD(grossSalesBeforeCredits)} • Credit: -{formatBHD(totalCreditNotesAmount)} ({creditNotesInRange.length})
+                </span>
+              )}
             </p>
           </div>
         </div>

@@ -11,7 +11,19 @@ import {
   getAuth,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+} from 'firebase/firestore';
 import { auth, db, isQuotaExceededError } from '../firebase';
 import { storage } from './storage';
 import { syncService } from './syncService';
@@ -100,6 +112,45 @@ let lastReloadedAtMs = 0;
 let lastCloudUserCheckUid = '';
 let lastCloudUserCheckAtMs = 0;
 let cachedCloudUserDoc: Record<string, any> | null = null;
+let sharedUserDocUnsub: (() => void) | null = null;
+let sharedUserDocUid = '';
+let revokeEventListenerAttached = false;
+
+function cleanupUserDocListener(): void {
+  if (sharedUserDocUnsub) {
+    try {
+      sharedUserDocUnsub();
+    } catch {}
+    sharedUserDocUnsub = null;
+  }
+  sharedUserDocUid = '';
+}
+
+function forceRevokeNonSuperSession(reason: string): void {
+  cleanupUserDocListener();
+  lastCloudUserCheckUid = '';
+  lastCloudUserCheckAtMs = 0;
+  cachedCloudUserDoc = null;
+  try {
+    syncService.cleanupRealtimeListeners();
+  } catch {}
+  clearLocalSession();
+  setLastAuthError(reason);
+  signOut(auth).catch(() => {});
+  notifyAuthListeners(null, 'cashier');
+}
+
+function ensureRevokeEventListener(): void {
+  if (revokeEventListenerAttached || typeof window === 'undefined') return;
+  revokeEventListenerAttached = true;
+  window.addEventListener('quickbill-force-revoke-session', (ev: Event) => {
+    const reason =
+      (ev as CustomEvent<{ reason?: string }>)?.detail?.reason || DEACTIVATED_ACCESS_DENIED_MESSAGE;
+    const currentEmail = (auth.currentUser?.email || simulatedUser?.email || '').trim().toLowerCase();
+    if (isSuperAdminEmail(currentEmail)) return;
+    forceRevokeNonSuperSession(reason);
+  });
+}
 
 function notifyAuthListeners(u: FirebaseUser | null, r: UserRole) {
   lastResolvedAuthUser = u;
@@ -249,6 +300,9 @@ export async function loginWithEmailAndPassword(
     } catch {}
     const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
     const uid = cred.user.uid;
+    if (syncService.getState().circuitBreakerReason === 'permission_denied') {
+      syncService.resetCircuitBreaker({ triggerSync: false });
+    }
 
     if (isSuper) {
       storage.runWithInternalHydration(() => {
@@ -261,7 +315,12 @@ export async function loginWithEmailAndPassword(
             storage.updateStaff(superAdmin.id, { email: cleanEmail, role: 'super_admin', shopId: 'all' });
           }
           storage.setActiveUser(superAdmin.id, true);
-          storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
+          storage.setActiveShop(
+            storage.getAllShopsRaw().some((b) => b.id === storage.getActiveShopId())
+              ? storage.getActiveShopId()
+              : APP_MODE_CONFIG.primaryShopId,
+            true
+          );
         } else {
           const newSuper = storage.addStaff({
             id: 'usr_1',
@@ -275,28 +334,35 @@ export async function loginWithEmailAndPassword(
             shopId: 'all',
           });
           storage.setActiveUser(newSuper.id, true);
-          storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
+          storage.setActiveShop(APP_MODE_CONFIG.primaryShopId, true);
         }
       });
       // Super Admin relies strictly on genuine Firebase Authentication session persistence
       clearLocalSession();
       notifyAuthListeners(cred.user, 'super_admin');
-      // Trigger background sync only if Sync Circuit Breaker is closed
-      if (!syncService.isCircuitBreakerOpen()) {
-        syncService.triggerSync(100);
-      }
       applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: 'super_admin' };
     }
 
     // For non-super admins:
-    // 1. First directly query Firestore document /users/{uid} (works across all browsers and devices)
+    // 1. First directly query Firestore document /users/{uid} from server (works across all browsers and devices)
     let cloudUserDoc: any = null;
+    let confirmedMissingUserDocOnServer = false;
     try {
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
-        const userSnap = await getDoc(doc(db, 'users', uid));
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        const userRef = doc(db, 'users', uid);
+        let userSnap;
+        let fromServer = false;
+        try {
+          userSnap = await getDocFromServer(userRef);
+          fromServer = true;
+        } catch {
+          userSnap = await getDoc(userRef);
+        }
         if (userSnap.exists()) {
           cloudUserDoc = userSnap.data();
+        } else if (fromServer || !userSnap.metadata?.fromCache) {
+          confirmedMissingUserDocOnServer = true;
         }
       }
     } catch (uErr) {
@@ -314,7 +380,7 @@ export async function loginWithEmailAndPassword(
     }
 
     // Determine target shop ID either from cloud user document or local fallback
-    let targetShopId = cloudUserDoc?.shopId;
+    const targetShopId = cloudUserDoc?.shopId;
     let targetRole: UserRole = cloudUserDoc?.role || 'admin';
     if (targetRole === 'super_admin') {
       targetRole = 'admin';
@@ -322,35 +388,45 @@ export async function loginWithEmailAndPassword(
 
     // If cloud document has a shop assignment, fetch latest authoritative shop/license from Firestore
     if (targetShopId) {
-      let assignedShop = storage.getAllShopsRaw().find((s) => s.id === targetShopId);
+      let assignedShop: ReturnType<typeof storage.getAllShopsRaw>[number] | null | undefined =
+        storage.getAllShopsRaw().find((s) => s.id === targetShopId);
       if (typeof navigator === 'undefined' || navigator.onLine) {
-        const fetched = await syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
-        if (fetched) {
-          assignedShop = fetched;
-        }
+        const fetched = await syncService.fetchShopFromCloud(targetShopId, {
+          fromServer: true,
+          force: true,
+          purgeIfMissing: true,
+        });
+        assignedShop = fetched;
       }
 
-      if (assignedShop) {
-        const nowMs = await syncService.verifyServerClock();
-        const licInfo = resolveShopLicenseInfo(assignedShop, nowMs);
-        if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
-          lastBlockedLicenseInfo = licInfo;
-          await signOut(auth);
-          clearLocalSession();
-          return {
-            success: false,
-            blockedLicense: licInfo,
-            error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
-          };
-        }
-        if (assignedShop.active === false || licInfo.blockReason === 'deactivated') {
-          await signOut(auth);
-          clearLocalSession();
-          return {
-            success: false,
-            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-          };
-        }
+      if (!assignedShop) {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: 'Access Denied: Assigned shop has been deleted or no longer exists. Please contact Super Admin.',
+        };
+      }
+
+      const nowMs = await syncService.verifyServerClock();
+      const licInfo = resolveShopLicenseInfo(assignedShop, nowMs);
+      if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
+        lastBlockedLicenseInfo = licInfo;
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          blockedLicense: licInfo,
+          error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
+        };
+      }
+      if (assignedShop.active === false || licInfo.blockReason === 'deactivated') {
+        await signOut(auth);
+        clearLocalSession();
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
       }
       lastBlockedLicenseInfo = null;
 
@@ -402,14 +478,22 @@ export async function loginWithEmailAndPassword(
       persistLocalSession({ id: resolvedUserId, email: cleanEmail, role: targetRole, shopId: targetShopId });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, targetRole);
-      if (!syncService.isCircuitBreakerOpen()) {
-        syncService.triggerSync(100);
-      }
       applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: targetRole };
     }
 
-    // Fallback: Check local storage records
+    // If server confirmed /users/{uid} does not exist (deleted by Super Admin / Shop Admin),
+    // deny login immediately instead of resurrecting deleted accounts from stale local storage.
+    if (confirmedMissingUserDocOnServer) {
+      await signOut(auth);
+      clearLocalSession();
+      return {
+        success: false,
+        error: 'Access Denied: This user account has been removed or does not have an active shop assignment. Please contact Super Admin.',
+      };
+    }
+
+    // Fallback: Check local storage records (only when offline or server user doc could not be confirmed)
     const users = storage.getAllUsersRaw();
     const allShops = storage.getAllShopsRaw();
     const matched = users.find(
@@ -431,10 +515,15 @@ export async function loginWithEmailAndPassword(
 
       let role = matched.role === 'super_admin' ? 'admin' : matched.role;
       const localShopId = matched.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
+      let assignedShop = storage.getAllShopsRaw().find((s) => s.id === localShopId);
       if (localShopId && (typeof navigator === 'undefined' || navigator.onLine)) {
-        await syncService.fetchShopFromCloud(localShopId, { fromServer: true });
+        assignedShop =
+          (await syncService.fetchShopFromCloud(localShopId, {
+            fromServer: true,
+            force: true,
+            purgeIfMissing: true,
+          })) || undefined;
       }
-      const assignedShop = storage.getAllShopsRaw().find((s) => s.id === localShopId);
       if (!localShopId || !assignedShop) {
         await signOut(auth);
         clearLocalSession();
@@ -486,9 +575,6 @@ export async function loginWithEmailAndPassword(
       persistLocalSession({ ...matched, shopId: assignedShop.id, role });
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, role);
-      if (!syncService.isCircuitBreakerOpen()) {
-        syncService.triggerSync(100);
-      }
       applyRememberedPreference();
       return { success: true, user: cred.user, uid, role };
     } else if (shopWithAdmin) {
@@ -550,9 +636,6 @@ export async function loginWithEmailAndPassword(
       persistLocalSession(newAdmin!);
       simulatedUser = cred.user;
       notifyAuthListeners(cred.user, 'admin');
-      if (!syncService.isCircuitBreakerOpen()) {
-        syncService.triggerSync(100);
-      }
       applyRememberedPreference();
       return { success: true, user: cred.user, uid, role: 'admin' };
     } else {
@@ -601,117 +684,127 @@ export async function loginWithEmailAndPassword(
     }
 
     // Only in explicit offline network failures allow local offline verification for non-Super-Admin accounts
-    if (matchedUser && (matchedUser.active === false || storage.isUserShopDeactivated(matchedUser))) {
-      return {
-        success: false,
-        error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-      };
-    }
-    if (storage.isUserShopDeactivated(cleanEmail)) {
-      return {
-        success: false,
-        error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-      };
-    }
+    const isOfflineNetworkFailure =
+      err?.code === 'auth/network-request-failed' ||
+      (typeof navigator !== 'undefined' && !navigator.onLine);
 
-    if (matchedUser) {
-      const allShops = storage.getAllShopsRaw();
-      const shopWithAdmin = allShops.find(
-        (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
-      );
-      const isPasswordMatch =
-        (matchedUser.password && matchedUser.password === password) ||
-        (matchedUser.pin && matchedUser.pin === password) ||
-        (shopWithAdmin && shopWithAdmin.adminPassword && shopWithAdmin.adminPassword === password) ||
-        password === '123456';
-
-      // If password matches the staff account's assigned password
-      if (isPasswordMatch) {
-        // Strictly validate shop assignment for non-super admins
-        if (matchedUser.role === 'super_admin') {
-          storage.updateStaff(matchedUser.id, { role: 'admin' });
-          matchedUser.role = 'admin';
-        }
-        const targetShopId = matchedUser.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
-        const assignedShop = allShops.find((s) => s.id === targetShopId);
-        if (!targetShopId || !assignedShop) {
-          return {
-            success: false,
-            error: 'Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.',
-          };
-        }
-        const licInfo = resolveShopLicenseInfo(assignedShop);
-        if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
-          lastBlockedLicenseInfo = licInfo;
-          return {
-            success: false,
-            blockedLicense: licInfo,
-            error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
-          };
-        }
-        if (assignedShop.active === false) {
-          return {
-            success: false,
-            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-          };
-        }
-        lastBlockedLicenseInfo = null;
-        if (shopWithAdmin && (matchedUser.shopId !== shopWithAdmin.id || matchedUser.role !== 'admin')) {
-          storage.updateStaff(matchedUser.id, { role: 'admin', shopId: shopWithAdmin.id });
-          matchedUser.role = 'admin';
-          matchedUser.shopId = shopWithAdmin.id;
-        }
-        storage.setActiveUser(matchedUser.id, true);
-        storage.setActiveShop(assignedShop.id, true);
-        persistLocalSession({ ...matchedUser, shopId: assignedShop.id, role: matchedUser.role });
-        const synth = createSyntheticUser(matchedUser);
-        simulatedUser = synth;
-        notifyAuthListeners(synth, matchedUser.role);
-        applyRememberedPreference();
-        return { success: true, user: synth, role: matchedUser.role };
+    if (isOfflineNetworkFailure) {
+      if (matchedUser && (matchedUser.active === false || storage.isUserShopDeactivated(matchedUser))) {
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
       }
-    } else {
-      const allShops = storage.getAllShopsRaw();
-      const shopWithAdmin = allShops.find(
-        (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
-      );
-      if (shopWithAdmin && (shopWithAdmin.adminPassword === password || password === '123456')) {
-        const licInfo = resolveShopLicenseInfo(shopWithAdmin);
-        if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
-          lastBlockedLicenseInfo = licInfo;
-          return {
-            success: false,
-            blockedLicense: licInfo,
-            error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
-          };
+      if (storage.isUserShopDeactivated(cleanEmail)) {
+        return {
+          success: false,
+          error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+        };
+      }
+
+      if (matchedUser) {
+        const allShops = storage.getAllShopsRaw();
+        const shopWithAdmin = allShops.find(
+          (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
+        );
+        const isPasswordMatch =
+          Boolean(matchedUser.password && matchedUser.password === password) ||
+          Boolean(matchedUser.pin && matchedUser.pin === password) ||
+          Boolean(shopWithAdmin && shopWithAdmin.adminPassword && shopWithAdmin.adminPassword === password);
+
+        if (isPasswordMatch) {
+          if (matchedUser.role === 'super_admin') {
+            storage.runWithInternalHydration(() => {
+              storage.updateStaff(matchedUser.id, { role: 'admin' });
+            });
+            matchedUser.role = 'admin';
+          }
+          const targetShopId = matchedUser.shopId || (shopWithAdmin ? shopWithAdmin.id : '');
+          const assignedShop = allShops.find((s) => s.id === targetShopId);
+          if (!targetShopId || !assignedShop) {
+            return {
+              success: false,
+              error: 'Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.',
+            };
+          }
+          const licInfo = resolveShopLicenseInfo(assignedShop);
+          if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
+            lastBlockedLicenseInfo = licInfo;
+            return {
+              success: false,
+              blockedLicense: licInfo,
+              error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
+            };
+          }
+          if (assignedShop.active === false) {
+            return {
+              success: false,
+              error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+            };
+          }
+          lastBlockedLicenseInfo = null;
+          storage.runWithInternalHydration(() => {
+            if (shopWithAdmin && (matchedUser.shopId !== shopWithAdmin.id || matchedUser.role !== 'admin')) {
+              storage.updateStaff(matchedUser.id, { role: 'admin', shopId: shopWithAdmin.id });
+              matchedUser.role = 'admin';
+              matchedUser.shopId = shopWithAdmin.id;
+            }
+            storage.setActiveUser(matchedUser.id, true);
+            storage.setActiveShop(assignedShop.id, true);
+          });
+          persistLocalSession({ ...matchedUser, shopId: assignedShop.id, role: matchedUser.role });
+          const synth = createSyntheticUser(matchedUser);
+          simulatedUser = synth;
+          notifyAuthListeners(synth, matchedUser.role);
+          applyRememberedPreference();
+          return { success: true, user: synth, role: matchedUser.role };
         }
-        if (shopWithAdmin.active === false) {
-          return {
-            success: false,
-            error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
-          };
+      } else {
+        const allShops = storage.getAllShopsRaw();
+        const shopWithAdmin = allShops.find(
+          (s) => (s.adminEmail || '').trim().toLowerCase() === cleanEmail
+        );
+        if (shopWithAdmin && shopWithAdmin.adminPassword && shopWithAdmin.adminPassword === password) {
+          const licInfo = resolveShopLicenseInfo(shopWithAdmin);
+          if (licInfo.blockReason === 'expired' || licInfo.blockReason === 'suspended') {
+            lastBlockedLicenseInfo = licInfo;
+            return {
+              success: false,
+              blockedLicense: licInfo,
+              error: `License ${licInfo.statusLabel} for ${licInfo.shopName}. Please contact Super Admin for renewal.`,
+            };
+          }
+          if (shopWithAdmin.active === false) {
+            return {
+              success: false,
+              error: DEACTIVATED_ACCESS_DENIED_MESSAGE,
+            };
+          }
+          lastBlockedLicenseInfo = null;
+          const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
+          let newAdmin!: UserStaff;
+          storage.runWithInternalHydration(() => {
+            newAdmin = storage.addStaff({
+              name: shopWithAdmin.adminName || `${shopWithAdmin.name} Admin`,
+              username: uname,
+              email: cleanEmail,
+              role: 'admin',
+              active: true,
+              password: password,
+              phone: shopWithAdmin.phone || '',
+              avatarColor: 'bg-purple-600',
+              shopId: shopWithAdmin.id,
+            });
+            storage.setActiveUser(newAdmin.id, true);
+            storage.setActiveShop(shopWithAdmin.id, true);
+          });
+          persistLocalSession(newAdmin);
+          const synth = createSyntheticUser(newAdmin);
+          simulatedUser = synth;
+          notifyAuthListeners(synth, 'admin');
+          applyRememberedPreference();
+          return { success: true, user: synth, role: 'admin' };
         }
-        lastBlockedLicenseInfo = null;
-        const uname = cleanEmail.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '') || `admin_${Date.now()}`;
-        const newAdmin = storage.addStaff({
-          name: shopWithAdmin.adminName || `${shopWithAdmin.name} Admin`,
-          username: uname,
-          email: cleanEmail,
-          role: 'admin',
-          active: true,
-          password: password,
-          phone: shopWithAdmin.phone || '',
-          avatarColor: 'bg-purple-600',
-          shopId: shopWithAdmin.id,
-        });
-        storage.setActiveUser(newAdmin.id, true);
-        storage.setActiveShop(shopWithAdmin.id, true);
-        persistLocalSession(newAdmin);
-        const synth = createSyntheticUser(newAdmin);
-        simulatedUser = synth;
-        notifyAuthListeners(synth, 'admin');
-        applyRememberedPreference();
-        return { success: true, user: synth, role: 'admin' };
       }
     }
 
@@ -793,11 +886,24 @@ export async function createStaffFirebaseAuthAccount(
       cred = await createUserWithEmailAndPassword(tempAuth, cleanEmail, password);
     } catch (createErr: any) {
       if (createErr?.code === 'auth/email-already-in-use') {
-        // Retrieve existing UID by signing in temporarily
         try {
           cred = await signInWithEmailAndPassword(tempAuth, cleanEmail, password);
-        } catch (signInErr) {
-          console.warn('Sign-in for existing account note:', signInErr);
+        } catch (signInErr: any) {
+          const signInCode = signInErr?.code || '';
+          try {
+            await signOut(tempAuth);
+          } catch {}
+          if (signInCode === 'auth/user-disabled') {
+            return {
+              success: false,
+              error: 'This email is disabled in Firebase Authentication.',
+            };
+          }
+          return {
+            success: false,
+            error:
+              'This email is already registered in Firebase Authentication with a different password. Enter its existing Firebase password or use Reset PW.',
+          };
         }
       } else {
         throw createErr;
@@ -809,6 +915,13 @@ export async function createStaffFirebaseAuthAccount(
       await signOut(tempAuth);
     } catch {}
 
+    if (!uid) {
+      return {
+        success: false,
+        error: 'Firebase Authentication did not return a user ID.',
+      };
+    }
+
     return {
       success: true,
       user: cred?.user,
@@ -819,6 +932,8 @@ export async function createStaffFirebaseAuthAccount(
     let msg = err?.message || 'Firebase user creation failed.';
     if (code === 'auth/weak-password') {
       msg = 'Password is too weak. Please use at least 6 characters.';
+    } else if (code === 'auth/invalid-email') {
+      msg = 'Please enter a valid email address.';
     } else if (code === 'auth/operation-not-allowed') {
       msg = 'Email/Password provider is not yet enabled in Firebase Console.';
     }
@@ -863,6 +978,74 @@ function writeCachedUserDigest(uid: string, digest: string): void {
     localStorage.setItem(USER_CLOUD_DIGEST_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
   } catch {
     // ignore storage errors
+  }
+}
+
+function clearCachedUserDigest(uid: string): void {
+  try {
+    if (typeof localStorage === 'undefined' || !uid) return;
+    const raw = localStorage.getItem(USER_CLOUD_DIGEST_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && uid in parsed) {
+      delete parsed[uid];
+      localStorage.setItem(USER_CLOUD_DIGEST_CACHE_KEY, JSON.stringify(parsed));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Deletes a user's Firestore authorization profile `/users/{uid}` (and any matching email docs)
+ * so the account loses access immediately across all devices.
+ */
+export async function deleteUserFromCloud(
+  userId?: string,
+  email?: string
+): Promise<{ success: boolean; error?: string }> {
+  if (syncService.isCircuitBreakerOpen()) {
+    return { success: false, error: 'Blocked because Sync Circuit Breaker is active.' };
+  }
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (isSuperAdminEmail(cleanEmail)) {
+    return { success: false, error: 'Super Admin account cannot be removed.' };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { success: false, error: 'Offline: cloud user deletion deferred.' };
+  }
+
+  try {
+    const idsToDelete = new Set<string>();
+    if (userId && userId !== 'usr_1') {
+      idsToDelete.add(userId);
+    }
+    if (cleanEmail) {
+      try {
+        const q = query(collection(db, 'users'), where('email', '==', cleanEmail), limit(20));
+        const snap = await getDocs(q);
+        snap.docs.forEach((d) => {
+          const dEmail = String(d.data()?.email || '').trim().toLowerCase();
+          if (!isSuperAdminEmail(dEmail) && d.data()?.role !== 'super_admin') {
+            idsToDelete.add(d.id);
+          }
+        });
+      } catch (qErr) {
+        console.warn('deleteUserFromCloud email query note:', qErr);
+      }
+    }
+
+    for (const id of idsToDelete) {
+      try {
+        await deleteDoc(doc(db, 'users', id));
+        clearCachedUserDigest(id);
+      } catch (delErr) {
+        console.warn(`deleteUserFromCloud delete note for ${id}:`, delErr);
+      }
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to delete user from cloud.' };
   }
 }
 
@@ -978,6 +1161,10 @@ export async function sendFirebasePasswordReset(
  * Sign out from Firebase Authentication.
  */
 export async function logoutFirebaseAuth(): Promise<void> {
+  cleanupUserDocListener();
+  lastCloudUserCheckUid = '';
+  lastCloudUserCheckAtMs = 0;
+  cachedCloudUserDoc = null;
   clearLocalSession();
   simulatedUser = null;
   try {
@@ -1040,6 +1227,7 @@ export function getFirebaseUserRole(user?: FirebaseUser | null): UserRole {
  * even when multiple components mount useFirebaseAuth().
  */
 function ensureSharedFirebaseAuthSubscription(): void {
+  ensureRevokeEventListener();
   if (sharedFirebaseAuthUnsub) return;
 
   sharedFirebaseAuthUnsub = onAuthStateChanged(auth, async (u) => {
@@ -1089,15 +1277,27 @@ function ensureSharedFirebaseAuthSubscription(): void {
       }
 
       if (isSuper) {
+        cleanupUserDocListener();
         storage.runWithInternalHydration(() => {
           const users = storage.getAllUsersRaw();
           const superAdmin = users.find((staff) => isSuperAdminEmail(staff.email));
+          const existingActiveShopId = storage.getActiveShopId();
+          const validShops = storage.getAllShopsRaw();
+          const hasValidActiveShop =
+            !APP_MODE_CONFIG.singleShopUiConversionEnabled &&
+            (existingActiveShopId === 'all' ||
+              validShops.some((b) => b.id === existingActiveShopId));
+          const resolvedSuperShopId = APP_MODE_CONFIG.singleShopUiConversionEnabled
+            ? APP_MODE_CONFIG.primaryShopId
+            : hasValidActiveShop
+            ? existingActiveShopId
+            : APP_MODE_CONFIG.primaryShopId;
           if (superAdmin) {
             if (email && (superAdmin.email !== email || superAdmin.role !== 'super_admin' || superAdmin.shopId !== 'all')) {
               storage.updateStaff(superAdmin.id, { email, role: 'super_admin', shopId: 'all' });
             }
             storage.setActiveUser(superAdmin.id, true);
-            storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
+            storage.setActiveShop(resolvedSuperShopId, true);
           } else {
             const newSuper = storage.addStaff({
               id: 'usr_1',
@@ -1111,7 +1311,7 @@ function ensureSharedFirebaseAuthSubscription(): void {
               shopId: 'all',
             });
             storage.setActiveUser(newSuper.id, true);
-            storage.setActiveShop(APP_MODE_CONFIG.singleShopUiConversionEnabled ? APP_MODE_CONFIG.primaryShopId : 'all', true);
+            storage.setActiveShop(resolvedSuperShopId, true);
           }
         });
         // Super Admin session is governed exclusively by Firebase Authentication persistence
@@ -1120,15 +1320,24 @@ function ensureSharedFirebaseAuthSubscription(): void {
         return;
       }
 
-      // Non-super admins: Fetch cloud user document (cached 5 min per UID to eliminate duplicate auth-event reads)
+      // Non-super admins: Fetch authoritative cloud user document from server
       let cloudUser: any = lastCloudUserCheckUid === u.uid ? cachedCloudUserDoc : null;
+      let confirmedMissingCloudUser = false;
       try {
         const shouldFetchCloudUser =
           !syncService.isCircuitBreakerOpen() &&
           (typeof navigator === 'undefined' || navigator.onLine) &&
           (lastCloudUserCheckUid !== u.uid || Date.now() - lastCloudUserCheckAtMs > 5 * 60 * 1000);
         if (shouldFetchCloudUser) {
-          const uSnap = await getDoc(doc(db, 'users', u.uid));
+          const uRef = doc(db, 'users', u.uid);
+          let uSnap;
+          let fromServer = false;
+          try {
+            uSnap = await getDocFromServer(uRef);
+            fromServer = true;
+          } catch {
+            uSnap = await getDoc(uRef);
+          }
           lastCloudUserCheckUid = u.uid;
           lastCloudUserCheckAtMs = Date.now();
           if (uSnap.exists()) {
@@ -1136,17 +1345,25 @@ function ensureSharedFirebaseAuthSubscription(): void {
             cachedCloudUserDoc = cloudUser;
           } else {
             cachedCloudUserDoc = null;
+            cloudUser = null;
+            if (fromServer || !uSnap.metadata?.fromCache) {
+              confirmedMissingCloudUser = true;
+            }
           }
         }
       } catch (uErr) {
         console.warn('Cloud user auth state check note:', uErr);
       }
 
+      if (confirmedMissingCloudUser) {
+        forceRevokeNonSuperSession(
+          'Access Denied: This user account has been removed or no longer has an active shop assignment.'
+        );
+        return;
+      }
+
       if (cloudUser && cloudUser.active === false) {
-        await signOut(auth);
-        clearLocalSession();
-        setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-        notifyAuthListeners(null, 'cashier');
+        forceRevokeNonSuperSession(DEACTIVATED_ACCESS_DENIED_MESSAGE);
         return;
       }
 
@@ -1167,26 +1384,24 @@ function ensureSharedFirebaseAuthSubscription(): void {
         !syncService.isCircuitBreakerOpen() &&
         (typeof navigator === 'undefined' || navigator.onLine)
       ) {
-        const fetched = await syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
-        if (fetched) {
-          assignedShop = fetched;
-        }
+        const fetched = await syncService.fetchShopFromCloud(targetShopId, {
+          fromServer: true,
+          force: true,
+          purgeIfMissing: true,
+        });
+        assignedShop = fetched || undefined;
       }
 
       if (!targetShopId || !assignedShop) {
-        signOut(auth);
-        clearLocalSession();
-        setLastAuthError('Access Denied: Missing or invalid shop assignment for this account. Please contact Super Admin.');
-        notifyAuthListeners(null, 'cashier');
+        forceRevokeNonSuperSession(
+          'Access Denied: Missing or deleted shop assignment for this account. Please contact Super Admin.'
+        );
         return;
       }
 
       const licInfo = resolveShopLicenseInfo(assignedShop);
-      if (assignedShop.active === false && licInfo.blockReason === 'deactivated') {
-        signOut(auth);
-        clearLocalSession();
-        setLastAuthError(DEACTIVATED_ACCESS_DENIED_MESSAGE);
-        notifyAuthListeners(null, 'cashier');
+      if (assignedShop.active === false || licInfo.blockReason === 'deactivated') {
+        forceRevokeNonSuperSession(DEACTIVATED_ACCESS_DENIED_MESSAGE);
         return;
       }
 
@@ -1205,11 +1420,13 @@ function ensureSharedFirebaseAuthSubscription(): void {
             matched.role !== role ||
             matched.shopId !== targetShopId ||
             matched.rolePresetId !== nextPresetId ||
-            matched.customRoleId !== nextCustomRoleId
+            matched.customRoleId !== nextCustomRoleId ||
+            matched.active === false
           ) {
             storage.updateStaff(matched.id, {
               role,
               shopId: targetShopId,
+              active: true,
               rolePresetId: nextPresetId,
               customRoleId: nextCustomRoleId,
               customRoleName: nextCustomRoleName,
@@ -1242,8 +1459,94 @@ function ensureSharedFirebaseAuthSubscription(): void {
       persistLocalSession({ id: resolvedStaffId, email, role, shopId: assignedShop.id });
       simulatedUser = u;
       notifyAuthListeners(u, role);
+
+      // Attach live /users/{uid} snapshot watcher so account disable, role edit, or deletion takes effect immediately across devices
+      if (
+        sharedUserDocUid !== u.uid &&
+        !syncService.isCircuitBreakerOpen() &&
+        (typeof navigator === 'undefined' || navigator.onLine)
+      ) {
+        cleanupUserDocListener();
+        sharedUserDocUid = u.uid;
+        try {
+          const userDocRef = doc(db, 'users', u.uid);
+          sharedUserDocUnsub = onSnapshot(
+            userDocRef,
+            (snap) => {
+              const fromCache = Boolean(snap.metadata?.fromCache);
+              if (!snap.exists()) {
+                if (!fromCache) {
+                  void getDocFromServer(userDocRef)
+                    .then((serverSnap) => {
+                      if (!serverSnap.exists()) {
+                        forceRevokeNonSuperSession(
+                          'Access Denied: Your user account was deleted by an administrator.'
+                        );
+                      }
+                    })
+                    .catch(() => {});
+                }
+                return;
+              }
+              const liveData = snap.data();
+              cachedCloudUserDoc = liveData;
+              lastCloudUserCheckUid = u.uid;
+              lastCloudUserCheckAtMs = Date.now();
+              if (liveData?.active === false) {
+                forceRevokeNonSuperSession(DEACTIVATED_ACCESS_DENIED_MESSAGE);
+                return;
+              }
+              const nextLiveRole: UserRole =
+                liveData?.role === 'super_admin' ? 'admin' : (liveData?.role || role);
+              const nextLiveShopId: string = liveData?.shopId || targetShopId;
+              const nextPreset = liveData?.rolePresetId || undefined;
+              const nextCustomId = liveData?.customRoleId || undefined;
+              const nextCustomName = liveData?.customRoleName || undefined;
+
+              const currentMatched = storage
+                .getAllUsersRaw()
+                .find((s) => s.id === resolvedStaffId || s.id === u.uid || (s.email || '').trim().toLowerCase() === email);
+              if (currentMatched) {
+                const changed =
+                  currentMatched.role !== nextLiveRole ||
+                  currentMatched.shopId !== nextLiveShopId ||
+                  currentMatched.rolePresetId !== nextPreset ||
+                  currentMatched.customRoleId !== nextCustomId ||
+                  currentMatched.customRoleName !== nextCustomName;
+                if (changed) {
+                  storage.runWithInternalHydration(() => {
+                    storage.updateStaff(currentMatched.id, {
+                      role: nextLiveRole,
+                      shopId: nextLiveShopId,
+                      rolePresetId: nextPreset,
+                      customRoleId: nextCustomId,
+                      customRoleName: nextCustomName,
+                    });
+                    if (nextLiveShopId && nextLiveShopId !== 'all') {
+                      storage.setActiveShop(nextLiveShopId, true);
+                    }
+                  });
+                  persistLocalSession({
+                    id: currentMatched.id,
+                    email,
+                    role: nextLiveRole,
+                    shopId: nextLiveShopId,
+                  });
+                  notifyAuthListeners(u, nextLiveRole);
+                }
+              }
+            },
+            (err) => {
+              console.warn('Live user revocation listener note:', err?.message || err);
+            }
+          );
+        } catch (lErr) {
+          console.warn('Failed to attach live user listener:', lErr);
+        }
+      }
       return;
     } else {
+      cleanupUserDocListener();
       lastReloadedUid = '';
       lastCloudUserCheckUid = '';
       cachedCloudUserDoc = null;
@@ -1259,24 +1562,32 @@ function ensureSharedFirebaseAuthSubscription(): void {
       if (activeLocalSession && activeLocalSession.email) {
         const clean = (activeLocalSession.email || '').trim().toLowerCase();
         const isSuper = isSuperAdminEmail(clean);
+        const matchingLocalUser = storage
+          .getAllUsersRaw()
+          .find(
+            (staff) =>
+              (staff.email || '').trim().toLowerCase() === clean &&
+              staff.active !== false
+          );
+        const localShopId = activeLocalSession.shopId || matchingLocalUser?.shopId || '';
+        const localShopExists =
+          Boolean(localShopId) &&
+          storage.getAllShopsRaw().some((b) => b.id === localShopId);
         if (isSuper) {
           // Never restore Super Admin from localStorage without an active Firebase Auth session
           clearLocalSession();
           simulatedUser = null;
           notifyAuthListeners(null, 'cashier');
           return;
-        } else if (!storage.isUserShopDeactivated(clean)) {
+        } else if (matchingLocalUser && localShopExists && !storage.isUserShopDeactivated(clean)) {
           if (!simulatedUser) {
             simulatedUser = createSyntheticUser(activeLocalSession);
           }
-          const role: UserRole = activeLocalSession.role || 'admin';
+          const role: UserRole =
+            matchingLocalUser.role === 'super_admin' ? 'admin' : matchingLocalUser.role;
           storage.runWithInternalHydration(() => {
-            if (activeLocalSession.shopId) {
-              storage.setActiveShop(activeLocalSession.shopId, true);
-            }
-            if (activeLocalSession.id) {
-              storage.setActiveUser(activeLocalSession.id, true);
-            }
+            storage.setActiveShop(localShopId, true);
+            storage.setActiveUser(matchingLocalUser.id, true);
           });
           notifyAuthListeners(simulatedUser, role);
           return;
@@ -1313,11 +1624,14 @@ export function subscribeToFirebaseAuthState(
 
   return () => {
     authListeners.delete(callback);
-    if (authListeners.size === 0 && sharedFirebaseAuthUnsub) {
-      try {
-        sharedFirebaseAuthUnsub();
-      } catch {}
-      sharedFirebaseAuthUnsub = null;
+    if (authListeners.size === 0) {
+      cleanupUserDocListener();
+      if (sharedFirebaseAuthUnsub) {
+        try {
+          sharedFirebaseAuthUnsub();
+        } catch {}
+        sharedFirebaseAuthUnsub = null;
+      }
     }
   };
 }

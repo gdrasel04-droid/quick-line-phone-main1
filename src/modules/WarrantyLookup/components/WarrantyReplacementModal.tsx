@@ -245,6 +245,7 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
         paymentInfo: { label: 'WARRANTY REPLACEMENT', short: 'REPLACEMENT', arabic: '' },
         shopId,
         silentBackgroundOnly: false,
+        requireBackendSend: true,
         customCaption: message,
         reminderStatement: {
           docNumber: record.replacementDocumentNumber,
@@ -313,7 +314,10 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
       setViewMode('document');
       if (onSuccess) onSuccess(res.record);
 
-      if (forceQuickSend || quickSendAfterConfirm) {
+      if (
+        (forceQuickSend || quickSendAfterConfirm) &&
+        storage.hasFeatureAccess('special.auto_backend_whatsapp', res.record.shopId || sale.shopId || 'branch_1')
+      ) {
         void sendReplacementWhatsApp(res.record, cleanPhone || res.record.customerPhone);
       }
     } catch (err: any) {
@@ -978,16 +982,18 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-200">
-              <label className="inline-flex items-center gap-2 text-xs font-bold text-emerald-900 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={quickSendAfterConfirm}
-                  onChange={(e) => setQuickSendAfterConfirm(e.target.checked)}
-                  className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
-                />
-                <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Auto Quick Send Replacement Token to WhatsApp</span>
-              </label>
+              {storage.hasFeatureAccess('special.auto_backend_whatsapp', sale.shopId || state.activeShopId || 'branch_1') && (
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-emerald-900 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={quickSendAfterConfirm}
+                    onChange={(e) => setQuickSendAfterConfirm(e.target.checked)}
+                    className="rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Auto Quick Send Replacement Token to WhatsApp</span>
+                </label>
+              )}
 
               <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
                 <button
@@ -997,19 +1003,21 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                 >
                   Cancel
                 </button>
-                <button
-                  type="button"
-                  onClick={() => handleSubmitReplacement(undefined, true)}
-                  disabled={
-                    isSubmitting ||
-                    ((!schedule.hasWarranty || schedule.isExpired) &&
-                      (!canOverrideExpired || !isAuthorizedException))
-                  }
-                  className="px-4 py-2 text-xs font-black text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-sm flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" />
-                  <span>Confirm &amp; Quick Send</span>
-                </button>
+                {storage.hasFeatureAccess('special.auto_backend_whatsapp', sale.shopId || state.activeShopId || 'branch_1') && (
+                  <button
+                    type="button"
+                    onClick={() => handleSubmitReplacement(undefined, true)}
+                    disabled={
+                      isSubmitting ||
+                      ((!schedule.hasWarranty || schedule.isExpired) &&
+                        (!canOverrideExpired || !isAuthorizedException))
+                    }
+                    className="px-4 py-2 text-xs font-black text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-xl shadow-sm flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>Confirm &amp; Quick Send</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   disabled={
@@ -1101,15 +1109,17 @@ export const WarrantyReplacementModal: React.FC<WarrantyReplacementModalProps> =
                     <span>Download PDF</span>
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={isSendingWhatsApp}
-                    onClick={() => void handleWhatsAppShare()}
-                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <MessageCircle className="w-3.5 h-3.5" />
-                    <span>{isSendingWhatsApp ? 'Sending...' : 'Quick Send WhatsApp'}</span>
-                  </button>
+                  {storage.hasFeatureAccess('special.auto_backend_whatsapp', activeDocRecord.shopId || sale.shopId || state.activeShopId || 'branch_1') && (
+                    <button
+                      type="button"
+                      disabled={isSendingWhatsApp}
+                      onClick={() => void handleWhatsAppShare()}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>{isSendingWhatsApp ? 'Sending...' : 'Quick Send WhatsApp'}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

@@ -1017,6 +1017,7 @@ export interface ShopBranch {
   logo?: string;
   logoUrl?: string;
   isMain?: boolean;
+  slotNumber?: number;
   active: boolean;
   createdAt?: string;
   updatedAt?: string;
@@ -2169,7 +2170,8 @@ export type FeatureCategoryId =
   | 'item_history_adjustments'
   | 'backup_restore'
   | 'whatsapp_sharing'
-  | 'advanced_tools';
+  | 'advanced_tools'
+  | 'special_features';
 
 export interface FeatureDefinition {
   key: string;

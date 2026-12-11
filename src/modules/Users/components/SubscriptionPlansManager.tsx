@@ -257,7 +257,7 @@ export const SubscriptionPlansManager: React.FC<SubscriptionPlansManagerProps> =
               Subscription Plans &amp; Custom Plan Builder (1%–100%)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Edit Silver, Gold, Platinum or build Custom Plans with explicit feature permissions across all 14 Quick Bill categories.
+              Edit Silver, Gold, Platinum or build Custom Plans with explicit feature permissions across all {groupedCategories.length} Quick Bill categories.
             </p>
           </div>
           <button

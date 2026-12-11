@@ -109,6 +109,9 @@
         "isMain": {
           "type": "boolean"
         },
+        "slotNumber": {
+          "type": ["number", "null"]
+        },
         "active": {
           "type": "boolean"
         },

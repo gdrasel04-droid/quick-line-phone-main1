@@ -92,6 +92,12 @@ export const FEATURE_CATEGORIES: FeatureCategoryMeta[] = [
     description: 'Barcode label printing, store settings, staff management, passcode lock, and multi-theme branding',
     sortOrder: 14,
   },
+  {
+    id: 'special_features',
+    label: 'Special Features',
+    description: 'Premium add-ons enabled on Gold & Platinum plans (Auto Backend WhatsApp Message & Silent Email PDF Delivery)',
+    sortOrder: 15,
+  },
 ];
 
 export const BUILTIN_FEATURES: FeatureDefinition[] = [
@@ -645,6 +651,25 @@ export const BUILTIN_FEATURES: FeatureDefinition[] = [
     kind: 'special',
     defaultEnabledFallback: false,
     defaultPlans: { silver: false, gold: false, platinum: true },
+  },
+  // 15. Special Features (Gold & Platinum default, customizable per plan/shop)
+  {
+    key: 'special.auto_backend_whatsapp',
+    name: 'Auto Backend WhatsApp Message (QR & Ctrl+P)',
+    description: 'WhatsApp Backend QR Login, Quick Sent silent PNG dispatch, and PC Ctrl+P automatic background WhatsApp sending',
+    category: 'special_features',
+    kind: 'special',
+    defaultEnabledFallback: false,
+    defaultPlans: { silver: false, gold: true, platinum: true },
+  },
+  {
+    key: 'special.email_message_pdf',
+    name: 'Email Message (Silent Background PDF Delivery)',
+    description: 'Silent background SMTP/Gmail App Password setup and Send Email (PDF) delivery for invoices, repairs, and purchase orders',
+    category: 'special_features',
+    kind: 'special',
+    defaultEnabledFallback: false,
+    defaultPlans: { silver: false, gold: true, platinum: true },
   },
 ];
 

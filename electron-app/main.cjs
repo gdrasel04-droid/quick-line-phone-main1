@@ -10,8 +10,11 @@ const { DesktopEmailBridge } = require('./emailBridge.cjs');
 let mainWindow = null;
 let localServer = null;
 let localServerUrl = '';
+let localEngineServer = null;
+let localEngineUrl = '';
 let whatsappBridge = null;
 let emailBridge = null;
+const DEFAULT_ENGINE_PORT = 3877;
 const DEFAULT_GITHUB_OWNER = 'gdrasel04-droid';
 const DEFAULT_GITHUB_REPO = 'quick-line-phone-main1';
 const DEFAULT_LIVE_WEB_URL = 'https://quick-line-phone-main1.pages.dev/';
@@ -101,6 +104,56 @@ async function startLocalStaticServer() {
     res.json({ ok: true, desktop: true, version: app.getVersion() });
   });
 
+  const forwardLiveApiPost = async (apiPath, req, res) => {
+    const { liveWebUrl } = resolveRuntimeUpdateConfig();
+    const base = String(liveWebUrl || DEFAULT_LIVE_WEB_URL).trim().replace(/\/+$/, '');
+    if (!base.startsWith('http://') && !base.startsWith('https://')) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Live cloud AI endpoint is not configured for offline desktop fallback.',
+      });
+    }
+    try {
+      const upstream = await fetch(`${base}${apiPath}`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(req.body || {}),
+        signal: AbortSignal.timeout(30000),
+      });
+      const text = await upstream.text();
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+      if (!parsed) {
+        return res.status(502).json({
+          ok: false,
+          error: `Live server returned non-JSON response (HTTP ${upstream.status}). Deploy the latest Cloudflare web build and try again.`,
+        });
+      }
+      return res.status(upstream.status).json(parsed);
+    } catch (err) {
+      return res.status(503).json({
+        ok: false,
+        error: 'Ask Quick Bill AI requires an active internet connection when running in desktop mode.',
+        details: err?.message || '',
+      });
+    }
+  };
+
+  expressApp.post('/api/ask-quick-bill', (req, res) => {
+    void forwardLiveApiPost('/api/ask-quick-bill', req, res);
+  });
+
+  expressApp.post('/api/quick-purchase/extract-bill', (req, res) => {
+    void forwardLiveApiPost('/api/quick-purchase/extract-bill', req, res);
+  });
+
   if (fs.existsSync(appDistDir)) {
     expressApp.use(express.static(appDistDir));
     expressApp.get('*', (_req, res) => {
@@ -122,6 +175,127 @@ async function startLocalStaticServer() {
       resolve(localServerUrl);
     });
     server.on('error', reject);
+  });
+}
+
+async function startLocalEngineServer() {
+  const engineApp = express();
+  engineApp.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
+  engineApp.use(express.json({ limit: '35mb' }));
+
+  engineApp.get('/health', (_req, res) => {
+    res.json({
+      ok: true,
+      desktop: true,
+      engine: 'quickbill-electron',
+      url: localEngineUrl || `http://127.0.0.1:${DEFAULT_ENGINE_PORT}`,
+      version: app.getVersion(),
+    });
+  });
+
+  engineApp.get('/whatsapp/status', (req, res) => {
+    if (!whatsappBridge) return res.status(503).json({ error: 'WhatsApp bridge not initialized' });
+    res.json(whatsappBridge.getStatus(req.query?.shopId));
+  });
+
+  engineApp.post('/whatsapp/start-qr', async (req, res) => {
+    if (!whatsappBridge) return res.status(503).json({ error: 'WhatsApp bridge not initialized' });
+    try {
+      const status = await whatsappBridge.startSession(req.body?.shopId);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err?.message || 'Failed to start WhatsApp QR session' });
+    }
+  });
+
+  engineApp.post('/whatsapp/disconnect', async (req, res) => {
+    if (!whatsappBridge) return res.status(503).json({ error: 'WhatsApp bridge not initialized' });
+    try {
+      const status = await whatsappBridge.disconnect(req.body?.shopId);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ error: err?.message || 'Failed to disconnect WhatsApp session' });
+    }
+  });
+
+  engineApp.post('/whatsapp/send-png', async (req, res) => {
+    if (!whatsappBridge) return res.status(503).json({ success: false, error: 'WhatsApp bridge not initialized' });
+    try {
+      const result = await whatsappBridge.sendPng(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send WhatsApp PNG' });
+    }
+  });
+
+  engineApp.post('/whatsapp/send-pdf', async (req, res) => {
+    if (!whatsappBridge) return res.status(503).json({ success: false, error: 'WhatsApp bridge not initialized' });
+    try {
+      const result = await whatsappBridge.sendDocument(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send WhatsApp PDF' });
+    }
+  });
+
+  engineApp.get('/email/config', (req, res) => {
+    if (!emailBridge) return res.status(503).json({ error: 'Email bridge not initialized' });
+    res.json(emailBridge.getPublicConfig(req.query?.shopId));
+  });
+
+  engineApp.post('/email/save-config', (req, res) => {
+    if (!emailBridge) return res.status(503).json({ error: 'Email bridge not initialized' });
+    try {
+      res.json(emailBridge.saveConfig(req.body || {}));
+    } catch (err) {
+      res.status(500).json({ error: err?.message || 'Failed to save SMTP config' });
+    }
+  });
+
+  engineApp.post('/email/test', async (req, res) => {
+    if (!emailBridge) return res.status(503).json({ success: false, error: 'Email bridge not initialized' });
+    try {
+      res.json(await emailBridge.testConnection(req.body || {}));
+    } catch (err) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to test SMTP connection' });
+    }
+  });
+
+  engineApp.post('/email/send-pdf', async (req, res) => {
+    if (!emailBridge) return res.status(503).json({ success: false, error: 'Email bridge not initialized' });
+    try {
+      res.json(await emailBridge.sendPdf(req.body || {}));
+    } catch (err) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to send email PDF' });
+    }
+  });
+
+  return await new Promise((resolve) => {
+    const server = http.createServer(engineApp);
+    server.on('error', () => {
+      // Do not crash desktop startup if port 3877 is unavailable
+      resolve('');
+    });
+    server.listen(DEFAULT_ENGINE_PORT, '127.0.0.1', () => {
+      localEngineServer = server;
+      localEngineUrl = `http://127.0.0.1:${DEFAULT_ENGINE_PORT}`;
+      resolve(localEngineUrl);
+    });
   });
 }
 
@@ -482,6 +656,8 @@ if (!gotSingleLock) {
 
     emailBridge = new DesktopEmailBridge(app.getPath('userData'), safeStorage);
 
+    await startLocalEngineServer();
+
     // Desktop Info & Auto-Updater IPC
     ipcMain.handle('desktop:get-info', () => {
       const { cfg, prefs, owner, repo, liveWebUrl } = resolveRuntimeUpdateConfig();
@@ -490,6 +666,7 @@ if (!gotSingleLock) {
         version: app.getVersion(),
         productName: cfg.productName || 'QUICK BILL',
         localServerUrl,
+        localEngineUrl,
         githubOwner: owner,
         githubRepo: repo,
         liveWebUrl,
@@ -628,6 +805,9 @@ if (!gotSingleLock) {
     ipcMain.handle('whatsapp:send-png', async (_event, payload) => {
       return await whatsappBridge.sendPng(payload || {});
     });
+    ipcMain.handle('whatsapp:send-pdf', async (_event, payload) => {
+      return await whatsappBridge.sendDocument(payload || {});
+    });
 
     // Email SMTP PDF Bridge IPC
     ipcMain.handle('email:get-config', (_event, { shopId } = {}) => {
@@ -650,7 +830,31 @@ if (!gotSingleLock) {
     }, 6000);
   });
 
+  app.on('before-quit', () => {
+    if (whatsappBridge && typeof whatsappBridge.closeAll === 'function') {
+      void whatsappBridge.closeAll();
+    }
+    if (localEngineServer) {
+      try {
+        localEngineServer.close();
+      } catch {}
+    }
+    if (localServer) {
+      try {
+        localServer.close();
+      } catch {}
+    }
+  });
+
   app.on('window-all-closed', () => {
+    if (whatsappBridge && typeof whatsappBridge.closeAll === 'function') {
+      void whatsappBridge.closeAll();
+    }
+    if (localEngineServer) {
+      try {
+        localEngineServer.close();
+      } catch {}
+    }
     if (localServer) {
       try {
         localServer.close();

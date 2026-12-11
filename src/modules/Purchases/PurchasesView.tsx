@@ -63,6 +63,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
   const [printFormat, setPrintFormat] = useState<'thermal' | 'a4'>('a4');
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [poShareNotice, setPoShareNotice] = useState<string | null>(null);
+  const [emailTargetPO, setEmailTargetPO] = useState<PurchaseOrder | null>(null);
   const [poEmailOpen, setPoEmailOpen] = useState(false);
   const [poManualPhonePrompt, setPoManualPhonePrompt] = useState(false);
   const [poManualPhoneInput, setPoManualPhoneInput] = useState('');
@@ -85,9 +86,13 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
 
   const handleQuickSentPurchase = async (po: PurchaseOrder) => {
     if (quickSendingPoId || isSendingPoWa) return;
+    const resolvedShopId = po.shopId || state.activeShopId || 'branch_1';
+    if (!storage.hasFeatureAccess('special.auto_backend_whatsapp', resolvedShopId)) {
+      emitWhatsAppToast('error', 'Auto Backend WhatsApp Message is disabled on this shop plan.');
+      return;
+    }
     setQuickSendingPoId(po.id);
     try {
-      const resolvedShopId = po.shopId || state.settings.id || 'branch_1';
       const settings = storage.getShopSettings(resolvedShopId);
       const supObj = getPoSupplierObj(po);
       const splitDt = splitDateTime12h(po.date || po.createdAt || '');
@@ -105,7 +110,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
         },
         paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
         shopId: resolvedShopId,
-        silentBackgroundOnly: isDesktopApp(),
+        silentBackgroundOnly: false,
+        requireBackendSend: true,
       });
       if (res.status === 'sent') {
         emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
@@ -126,12 +132,14 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
     if (isSendingPoWa) return;
     setIsSendingPoWa(true);
     try {
+      const resolvedShopId = po.shopId || state.activeShopId || 'branch_1';
+      const settings = storage.getShopSettings(resolvedShopId);
       const supObj = getPoSupplierObj(po);
       const splitDt = splitDateTime12h(po.date || po.createdAt || '');
       const payLabel = (po.paymentMethod || 'bank transfer').replace(/_/g, ' ').toUpperCase();
       const res = await executeOneClickWhatsAppSend({
         purchase: po,
-        settings: state.settings,
+        settings,
         supplierInfo: supObj,
         suppliersList: state.suppliers,
         format: printFormat,
@@ -142,7 +150,7 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
         },
         paymentInfo: { label: payLabel, short: payLabel, arabic: '' },
         overridePhone: opts?.overridePhone,
-        shopId: po.shopId || state.settings.id || 'branch_1',
+        shopId: resolvedShopId,
         silentBackgroundOnly: opts?.silentBackgroundOnly,
       });
 
@@ -206,7 +214,8 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
 
     if (
       triggerSource === 'ctrl+p' &&
-      state.settings.whatsappAutoSendOnCtrlP
+      state.settings.whatsappAutoSendOnCtrlP &&
+      storage.hasFeatureAccess('special.auto_backend_whatsapp', printPO.shopId || state.activeShopId || 'branch_1')
     ) {
       const supObj = getPoSupplierObj(printPO);
       const rawPhone = resolveSupplierWhatsAppPhone(printPO, supObj, state.suppliers);
@@ -697,16 +706,18 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                         </button>
 
                         {/* 1-Click Backend Quick Sent (PNG + Message) */}
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickSentPurchase(po)}
-                          disabled={quickSendingPoId === po.id}
-                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
-                          title={`Send Purchase ${po.purchaseNumber} PNG via WhatsApp in background`}
-                        >
-                          <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
-                          <span>{quickSendingPoId === po.id ? 'Sending...' : 'Quick Sent'}</span>
-                        </button>
+                        {storage.hasFeatureAccess('special.auto_backend_whatsapp', po.shopId || state.activeShopId || 'branch_1') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleQuickSentPurchase(po)}
+                            disabled={quickSendingPoId === po.id}
+                            className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 disabled:opacity-60 text-white font-semibold rounded-lg text-[11px] shadow-xs cursor-pointer inline-flex items-center gap-1.5 transition-all active:scale-95 shrink-0"
+                            title={`Send Purchase ${po.purchaseNumber} PNG via WhatsApp in background`}
+                          >
+                            <MessageCircle className="w-3.5 h-3.5 fill-current shrink-0" />
+                            <span>{quickSendingPoId === po.id ? 'Sending...' : 'Quick Sent'}</span>
+                          </button>
+                        )}
 
                         {/* Three-Dot Portal Menu */}
                         <PortalActionMenu
@@ -732,6 +743,15 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                               tone: 'amber',
                               hidden: !(po.dueAmount > 0),
                               onClick: () => handleOpenPayModal(po),
+                            },
+                            {
+                              id: 'send_email',
+                              label: 'Send Email (PDF)',
+                              sublabel: 'Send Purchase PDF via Shop Email',
+                              icon: <Mail className="w-3.5 h-3.5" />,
+                              tone: 'blue',
+                              hidden: !storage.hasFeatureAccess('special.email_message_pdf', po.shopId || state.activeShopId || 'branch_1'),
+                              onClick: () => setEmailTargetPO(po),
                             },
                             {
                               id: 'barcodes',
@@ -898,16 +918,18 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   <span>Print Note</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => void handleQuickSentPurchase(selectedPO)}
-                  disabled={quickSendingPoId === selectedPO.id}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs cursor-pointer"
-                  title="Send Purchase Invoice PNG via WhatsApp"
-                >
-                  <MessageCircle className="w-3.5 h-3.5 fill-current" />
-                  <span>{quickSendingPoId === selectedPO.id ? 'Sending...' : 'Quick Sent'}</span>
-                </button>
+                {storage.hasFeatureAccess('special.auto_backend_whatsapp', selectedPO.shopId || state.activeShopId || 'branch_1') && (
+                  <button
+                    type="button"
+                    onClick={() => void handleQuickSentPurchase(selectedPO)}
+                    disabled={quickSendingPoId === selectedPO.id}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    title="Send Purchase Invoice PNG via WhatsApp"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                    <span>{quickSendingPoId === selectedPO.id ? 'Sending...' : 'Quick Sent'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1101,26 +1123,18 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => triggerPurchaseWhatsApp(printPO)}
-                  disabled={isSendingPoWa}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs cursor-pointer"
-                  title="Send Purchase Order PNG on WhatsApp"
-                >
-                  <MessageCircle className="w-3.5 h-3.5 fill-current" />
-                  <span>{isSendingPoWa ? 'Sending...' : 'Quick Sent (PNG)'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPoEmailOpen(true)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-xs cursor-pointer"
-                  title="Send Purchase Order PDF via Shop Email"
-                >
-                  <Mail className="w-3.5 h-3.5" />
-                  <span>Email (PDF)</span>
-                </button>
+                {storage.hasFeatureAccess('special.auto_backend_whatsapp', printPO.shopId || state.activeShopId || 'branch_1') && (
+                  <button
+                    type="button"
+                    onClick={() => triggerPurchaseWhatsApp(printPO)}
+                    disabled={isSendingPoWa}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-bold text-xs shadow-xs cursor-pointer"
+                    title="Send Purchase Order PNG on WhatsApp"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                    <span>{isSendingPoWa ? 'Sending...' : 'Quick Sent (PNG)'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1130,6 +1144,24 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                   <Printer className="w-4 h-4" />
                   <span>Print (Ctrl+P)</span>
                 </button>
+
+                {storage.hasFeatureAccess('special.email_message_pdf', printPO.shopId || state.activeShopId || 'branch_1') && (
+                  <PortalActionMenu
+                    dark
+                    buttonTitle="More Purchase Order Actions"
+                    header={{ title: printPO.purchaseNumber }}
+                    items={[
+                      {
+                        id: 'send_email',
+                        label: 'Send Email (PDF)',
+                        sublabel: 'Send Purchase PDF via Shop Email',
+                        icon: <Mail className="w-3.5 h-3.5" />,
+                        tone: 'blue',
+                        onClick: () => setEmailTargetPO(printPO),
+                      },
+                    ]}
+                  />
+                )}
 
                 <button
                   type="button"
@@ -1364,31 +1396,6 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
                 })()}
             </div>
           </div>
-
-          <SendEmailModal
-            isOpen={poEmailOpen}
-            onClose={() => setPoEmailOpen(false)}
-            shopId={printPO.shopId || state.settings.id || 'branch_1'}
-            shopName={state.settings.shopName || state.settings.storeName || 'QUICK BILL'}
-            shopEmail={state.settings.email}
-            defaultToEmail={getPoSupplierObj(printPO)?.email || ''}
-            recipientLabel="Supplier"
-            subject={`Purchase Order ${printPO.purchaseNumber} — ${state.settings.shopName || state.settings.storeName || 'QUICK BILL'}`}
-            bodyText={`Dear ${printPO.supplierName},\n\nPlease find attached Purchase Order / Goods Receipt Note ${printPO.purchaseNumber} (Total: ${formatBHD(printPO.grandTotal)}).\n\nRegards,\n${state.settings.shopName || state.settings.storeName || 'QUICK BILL'}`}
-            pdfFilename={`Purchase_${printPO.purchaseNumber}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
-            generatePdf={() =>
-              generatePurchasePdfBlob({
-                purchase: printPO,
-                settings: state.settings,
-                supplier: getPoSupplierObj(printPO),
-                format: 'a4',
-              })
-            }
-            onSentSuccess={(toEmail) => {
-              setPoShareNotice(`Purchase PDF sent silently to ${toEmail}!`);
-              setTimeout(() => setPoShareNotice(null), 5000);
-            }}
-          />
         </div>
       )}
 
@@ -1514,6 +1521,45 @@ export const PurchasesView: React.FC<PurchasesViewProps> = ({ onOpenNewPurchase 
           }}
         />
       )}
+
+      {/* Send Email (PDF Attachment) Modal opened from 3-Dot Action Menu */}
+      {(() => {
+        const activeEmailPO = emailTargetPO || (poEmailOpen ? printPO : null);
+        if (!activeEmailPO) return null;
+        const emailShopId = activeEmailPO.shopId || state.activeShopId || 'branch_1';
+        const emailSettings = storage.getShopSettings(emailShopId);
+        const emailShopName = emailSettings.shopName || emailSettings.storeName || 'QUICK BILL';
+        return (
+          <SendEmailModal
+            isOpen={true}
+            onClose={() => {
+              setEmailTargetPO(null);
+              setPoEmailOpen(false);
+            }}
+            shopId={emailShopId}
+            shopName={emailShopName}
+            shopEmail={emailSettings.email || ''}
+            defaultToEmail={getPoSupplierObj(activeEmailPO)?.email || ''}
+            recipientLabel="Supplier"
+            subject={`Purchase Order ${activeEmailPO.purchaseNumber} — ${emailShopName}`}
+            bodyText={`Dear ${activeEmailPO.supplierName},\n\nPlease find attached Purchase Order / Goods Receipt Note ${activeEmailPO.purchaseNumber} (Total: ${formatBHD(activeEmailPO.grandTotal)}).\n\nRegards,\n${emailShopName}`}
+            pdfFilename={`Purchase_${activeEmailPO.purchaseNumber}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+            generatePdf={() =>
+              generatePurchasePdfBlob({
+                purchase: activeEmailPO,
+                settings: emailSettings,
+                supplier: getPoSupplierObj(activeEmailPO),
+                format: 'a4',
+              })
+            }
+            onSentSuccess={(toEmail) => {
+              setPoShareNotice(`Purchase PDF sent silently to ${toEmail}!`);
+              emitWhatsAppToast('success', `Purchase PDF sent to ${toEmail}`);
+              setTimeout(() => setPoShareNotice(null), 5000);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 };

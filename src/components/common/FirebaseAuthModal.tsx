@@ -40,6 +40,7 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
   const { user, isAuthenticated, login, register, logout, resetPassword } =
     useFirebaseAuth();
   const { state, storage } = useStorage();
+  const isSuper = storage.isSuperAdmin();
   const sync = useSyncStatus();
 
   // Mode for unauthenticated users
@@ -491,124 +492,125 @@ export const FirebaseAuthModal: React.FC<FirebaseAuthModalProps> = ({
             )}
           </div>
 
-          {/* CARD 4: FIREBASE AUTHENTICATION ACCOUNT DETAILS & SIGN OUT */}
-          {isAuthenticated && user ? (
-            <div className="p-3.5 rounded-2xl bg-blue-50/40 border border-blue-200/70 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                  <Shield className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Firebase Authenticated Account</span>
-                </div>
-                <span className="text-[10px] font-mono text-slate-500 font-semibold">
-                  {firebaseConfig.projectId}
-                </span>
-              </div>
-
-              <div className="bg-white/80 p-2.5 rounded-xl border border-blue-100 text-[11px] space-y-1">
+          {/* CARD 4: FIREBASE AUTHENTICATION ACCOUNT DETAILS & SIGN OUT (Super Admin Only) */}
+          {isSuper &&
+            (isAuthenticated && user ? (
+              <div className="p-3.5 rounded-2xl bg-blue-50/40 border border-blue-200/70 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500 font-medium">Account:</span>
-                  <span className="font-mono font-bold text-blue-900">{user.email}</span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 font-medium">UID:</span>
-                  <span className="font-mono text-[10px] text-slate-600">{user.uid}</span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 font-medium">Active Shop:</span>
-                  <span className="font-bold text-slate-800">
-                    {activeShop.id === 'all' && !APP_MODE_CONFIG.singleShopUiConversionEnabled
-                      ? 'All Shops Overview (all)'
-                      : activeShop.id === 'all'
-                      ? `${APP_MODE_CONFIG.primaryShopName} (${APP_MODE_CONFIG.primaryShopId})`
-                      : `${activeShop.name || APP_MODE_CONFIG.primaryShopName} (${activeShop.id || APP_MODE_CONFIG.primaryShopId})`}
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Shield className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Firebase Authenticated Account</span>
+                  </div>
+                  <span className="text-[10px] font-mono text-slate-500 font-semibold">
+                    {firebaseConfig.projectId}
                   </span>
                 </div>
-              </div>
 
-              <button
-                type="button"
-                onClick={handleLogout}
-                disabled={submitting}
-                className="w-full py-2 px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>{submitting ? 'Signing out...' : 'Sign Out of Firebase'}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
-                  <Shield className="w-4 h-4 text-amber-600" />
-                  <span>Firebase Sign In</span>
+                <div className="bg-white/80 p-2.5 rounded-xl border border-blue-100 text-[11px] space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-medium">Account:</span>
+                    <span className="font-mono font-bold text-blue-900">{user.email}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-medium">UID:</span>
+                    <span className="font-mono text-[10px] text-slate-600">{user.uid}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 font-medium">Active Shop:</span>
+                    <span className="font-bold text-slate-800">
+                      {activeShop.id === 'all' && !APP_MODE_CONFIG.singleShopUiConversionEnabled
+                        ? 'All Shops Overview (all)'
+                        : activeShop.id === 'all'
+                        ? `${APP_MODE_CONFIG.primaryShopName} (${APP_MODE_CONFIG.primaryShopId})`
+                        : `${activeShop.name || APP_MODE_CONFIG.primaryShopName} (${activeShop.id || APP_MODE_CONFIG.primaryShopId})`}
+                    </span>
+                  </div>
                 </div>
-                <div className="flex gap-1 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setMode('signin')}
-                    className={`px-2 py-0.5 rounded-md font-bold ${
-                      mode === 'signin'
-                        ? 'bg-amber-600 text-white'
-                        : 'text-amber-800 hover:bg-amber-100'
-                    }`}
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMode('register')}
-                    className={`px-2 py-0.5 rounded-md font-bold ${
-                      mode === 'register'
-                        ? 'bg-amber-600 text-white'
-                        : 'text-amber-800 hover:bg-amber-100'
-                    }`}
-                  >
-                    Register
-                  </button>
-                </div>
-              </div>
 
-              <form onSubmit={handleSubmit} className="space-y-2.5">
-                <div>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="Email address"
-                    className="w-full px-3 py-1.5 text-xs rounded-lg border border-amber-300 bg-white"
-                  />
-                </div>
-                {mode !== 'forgot' && (
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Password"
-                      className="w-full px-3 py-1.5 text-xs rounded-lg border border-amber-300 bg-white pr-8"
-                    />
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  disabled={submitting}
+                  className="w-full py-2 px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{submitting ? 'Signing out...' : 'Sign Out of Firebase'}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                    <Shield className="w-4 h-4 text-amber-600" />
+                    <span>Firebase Sign In</span>
+                  </div>
+                  <div className="flex gap-1 text-[11px]">
                     <button
                       type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-2 top-2 text-slate-400"
+                      onClick={() => setMode('signin')}
+                      className={`px-2 py-0.5 rounded-md font-bold ${
+                        mode === 'signin'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-amber-800 hover:bg-amber-100'
+                      }`}
                     >
-                      {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode('register')}
+                      className={`px-2 py-0.5 rounded-md font-bold ${
+                        mode === 'register'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-amber-800 hover:bg-amber-100'
+                      }`}
+                    >
+                      Register
                     </button>
                   </div>
-                )}
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-lg cursor-pointer disabled:opacity-50"
-                >
-                  {submitting ? 'Authenticating...' : mode === 'signin' ? 'Sign In' : 'Register Account'}
-                </button>
-              </form>
-            </div>
-          )}
+                </div>
+
+                <form onSubmit={handleSubmit} className="space-y-2.5">
+                  <div>
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="Email address"
+                      className="w-full px-3 py-1.5 text-xs rounded-lg border border-amber-300 bg-white"
+                    />
+                  </div>
+                  {mode !== 'forgot' && (
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Password"
+                        className="w-full px-3 py-1.5 text-xs rounded-lg border border-amber-300 bg-white pr-8"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute right-2 top-2 text-slate-400"
+                      >
+                        {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    {submitting ? 'Authenticating...' : mode === 'signin' ? 'Sign In' : 'Register Account'}
+                  </button>
+                </form>
+              </div>
+            ))}
 
           {/* Feedback message banner (Success or Error) */}
           {connectionMessage && (

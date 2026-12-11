@@ -11,6 +11,7 @@ import {
   stripDataUrlPrefix,
   type InlineBillPart,
 } from './server/billExtractionService.ts';
+import { runAskQuickBillAssistant } from './server/askQuickBillService.ts';
 import { createDefaultAiExtractionSettings } from './src/utils/aiExtractionModels.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -274,6 +275,48 @@ export function createApp() {
         error: err?.message || 'Unexpected error while extracting supplier bill details.',
         errorCategory: 'unknown',
         attempts: [],
+      });
+    }
+  });
+
+  app.post('/api/ask-quick-bill', async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const message = typeof body.message === 'string' ? body.message.trim() : '';
+      const history = Array.isArray(body.history) ? body.history : [];
+      const snapshot = body.snapshot;
+
+      if (!message) {
+        return res.status(400).json({ error: 'Please enter a message for Ask Quick Bill.' });
+      }
+      if (message.length > 2000) {
+        return res.status(400).json({ error: 'Question is too long. Please keep under 2000 characters.' });
+      }
+      if (!snapshot || typeof snapshot !== 'object' || !snapshot.shopMeta) {
+        return res.status(400).json({ error: 'Missing active shop snapshot.' });
+      }
+
+      const result = await runAskQuickBillAssistant({
+        message,
+        history,
+        snapshot,
+      });
+
+      if ('error' in result) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      return res.json({
+        ok: true,
+        answerText: result.answerText,
+        actions: result.actions,
+        usedTools: result.usedTools,
+        refusedForSecurity: Boolean(result.refusedForSecurity),
+      });
+    } catch (err: any) {
+      console.error('[AskQuickBill] API error:', err?.message || err);
+      return res.status(500).json({
+        error: err?.message || 'Unexpected error while running Ask Quick Bill assistant.',
       });
     }
   });

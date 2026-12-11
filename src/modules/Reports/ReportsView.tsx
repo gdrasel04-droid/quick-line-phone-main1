@@ -44,6 +44,7 @@ import {
   getRepairCompletionDate,
   getUnifiedSalesAndRepairInvoices,
 } from '../../services/storage';
+import { CreditNote } from '../../types';
 import { AnalyticsChartsSection } from './components/AnalyticsChartsSection';
 import { PrintReportModal } from './components/PrintReportModal';
 import { PurchasesReportSection } from './components/PurchasesReportSection';
@@ -429,8 +430,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     return Math.max(fromSuppliers, fromPurchases);
   }, [state.suppliers, state.purchases]);
 
+  // Credit Notes recorded inside the active period (deducted from that period's sales & profits)
+  const periodCreditNotes = useMemo<CreditNote[]>(() => {
+    return storage.getCreditNotes(currentShopId).filter((cn) => isDateInPeriod(cn.date || cn.createdAt));
+  }, [state.credit_notes, currentShopId, storage, dateFilter, customStartDate, customEndDate, todayStr, startOfWeekStr, endOfWeekStr, thisMonthStr, thisYearStr]);
+
+  const finalCreditNotes = useMemo(() => {
+    if (!searchQuery) return periodCreditNotes;
+    return periodCreditNotes.filter(
+      (cn) =>
+        (cn.creditNoteNumber || '').toLowerCase().includes(searchQuery) ||
+        (cn.customerName || '').toLowerCase().includes(searchQuery) ||
+        (cn.invoiceNumber || '').toLowerCase().includes(searchQuery) ||
+        (cn.reason || '').toLowerCase().includes(searchQuery)
+    );
+  }, [periodCreditNotes, searchQuery]);
+
+  const periodCreditNotesTotal = useMemo(() => {
+    return Number(periodCreditNotes.reduce((acc, cn) => acc + (Number(cn.amount) || 0), 0).toFixed(3));
+  }, [periodCreditNotes]);
+
   // 4. Core Financial Calculations for the SAME period (Sales + Completed/Received Repairs & P&L)
   // Shop Total Sales includes full normal sales + ONLY consignment profit (never full consignment sale amount)
+  // Minus Credit Notes issued for that exact period
   const productSalesRevenue = activePosSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
   const productSalesCost = activePosSales.reduce((acc, s) => acc + getSaleCost(s), 0);
 
@@ -443,7 +465,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     0
   );
 
-  const totalRevenue = Number((productSalesRevenue + repairRevenue).toFixed(3));
+  const grossTotalRevenue = Number((productSalesRevenue + repairRevenue).toFixed(3));
+  const totalRevenue = Number(Math.max(0, grossTotalRevenue - periodCreditNotesTotal).toFixed(3));
   const totalCost = Number((productSalesCost + repairCost).toFixed(3));
 
   const grossProfit = Number((totalRevenue - totalCost).toFixed(3));
@@ -747,6 +770,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         shopVat: shopSettings?.vatNumber,
         periodLabel,
         summaryRows: [
+          { label: 'Gross Sales Revenue (BHD)', value: grossTotalRevenue },
+          ...(periodCreditNotesTotal > 0 ? [{ label: 'Credit Notes Deducted (BHD)', value: -periodCreditNotesTotal }] : []),
           { label: 'Recognized Net Sales (BHD)', value: totalRevenue },
           ...(canViewProfitAndCost ? [{ label: 'COGS (BHD)', value: totalCost }, { label: 'Gross Profit (BHD)', value: grossProfit }, { label: 'Period Expenses (BHD)', value: periodExpenses }, { label: 'Net Profit (BHD)', value: netProfit }] : []),
         ],
@@ -763,6 +788,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 : [s.invoiceNumber, formatDateTime12h(s.date || s.createdAt), s.settlementDate || '', s.customerName, s.paymentMethod, s.grandTotal, s.cardFeeAmount || 0, s.netSalesAmount ?? s.grandTotal, s.paidAmount, s.dueAmount]
             ),
           },
+          ...(finalCreditNotes.length > 0
+            ? [
+                {
+                  sheetName: 'Credit Notes',
+                  title: `Period Credit Notes (${finalCreditNotes.length} Records)`,
+                  headers: ['CN Number', 'Date', 'Customer', 'Ref Invoice', 'Reason', 'Notes', 'Credit Amount (BHD)'],
+                  rows: finalCreditNotes.map((cn) => [
+                    cn.creditNoteNumber,
+                    (cn.date || cn.createdAt || '').slice(0, 10),
+                    cn.customerName || 'Walk-in / General',
+                    cn.invoiceNumber || '-',
+                    cn.reason || '',
+                    cn.notes || '',
+                    -(Number(cn.amount) || 0),
+                  ]),
+                },
+              ]
+            : []),
         ],
       });
     } else if (activeReport === 'purchases') {
@@ -988,7 +1031,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           shopName,
           orientation: 'landscape',
           summaryCards: [
-            { label: 'Recognized Net Sales', value: formatBHD(totalRevenue), tone: 'blue' },
+            {
+              label: 'Recognized Net Sales',
+              value: formatBHD(totalRevenue),
+              sublabel: periodCreditNotesTotal > 0 ? `Gross: ${formatBHD(grossTotalRevenue)} | CN: -${formatBHD(periodCreditNotesTotal)}` : undefined,
+              tone: 'blue',
+            },
             ...(canViewProfitAndCost
               ? [
                   { label: 'COGS', value: formatBHD(totalCost), tone: 'slate' as const },
@@ -1023,6 +1071,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 profit: getSaleProfit(s).toFixed(3),
               })),
             },
+            ...(finalCreditNotes.length > 0
+              ? [
+                  {
+                    title: `Credit Notes Deducted (${finalCreditNotes.length} • Total: -${formatBHD(periodCreditNotesTotal)})`,
+                    columns: [
+                      { key: 'cn', label: 'Credit Note #', widthRatio: 1.1, bold: true },
+                      { key: 'date', label: 'Date', widthRatio: 0.9 },
+                      { key: 'cust', label: 'Customer', widthRatio: 1.3 },
+                      { key: 'inv', label: 'Ref Invoice', widthRatio: 1.0 },
+                      { key: 'reason', label: 'Reason', widthRatio: 1.4 },
+                      { key: 'amt', label: 'Deducted', align: 'right' as const, widthRatio: 0.95, bold: true },
+                    ],
+                    rows: finalCreditNotes.map((cn) => ({
+                      cn: cn.creditNoteNumber,
+                      date: (cn.date || cn.createdAt || '').slice(0, 10),
+                      cust: cn.customerName || 'General Customer',
+                      inv: cn.invoiceNumber || '-',
+                      reason: cn.reason || '-',
+                      amt: `-${(Number(cn.amount) || 0).toFixed(3)}`,
+                    })),
+                  },
+                ]
+              : []),
           ],
         });
       } else if (activeReport === 'purchases') {
@@ -1754,9 +1825,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </div>
               <div className="text-[11px] text-slate-500 mt-1">
                 <div>{filteredSales.length} order{filteredSales.length === 1 ? '' : 's'} in selected period</div>
+                {periodCreditNotesTotal > 0 && (
+                  <div className="text-[10px] text-rose-700 font-mono font-semibold mt-0.5">
+                    Gross: {formatBHD(grossTotalRevenue)} | Credit Notes ({periodCreditNotes.length}): -{formatBHD(periodCreditNotesTotal)}
+                  </div>
+                )}
                 {cardSettlementMetrics.totalFees > 0 && (
                   <div className="text-[10px] text-indigo-700 font-mono font-medium mt-0.5">
-                    Gross: {formatBHD(totalRevenue + cardSettlementMetrics.totalFees)} | Fee: -{formatBHD(cardSettlementMetrics.totalFees)}
+                    Card Gross: {formatBHD(totalRevenue + cardSettlementMetrics.totalFees)} | Fee: -{formatBHD(cardSettlementMetrics.totalFees)}
                   </div>
                 )}
               </div>
@@ -2125,6 +2201,50 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 </tbody>
               </table>
             </div>
+
+            {finalCreditNotes.length > 0 && (
+              <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50/40 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-rose-900 uppercase tracking-wider text-[11px]">
+                    Credit Notes Recorded in Period ({finalCreditNotes.length}) — Deducted from Invoice Total
+                  </span>
+                  <span className="font-mono font-black text-rose-700">
+                    -{formatBHD(periodCreditNotesTotal)}
+                  </span>
+                </div>
+                <div className="overflow-x-auto rounded-lg border border-rose-200 bg-white">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-rose-50 border-b border-rose-200 text-[10px] font-bold text-rose-900 uppercase">
+                        <th className="p-2">CN #</th>
+                        <th className="p-2">Date</th>
+                        <th className="p-2">Customer</th>
+                        <th className="p-2">Ref Invoice</th>
+                        <th className="p-2">Reason</th>
+                        <th className="p-2 text-right">Deducted</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-rose-100">
+                      {finalCreditNotes.map((cn) => (
+                        <tr key={cn.id}>
+                          <td className="p-2 font-mono font-bold text-blue-800">{cn.creditNoteNumber}</td>
+                          <td className="p-2 font-mono text-slate-600">{(cn.date || cn.createdAt || '').slice(0, 10)}</td>
+                          <td className="p-2 font-semibold text-slate-800">{cn.customerName || 'General Customer'}</td>
+                          <td className="p-2 font-mono text-slate-600">{cn.invoiceNumber || '-'}</td>
+                          <td className="p-2 text-slate-600">{cn.reason}{cn.notes ? ` — ${cn.notes}` : ''}</td>
+                          <td className="p-2 text-right font-mono font-bold text-rose-700">-{formatBHD(cn.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-4 pt-1 text-xs font-mono">
+                  <span className="text-slate-600">Gross: <strong>{formatBHD(grossTotalRevenue)}</strong></span>
+                  <span className="text-rose-700">Credit Notes: <strong>-{formatBHD(periodCreditNotesTotal)}</strong></span>
+                  <span className="text-slate-900 font-black">Net Sales Total: {formatBHD(totalRevenue)}</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2333,6 +2453,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         repairs={state.repairs || []}
         products={state.products || []}
         imeiRecords={imeiRecords}
+        creditNotes={finalCreditNotes}
       />
     </div>
   );

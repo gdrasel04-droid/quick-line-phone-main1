@@ -260,6 +260,10 @@ export const ReminderMessageHubView: React.FC = () => {
     'whatsapp.pdf_image_attachment',
     effectiveShopId
   );
+  const allowAutoBackendWhatsApp = storage.hasFeatureAccess(
+    'special.auto_backend_whatsapp',
+    effectiveShopId
+  );
   const waConnection = useMemo(
     () => getShopWhatsAppConnection(effectiveShopSettings, effectiveShopId),
     [effectiveShopSettings, effectiveShopId]
@@ -701,7 +705,8 @@ export const ReminderMessageHubView: React.FC = () => {
         overridePhone: phoneCheck.normalizedPhone,
         customCaption: caption,
         shopId: targetShopId,
-        silentBackgroundOnly: isDesktopApp(),
+        silentBackgroundOnly: false,
+        requireBackendSend: true,
       });
 
       if (res.status === 'sent' && res.record) {
@@ -1023,7 +1028,7 @@ export const ReminderMessageHubView: React.FC = () => {
                         </span>
                       )}
 
-                      {allowSendInvoiceWhatsApp && customer.hasValidPhone && (
+                      {allowSendInvoiceWhatsApp && allowAutoBackendWhatsApp && customer.hasValidPhone && (
                         <button
                           type="button"
                           disabled={Boolean(quickSendingKey)}
@@ -1122,7 +1127,7 @@ export const ReminderMessageHubView: React.FC = () => {
                                 <span className="text-[11px] text-slate-500 font-mono">
                                   {inv.invoiceDate}
                                 </span>
-                                {allowSendInvoiceWhatsApp && (
+                                {allowSendInvoiceWhatsApp && allowAutoBackendWhatsApp && (
                                   <button
                                     type="button"
                                     disabled={Boolean(quickSendingKey)}
@@ -1243,7 +1248,7 @@ export const ReminderMessageHubView: React.FC = () => {
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
                                   Ready for Pickup
                                 </span>
-                                {allowSendInvoiceWhatsApp && (
+                                {allowSendInvoiceWhatsApp && allowAutoBackendWhatsApp && (
                                   <button
                                     type="button"
                                     disabled={Boolean(quickSendingKey)}
@@ -1673,7 +1678,7 @@ export const ReminderMessageHubView: React.FC = () => {
                   {/* Primary 1-Click Silent Backend PNG Send */}
                   <button
                     type="button"
-                    disabled={Boolean(quickSendingKey) || isDispatching || !allowSendInvoiceWhatsApp}
+                    disabled={Boolean(quickSendingKey) || isDispatching || !allowSendInvoiceWhatsApp || !allowAutoBackendWhatsApp}
                     onClick={() =>
                       void handleQuickSentReminder({
                         key: 'primary_action',

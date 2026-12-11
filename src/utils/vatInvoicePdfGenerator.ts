@@ -8,6 +8,7 @@ import {
   Salesman,
   StoreSettings,
   TaxTreatment,
+  CreditNote,
 } from '../types';
 import { formatBHD } from '../services/storage';
 import { splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
@@ -567,6 +568,7 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
   salesmen?: Salesman[];
   imeiPhones?: IMEIPhone[];
   searchQuery?: string;
+  creditNotes?: CreditNote[];
 }): Promise<Blob> {
   const {
     sales,
@@ -580,6 +582,7 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
     salesmen,
     imeiPhones,
     searchQuery,
+    creditNotes = [],
   } = params;
 
   const resolvedInvoices = (sales || []).map((sale) =>
@@ -627,6 +630,10 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
   );
   const sumVat = roundBHD(activeInvoices.reduce((s, r) => s + r.outputVatTotal, 0));
   const sumGrand = roundBHD(activeInvoices.reduce((s, r) => s + r.grandTotal, 0));
+  const creditNotesTotal = roundBHD(
+    (creditNotes || []).reduce((s, cn) => s + (Number(cn.amount) || 0), 0)
+  );
+  const netGrandAfterCredits = roundBHD(Math.max(0, sumGrand - creditNotesTotal));
 
   y = drawFourSummaryCards({
     doc,
@@ -659,9 +666,12 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
         text: [29, 78, 216],
       },
       {
-        label: 'VAT & Final Total',
-        value: fmtBHD(sumGrand),
-        sublabel: `Total VAT Collected: ${fmtBHD(sumVat)}`,
+        label: creditNotesTotal > 0 ? 'Net Total (After CN)' : 'VAT & Final Total',
+        value: fmtBHD(netGrandAfterCredits),
+        sublabel:
+          creditNotesTotal > 0
+            ? `Gross: ${fmtBHD(sumGrand)} • CN: -${fmtBHD(creditNotesTotal)}`
+            : `Total VAT Collected: ${fmtBHD(sumVat)}`,
         bg: [236, 253, 245],
         border: [167, 243, 208],
         text: [6, 95, 70],
@@ -669,7 +679,7 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
     ],
   });
 
-  if (resolvedInvoices.length === 0) {
+  if (resolvedInvoices.length === 0 && creditNotes.length === 0) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8.5);
     doc.setTextColor(100, 116, 139);
@@ -912,6 +922,69 @@ export async function generateSalesVatInvoicesPdfBlob(params: {
     doc.setTextColor(isRefunded ? 159 : 15, isRefunded ? 18 : 23, isRefunded ? 57 : 42);
     doc.text(sumLines, marginX + 2.5, y + 3.8);
     y += sumH + 4;
+  }
+
+  if (creditNotes.length > 0) {
+    if (y + 22 > bottomLimit) {
+      doc.addPage();
+      y = drawHeader(true);
+    }
+    doc.setFillColor(159, 18, 57);
+    doc.rect(marginX, y, contentW, 6.2, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.0);
+    doc.setTextColor(255, 255, 255);
+    doc.text(`CREDIT NOTES DEDUCTED (${creditNotes.length})`, marginX + 2.5, y + 4.3);
+    doc.text(`-${fmtBHD(creditNotesTotal)}`, marginX + contentW - 2.5, y + 4.3, { align: 'right' });
+    y += 6.2;
+
+    creditNotes.forEach((cn, idx) => {
+      if (y + 6.2 > bottomLimit) {
+        doc.addPage();
+        y = drawHeader(true);
+      }
+      if (idx % 2 === 1) {
+        doc.setFillColor(255, 250, 250);
+        doc.rect(marginX, y, contentW, 5.8, 'F');
+      }
+      doc.setDrawColor(254, 205, 211);
+      doc.rect(marginX, y, contentW, 5.8, 'S');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.1);
+      doc.setTextColor(30, 64, 175);
+      doc.text(safePdfText(cn.creditNoteNumber), marginX + 2, y + 4.0);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(51, 65, 85);
+      doc.text(
+        safePdfText(
+          `${(cn.date || cn.createdAt || '').slice(0, 10)}  |  ${cn.customerName || 'General'}  |  Inv: ${cn.invoiceNumber || '-'}  |  ${cn.reason || '-'}`
+        ).slice(0, 88),
+        marginX + 34,
+        y + 4.0
+      );
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(190, 18, 60);
+      doc.text(`-${fmtBHD(Number(cn.amount) || 0)}`, marginX + contentW - 2, y + 4.0, { align: 'right' });
+      y += 5.8;
+    });
+
+    if (y + 8 > bottomLimit) {
+      doc.addPage();
+      y = drawHeader(true);
+    }
+    doc.setFillColor(241, 245, 249);
+    doc.setDrawColor(148, 163, 184);
+    doc.rect(marginX, y, contentW, 7.2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.8);
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `Gross Invoices: ${fmtBHD(sumGrand)}   |   Less Credit Notes: -${fmtBHD(creditNotesTotal)}   |   NET TOTAL: ${fmtBHD(netGrandAfterCredits)}`,
+      marginX + contentW / 2,
+      y + 4.7,
+      { align: 'center' }
+    );
+    y += 9;
   }
 
   stampPageFooters(doc, pageW, pageH, marginX, `${shopName} • Sales VAT Invoices PDF`);

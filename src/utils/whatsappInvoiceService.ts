@@ -1,9 +1,32 @@
-import { Sale, PurchaseOrder, RepairTicket, StoreSettings, Customer, Salesman, Supplier } from '../types';
-import { storage, formatBHD, formatAmountInWords, getRepairFinancials } from '../services/storage';
+import {
+  Sale,
+  PurchaseOrder,
+  RepairTicket,
+  StoreSettings,
+  Customer,
+  Salesman,
+  Supplier,
+  Product,
+  IMEIPhone,
+  PaymentTransaction,
+  CreditNote,
+} from '../types';
+import {
+  storage,
+  formatBHD,
+  formatAmountInWords,
+  getRepairFinancials,
+  getSaleRevenue,
+  getSaleCost,
+} from '../services/storage';
 import { formatTime12h, getCurrentTime12h, sanitizeCustomerNotes } from './dateUtils';
 import {
   generateInvoicePdfBlob,
   generatePurchasePdfBlob,
+  generateDetailedReportPdfBlob,
+  DetailedPdfFieldSelection,
+  loadSavedDetailedPdfFields,
+  buildDetailedReportFileName,
   downloadPdfBlob,
   openExternalUrlSafely,
   resolveInvoiceStaffName,
@@ -22,8 +45,10 @@ import {
 import { normalizeVatRatePercent } from './consignmentVat';
 import {
   isDesktopApp,
+  ensureDesktopEngineReachable,
   getDesktopWhatsAppStatus,
   sendDesktopWhatsAppPng,
+  sendDesktopWhatsAppPdf,
   blobToBase64DataUrl,
 } from '../services/desktopBridgeService';
 
@@ -533,6 +558,7 @@ export interface WhatsAppFeatureAccessFlags {
   allowPdfImageAttachment?: boolean;
   allowCustomTemplates?: boolean;
   allowCloudApi?: boolean;
+  allowAutoBackendWhatsApp?: boolean;
 }
 
 export function buildWhatsAppInvoiceMessage(params: {
@@ -3115,6 +3141,7 @@ export async function executeOneClickWhatsAppSend(params: {
   isTestToShop?: boolean;
   shopId?: string;
   silentBackgroundOnly?: boolean;
+  requireBackendSend?: boolean;
   featureAccess?: WhatsAppFeatureAccessFlags;
 }): Promise<{
   status: 'sent' | 'missing_phone' | 'error' | 'skipped_offline_qr';
@@ -3144,6 +3171,7 @@ export async function executeOneClickWhatsAppSend(params: {
     isTestToShop = false,
     shopId,
     silentBackgroundOnly = false,
+    requireBackendSend = false,
     featureAccess,
   } = params;
 
@@ -3173,12 +3201,24 @@ export async function executeOneClickWhatsAppSend(params: {
     'whatsapp.custom_templates'
   );
   const allowCloudApi = checkAccess(featureAccess?.allowCloudApi, 'special.whatsapp_cloud_api');
+  const allowAutoBackendWhatsApp = checkAccess(
+    featureAccess?.allowAutoBackendWhatsApp,
+    'special.auto_backend_whatsapp'
+  );
 
   if (!allowSendInvoice) {
     return {
       status: 'error',
       errorMessage:
         'WhatsApp Invoice Sending is disabled on this shop\'s subscription plan or feature overrides.',
+    };
+  }
+
+  if (requireBackendSend && !allowAutoBackendWhatsApp) {
+    return {
+      status: 'error',
+      errorMessage:
+        'Auto Backend WhatsApp Message is locked on this shop plan (Gold/Platinum or Custom Override required).',
     };
   }
 
@@ -3303,9 +3343,15 @@ export async function executeOneClickWhatsAppSend(params: {
     }
   }
 
+  const engineReachable = await ensureDesktopEngineReachable();
+
   // Prepare clear PNG Image for Desktop QR Silent Send, Ctrl+V clipboard, or attachment preview
   const shouldGeneratePng =
-    allowCtrlVPng || allowPdfImageAttachment || isDesktopApp() || silentBackgroundOnly;
+    allowCtrlVPng ||
+    allowPdfImageAttachment ||
+    (engineReachable && allowAutoBackendWhatsApp) ||
+    silentBackgroundOnly ||
+    requireBackendSend;
   const imageBlob = shouldGeneratePng
     ? await generateInvoiceImageBlob({
         sale,
@@ -3330,70 +3376,64 @@ export async function executeOneClickWhatsAppSend(params: {
       : `whatsapp://send?phone=${normalized.normalizedPhone}`
     : '';
 
-  // PC Desktop App ONLY: If Baileys WhatsApp QR Linked Device session is connected, send PNG + caption silently in background!
-  if (isDesktopApp() && imageBlob) {
-    try {
-      const desktopWaStatus = await getDesktopWhatsAppStatus(resolvedShopId);
-      if (desktopWaStatus?.connected) {
-        const pngBase64 = await blobToBase64DataUrl(imageBlob);
-        const desktopRes = await sendDesktopWhatsAppPng({
-          shopId: resolvedShopId,
-          recipientDigits: normalized.normalizedPhone,
-          pngBase64,
-          caption: cleanMessage,
-        });
-        if (desktopRes.success) {
-          const record: WhatsAppDispatchRecord = {
-            id: `wa_${Date.now()}`,
-            timestamp: getCurrentTime12h(true),
-            docNumber,
-            customerName: isTestToShop ? `Shop Test (${customerName})` : customerName,
-            recipientDisplay: normalized.displayPhone,
-            recipientDigits: normalized.normalizedPhone,
-            isTestToShop,
-            deliveryMode: 'desktop_qr_silent',
-            pdfFilename,
-            pdfSizeBytes: pdfBlob?.size || imageBlob.size,
-            imagePrepared: true,
-            imageCopiedToClipboard: false,
-            messagePreview: cleanMessage || '(WhatsApp Text Muted — PNG Photo Only)',
-            whatsappUrl,
-            cloudApiMessageId: desktopRes.messageId,
-          };
-          saveWhatsAppDispatchLog(record);
-          return {
-            status: 'sent',
-            record,
-            pdfBlob,
-            imageBlob,
-          };
-        }
-      }
-    } catch (desktopWaErr) {
-      console.warn('Desktop QR silent WhatsApp send skipped:', desktopWaErr);
-    }
-  }
+  let desktopBackendError = '';
 
-  // Copy clear Invoice PNG image to system clipboard ONLY when whatsapp.ctrl_v_png is enabled!
-  let imageCopiedToClipboard = false;
-  if (
-    !silentBackgroundOnly &&
-    allowCtrlVPng &&
-    imageBlob &&
-    settings.whatsappCopyImageToClipboard !== false &&
-    typeof navigator !== 'undefined' &&
-    navigator.clipboard &&
-    typeof ClipboardItem !== 'undefined'
-  ) {
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({
-          'image/png': imageBlob,
-        }),
-      ]);
-      imageCopiedToClipboard = true;
-    } catch {
-      // Clipboard image write may require user gesture or HTTPS permission; fallback gracefully
+  // PC Desktop Engine (Electron IPC or Local Engine http://127.0.0.1:3877): send PNG + caption silently in background!
+  if (engineReachable && allowAutoBackendWhatsApp) {
+    if (!imageBlob) {
+      desktopBackendError = 'Failed to render invoice PNG image for WhatsApp dispatch.';
+    } else {
+      try {
+        const desktopWaStatus = await getDesktopWhatsAppStatus(resolvedShopId);
+        if (
+          desktopWaStatus?.connected ||
+          desktopWaStatus?.state === 'connecting' ||
+          desktopWaStatus?.hasSavedSession
+        ) {
+          const pngBase64 = await blobToBase64DataUrl(imageBlob);
+          const desktopRes = await sendDesktopWhatsAppPng({
+            shopId: resolvedShopId,
+            recipientDigits: normalized.normalizedPhone,
+            pngBase64,
+            caption: cleanMessage,
+          });
+          if (desktopRes.success) {
+            const record: WhatsAppDispatchRecord = {
+              id: `wa_${Date.now()}`,
+              timestamp: getCurrentTime12h(true),
+              docNumber,
+              customerName: isTestToShop ? `Shop Test (${customerName})` : customerName,
+              recipientDisplay: normalized.displayPhone,
+              recipientDigits: normalized.normalizedPhone,
+              isTestToShop,
+              deliveryMode: 'desktop_qr_silent',
+              pdfFilename,
+              pdfSizeBytes: pdfBlob?.size || imageBlob.size,
+              imagePrepared: true,
+              imageCopiedToClipboard: false,
+              messagePreview: cleanMessage || '(WhatsApp Text Muted — PNG Photo Only)',
+              whatsappUrl,
+              cloudApiMessageId: desktopRes.messageId,
+            };
+            saveWhatsAppDispatchLog(record);
+            return {
+              status: 'sent',
+              record,
+              pdfBlob,
+              imageBlob,
+            };
+          }
+          desktopBackendError =
+            desktopRes.error || 'Desktop WhatsApp background send failed.';
+        } else {
+          desktopBackendError =
+            'WhatsApp QR is not connected. Open Settings → WhatsApp Settings and scan the QR code first.';
+        }
+      } catch (desktopWaErr: any) {
+        desktopBackendError =
+          desktopWaErr?.message || 'Desktop QR silent WhatsApp send failed.';
+        console.warn('Desktop QR silent WhatsApp send skipped:', desktopWaErr);
+      }
     }
   }
 
@@ -3427,7 +3467,7 @@ export async function executeOneClickWhatsAppSend(params: {
         pdfFilename,
         pdfSizeBytes: pdfBlob.size,
         imagePrepared: Boolean(imageBlob),
-        imageCopiedToClipboard,
+        imageCopiedToClipboard: false,
         messagePreview: cleanMessage || '(WhatsApp Invoice Text Message Disabled — PNG Photo Only)',
         whatsappUrl,
         cloudApiMessageId: cloudRes.messageId,
@@ -3442,14 +3482,53 @@ export async function executeOneClickWhatsAppSend(params: {
     }
   }
 
-  // When called purely for silent background Ctrl+P auto-send, never hijack focus with whatsapp:// if QR isn't linked
+  // When called purely for silent background Ctrl+P auto-send, never hijack focus with whatsapp://
   if (silentBackgroundOnly) {
     return {
       status: 'skipped_offline_qr',
       pdfBlob,
       imageBlob,
-      errorMessage: 'WhatsApp QR Linked Device is not connected on this Desktop PC.',
+      errorMessage: !allowAutoBackendWhatsApp
+        ? 'Auto Backend WhatsApp Message is locked on this shop plan.'
+        : desktopBackendError || 'WhatsApp QR Linked Device is not connected on this Desktop PC.',
     };
+  }
+
+  // When explicitly clicking Quick Sent on PC (or whenever Desktop Engine is active), never fall back to Ctrl+V + whatsapp://
+  const isMobileBrowser =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+  if (requireBackendSend && (engineReachable || !isMobileBrowser || isDesktopApp())) {
+    return {
+      status: 'error',
+      pdfBlob,
+      imageBlob,
+      errorMessage:
+        desktopBackendError ||
+        'Electron Local Engine (http://127.0.0.1:3877) / WhatsApp QR is not connected. Open QUICK BILL Desktop App and link QR in Settings → WhatsApp Settings.',
+    };
+  }
+
+  // Copy clear Invoice PNG image to system clipboard ONLY when whatsapp.ctrl_v_png is enabled (manual fallback mode)
+  let imageCopiedToClipboard = false;
+  if (
+    allowCtrlVPng &&
+    imageBlob &&
+    settings.whatsappCopyImageToClipboard !== false &&
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof ClipboardItem !== 'undefined'
+  ) {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          'image/png': imageBlob,
+        }),
+      ]);
+      imageCopiedToClipboard = true;
+    } catch {
+      // Clipboard image write may require user gesture or HTTPS permission; fallback gracefully
+    }
   }
 
   // Auto-download A4 PDF only if attachment permission is enabled (normal WhatsApp chat link still opens!)
@@ -3485,3 +3564,676 @@ export async function executeOneClickWhatsAppSend(params: {
     imageBlob,
   };
 }
+
+/**
+ * Generates a high-contrast PNG snapshot of the Period Invoice List Report + Credit Notes deduction
+ * for fallback dispatch on older Desktop Engine builds that only expose `/whatsapp/send-png`.
+ */
+export async function generateInvoiceListReportImageBlob(params: {
+  settings: StoreSettings;
+  periodLabel: string;
+  sales: Sale[];
+  creditNotes?: CreditNote[];
+  summary: {
+    totalInvoices: number;
+    grossSalesBeforeCredits?: number;
+    creditNotesAmount?: number;
+    totalSales: number;
+    totalPaid: number;
+    totalDue: number;
+    totalCOGS?: number;
+    grossProfit?: number;
+  };
+  canViewProfitAndCost?: boolean;
+}): Promise<Blob | null> {
+  if (typeof document === 'undefined') return null;
+
+  const {
+    settings,
+    periodLabel,
+    sales,
+    creditNotes = [],
+    summary,
+    canViewProfitAndCost = false,
+  } = params;
+
+  const shopName = (settings?.shopName || settings?.storeName || 'QUICK BILL').trim();
+  const shopPhone = (settings?.phone || '').trim();
+  const shopCr = (settings?.crNumber || '').trim();
+  const logoImg = await loadSavedShopLogoImage(settings?.logoUrl || settings?.logo);
+
+  const validSales = (sales || []).filter((s) => s.status !== 'refunded');
+  const grossSales =
+    typeof summary.grossSalesBeforeCredits === 'number'
+      ? summary.grossSalesBeforeCredits
+      : validSales.reduce((acc, s) => acc + getSaleRevenue(s), 0);
+  const creditNotesTotal =
+    typeof summary.creditNotesAmount === 'number'
+      ? summary.creditNotesAmount
+      : (creditNotes || []).reduce((acc, cn) => acc + (Number(cn.amount) || 0), 0);
+  const netSales = Math.max(0, grossSales - creditNotesTotal);
+
+  const shownSales = (sales || []).slice(0, 18);
+  const extraSalesCount = Math.max(0, (sales || []).length - shownSales.length);
+  const shownCredits = (creditNotes || []).slice(0, 12);
+  const extraCreditsCount = Math.max(0, (creditNotes || []).length - shownCredits.length);
+
+  const W = 960;
+  const padX = 36;
+  const contentW = W - padX * 2;
+  const headerH = 112;
+  const summaryH = 104;
+  const salesHeaderH = 56;
+  const salesRowsH = Math.max(1, shownSales.length) * 32 + (extraSalesCount > 0 ? 28 : 0);
+  const creditsBlockH =
+    shownCredits.length > 0
+      ? 62 + shownCredits.length * 32 + (extraCreditsCount > 0 ? 28 : 0) + 56
+      : 54;
+  const footerH = 48;
+  const H = Math.min(2050, headerH + summaryH + salesHeaderH + salesRowsH + creditsBlockH + footerH + 40);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+
+  // Header band
+  let y = 26;
+  let titleX = padX;
+  if (logoImg) {
+    const ratio = Math.min(84 / logoImg.width, 56 / logoImg.height);
+    const dw = Math.max(24, logoImg.width * ratio);
+    const dh = Math.max(20, logoImg.height * ratio);
+    ctx.drawImage(logoImg, padX, y + 2, dw, dh);
+    titleX = padX + dw + 16;
+  }
+
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '800 22px Inter, system-ui, sans-serif';
+  ctx.fillText(shopName.toUpperCase(), titleX, y + 24);
+
+  ctx.fillStyle = '#475569';
+  ctx.font = '600 13px Inter, system-ui, sans-serif';
+  ctx.fillText(
+    [shopCr ? `CR: ${shopCr}` : '', shopPhone ? `Tel: ${shopPhone}` : ''].filter(Boolean).join('  •  ') ||
+      'Sales Invoices & Credit Ledger',
+    titleX,
+    y + 46
+  );
+
+  // Period Pill Top-Right
+  const badgeText = `Period: ${periodLabel}`;
+  ctx.font = '700 13px Inter, system-ui, sans-serif';
+  const badgeW = Math.min(340, ctx.measureText(badgeText).width + 28);
+  ctx.fillStyle = '#eff6ff';
+  ctx.strokeStyle = '#bfdbfe';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(W - padX - badgeW, y + 6, badgeW, 32);
+  ctx.strokeRect(W - padX - badgeW, y + 6, badgeW, 32);
+  ctx.fillStyle = '#1d4ed8';
+  ctx.fillText(badgeText, W - padX - badgeW + 14, y + 27);
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '500 11px monospace';
+  const genStr = `Generated: ${getCurrentTime12h(true)}`;
+  ctx.fillText(genStr, W - padX - ctx.measureText(genStr).width, y + 56);
+
+  y = headerH;
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(padX, y);
+  ctx.lineTo(W - padX, y);
+  ctx.stroke();
+
+  // Summary Cards Row
+  y += 16;
+  const kpiCards = [
+    { label: 'INVOICES', val: `${summary.totalInvoices}`, bg: '#f8fafc', border: '#cbd5e1', text: '#0f172a' },
+    { label: 'GROSS TOTAL', val: formatBHD(grossSales), bg: '#eff6ff', border: '#bfdbfe', text: '#1e3a8a' },
+    ...(creditNotesTotal > 0
+      ? [
+          {
+            label: 'CREDIT NOTES',
+            val: `-${formatBHD(creditNotesTotal)}`,
+            bg: '#fff1f2',
+            border: '#fecdd3',
+            text: '#be123c',
+          },
+        ]
+      : []),
+    { label: 'NET TOTAL', val: formatBHD(netSales), bg: '#ecfdf5', border: '#a7f3d0', text: '#065f46' },
+    { label: 'PAID', val: formatBHD(summary.totalPaid), bg: '#f8fafc', border: '#cbd5e1', text: '#047857' },
+    { label: 'DUE', val: formatBHD(summary.totalDue), bg: '#fffbeb', border: '#fde68a', text: '#92400e' },
+    ...(canViewProfitAndCost && typeof summary.grossProfit === 'number'
+      ? [{ label: 'PROFIT', val: formatBHD(summary.grossProfit), bg: '#f0fdf4', border: '#bbf7d0', text: '#166534' }]
+      : []),
+  ];
+
+  const gap = 8;
+  const cardW = (contentW - gap * (kpiCards.length - 1)) / kpiCards.length;
+  kpiCards.forEach((card, i) => {
+    const cx = padX + i * (cardW + gap);
+    ctx.fillStyle = card.bg;
+    ctx.strokeStyle = card.border;
+    ctx.lineWidth = 1.2;
+    ctx.fillRect(cx, y, cardW, 64);
+    ctx.strokeRect(cx, y, cardW, 64);
+
+    ctx.fillStyle = card.text;
+    ctx.font = '700 10px Inter, system-ui, sans-serif';
+    ctx.fillText(card.label, cx + 10, y + 20);
+    ctx.font = '800 15px monospace';
+    ctx.fillText(card.val, cx + 10, y + 46);
+  });
+
+  y += 82;
+
+  // Invoices Table Header
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(padX, y, contentW, 30);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 11px Inter, system-ui, sans-serif';
+  ctx.fillText('INVOICE #', padX + 10, y + 19);
+  ctx.fillText('DATE', padX + 180, y + 19);
+  ctx.fillText('CUSTOMER', padX + 300, y + 19);
+  ctx.fillText('TOTAL', padX + 590, y + 19);
+  ctx.fillText('PAID', padX + 710, y + 19);
+  ctx.fillText('DUE', padX + 820, y + 19);
+  y += 30;
+
+  if (shownSales.length === 0) {
+    ctx.fillStyle = '#64748b';
+    ctx.font = 'italic 12px Inter, system-ui, sans-serif';
+    ctx.fillText('No invoices recorded in this period.', padX + 12, y + 22);
+    y += 32;
+  } else {
+    shownSales.forEach((sale, idx) => {
+      if (idx % 2 === 1) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(padX, y, contentW, 30);
+      }
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(padX, y + 30);
+      ctx.lineTo(padX + contentW, y + 30);
+      ctx.stroke();
+
+      const invDate = String(sale.date || sale.createdAt || '').split('T')[0].split(' ')[0].slice(0, 10);
+      ctx.fillStyle = '#1d4ed8';
+      ctx.font = '700 11.5px monospace';
+      ctx.fillText((sale.invoiceNumber || '').slice(0, 18), padX + 10, y + 20);
+
+      ctx.fillStyle = '#475569';
+      ctx.font = '500 11px monospace';
+      ctx.fillText(invDate, padX + 180, y + 20);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '600 11.5px Inter, system-ui, sans-serif';
+      ctx.fillText((sale.customerName || 'Walk-in Customer').slice(0, 30), padX + 300, y + 20);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '700 11.5px monospace';
+      ctx.fillText(formatBHD(sale.grandTotal), padX + 590, y + 20);
+
+      ctx.fillStyle = '#047857';
+      ctx.fillText(formatBHD(sale.paidAmount), padX + 710, y + 20);
+
+      ctx.fillStyle = sale.dueAmount > 0 ? '#b45309' : '#64748b';
+      ctx.fillText(formatBHD(sale.dueAmount), padX + 820, y + 20);
+      y += 30;
+    });
+  }
+
+  if (extraSalesCount > 0) {
+    ctx.fillStyle = '#475569';
+    ctx.font = 'italic 11px Inter, system-ui, sans-serif';
+    ctx.fillText(`+ ${extraSalesCount} more invoice(s) included in totals above`, padX + 10, y + 20);
+    y += 28;
+  }
+
+  // Bottom Credit Notes Section (if any)
+  if (shownCredits.length > 0) {
+    y += 14;
+    ctx.fillStyle = '#be123c';
+    ctx.font = '800 13px Inter, system-ui, sans-serif';
+    ctx.fillText(`CREDIT NOTES DEDUCTED (${creditNotes.length})`, padX, y + 14);
+    y += 22;
+
+    ctx.fillStyle = '#fff1f2';
+    ctx.strokeStyle = '#fecdd3';
+    ctx.fillRect(padX, y, contentW, 28);
+    ctx.strokeRect(padX, y, contentW, 28);
+    ctx.fillStyle = '#881337';
+    ctx.font = '700 11px Inter, system-ui, sans-serif';
+    ctx.fillText('CREDIT NOTE #', padX + 10, y + 18);
+    ctx.fillText('DATE', padX + 170, y + 18);
+    ctx.fillText('CUSTOMER', padX + 290, y + 18);
+    ctx.fillText('REASON / REF INV', padX + 500, y + 18);
+    ctx.fillText('DEDUCTION', padX + 800, y + 18);
+    y += 28;
+
+    shownCredits.forEach((cn, idx) => {
+      ctx.fillStyle = idx % 2 === 1 ? '#fff1f2' : '#ffffff';
+      ctx.fillRect(padX, y, contentW, 30);
+      ctx.strokeStyle = '#ffe4e6';
+      ctx.beginPath();
+      ctx.moveTo(padX, y + 30);
+      ctx.lineTo(padX + contentW, y + 30);
+      ctx.stroke();
+
+      const cnDate = String(cn.date || cn.createdAt || '').split('T')[0].split(' ')[0].slice(0, 10);
+      ctx.fillStyle = '#be123c';
+      ctx.font = '700 11.5px monospace';
+      ctx.fillText((cn.creditNoteNumber || '').slice(0, 16), padX + 10, y + 20);
+
+      ctx.fillStyle = '#475569';
+      ctx.font = '500 11px monospace';
+      ctx.fillText(cnDate, padX + 170, y + 20);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '600 11.5px Inter, system-ui, sans-serif';
+      ctx.fillText((cn.customerName || 'Walk-in / Shop Credit').slice(0, 22), padX + 290, y + 20);
+
+      const refAndReason = [cn.invoiceNumber ? `Inv: ${cn.invoiceNumber}` : '', cn.reason || '']
+        .filter(Boolean)
+        .join(' • ');
+      ctx.fillStyle = '#475569';
+      ctx.font = '500 11px Inter, system-ui, sans-serif';
+      ctx.fillText(refAndReason.slice(0, 34), padX + 500, y + 20);
+
+      ctx.fillStyle = '#be123c';
+      ctx.font = '800 11.5px monospace';
+      ctx.fillText(`-${formatBHD(Number(cn.amount) || 0)}`, padX + 800, y + 20);
+      y += 30;
+    });
+
+    if (extraCreditsCount > 0) {
+      ctx.fillStyle = '#be123c';
+      ctx.font = 'italic 11px Inter, system-ui, sans-serif';
+      ctx.fillText(`+ ${extraCreditsCount} more credit note(s) deducted`, padX + 10, y + 18);
+      y += 24;
+    }
+  }
+
+  // Final Net Invoice Total Reconciliation Strip at bottom
+  y += 14;
+  ctx.fillStyle = '#f1f5f9';
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(padX, y, contentW, 40);
+  ctx.strokeRect(padX, y, contentW, 40);
+
+  ctx.fillStyle = '#334155';
+  ctx.font = '700 12px monospace';
+  const reconLeft = `Gross Invoices Total: ${formatBHD(grossSales)}${
+    creditNotesTotal > 0 ? `   -   Credit Notes: -${formatBHD(creditNotesTotal)}` : ''
+  }`;
+  ctx.fillText(reconLeft, padX + 14, y + 25);
+
+  ctx.fillStyle = '#065f46';
+  ctx.font = '800 13.5px monospace';
+  const netStr = `NET INVOICE TOTAL: ${formatBHD(netSales)}`;
+  ctx.fillText(netStr, W - padX - ctx.measureText(netStr).width - 14, y + 25);
+
+  return await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), 'image/png', 0.96);
+  });
+}
+
+/**
+ * Dispatches the Invoice List Detailed Report (with Credit Notes deducted at bottom)
+ * directly to a user-specified phone number entered fresh on click.
+ * Never reuses individual customer phones or caches recipients between clicks.
+ */
+export async function executeInvoiceListQuickSend(params: {
+  overridePhone: string;
+  periodLabel: string;
+  dateFilter: string;
+  customStartDate?: string;
+  customEndDate?: string;
+  sales: Sale[];
+  creditNotes?: CreditNote[];
+  summary: {
+    totalInvoices: number;
+    grossSalesBeforeCredits?: number;
+    creditNotesAmount?: number;
+    creditNotesCount?: number;
+    totalSales: number;
+    totalCOGS: number;
+    grossProfit: number;
+    grossMargin: number;
+    totalPaid: number;
+    totalDue: number;
+    totalDiscount: number;
+    totalVAT: number;
+    totalItemsCount: number;
+  };
+  selectedFields?: DetailedPdfFieldSelection;
+  settings: StoreSettings;
+  customers?: Customer[];
+  products?: Product[];
+  salesmen?: Salesman[];
+  imeiPhones?: IMEIPhone[];
+  payments?: PaymentTransaction[];
+  shopId?: string;
+  canViewProfitAndCost?: boolean;
+}): Promise<{
+  status: 'sent' | 'missing_phone' | 'error';
+  errorMessage?: string;
+  deliveryMode?: string;
+  fileName?: string;
+}> {
+  const {
+    overridePhone,
+    periodLabel,
+    dateFilter,
+    customStartDate,
+    customEndDate,
+    sales,
+    creditNotes = [],
+    summary,
+    selectedFields,
+    settings,
+    customers = [],
+    products = [],
+    salesmen = [],
+    imeiPhones = [],
+    payments = [],
+    shopId,
+    canViewProfitAndCost = false,
+  } = params;
+
+  const normalized = normalizeWhatsAppNumber(overridePhone);
+  if (!normalized.isValid) {
+    return {
+      status: 'missing_phone',
+      errorMessage: normalized.errorMessage || 'Please enter a valid WhatsApp phone number.',
+    };
+  }
+
+  const resolvedShopId = (shopId || settings?.id || 'branch_1').trim() || 'branch_1';
+  const shopName = (settings?.shopName || settings?.storeName || 'QUICK BILL').trim();
+  const grossSales =
+    typeof summary.grossSalesBeforeCredits === 'number'
+      ? summary.grossSalesBeforeCredits
+      : Number((summary.totalSales + (summary.creditNotesAmount || 0)).toFixed(3));
+  const creditNotesTotal =
+    typeof summary.creditNotesAmount === 'number'
+      ? summary.creditNotesAmount
+      : Number(creditNotes.reduce((s, cn) => s + (Number(cn.amount) || 0), 0).toFixed(3));
+
+  const creditNoteLines =
+    creditNotesTotal > 0
+      ? [
+          `Credit Notes Deducted (${creditNotes.length}): -${formatBHD(creditNotesTotal)}`,
+          ...creditNotes
+            .slice(0, 8)
+            .map(
+              (cn) =>
+                `  • ${cn.creditNoteNumber}: -${formatBHD(Number(cn.amount) || 0)}${
+                  cn.customerName ? ` (${cn.customerName})` : ''
+                }`
+            ),
+          creditNotes.length > 8 ? `  • ... +${creditNotes.length - 8} more` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
+  const captionLines = [
+    `*${shopName}* — Sales Invoices Report`,
+    `Period: ${periodLabel}`,
+    `Total Invoices: ${summary.totalInvoices}`,
+    creditNotesTotal > 0 ? `Gross Invoices Total: ${formatBHD(grossSales)}` : '',
+    creditNoteLines,
+    `*Net Invoice Total: ${formatBHD(summary.totalSales)}*`,
+    `Total Paid: ${formatBHD(summary.totalPaid)} | Total Due: ${formatBHD(summary.totalDue)}`,
+    canViewProfitAndCost ? `Gross Profit: ${formatBHD(summary.grossProfit)} (${summary.grossMargin.toFixed(1)}%)` : '',
+    `Generated: ${getCurrentTime12h(true)}`,
+  ].filter(Boolean);
+  const caption = captionLines.join('\n');
+
+  const now = new Date();
+  const printTimestamp =
+    now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) +
+    ' ' +
+    getCurrentTime12h();
+  const reportDocNumber = `INV-REP-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+    now.getDate()
+  ).padStart(2, '0')}`;
+
+  const fileName = buildDetailedReportFileName({
+    dateFilter,
+    customStartDate,
+    customEndDate,
+    sales,
+  });
+
+  const effectiveFields = selectedFields || loadSavedDetailedPdfFields();
+  let pdfBlob: Blob | null = null;
+  try {
+    pdfBlob = await generateDetailedReportPdfBlob({
+      sales,
+      creditNotes,
+      periodLabel,
+      settings,
+      reportDocNumber,
+      printTimestamp,
+      summary: {
+        ...summary,
+        grossSalesBeforeCredits: grossSales,
+        creditNotesAmount: creditNotesTotal,
+        creditNotesCount: creditNotes.length,
+      },
+      selectedFields: effectiveFields,
+      customers,
+      products,
+      salesmen,
+      imeiPhones,
+      payments,
+    });
+  } catch (err) {
+    console.error('Failed to generate Invoice List PDF for Quick Sent:', err);
+  }
+
+  const engineReachable = await ensureDesktopEngineReachable();
+  let desktopBackendError = '';
+
+  if (engineReachable) {
+    try {
+      const desktopWaStatus = await getDesktopWhatsAppStatus(resolvedShopId);
+      if (
+        desktopWaStatus?.connected ||
+        desktopWaStatus?.state === 'connecting' ||
+        desktopWaStatus?.hasSavedSession
+      ) {
+        if (pdfBlob) {
+          const fileBase64 = await blobToBase64DataUrl(pdfBlob);
+          const pdfRes = await sendDesktopWhatsAppPdf({
+            shopId: resolvedShopId,
+            recipientDigits: normalized.normalizedPhone,
+            fileBase64,
+            fileName,
+            mimeType: 'application/pdf',
+            caption,
+          });
+          if (pdfRes.success) {
+            saveWhatsAppDispatchLog({
+              id: `wa_list_${Date.now()}`,
+              timestamp: getCurrentTime12h(true),
+              docNumber: reportDocNumber,
+              customerName: `Report (${periodLabel})`,
+              recipientDisplay: normalized.displayPhone,
+              recipientDigits: normalized.normalizedPhone,
+              isTestToShop: false,
+              deliveryMode: 'desktop_qr_silent',
+              pdfFilename: fileName,
+              pdfSizeBytes: pdfBlob.size,
+              imagePrepared: false,
+              imageCopiedToClipboard: false,
+              messagePreview: caption,
+              whatsappUrl: `whatsapp://send?phone=${normalized.normalizedPhone}`,
+              cloudApiMessageId: pdfRes.messageId,
+            });
+            return {
+              status: 'sent',
+              deliveryMode: 'desktop_qr_silent',
+              fileName,
+            };
+          }
+          if (!pdfRes.unsupportedRoute) {
+            desktopBackendError = pdfRes.error || 'Desktop WhatsApp PDF send failed.';
+          } else {
+            // Older desktop engine without /whatsapp/send-pdf: fall back cleanly to Report PNG via /whatsapp/send-png
+            const imageBlob = await generateInvoiceListReportImageBlob({
+              settings,
+              periodLabel,
+              sales,
+              creditNotes,
+              summary,
+              canViewProfitAndCost,
+            });
+            if (imageBlob) {
+              const pngBase64 = await blobToBase64DataUrl(imageBlob);
+              const pngRes = await sendDesktopWhatsAppPng({
+                shopId: resolvedShopId,
+                recipientDigits: normalized.normalizedPhone,
+                pngBase64,
+                caption,
+              });
+              if (pngRes.success) {
+                saveWhatsAppDispatchLog({
+                  id: `wa_list_${Date.now()}`,
+                  timestamp: getCurrentTime12h(true),
+                  docNumber: reportDocNumber,
+                  customerName: `Report PNG (${periodLabel})`,
+                  recipientDisplay: normalized.displayPhone,
+                  recipientDigits: normalized.normalizedPhone,
+                  isTestToShop: false,
+                  deliveryMode: 'desktop_qr_silent',
+                  pdfFilename: fileName,
+                  pdfSizeBytes: imageBlob.size,
+                  imagePrepared: true,
+                  imageCopiedToClipboard: false,
+                  messagePreview: caption,
+                  whatsappUrl: `whatsapp://send?phone=${normalized.normalizedPhone}`,
+                  cloudApiMessageId: pngRes.messageId,
+                });
+                return {
+                  status: 'sent',
+                  deliveryMode: 'desktop_qr_silent',
+                  fileName,
+                };
+              }
+              desktopBackendError = pngRes.error || 'Desktop WhatsApp Report PNG send failed.';
+            } else {
+              desktopBackendError = 'Failed to render Report PNG fallback image.';
+            }
+          }
+        } else {
+          const imageBlob = await generateInvoiceListReportImageBlob({
+            settings,
+            periodLabel,
+            sales,
+            creditNotes,
+            summary,
+            canViewProfitAndCost,
+          });
+          if (imageBlob) {
+            const pngBase64 = await blobToBase64DataUrl(imageBlob);
+            const pngRes = await sendDesktopWhatsAppPng({
+              shopId: resolvedShopId,
+              recipientDigits: normalized.normalizedPhone,
+              pngBase64,
+              caption,
+            });
+            if (pngRes.success) {
+              return {
+                status: 'sent',
+                deliveryMode: 'desktop_qr_silent',
+                fileName,
+              };
+            }
+            desktopBackendError = pngRes.error || 'Desktop WhatsApp Report PNG send failed.';
+          }
+        }
+      } else {
+        desktopBackendError =
+          'WhatsApp QR is not connected. Open Settings → WhatsApp Settings and scan the QR code first.';
+      }
+    } catch (err: any) {
+      desktopBackendError = err?.message || 'Desktop WhatsApp send failed.';
+    }
+  }
+
+  if (
+    settings?.whatsappApiEnabled &&
+    settings?.whatsappPhoneNumberId?.trim() &&
+    settings?.whatsappAccessToken?.trim() &&
+    pdfBlob
+  ) {
+    const cloudRes = await sendInvoiceViaOfficialCloudApi({
+      phoneNumberId: settings.whatsappPhoneNumberId,
+      accessToken: settings.whatsappAccessToken,
+      recipientDigits: normalized.normalizedPhone,
+      pdfBlob,
+      pdfFilename: fileName,
+      captionMessage: caption,
+    });
+    if (cloudRes.success) {
+      saveWhatsAppDispatchLog({
+        id: `wa_list_${Date.now()}`,
+        timestamp: getCurrentTime12h(true),
+        docNumber: reportDocNumber,
+        customerName: `Report (${periodLabel})`,
+        recipientDisplay: normalized.displayPhone,
+        recipientDigits: normalized.normalizedPhone,
+        isTestToShop: false,
+        deliveryMode: 'cloud_api_direct',
+        pdfFilename: fileName,
+        pdfSizeBytes: pdfBlob.size,
+        imagePrepared: false,
+        imageCopiedToClipboard: false,
+        messagePreview: caption,
+        whatsappUrl: `whatsapp://send?phone=${normalized.normalizedPhone}`,
+        cloudApiMessageId: cloudRes.messageId,
+      });
+      return {
+        status: 'sent',
+        deliveryMode: 'cloud_api_direct',
+        fileName,
+      };
+    }
+  }
+
+  const isMobileBrowser =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+
+  if (isMobileBrowser && !isDesktopApp()) {
+    if (pdfBlob) {
+      downloadPdfBlob(pdfBlob, fileName);
+    }
+    const whatsappUrl = `whatsapp://send?phone=${normalized.normalizedPhone}&text=${encodeURIComponent(caption)}`;
+    openExternalUrlSafely(whatsappUrl);
+    return {
+      status: 'sent',
+      deliveryMode: 'one_click_chat_with_pdf',
+      fileName,
+    };
+  }
+
+  return {
+    status: 'error',
+    errorMessage:
+      desktopBackendError ||
+      'QUICK BILL Desktop App WhatsApp QR is not connected. Open QUICK BILL Desktop App and link WhatsApp QR in Settings → WhatsApp Settings.',
+  };
+}
+

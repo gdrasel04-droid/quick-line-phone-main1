@@ -23,6 +23,7 @@ import {
   Cloud,
   RefreshCw,
   Zap,
+  Sparkles,
 } from 'lucide-react';
 import { ModuleId, UserStaff } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -43,6 +44,8 @@ interface HeaderProps {
   onOpenQuickSale?: () => void;
   onOpenNewPurchase?: () => void;
   onRefreshData?: (message: string) => void;
+  onOpenAskQuickBill?: () => void;
+  isAskQuickBillOpen?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -53,6 +56,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenQuickSale,
   onOpenNewPurchase,
   onRefreshData,
+  onOpenAskQuickBill,
+  isAskQuickBillOpen,
 }) => {
   const { state, metrics, storage, activeUser } = useStorage();
   const { user: firebaseUser, isAuthenticated, logout: firebaseLogout } = useFirebaseAuth();
@@ -274,6 +279,23 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden sm:inline font-bold">Refresh</span>
           </button>
 
+          {onOpenAskQuickBill && (
+            <button
+              type="button"
+              id="btn-header-ask-quick-bill"
+              onClick={onOpenAskQuickBill}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isAskQuickBillOpen
+                  ? 'bg-indigo-700 border-indigo-700 text-white'
+                  : 'bg-indigo-600 hover:bg-indigo-700 border-indigo-600 text-white'
+              }`}
+              title="Open Ask Quick Bill assistant"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-white shrink-0" />
+              <span>Ask Quick Bill</span>
+            </button>
+          )}
+
           {/* Firebase Authentication & Cloud Sync Status Indicator */}
           {(() => {
             const isSyncPaused = sync.circuitBreakerOpen;
@@ -436,7 +458,10 @@ export const Header: React.FC<HeaderProps> = ({
                                 <div className="truncate flex items-center gap-1.5">
                                   <span>{shop.name || 'Unconfigured Default Shop'}</span>
                                   {shop.isMain && (
-                                    <span className="text-[9px] font-bold px-1 rounded bg-purple-100 text-purple-800">Main</span>
+                                    <span className="text-[9px] font-bold px-1 rounded bg-purple-100 text-purple-800">Primary</span>
+                                  )}
+                                  {!shop.isMain && typeof shop.slotNumber === 'number' && (
+                                    <span className="text-[9px] font-bold px-1 rounded bg-slate-100 text-slate-700">Slot {shop.slotNumber}</span>
                                   )}
                                 </div>
                                 <div className="text-[10px] text-slate-400 font-normal truncate">{shop.location || 'No address configured'}</div>

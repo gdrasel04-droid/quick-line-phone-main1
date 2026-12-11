@@ -26,6 +26,7 @@ import {
   Trash2,
   Plus,
   Search,
+  MoreVertical,
 } from 'lucide-react';
 import { Sale, SaleItem, RepairTicket, Product } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
@@ -164,6 +165,8 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
   const canPdfImageAttachment = storage.hasFeatureAccess('whatsapp.pdf_image_attachment', invoiceShopId);
   const canCustomTemplates = storage.hasFeatureAccess('whatsapp.custom_templates', invoiceShopId);
   const canCloudApi = storage.hasFeatureAccess('special.whatsapp_cloud_api', invoiceShopId);
+  const canAutoBackendWhatsApp = storage.hasFeatureAccess('special.auto_backend_whatsapp', invoiceShopId);
+  const canUseEmailMessage = storage.hasFeatureAccess('special.email_message_pdf', invoiceShopId);
   const canPrintThermal80 = storage.hasFeatureAccess('action.invoice_print_thermal', invoiceShopId);
   const canPrintThermal58 = storage.hasFeatureAccess('action.invoice_thermal_58mm', invoiceShopId);
   const canPrintPdf = storage.hasFeatureAccess('action.invoice_print_pdf', invoiceShopId);
@@ -700,6 +703,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     if (
       !silentExecution &&
       triggerSource === 'ctrl+p' &&
+      canAutoBackendWhatsApp &&
       invoiceSettings.whatsappAutoSendOnCtrlP &&
       canSendWhatsApp &&
       normalizedCustomerWhatsApp.isValid
@@ -740,6 +744,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
     if (
       !silentExecution &&
       triggerSource === 'ctrl+p' &&
+      canAutoBackendWhatsApp &&
       invoiceSettings.whatsappAutoSendOnCtrlP &&
       canSendWhatsApp &&
       normalizedCustomerWhatsApp.isValid
@@ -1282,6 +1287,7 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
           allowPdfImageAttachment: canPdfImageAttachment,
           allowCustomTemplates: canCustomTemplates,
           allowCloudApi: canCloudApi,
+          allowAutoBackendWhatsApp: canAutoBackendWhatsApp,
         },
       });
 
@@ -1680,24 +1686,38 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
               <span>Share</span>
             </button>
 
-            {/* More Share & WhatsApp API Options dropdown */}
+            {/* More Actions (3-Dot Menu: Send Email PDF, WhatsApp & Share Options) */}
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setShareMenuOpen(!shareMenuOpen)}
                 className="flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition-colors border border-slate-700 shadow-xs cursor-pointer"
-                title="More WhatsApp & sharing options"
+                title="More Actions (Send Email PDF, WhatsApp & Share Options)"
               >
-                <Copy className="w-3.5 h-3.5 text-slate-400" />
-                <span className="hidden md:inline text-[11px]">Options</span>
+                <MoreVertical className="w-3.5 h-3.5 text-slate-300" />
+                <span className="hidden md:inline text-[11px]">More</span>
               </button>
 
-              {/* Share Dropdown Popover */}
+              {/* 3-Dot Dropdown Popover */}
               {shareMenuOpen && (
                 <div className="absolute right-0 mt-2 w-64 bg-white text-slate-800 rounded-xl shadow-2xl border border-slate-200 py-1.5 z-50 animate-in fade-in zoom-in-95">
                   <div className="px-3 py-1.5 border-b border-slate-100 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                    WhatsApp &amp; Share Options
+                    Email, WhatsApp &amp; Share
                   </div>
+                  {canUseEmailMessage && (
+                    <button
+                      type="button"
+                      id="btn-send-invoice-email"
+                      onClick={() => {
+                        setShareMenuOpen(false);
+                        setEmailModalOpen(true);
+                      }}
+                      className="w-full px-3 py-2 text-left text-xs font-semibold hover:bg-sky-50 text-sky-700 flex items-center gap-2 transition-colors border-b border-slate-100"
+                    >
+                      <Mail className="w-3.5 h-3.5 text-sky-600" />
+                      <span>Send Email (PDF Attachment)</span>
+                    </button>
+                  )}
                   {canSendWhatsApp && (
                     <button
                       type="button"
@@ -1768,19 +1788,6 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Silent Background Email (PDF Attachment) Button */}
-            <button
-              type="button"
-              id="btn-send-invoice-email"
-              onClick={() => setEmailModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition-colors shadow-xs cursor-pointer"
-              title="Send A4 PDF via Shop Email (silent background SMTP on Desktop App)"
-            >
-              <Mail className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Email (PDF)</span>
-              <span className="sm:hidden">Email</span>
-            </button>
 
             {/* Save as PDF Button */}
             {canPrintPdf && (
@@ -4390,37 +4397,39 @@ export const PrintInvoiceModal: React.FC<PrintInvoiceModalProps> = ({
         onConfirm={handleConfirmRemoveInvoiceItem}
       />
 
-      <SendEmailModal
-        isOpen={emailModalOpen}
-        onClose={() => setEmailModalOpen(false)}
-        shopId={invoiceShopId || 'branch_1'}
-        shopName={shopName || 'QUICK BILL'}
-        shopEmail={shopEmail}
-        defaultToEmail={customerInfo?.email || ''}
-        recipientLabel="Customer"
-        subject={`${isSale ? (isVatEnabled ? 'Tax Invoice' : 'Sales Invoice') : 'Repair Ticket'} ${docNumber} — ${shopName || 'QUICK BILL'}`}
-        bodyText={`Dear ${customerName},\n\nPlease find attached your ${isSale ? 'Invoice' : 'Repair Ticket'} (${docNumber}).\n\nThank you for your business!\nRegards,\n${shopName || 'QUICK BILL'}`}
-        pdfFilename={`${isSale ? 'Invoice' : 'Repair'}_${docNumber || 'Document'}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
-        generatePdf={() =>
-          generateInvoicePdfBlob({
-            sale,
-            repairTicket,
-            settings: invoiceSettings,
-            customerInfo,
-            customers: state.customers,
-            sales: state.sales,
-            salesmen: state.salesmen,
-            format: 'a4',
-            thermalRollWidth,
-            invoiceDateTime,
-            paymentInfo,
-          })
-        }
-        onSentSuccess={(toEmail) => {
-          setShareSuccessNotice(`Document PDF sent silently to ${toEmail}!`);
-          setTimeout(() => setShareSuccessNotice(null), 5000);
-        }}
-      />
+      {canUseEmailMessage && (
+        <SendEmailModal
+          isOpen={emailModalOpen}
+          onClose={() => setEmailModalOpen(false)}
+          shopId={invoiceShopId || 'branch_1'}
+          shopName={shopName || 'QUICK BILL'}
+          shopEmail={shopEmail}
+          defaultToEmail={customerInfo?.email || ''}
+          recipientLabel="Customer"
+          subject={`${isSale ? (isVatEnabled ? 'Tax Invoice' : 'Sales Invoice') : 'Repair Ticket'} ${docNumber} — ${shopName || 'QUICK BILL'}`}
+          bodyText={`Dear ${customerName},\n\nPlease find attached your ${isSale ? 'Invoice' : 'Repair Ticket'} (${docNumber}).\n\nThank you for your business!\nRegards,\n${shopName || 'QUICK BILL'}`}
+          pdfFilename={`${isSale ? 'Invoice' : 'Repair'}_${docNumber || 'Document'}_A4.pdf`.replace(/[\s/\\:]+/g, '_')}
+          generatePdf={() =>
+            generateInvoicePdfBlob({
+              sale,
+              repairTicket,
+              settings: invoiceSettings,
+              customerInfo,
+              customers: state.customers,
+              sales: state.sales,
+              salesmen: state.salesmen,
+              format: 'a4',
+              thermalRollWidth,
+              invoiceDateTime,
+              paymentInfo,
+            })
+          }
+          onSentSuccess={(toEmail) => {
+            setShareSuccessNotice(`Document PDF sent silently to ${toEmail}!`);
+            setTimeout(() => setShareSuccessNotice(null), 5000);
+          }}
+        />
+      )}
       </div>
     </div>,
     document.body

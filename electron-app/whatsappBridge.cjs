@@ -48,8 +48,11 @@ class DesktopWhatsAppBridge {
     fs.mkdirSync(this.authRoot, { recursive: true });
     this.emitEvent = typeof emitEvent === 'function' ? emitEvent : () => {};
     this.sessions = new Map();
+    this.startingShops = new Set();
     // Stores recent outgoing messages per shopId so Baileys getMessage() fulfills Signal retry receipts cleanly
     this.sentMessages = new Map();
+    // Exact in-memory proto.Message instances (untouched by JSON round-trip)
+    this.memoryMessages = new Map();
   }
 
   sanitizeShopId(shopId) {
@@ -65,6 +68,16 @@ class DesktopWhatsAppBridge {
 
   getMessageCacheFile(shopId) {
     return path.join(this.getSessionDir(shopId), 'sent-messages-cache.json');
+  }
+
+  getMemoryShopCache(shopId) {
+    const clean = this.sanitizeShopId(shopId);
+    let map = this.memoryMessages.get(clean);
+    if (!map) {
+      map = new Map();
+      this.memoryMessages.set(clean, map);
+    }
+    return map;
   }
 
   loadShopSentCache(shopId, bufferJson) {
@@ -97,6 +110,13 @@ class DesktopWhatsAppBridge {
   rememberSentMessage(shopId, msgId, messageObj, bufferJson) {
     if (!msgId || !messageObj) return;
     const clean = this.sanitizeShopId(shopId);
+    const memMap = this.getMemoryShopCache(clean);
+    if (memMap.size >= 500) {
+      const oldestMemKey = memMap.keys().next().value;
+      if (oldestMemKey !== undefined) memMap.delete(oldestMemKey);
+    }
+    memMap.set(msgId, messageObj);
+
     const cacheMap = this.loadShopSentCache(clean, bufferJson);
     if (cacheMap.size >= 500) {
       const oldestKey = cacheMap.keys().next().value;
@@ -173,6 +193,20 @@ class DesktopWhatsAppBridge {
     }
   }
 
+  async closeAll() {
+    for (const [, entry] of this.sessions.entries()) {
+      if (entry) {
+        entry.manualStop = true;
+        if (entry.sock) {
+          try {
+            entry.sock.end(undefined);
+          } catch {}
+        }
+      }
+    }
+    this.sessions.clear();
+  }
+
   async startSession(shopId, options = {}) {
     const cleanId = this.sanitizeShopId(shopId);
     const existing = this.sessions.get(cleanId);
@@ -184,202 +218,212 @@ class DesktopWhatsAppBridge {
       return this.getStatus(cleanId);
     }
 
+    if (this.startingShops.has(cleanId)) {
+      return this.getStatus(cleanId);
+    }
+
     if (options.autoRestoreOnly && !this.hasSavedAuthFiles(cleanId)) {
       return this.getStatus(cleanId);
     }
 
-    const {
-      default: makeWASocket,
-      useMultiFileAuthState,
-      DisconnectReason,
-      fetchLatestBaileysVersion,
-      makeCacheableSignalKeyStore,
-      Browsers,
-      BufferJSON,
-      proto,
-    } = await loadBaileys();
-
-    const silentLogger = pino({ level: 'silent' });
-    const sessionDir = this.getSessionDir(cleanId);
-    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-    this.loadShopSentCache(cleanId, BufferJSON);
-
-    let version;
+    this.startingShops.add(cleanId);
     try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest?.version;
-    } catch {
-      version = undefined;
-    }
+      const {
+        default: makeWASocket,
+        useMultiFileAuthState,
+        DisconnectReason,
+        fetchLatestBaileysVersion,
+        makeCacheableSignalKeyStore,
+        Browsers,
+        BufferJSON,
+        proto,
+      } = await loadBaileys();
 
-    const msgRetryCounterCache = createMemoryCacheStore(3000, 15 * 60 * 1000);
-    const userDevicesCache = createMemoryCacheStore(3000, 10 * 60 * 1000);
+      const silentLogger = pino({ level: 'silent' });
+      const sessionDir = this.getSessionDir(cleanId);
+      const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+      this.loadShopSentCache(cleanId, BufferJSON);
 
-    const entry = {
-      shopId: cleanId,
-      sock: null,
-      state: 'connecting',
-      phone: '',
-      pushName: '',
-      qrDataUrl: '',
-      lastError: '',
-      manualStop: false,
-      connectedAtMs: 0,
-      verifiedRecipients: new Set(),
-      updatedAt: new Date().toISOString(),
-    };
-    this.sessions.set(cleanId, entry);
-    this.emitStatus(cleanId);
+      let version;
+      try {
+        const latest = await Promise.race([
+          fetchLatestBaileysVersion(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+        ]);
+        version = latest?.version;
+      } catch {
+        version = undefined;
+      }
 
-    const cachedKeys =
-      typeof makeCacheableSignalKeyStore === 'function'
-        ? makeCacheableSignalKeyStore(state.keys, silentLogger)
-        : state.keys;
+      const msgRetryCounterCache = createMemoryCacheStore(3000, 15 * 60 * 1000);
+      const userDevicesCache = createMemoryCacheStore(3000, 10 * 60 * 1000);
 
-    const browserTuple =
-      Browsers && typeof Browsers.windows === 'function'
-        ? Browsers.windows('Desktop')
-        : ['QUICK BILL Desktop', 'Chrome', '1.0.2'];
+      const entry = {
+        shopId: cleanId,
+        sock: null,
+        state: 'connecting',
+        phone: '',
+        pushName: '',
+        qrDataUrl: '',
+        lastError: '',
+        manualStop: false,
+        connectedAtMs: 0,
+        updatedAt: new Date().toISOString(),
+      };
+      this.sessions.set(cleanId, entry);
+      this.emitStatus(cleanId);
 
-    const sock = makeWASocket({
-      ...(version ? { version } : {}),
-      auth: {
-        creds: state.creds,
-        keys: cachedKeys,
-      },
-      msgRetryCounterCache,
-      userDevicesCache,
-      enableRecentMessageCache: true,
-      retryRequestDelayMs: 500,
-      maxMsgRetryCount: 5,
-      getMessage: async (key) => {
-        if (!key?.id) return undefined;
-        const cacheMap = this.loadShopSentCache(cleanId, BufferJSON);
-        const cached = cacheMap.get(key.id);
-        if (!cached) return undefined;
+      const cachedKeys =
+        typeof makeCacheableSignalKeyStore === 'function'
+          ? makeCacheableSignalKeyStore(state.keys, silentLogger)
+          : state.keys;
+
+      const browserTuple =
+        Browsers && typeof Browsers.ubuntu === 'function'
+          ? Browsers.ubuntu('Chrome')
+          : ['Ubuntu', 'Chrome', '22.04.4'];
+
+      const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: {
+          creds: state.creds,
+          keys: cachedKeys,
+        },
+        msgRetryCounterCache,
+        userDevicesCache,
+        retryRequestDelayMs: 500,
+        maxMsgRetryCount: 5,
+        getMessage: async (key) => {
+          if (!key?.id) return undefined;
+          // 1. Prefer exact in-memory proto.Message object untouched by JSON serialization
+          const memMap = this.getMemoryShopCache(cleanId);
+          const memCached = memMap.get(key.id);
+          if (memCached) return memCached;
+
+          // 2. Fallback to persisted disk cache
+          const cacheMap = this.loadShopSentCache(cleanId, BufferJSON);
+          const diskCached = cacheMap.get(key.id);
+          if (!diskCached) return undefined;
+          try {
+            if (proto?.Message && typeof proto.Message.fromObject === 'function') {
+              return proto.Message.fromObject(diskCached);
+            }
+          } catch {
+            // fallback cleanly
+          }
+          return diskCached;
+        },
+        printQRInTerminal: false,
+        browser: browserTuple,
+        logger: silentLogger,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
+        generateHighQualityLinkPreview: false,
+        shouldIgnoreJid: (jid) =>
+          !jid || jid === 'status@broadcast' || String(jid).endsWith('@newsletter'),
+        defaultQueryTimeoutMs: 60000,
+        connectTimeoutMs: 60000,
+        keepAliveIntervalMs: 25000,
+      });
+      entry.sock = sock;
+
+      sock.ev.on('creds.update', async () => {
         try {
-          if (proto?.Message && typeof proto.Message.fromObject === 'function') {
-            return proto.Message.fromObject(cached);
-          }
-        } catch {
-          // fallback to plain object if already shaped properly
-        }
-        return cached;
-      },
-      printQRInTerminal: false,
-      browser: browserTuple,
-      logger: silentLogger,
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      defaultQueryTimeoutMs: 60000,
-      connectTimeoutMs: 60000,
-      keepAliveIntervalMs: 25000,
-    });
-    entry.sock = sock;
+          await saveCreds();
+        } catch {}
+      });
 
-    sock.ev.on('creds.update', async () => {
-      try {
-        await saveCreds();
-      } catch {}
-    });
-
-    sock.ev.on('messages.upsert', (upsert) => {
-      try {
-        const msgs = Array.isArray(upsert?.messages) ? upsert.messages : [];
-        for (const m of msgs) {
-          if (m?.key?.fromMe && m?.key?.id && m?.message) {
-            this.rememberSentMessage(cleanId, m.key.id, m.message, BufferJSON);
-          }
-        }
-      } catch {}
-    });
-
-    sock.ev.on('messages.update', (updates) => {
-      try {
-        const list = Array.isArray(updates) ? updates : [];
-        for (const u of list) {
-          const jid = u?.key?.remoteJid;
-          const status = u?.update?.status;
-          if (jid && status === 0) {
-            entry.verifiedRecipients.delete(jid);
-          }
-        }
-      } catch {}
-    });
-
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
-
-      if (qr) {
+      sock.ev.on('messages.upsert', (upsert) => {
         try {
-          entry.qrDataUrl = await QRCode.toDataURL(qr, {
-            errorCorrectionLevel: 'M',
-            margin: 2,
-            width: 280,
-          });
-          entry.state = 'qr_ready';
+          const msgs = Array.isArray(upsert?.messages) ? upsert.messages : [];
+          for (const m of msgs) {
+            if (m?.key?.fromMe && m?.key?.id && m?.message) {
+              this.rememberSentMessage(cleanId, m.key.id, m.message, BufferJSON);
+            }
+          }
+        } catch {}
+      });
+
+      sock.ev.on('connection.update', async (update) => {
+        const { connection, lastDisconnect, qr } = update;
+
+        if (qr) {
+          try {
+            entry.qrDataUrl = await QRCode.toDataURL(qr, {
+              errorCorrectionLevel: 'M',
+              margin: 2,
+              width: 280,
+            });
+            entry.state = 'qr_ready';
+            entry.lastError = '';
+            entry.updatedAt = new Date().toISOString();
+            this.emitStatus(cleanId);
+          } catch (err) {
+            entry.lastError = err?.message || 'Failed to render WhatsApp QR code.';
+            this.emitStatus(cleanId);
+          }
+        }
+
+        if (connection === 'open') {
+          const rawJid = sock?.user?.id || '';
+          const phoneDigits = rawJid.split(':')[0].split('@')[0].replace(/\D/g, '');
+          entry.state = 'connected';
+          entry.phone = phoneDigits ? `+${phoneDigits}` : '';
+          entry.pushName = sock?.user?.name || 'WhatsApp Linked Device';
+          entry.qrDataUrl = '';
           entry.lastError = '';
+          entry.connectedAtMs = Date.now();
           entry.updatedAt = new Date().toISOString();
+          if (typeof sock.uploadPreKeysToServerIfRequired === 'function') {
+            void sock.uploadPreKeysToServerIfRequired().catch(() => {});
+          }
           this.emitStatus(cleanId);
-        } catch (err) {
-          entry.lastError = err?.message || 'Failed to render WhatsApp QR code.';
-          this.emitStatus(cleanId);
-        }
-      }
+        } else if (connection === 'close') {
+          const statusCode = lastDisconnect?.error?.output?.statusCode;
+          const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
 
-      if (connection === 'open') {
-        const rawJid = sock?.user?.id || '';
-        const phoneDigits = rawJid.split(':')[0].split('@')[0].replace(/\D/g, '');
-        entry.state = 'connected';
-        entry.phone = phoneDigits ? `+${phoneDigits}` : '';
-        entry.pushName = sock?.user?.name || 'WhatsApp Linked Device';
-        entry.qrDataUrl = '';
-        entry.lastError = '';
-        entry.connectedAtMs = Date.now();
-        entry.verifiedRecipients.clear();
-        entry.updatedAt = new Date().toISOString();
-        this.emitStatus(cleanId);
-      } else if (connection === 'close') {
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const loggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+          entry.qrDataUrl = '';
+          entry.updatedAt = new Date().toISOString();
 
-        entry.qrDataUrl = '';
-        entry.verifiedRecipients.clear();
-        entry.updatedAt = new Date().toISOString();
+          if (entry.manualStop || loggedOut) {
+            entry.state = 'disconnected';
+            entry.sock = null;
+            entry.phone = '';
+            entry.pushName = '';
+            entry.lastError = loggedOut ? 'WhatsApp session logged out. Scan QR again to reconnect.' : '';
+            if (loggedOut) {
+              this.memoryMessages.delete(cleanId);
+              this.sentMessages.delete(cleanId);
+              try {
+                fs.rmSync(sessionDir, { recursive: true, force: true });
+              } catch {}
+            }
+            this.emitStatus(cleanId);
+            return;
+          }
 
-        if (entry.manualStop || loggedOut) {
-          entry.state = 'disconnected';
+          // Clean single reconnect if socket dropped temporarily while active
+          entry.state = 'connecting';
           entry.sock = null;
-          entry.phone = '';
-          entry.pushName = '';
-          entry.lastError = loggedOut ? 'WhatsApp session logged out. Scan QR again to reconnect.' : '';
-          if (loggedOut) {
-            try {
-              fs.rmSync(sessionDir, { recursive: true, force: true });
-            } catch {}
-          }
+          entry.lastError = '';
           this.emitStatus(cleanId);
-          return;
+          setTimeout(() => {
+            const cur = this.sessions.get(cleanId);
+            if (cur && !cur.manualStop && cur.state === 'connecting') {
+              void this.startSession(cleanId, { autoRestoreOnly: true }).catch(() => {});
+            }
+          }, 2000);
         }
+      });
 
-        // Clean single reconnect if socket dropped temporarily while active
-        entry.state = 'connecting';
-        entry.sock = null;
-        entry.lastError = '';
-        this.emitStatus(cleanId);
-        setTimeout(() => {
-          const cur = this.sessions.get(cleanId);
-          if (cur && !cur.manualStop && cur.state === 'connecting') {
-            void this.startSession(cleanId, { autoRestoreOnly: true }).catch(() => {});
-          }
-        }, 2000);
-      }
-    });
-
-    return this.getStatus(cleanId);
+      return this.getStatus(cleanId);
+    } finally {
+      this.startingShops.delete(cleanId);
+    }
   }
 
-  async waitForConnectedEntry(shopId, timeoutMs = 12000) {
+  async waitForConnectedEntry(shopId, timeoutMs = 15000) {
     const cleanId = this.sanitizeShopId(shopId);
     const start = Date.now();
     let entry = this.sessions.get(cleanId);
@@ -392,10 +436,10 @@ class DesktopWhatsAppBridge {
     while (Date.now() - start < timeoutMs) {
       entry = this.sessions.get(cleanId);
       if (entry && entry.state === 'connected' && entry.sock) {
-        // Give initial pre-key upload / app-state sync 1200ms to settle right after open
+        // Give initial pre-key upload / socket handshake 1500ms to settle right after open
         const elapsedSinceOpen = Date.now() - (entry.connectedAtMs || 0);
-        if (elapsedSinceOpen < 1200) {
-          await new Promise((r) => setTimeout(r, 1200 - elapsedSinceOpen));
+        if (elapsedSinceOpen < 1500) {
+          await new Promise((r) => setTimeout(r, 1500 - elapsedSinceOpen));
         }
         return entry;
       }
@@ -423,6 +467,7 @@ class DesktopWhatsAppBridge {
       }
       this.sessions.delete(cleanId);
     }
+    this.memoryMessages.delete(cleanId);
     this.sentMessages.delete(cleanId);
     try {
       fs.rmSync(this.getSessionDir(cleanId), { recursive: true, force: true });
@@ -432,7 +477,7 @@ class DesktopWhatsAppBridge {
 
   async sendPng({ shopId, recipientDigits, pngBase64, caption }) {
     const cleanId = this.sanitizeShopId(shopId);
-    const entry = await this.waitForConnectedEntry(cleanId, 12000);
+    const entry = await this.waitForConnectedEntry(cleanId, 15000);
 
     if (!entry || entry.state !== 'connected' || !entry.sock) {
       return {
@@ -464,7 +509,8 @@ class DesktopWhatsAppBridge {
         if (typeof entry.sock.onWhatsApp === 'function') {
           const check = await entry.sock.onWhatsApp(digits);
           const found = Array.isArray(check)
-            ? check.find((r) => r?.exists && r?.jid && !String(r.jid).endsWith('@lid'))
+            ? check.find((r) => r?.exists && r?.jid && !String(r.jid).endsWith('@lid')) ||
+              check.find((r) => r?.exists && r?.jid)
             : null;
           if (found?.jid) {
             targetJid = found.jid;
@@ -474,21 +520,6 @@ class DesktopWhatsAppBridge {
         // fallback cleanly to canonical @s.whatsapp.net JID
       }
 
-      const verifiedSet = entry.verifiedRecipients || (entry.verifiedRecipients = new Set());
-      const forceSessionRefresh = !verifiedSet.has(targetJid);
-
-      try {
-        if (typeof entry.sock.presenceSubscribe === 'function') {
-          await entry.sock.presenceSubscribe(targetJid).catch(() => {});
-        }
-        if (typeof entry.sock.assertSessions === 'function') {
-          await entry.sock.assertSessions([targetJid], forceSessionRefresh).catch(() => {});
-        }
-        verifiedSet.add(targetJid);
-      } catch {
-        // continue gracefully
-      }
-
       const buffer = Buffer.from(rawB64, 'base64');
       const payload = {
         image: buffer,
@@ -496,36 +527,148 @@ class DesktopWhatsAppBridge {
         caption: String(caption || '').trim() || undefined,
       };
 
-      let sent;
-      try {
-        sent = await entry.sock.sendMessage(targetJid, payload);
-      } catch (firstErr) {
-        if (!forceSessionRefresh && typeof entry.sock.assertSessions === 'function') {
-          verifiedSet.delete(targetJid);
-          await new Promise((r) => setTimeout(r, 400));
-          await entry.sock.assertSessions([targetJid], true).catch(() => {});
-          sent = await entry.sock.sendMessage(targetJid, payload);
-          verifiedSet.add(targetJid);
+      let messageId = '';
+      if (
+        typeof baileys?.generateWAMessage === 'function' &&
+        typeof entry.sock.relayMessage === 'function' &&
+        entry.sock.user?.id &&
+        typeof entry.sock.waUploadToServer === 'function'
+      ) {
+        const waMsg = await baileys.generateWAMessage(targetJid, payload, {
+          userJid: entry.sock.user.id,
+          upload: entry.sock.waUploadToServer,
+          logger: pino({ level: 'silent' }),
+        });
+        if (waMsg?.key?.id && waMsg?.message) {
+          messageId = waMsg.key.id;
+          // Store BEFORE relayMessage so even immediate Signal retry receipts resolve via getMessage()
+          this.rememberSentMessage(cleanId, messageId, waMsg.message, baileys?.BufferJSON);
+          await entry.sock.relayMessage(targetJid, waMsg.message, { messageId });
         } else {
-          throw firstErr;
+          const sent = await entry.sock.sendMessage(targetJid, payload);
+          messageId = sent?.key?.id || '';
+          if (messageId && sent?.message) {
+            this.rememberSentMessage(cleanId, messageId, sent.message, baileys?.BufferJSON);
+          }
         }
-      }
-
-      if (sent?.key?.id && sent?.message) {
-        this.rememberSentMessage(cleanId, sent.key.id, sent.message, baileys?.BufferJSON);
+      } else {
+        const sent = await entry.sock.sendMessage(targetJid, payload);
+        messageId = sent?.key?.id || '';
+        if (messageId && sent?.message) {
+          this.rememberSentMessage(cleanId, messageId, sent.message, baileys?.BufferJSON);
+        }
       }
 
       entry.updatedAt = new Date().toISOString();
       this.emitStatus(cleanId);
       return {
         success: true,
-        messageId: sent?.key?.id || `wa_${Date.now()}`,
+        messageId: messageId || `wa_${Date.now()}`,
         recipientDigits: digits,
       };
     } catch (err) {
       return {
         success: false,
         error: err?.message || 'Failed to send WhatsApp PNG message.',
+      };
+    }
+  }
+
+  async sendDocument({ shopId, recipientDigits, fileBase64, mimeType, fileName, caption }) {
+    const cleanId = this.sanitizeShopId(shopId);
+    const entry = await this.waitForConnectedEntry(cleanId, 15000);
+
+    if (!entry || entry.state !== 'connected' || !entry.sock) {
+      return {
+        success: false,
+        error: 'Desktop WhatsApp QR session is not connected. Open Settings → WhatsApp Settings and scan the QR code first.',
+      };
+    }
+
+    const digits = String(recipientDigits || '').replace(/\D/g, '');
+    if (!digits || digits.length < 7) {
+      return {
+        success: false,
+        error: 'Invalid WhatsApp phone number.',
+      };
+    }
+
+    const rawB64 = String(fileBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    if (!rawB64) {
+      return {
+        success: false,
+        error: 'PDF document data is missing.',
+      };
+    }
+
+    try {
+      const baileys = await loadBaileys();
+      let targetJid = `${digits}@s.whatsapp.net`;
+      try {
+        if (typeof entry.sock.onWhatsApp === 'function') {
+          const check = await entry.sock.onWhatsApp(digits);
+          const found = Array.isArray(check)
+            ? check.find((r) => r?.exists && r?.jid && !String(r.jid).endsWith('@lid')) ||
+              check.find((r) => r?.exists && r?.jid)
+            : null;
+          if (found?.jid) {
+            targetJid = found.jid;
+          }
+        }
+      } catch {
+        // fallback cleanly to @s.whatsapp.net
+      }
+
+      const buffer = Buffer.from(rawB64, 'base64');
+      const payload = {
+        document: buffer,
+        mimetype: String(mimeType || 'application/pdf'),
+        fileName: String(fileName || 'Invoices_Report.pdf'),
+        caption: String(caption || '').trim() || undefined,
+      };
+
+      let messageId = '';
+      if (
+        typeof baileys?.generateWAMessage === 'function' &&
+        typeof entry.sock.relayMessage === 'function' &&
+        entry.sock.user?.id &&
+        typeof entry.sock.waUploadToServer === 'function'
+      ) {
+        const waMsg = await baileys.generateWAMessage(targetJid, payload, {
+          userJid: entry.sock.user.id,
+          upload: entry.sock.waUploadToServer,
+          logger: pino({ level: 'silent' }),
+        });
+        if (waMsg?.key?.id && waMsg?.message) {
+          messageId = waMsg.key.id;
+          this.rememberSentMessage(cleanId, messageId, waMsg.message, baileys?.BufferJSON);
+          await entry.sock.relayMessage(targetJid, waMsg.message, { messageId });
+        } else {
+          const sent = await entry.sock.sendMessage(targetJid, payload);
+          messageId = sent?.key?.id || '';
+          if (messageId && sent?.message) {
+            this.rememberSentMessage(cleanId, messageId, sent.message, baileys?.BufferJSON);
+          }
+        }
+      } else {
+        const sent = await entry.sock.sendMessage(targetJid, payload);
+        messageId = sent?.key?.id || '';
+        if (messageId && sent?.message) {
+          this.rememberSentMessage(cleanId, messageId, sent.message, baileys?.BufferJSON);
+        }
+      }
+
+      entry.updatedAt = new Date().toISOString();
+      this.emitStatus(cleanId);
+      return {
+        success: true,
+        messageId: messageId || `wa_${Date.now()}`,
+        recipientDigits: digits,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        error: err?.message || 'Failed to send WhatsApp PDF document.',
       };
     }
   }

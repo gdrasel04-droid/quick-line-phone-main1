@@ -797,6 +797,7 @@ export const WarrantyLookupView: React.FC<WarrantyLookupViewProps> = ({
                                       paymentInfo: { label: 'WARRANTY REPLACEMENT', short: 'REPLACEMENT', arabic: '' },
                                       shopId: rShopId,
                                       silentBackgroundOnly: false,
+                                      requireBackendSend: true,
                                       customCaption: msg,
                                       reminderStatement: {
                                         docNumber: rep.replacementDocumentNumber,

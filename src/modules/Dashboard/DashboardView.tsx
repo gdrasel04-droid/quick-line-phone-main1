@@ -350,9 +350,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setQuickRepairOpen(false);
 
     if (andQuickSend) {
+      const resolvedShopId = newTicket.shopId || state.activeShopId || 'branch_1';
+      if (!storage.hasFeatureAccess('special.auto_backend_whatsapp', resolvedShopId)) {
+        emitWhatsAppToast('error', 'Auto Backend WhatsApp Message is disabled on this shop plan.');
+        triggerToast(`Repair Ticket ${newTicket.ticketNumber} created.`);
+        onViewRepairTicket(newTicket);
+        return;
+      }
       setRepairQuickSendSending(true);
       try {
-        const resolvedShopId = newTicket.shopId || state.activeShopId || 'branch_1';
         const settings = storage.getShopSettings(resolvedShopId);
         const customerInfo =
           state.customers.find(
@@ -376,6 +382,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           paymentInfo: { label: 'CASH', short: 'CASH', arabic: '' },
           shopId: resolvedShopId,
           silentBackgroundOnly: false,
+          requireBackendSend: true,
         });
         if (res.status === 'sent') {
           emitWhatsAppToast('success', 'WhatsApp Sent Successfully');
@@ -2671,14 +2678,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 >
                   Cancel
                 </button>
-                <button
-                  type="button"
-                  disabled={repairQuickSendSending}
-                  onClick={() => void submitQuickRepair(true)}
-                  className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <span>{repairQuickSendSending ? 'Sending...' : 'Save & Quick Send'}</span>
-                </button>
+                {storage.hasFeatureAccess('special.auto_backend_whatsapp', state.activeShopId || 'branch_1') && (
+                  <button
+                    type="button"
+                    disabled={repairQuickSendSending}
+                    onClick={() => void submitQuickRepair(true)}
+                    className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <span>{repairQuickSendSending ? 'Sending...' : 'Save & Quick Send'}</span>
+                  </button>
+                )}
                 <button
                   type="submit"
                   className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-500 rounded-xl shadow-xs transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"

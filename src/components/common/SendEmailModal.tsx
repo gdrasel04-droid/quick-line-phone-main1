@@ -12,11 +12,14 @@ import {
 } from 'lucide-react';
 import {
   isDesktopApp,
+  isDesktopEngineAvailable,
+  ensureDesktopEngineReachable,
   getDesktopEmailConfig,
   sendDesktopEmailPdf,
   blobToBase64DataUrl,
 } from '../../services/desktopBridgeService';
 import { downloadPdfBlob } from '../../utils/invoicePdfGenerator';
+import { useStorage } from '../../hooks/useStorage';
 
 interface SendEmailModalProps {
   isOpen: boolean;
@@ -47,6 +50,8 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
   generatePdf,
   onSentSuccess,
 }) => {
+  const { storage } = useStorage();
+  const allowEmailMessage = storage.hasFeatureAccess('special.email_message_pdf', shopId || 'branch_1');
   const [toEmail, setToEmail] = useState(defaultToEmail);
   const [subject, setSubject] = useState(initialSubject);
   const [bodyText, setBodyText] = useState(initialBody);
@@ -55,7 +60,7 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [desktopSmtpReady, setDesktopSmtpReady] = useState<boolean | null>(null);
   const [desktopSenderEmail, setDesktopSenderEmail] = useState<string>('');
-  const desktopMode = isDesktopApp();
+  const [desktopMode, setDesktopMode] = useState<boolean>(() => isDesktopApp() || isDesktopEngineAvailable());
 
   useEffect(() => {
     if (!isOpen) return;
@@ -65,19 +70,29 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
 
-    if (desktopMode) {
-      getDesktopEmailConfig(shopId || 'branch_1')
-        .then((cfg) => {
+    let cancelled = false;
+    (async () => {
+      const reachable = await ensureDesktopEngineReachable();
+      if (cancelled) return;
+      setDesktopMode(reachable);
+      if (reachable) {
+        try {
+          const cfg = await getDesktopEmailConfig(shopId || 'branch_1');
+          if (cancelled) return;
           setDesktopSmtpReady(Boolean(cfg?.configured && cfg?.user && cfg?.hasPassword));
           setDesktopSenderEmail(cfg?.user || shopEmail || '');
-        })
-        .catch(() => {
-          setDesktopSmtpReady(false);
-        });
-    } else {
-      setDesktopSmtpReady(false);
-    }
-  }, [isOpen, defaultToEmail, initialSubject, initialBody, shopId, shopEmail, desktopMode]);
+        } catch {
+          if (!cancelled) setDesktopSmtpReady(false);
+        }
+      } else {
+        setDesktopSmtpReady(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, defaultToEmail, initialSubject, initialBody, shopId, shopEmail]);
 
   if (!isOpen) return null;
 
@@ -87,6 +102,11 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setSuccessMsg(null);
+
+    if (!allowEmailMessage) {
+      setErrorMsg('Email Message (PDF Delivery) is locked on this shop plan (Gold/Platinum or Custom Override required).');
+      return;
+    }
 
     const cleanTo = toEmail.trim();
     if (!cleanTo || !validateEmail(cleanTo)) {
@@ -184,13 +204,24 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
         </div>
 
         <form onSubmit={handleSendSilentPdf} className="p-5 space-y-4 text-xs">
-          {desktopMode && desktopSmtpReady === false && (
+          {!allowEmailMessage && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">Email Message Locked on Current Plan</div>
+                <p className="text-[11px] text-amber-800 mt-0.5">
+                  Upgrade to Gold or Platinum, or enable <strong>Email Message (Silent Background PDF Delivery)</strong> in Custom Feature Overrides.
+                </p>
+              </div>
+            </div>
+          )}
+          {allowEmailMessage && desktopMode && desktopSmtpReady === false && (
             <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex items-start gap-2">
               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
               <div>
                 <div className="font-bold">Shop Email SMTP Not Configured on This PC</div>
                 <p className="text-[11px] text-amber-800 mt-0.5">
-                  Go to <strong>Settings → Shop Details → Silent Background Email</strong> to save your shop Gmail App Password or SMTP credentials for 1-click silent sending.
+                  Go to <strong>Settings → WhatsApp Settings → Silent Background Email</strong> to save your shop Gmail App Password or SMTP credentials for 1-click silent sending.
                 </p>
               </div>
             </div>
@@ -299,7 +330,7 @@ export const SendEmailModal: React.FC<SendEmailModalProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={isSending || !desktopMode || desktopSmtpReady === false}
+                disabled={!allowEmailMessage || isSending || !desktopMode || desktopSmtpReady === false}
                 className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold flex items-center gap-1.5 shadow-xs cursor-pointer"
               >
                 {isSending ? (

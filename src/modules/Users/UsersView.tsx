@@ -38,16 +38,19 @@ import {
   Layers,
   UserCog,
   Infinity as InfinityIcon,
+  Search,
 } from 'lucide-react';
 import {
   UserStaff,
   UserRole,
   ShopBranch,
   StaffRolePresetId,
+  ShopFeatureOverrideEntry,
+  ShopFeatureOverrideMode,
 } from '../../types';
 import { useStorage } from '../../hooks/useStorage';
 import { useFirebaseAuth } from '../../hooks/useFirebaseAuth';
-import { isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
+import { deleteUserFromCloud, isSuperAdminEmail, saveUserToCloud } from '../../services/authService';
 import { syncService } from '../../services/syncService';
 import firebaseConfig from '../../../firebase-applet-config.json';
 import { APP_MODE_CONFIG } from '../../config/appMode';
@@ -92,6 +95,7 @@ import {
   getPresetDefinition,
   inferLegacyRoleFromCustomPermissions,
 } from '../../utils/customRoles';
+import { getFeaturesGroupedByCategory } from '../../utils/featureRegistry';
 
 export const UsersView: React.FC = () => {
   const { state, storage, activeUser } = useStorage();
@@ -222,6 +226,12 @@ export const UsersView: React.FC = () => {
     customMax: '5',
   });
   const [shopSubscriptionPlanId, setShopSubscriptionPlanId] = useState<string>('silver');
+  const [shopSlotNumber, setShopSlotNumber] = useState<number>(1);
+  const [shopFeatureOverrides, setShopFeatureOverrides] = useState<
+    Record<string, ShopFeatureOverrideEntry>
+  >({});
+  const [showInlineCustomFeatures, setShowInlineCustomFeatures] = useState(false);
+  const [inlineFeatureSearch, setInlineFeatureSearch] = useState('');
   const [licenseModalTarget, setLicenseModalTarget] = useState<{
     shop: ShopBranch;
     mode: LicenseModalActionMode;
@@ -272,7 +282,8 @@ export const UsersView: React.FC = () => {
     isSuperAdminEmail(firebaseUser?.email);
 
   const canManageUsers = isSuperAdmin || storage.canManageUsers(activeUser);
-  const canManageRoles = isSuperAdmin || canManageUsers;
+  const canAssignAdminRole = isSuperAdmin || activeUser?.role === 'admin';
+  const canManageRoles = isSuperAdmin || (activeUser?.role === 'admin' && canManageUsers);
   const canManageShops = isSuperAdmin;
 
   const encodeRoleChoice = (u: Partial<UserStaff>): string => {
@@ -369,6 +380,13 @@ export const UsersView: React.FC = () => {
 
   const handleOpenEditModal = (u: UserStaff) => {
     if (!canManageUsers) return;
+    if (!canAssignAdminRole && (u.role === 'admin' || u.role === 'super_admin' || isSuperAdminEmail(u.email))) {
+      setToast({
+        message: 'Only Super Admin or Shop Admin can edit Admin accounts.',
+        type: 'error',
+      });
+      return;
+    }
     setEditingUser(u);
     setEditName(u.name || '');
     setEditEmail(u.email || '');
@@ -415,6 +433,11 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    if (!canAssignAdminRole && decodedRole.role === 'admin') {
+      setFormError('Only Super Admin or Shop Admin can create a Shop Admin account.');
+      return;
+    }
+
     if (!targetShopId || targetShopId === 'all' || !storage.getAllShopsRaw().some((b) => b.id === targetShopId)) {
       setFormError('Please register and select a valid shop branch before creating a shop user.');
       return;
@@ -452,13 +475,10 @@ export const UsersView: React.FC = () => {
         } else if (authRes.user?.uid) {
           createdUid = authRes.user.uid;
         }
-        if (!authRes.success && authRes.error) {
-          // If already in use, account will link smoothly; if other fatal error, notify admin
-          if (!authRes.error.includes('already registered')) {
-            setFormError(`Firebase Authentication: ${authRes.error}`);
-            setIsSubmittingAdd(false);
-            return;
-          }
+        if (!authRes.success || !createdUid) {
+          setFormError(`Firebase Authentication: ${authRes.error || 'Could not provision account UID.'}`);
+          setIsSubmittingAdd(false);
+          return;
         }
       }
 
@@ -577,6 +597,11 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    if (!canAssignAdminRole && (editingUser.role === 'admin' || decodedRole.role === 'admin')) {
+      setEditFormError('Only Super Admin or Shop Admin can edit or assign the Shop Admin role.');
+      return;
+    }
+
     const duplicateEmail = state.users.some(
       (u) => u.id !== editingUser.id && (u.email || '').trim().toLowerCase() === cleanEmail
     );
@@ -676,6 +701,14 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    if (!canAssignAdminRole && (u.role === 'admin' || u.role === 'super_admin')) {
+      setToast({
+        message: 'Only Super Admin or Shop Admin can enable or disable Admin accounts.',
+        type: 'error',
+      });
+      return;
+    }
+
     const res = storage.toggleUserStatusWithResult(u.id);
     if (!res.success) {
       setToast({
@@ -686,6 +719,27 @@ export const UsersView: React.FC = () => {
     }
 
     const nextStatus = res.active === true;
+    if (u.id) {
+      const refreshed = storage.getAllUsersRaw().find((x) => x.id === u.id) || u;
+      saveUserToCloud(
+        {
+          id: refreshed.id,
+          name: refreshed.name,
+          username: refreshed.username,
+          email: refreshed.email,
+          role: refreshed.role,
+          rolePresetId: refreshed.rolePresetId,
+          customRoleId: refreshed.customRoleId,
+          customRoleName: refreshed.customRoleName,
+          phone: refreshed.phone || '',
+          active: nextStatus,
+          avatarColor: refreshed.avatarColor,
+          shopId: refreshed.shopId,
+        },
+        refreshed.id
+      ).catch((err) => console.warn('saveUserToCloud toggle status note:', err));
+    }
+
     setToast({
       message: `User "${u.name}" has been ${nextStatus ? 'enabled (Active)' : 'disabled'}.`,
       type: nextStatus ? 'success' : 'info',
@@ -741,6 +795,15 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    if (!canAssignAdminRole && (deleteConfirmUser.role === 'admin' || deleteConfirmUser.role === 'super_admin')) {
+      setToast({
+        message: 'Only Super Admin or Shop Admin can remove Admin accounts.',
+        type: 'error',
+      });
+      setDeleteConfirmUser(null);
+      return;
+    }
+
     if (state.users.length <= 1) {
       setToast({
         message: 'Cannot remove the last remaining system user.',
@@ -750,8 +813,11 @@ export const UsersView: React.FC = () => {
       return;
     }
 
+    const removedId = deleteConfirmUser.id;
+    const removedEmail = deleteConfirmUser.email;
     const removedName = deleteConfirmUser.name;
-    storage.deleteStaff(deleteConfirmUser.id);
+    storage.deleteStaff(removedId);
+    void deleteUserFromCloud(removedId, removedEmail);
     setDeleteConfirmUser(null);
 
     setToast({
@@ -760,9 +826,62 @@ export const UsersView: React.FC = () => {
     });
   };
 
+  const getExtraShopSlotAllocations = (branches: ShopBranch[]) => {
+    const maxSlots = APP_MODE_CONFIG.maxExtraShopSlots || 10;
+    const extraBranches = branches.filter(
+      (b) => !b.isMain && b.id !== APP_MODE_CONFIG.primaryShopId && b.id !== 'all'
+    );
+    const slotMap = new Map<number, ShopBranch>();
+    const unslotted: ShopBranch[] = [];
+    for (const br of extraBranches) {
+      if (
+        typeof br.slotNumber === 'number' &&
+        br.slotNumber >= 1 &&
+        br.slotNumber <= maxSlots &&
+        !slotMap.has(br.slotNumber)
+      ) {
+        slotMap.set(br.slotNumber, br);
+      } else {
+        unslotted.push(br);
+      }
+    }
+    for (let slot = 1; slot <= maxSlots && unslotted.length > 0; slot++) {
+      if (!slotMap.has(slot)) {
+        slotMap.set(slot, unslotted.shift()!);
+      }
+    }
+    return { maxSlots, slotMap, extraBranches };
+  };
+
   // Shop Handlers (Super Admin)
-  const handleOpenAddShop = () => {
+  const handleOpenAddShop = (preferredSlot?: number) => {
     if (!canManageShops) return;
+    const { maxSlots, slotMap, extraBranches } = getExtraShopSlotAllocations(shopBranches);
+    if (extraBranches.length >= maxSlots) {
+      setToast({
+        message: `All ${maxSlots} extra shop slots (Slot 1 – Slot ${maxSlots}) are currently used alongside Primary Shop. Delete an unused shop slot before adding a new one.`,
+        type: 'error',
+      });
+      return;
+    }
+
+    let chosenSlot =
+      typeof preferredSlot === 'number' &&
+      preferredSlot >= 1 &&
+      preferredSlot <= maxSlots &&
+      !slotMap.has(preferredSlot)
+        ? preferredSlot
+        : 0;
+    if (!chosenSlot) {
+      for (let s = 1; s <= maxSlots; s++) {
+        if (!slotMap.has(s)) {
+          chosenSlot = s;
+          break;
+        }
+      }
+    }
+
+    setShopSlotNumber(chosenSlot || 1);
     setShopFormError('');
     setShopName('');
     setShopLocation('');
@@ -786,8 +905,11 @@ export const UsersView: React.FC = () => {
       customDays: '30',
       notes: '',
     });
-    setShopStaffLimitDraft({ limitType: 'unlimited', customMax: '5' });
+    setShopStaffLimitDraft({ limitType: 'custom', customMax: '5' });
     setShopSubscriptionPlanId('silver');
+    setShopFeatureOverrides({});
+    setShowInlineCustomFeatures(false);
+    setInlineFeatureSearch('');
     setIsSubmittingShop(false);
     setAddShopModalOpen(true);
   };
@@ -833,9 +955,10 @@ export const UsersView: React.FC = () => {
       if (viewingShop?.id === shop.id) {
         setViewingShop({ ...viewingShop, active: nextStatus });
       }
-      try {
-        syncService.triggerSync(50);
-      } catch {}
+      const updatedShop = storage.getAllShopsRaw().find((b) => b.id === shop.id);
+      if (updatedShop) {
+        void syncService.pushShopToCloud(updatedShop);
+      }
     }
   };
 
@@ -941,18 +1064,18 @@ export const UsersView: React.FC = () => {
     try {
       let createdUid = '';
       if (cleanAdminEmail && cleanAdminPassword) {
-        try {
-          const authRes = await createStaffAccount(cleanAdminEmail, cleanAdminPassword);
-          if (authRes.uid) {
-            createdUid = authRes.uid;
-          } else if (authRes.user?.uid) {
-            createdUid = authRes.user.uid;
-          }
-          if (!authRes.success && authRes.error && !authRes.error.includes('already registered')) {
-            console.warn(`Firebase staff provision note: ${authRes.error}`);
-          }
-        } catch (authErr) {
-          console.warn('Firebase staff creation exception:', authErr);
+        const authRes = await createStaffAccount(cleanAdminEmail, cleanAdminPassword);
+        if (authRes.uid) {
+          createdUid = authRes.uid;
+        } else if (authRes.user?.uid) {
+          createdUid = authRes.user.uid;
+        }
+        if (!authRes.success || !createdUid) {
+          setShopFormError(
+            `Firebase Authentication: ${authRes.error || 'Could not provision shop admin account.'}`
+          );
+          setIsSubmittingShop(false);
+          return;
         }
       }
 
@@ -986,10 +1109,12 @@ export const UsersView: React.FC = () => {
         crNumber: shopCr.trim(),
         vatNumber: shopVat.trim(),
         isMain: false,
+        slotNumber: shopSlotNumber,
         active: shopActive,
         adminEmail: cleanAdminEmail || undefined,
         adminName: cleanAdminName || undefined,
         adminPassword: cleanAdminPassword || undefined,
+        ...(createdUid ? { adminUserId: createdUid } : {}),
         licenseType: licCalc.licenseType,
         licenseStartDate: licCalc.licenseStartDate,
         licenseExpiryDate: licCalc.licenseExpiryDate,
@@ -1000,7 +1125,7 @@ export const UsersView: React.FC = () => {
         licenseUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
         licenseNotes: shopLicenseDraft.notes.trim() || undefined,
         subscriptionPlanId: shopSubscriptionPlanId || 'silver',
-        featureOverrides: {},
+        featureOverrides: shopFeatureOverrides,
         subscriptionUpdatedAt: new Date().toISOString(),
         subscriptionUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
         staffLimitType: staffLimitCfg.staffLimitType,
@@ -1008,6 +1133,14 @@ export const UsersView: React.FC = () => {
         staffLimitUpdatedAt: new Date().toISOString(),
         staffLimitUpdatedBy: activeUser?.email || firebaseUser?.email || 'Super Admin',
       });
+
+      if (!newShop) {
+        setShopFormError(
+          `Maximum ${APP_MODE_CONFIG.maxExtraShopSlots || 10} extra shop slots limit reached alongside the Primary Shop.`
+        );
+        setIsSubmittingShop(false);
+        return;
+      }
 
       if (newShop && cleanAdminEmail) {
         const users = storage.getAllUsersRaw();
@@ -1125,14 +1258,20 @@ export const UsersView: React.FC = () => {
     setShopFormError('');
 
     try {
+      let editAuthUid = '';
       if (cleanAdminEmail && cleanAdminPassword && provisionAdminFirebase) {
         const authRes = await createStaffAccount(cleanAdminEmail, cleanAdminPassword);
-        if (!authRes.success && authRes.error) {
-          if (!authRes.error.includes('already registered')) {
-            setShopFormError(`Firebase Authentication: ${authRes.error}`);
-            setIsSubmittingShop(false);
-            return;
-          }
+        if (authRes.uid) {
+          editAuthUid = authRes.uid;
+        } else if (authRes.user?.uid) {
+          editAuthUid = authRes.user.uid;
+        }
+        if (!authRes.success || !editAuthUid) {
+          setShopFormError(
+            `Firebase Authentication: ${authRes.error || 'Could not verify or provision shop admin account.'}`
+          );
+          setIsSubmittingShop(false);
+          return;
         }
       }
 
@@ -1176,8 +1315,9 @@ export const UsersView: React.FC = () => {
         const derivedUsername =
           cleanAdminEmail.split('@')[0]?.replace(/[^a-z0-9_.-]/gi, '').toLowerCase() ||
           `admin_${Date.now()}`;
+        let savedAdminUser: any = existing || null;
         if (existing) {
-          storage.updateStaff(existing.id, {
+          savedAdminUser = storage.updateStaff(existing.id, {
             name: cleanAdminName,
             role: 'admin',
             shopId: editingShop.id,
@@ -1185,7 +1325,8 @@ export const UsersView: React.FC = () => {
             ...(cleanAdminPassword ? { password: cleanAdminPassword } : {}),
           });
         } else if (cleanAdminPassword) {
-          storage.addStaff({
+          savedAdminUser = storage.addStaff({
+            id: editAuthUid || undefined,
             name: cleanAdminName,
             username: derivedUsername,
             email: cleanAdminEmail,
@@ -1196,6 +1337,29 @@ export const UsersView: React.FC = () => {
             active: true,
             avatarColor: 'bg-purple-600',
           });
+        }
+        const uidToSync = editAuthUid || savedAdminUser?.id;
+        if (uidToSync) {
+          if (existing && editAuthUid && existing.id !== editAuthUid) {
+            void deleteUserFromCloud(existing.id);
+          }
+          try {
+            await saveUserToCloud(
+              {
+                id: uidToSync,
+                name: cleanAdminName,
+                username: derivedUsername,
+                email: cleanAdminEmail,
+                role: 'admin',
+                shopId: editingShop.id,
+                phone: shopPhone.trim() || '',
+                active: true,
+              },
+              uidToSync
+            );
+          } catch (uCloudErr) {
+            console.warn('saveUserToCloud edit note:', uCloudErr);
+          }
         }
       }
 
@@ -1937,13 +2101,20 @@ export const UsersView: React.FC = () => {
                         <td className="p-3">
                           <div className="flex items-center gap-2 flex-wrap">
                             {getRoleBadge(u)}
-                            {/* Super Admin and Shop Admin can assign roles / custom roles inline */}
-                            {canManageRoles && !isProtectedSuperAdmin && (
+                            {/* Super Admin and Shop Admin can assign roles / custom roles inline; non-admin staff can only adjust staff roles */}
+                            {canManageUsers && !isProtectedSuperAdmin && (canAssignAdminRole || u.role !== 'admin') && (
                               <select
                                 aria-label={`Change role for ${u.name}`}
                                 value={encodeRoleChoice(u)}
                                 onChange={(e) => {
                                   const decoded = decodeRoleChoice(e.target.value, userShopIdForRoles);
+                                  if (!canAssignAdminRole && (decoded.role === 'admin' || decoded.role === 'super_admin')) {
+                                    setToast({
+                                      message: 'Only Super Admin or Shop Admin can assign the Shop Admin role.',
+                                      type: 'error',
+                                    });
+                                    return;
+                                  }
                                   try {
                                     storage.updateStaff(u.id, {
                                       role: decoded.role,
@@ -1952,6 +2123,25 @@ export const UsersView: React.FC = () => {
                                       customRoleName: decoded.customRoleName,
                                       avatarColor: avatarByRole[decoded.role] || u.avatarColor || 'bg-blue-600',
                                     });
+                                    if (u.id) {
+                                      saveUserToCloud(
+                                        {
+                                          id: u.id,
+                                          name: u.name,
+                                          username: u.username,
+                                          email: u.email,
+                                          role: decoded.role,
+                                          rolePresetId: decoded.rolePresetId,
+                                          customRoleId: decoded.customRoleId,
+                                          customRoleName: decoded.customRoleName,
+                                          phone: u.phone || '',
+                                          active: u.active !== false,
+                                          avatarColor: avatarByRole[decoded.role] || u.avatarColor || 'bg-blue-600',
+                                          shopId: u.shopId,
+                                        },
+                                        u.id
+                                      ).catch((err) => console.warn('saveUserToCloud role change note:', err));
+                                    }
                                     setToast({
                                       message: `Role for ${u.name} updated to ${getRoleLabel({
                                         ...u,
@@ -1971,7 +2161,9 @@ export const UsersView: React.FC = () => {
                                 }}
                                 className="px-2 py-1 bg-white border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700 focus:outline-hidden focus:border-blue-600 cursor-pointer max-w-[170px]"
                               >
-                                <option value="admin">Shop Admin (Owner)</option>
+                                {canAssignAdminRole && (
+                                  <option value="admin">Shop Admin (Owner)</option>
+                                )}
                                 <optgroup label="Standard Presets">
                                   {STAFF_ROLE_PRESETS.map((p) => (
                                     <option key={p.presetId} value={`preset:${p.presetId}`}>
@@ -2034,7 +2226,7 @@ export const UsersView: React.FC = () => {
                                   <Lock className="w-2.5 h-2.5 text-slate-400" />
                                   <span>Owner</span>
                                 </span>
-                              ) : (
+                              ) : (canAssignAdminRole || u.role !== 'admin') ? (
                                 <button
                                   type="button"
                                   onClick={() => handleToggleStatus(u)}
@@ -2048,14 +2240,14 @@ export const UsersView: React.FC = () => {
                                   <Power className="w-2.5 h-2.5" />
                                   <span>{isUserActive ? 'Disable' : 'Enable'}</span>
                                 </button>
-                              )
+                              ) : null
                             )}
                           </div>
                         </td>
                         <td className="p-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             {/* Send Password Reset via Firebase */}
-                            {canManageUsers && u.email && (
+                            {canManageUsers && !isProtectedSuperAdmin && (canAssignAdminRole || u.role !== 'admin') && u.email && (
                               <button
                                 type="button"
                                 onClick={() => handleSendPasswordReset(u.email, u.name)}
@@ -2073,7 +2265,7 @@ export const UsersView: React.FC = () => {
                             )}
 
                             {/* Edit User */}
-                            {canManageUsers && (
+                            {canManageUsers && (canAssignAdminRole || (!isProtectedSuperAdmin && u.role !== 'admin')) && (
                               <button
                                 type="button"
                                 onClick={() => handleOpenEditModal(u)}
@@ -2085,8 +2277,8 @@ export const UsersView: React.FC = () => {
                               </button>
                             )}
 
-                            {/* Login As (Disabled if account is inactive or cross-shop/super admin) */}
-                            {(!isSuperAdmin && (u.role === 'super_admin' || isProtectedSuperAdmin || (u.shopId && u.shopId !== activeUser.shopId))) ? null : (
+                            {/* Login As (Disabled if account is inactive or cross-shop/super admin; only Super Admin or Shop Admin can switch) */}
+                            {(!isSuperAdmin && (activeUser.role !== 'admin' || u.role === 'super_admin' || isProtectedSuperAdmin || (u.shopId && u.shopId !== activeUser.shopId))) ? null : (
                               <button
                                 type="button"
                                 disabled={!isUserActive}
@@ -2109,7 +2301,7 @@ export const UsersView: React.FC = () => {
                             )}
 
                             {/* Remove User with Confirmation Dialog */}
-                            {canManageUsers && !isProtectedSuperAdmin && state.users.length > 1 && (
+                            {canManageUsers && !isProtectedSuperAdmin && (canAssignAdminRole || u.role !== 'admin') && state.users.length > 1 && (
                               <button
                                 type="button"
                                 onClick={() => setDeleteConfirmUser(u)}
@@ -2280,14 +2472,19 @@ export const UsersView: React.FC = () => {
                 </p>
               </div>
                 {!APP_MODE_CONFIG.singleShopUiConversionEnabled && canManageShops && (
-                  <button
-                    type="button"
-                    onClick={handleOpenAddShop}
-                    className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add New Branch</span>
-                  </button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-2.5 py-1.5 rounded-xl bg-purple-50 text-purple-800 border border-purple-200 text-xs font-bold">
+                      Primary + {getExtraShopSlotAllocations(shopBranches).extraBranches.length} / {APP_MODE_CONFIG.maxExtraShopSlots || 10} Extra Slots Used
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAddShop()}
+                      className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Create Shop Slot</span>
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -2695,33 +2892,11 @@ export const UsersView: React.FC = () => {
                 })()
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {!APP_MODE_CONFIG.singleShopUiConversionEnabled && visibleBranches.length === 0 && isSuperAdmin && (
-                  <div className="md:col-span-2 p-6 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50/70 text-center space-y-3">
-                    <div className="w-12 h-12 rounded-2xl bg-purple-100 text-purple-600 flex items-center justify-center mx-auto">
-                      <Store className="w-6 h-6" />
-                    </div>
-                    <div>
-                      <h4 className="font-bold text-sm text-slate-900">No Shop Branches Registered (0 Shops)</h4>
-                      <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                        The system is in a clean factory fresh start state. Register your first shop branch to configure licenses, plans, staff accounts, and store settings.
-                      </p>
-                    </div>
-                    {canManageShops && (
-                      <button
-                        type="button"
-                        onClick={handleOpenAddShop}
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Register First Shop</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-                {visibleBranches.map((branch) => {
+              {(() => {
+                const renderShopCard = (branch: ShopBranch, slotLabel?: string) => {
                   const stats = storage.getShopStats(branch.id);
                   const branchLicInfo = resolveShopLicenseInfo(branch);
+                  const staffLimitInfo = resolveShopStaffLimitInfo(branch, state.users || []);
                   const isCurrentActive = storage.getActiveShopId() === branch.id;
                   const branchLogo = branch.logo || branch.logoUrl || branch.settings?.logoUrl || branch.settings?.logo;
                   const adminEmail =
@@ -2740,13 +2915,12 @@ export const UsersView: React.FC = () => {
                         isCurrentActive
                           ? 'border-purple-400 bg-purple-50/30 shadow-xs ring-1 ring-purple-300'
                           : branch.isMain
-                          ? 'border-purple-200 bg-purple-50/10'
+                          ? 'border-purple-300 bg-purple-50/15'
                           : 'border-slate-200 bg-white hover:border-slate-300'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-start gap-3 flex-1 min-w-0">
-                          {/* Shop Logo or Fallback */}
                           {branchLogo ? (
                             <img
                               src={branchLogo}
@@ -2761,12 +2935,17 @@ export const UsersView: React.FC = () => {
 
                           <div className="space-y-1.5 flex-1 min-w-0">
                             <div className="flex items-center gap-2 flex-wrap">
+                              {slotLabel && (
+                                <span className="bg-slate-900 text-white text-[10px] font-bold px-2 py-0.5 rounded-full uppercase">
+                                  {slotLabel}
+                                </span>
+                              )}
                               <h4 className="font-bold text-slate-900 text-sm truncate" title={branch.name || 'Unconfigured Default Shop'}>
                                 {branch.name || 'Unconfigured Default Shop'}
                               </h4>
                               {branch.isMain && (
                                 <span className="bg-purple-100 text-purple-800 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase">
-                                  Main Branch
+                                  Primary Shop (HQ)
                                 </span>
                               )}
                               {branch.active !== false ? (
@@ -2827,7 +3006,6 @@ export const UsersView: React.FC = () => {
                               </div>
                             )}
 
-                            {/* Compact License & Subscription Plan Strip on Shop Card */}
                             <div className="pt-1 flex items-center gap-2 flex-wrap text-[11px]">
                               <LicenseStatusBadge status={branchLicInfo.status} label={branchLicInfo.statusLabel} />
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-medium">
@@ -2853,6 +3031,12 @@ export const UsersView: React.FC = () => {
                                   </span>
                                 );
                               })()}
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200 font-semibold">
+                                <Users className="w-3 h-3 text-sky-600" />
+                                <span>
+                                  Staff: {staffLimitInfo.activeStaffCount} / {staffLimitInfo.isUnlimited ? '∞' : staffLimitInfo.maxStaff}
+                                </span>
+                              </span>
                             </div>
                           </div>
                         </div>
@@ -2883,6 +3067,14 @@ export const UsersView: React.FC = () => {
                                 title="Manage License"
                               >
                                 <ShieldCheck className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setStaffLimitModalShop(branch)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 transition-colors cursor-pointer"
+                                title="Edit Staff Limit"
+                              >
+                                <UserCog className="w-3.5 h-3.5" />
                               </button>
                               <button
                                 type="button"
@@ -2921,7 +3113,6 @@ export const UsersView: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Live Shop Statistics */}
                       <div className="grid grid-cols-4 gap-2 pt-3 mt-3 border-t border-slate-100 text-center text-xs">
                         <div className="bg-slate-50 p-2 rounded-lg border border-slate-100">
                           <div className="text-[10px] text-slate-400 font-semibold uppercase">Products</div>
@@ -2941,7 +3132,6 @@ export const UsersView: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Switch Active Shop Action */}
                       <div className="pt-3 mt-2 flex items-center justify-between gap-2 flex-wrap">
                         <button
                           type="button"
@@ -2984,8 +3174,103 @@ export const UsersView: React.FC = () => {
                       </div>
                     </div>
                   );
-                })}
-              </div>
+                };
+
+                if (!isSuperAdmin || APP_MODE_CONFIG.singleShopUiConversionEnabled) {
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {visibleBranches.map((branch) => renderShopCard(branch))}
+                    </div>
+                  );
+                }
+
+                const primaryBranch =
+                  visibleBranches.find((b) => b.isMain || b.id === APP_MODE_CONFIG.primaryShopId) ||
+                  null;
+                const { maxSlots, slotMap, extraBranches } = getExtraShopSlotAllocations(visibleBranches);
+
+                return (
+                  <div className="space-y-6">
+                    {/* Primary Shop (Main HQ) */}
+                    {primaryBranch && (
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="font-bold text-xs sm:text-sm text-purple-950 flex items-center gap-2 uppercase tracking-wide">
+                            <Building2 className="w-4 h-4 text-purple-600" />
+                            <span>Primary Shop (Main Store)</span>
+                          </h4>
+                          <span className="text-[11px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2.5 py-0.5 rounded-full">
+                            Always Active • Permanent HQ
+                          </span>
+                        </div>
+                        {renderShopCard(primaryBranch, 'Primary')}
+                      </div>
+                    )}
+
+                    {/* 10 Dedicated Extra Shop Slots */}
+                    <div className="space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                        <div>
+                          <h4 className="font-bold text-xs sm:text-sm text-slate-900 flex items-center gap-2 uppercase tracking-wide">
+                            <Store className="w-4 h-4 text-indigo-600" />
+                            <span>10 Extra Shop Slots (Slot 1 – Slot {maxSlots})</span>
+                          </h4>
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            Create isolated shops with their own Admin login, License duration, Subscription Plan / Custom Features, and Max Staff limit.
+                          </p>
+                        </div>
+                        <span className="text-xs font-bold text-indigo-800 bg-indigo-50 border border-indigo-200 px-3 py-1 rounded-full shrink-0">
+                          {extraBranches.length} / {maxSlots} Slots Occupied
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {Array.from({ length: maxSlots }, (_, idx) => idx + 1).map((slotNum) => {
+                          const assignedShop = slotMap.get(slotNum);
+                          if (assignedShop) {
+                            return renderShopCard(assignedShop, `Slot ${slotNum}`);
+                          }
+                          return (
+                            <div
+                              key={`empty_slot_${slotNum}`}
+                              className="p-5 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:bg-purple-50/40 hover:border-purple-300 transition-all flex flex-col justify-between gap-3"
+                            >
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="flex items-center gap-3">
+                                  <div className="w-11 h-11 rounded-xl bg-slate-200/80 text-slate-600 flex items-center justify-center font-black text-sm shrink-0">
+                                    S{slotNum}
+                                  </div>
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                                        Slot {slotNum}
+                                      </span>
+                                      <span className="text-xs font-bold text-slate-700">Available Shop Slot</span>
+                                    </div>
+                                    <p className="text-[11px] text-slate-500 mt-1">
+                                      Ready to assign a new shop name, Shop Admin email/password, license, features &amp; staff limit.
+                                    </p>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex justify-end pt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenAddShop(slotNum)}
+                                  className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>Create Shop in Slot {slotNum}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
         </div>
       )}
@@ -3117,7 +3402,9 @@ export const UsersView: React.FC = () => {
                       onChange={(e) => setAddRoleChoice(e.target.value)}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
                     >
-                      <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      {canAssignAdminRole && (
+                        <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      )}
                       <optgroup label="Standard Role Presets">
                         {STAFF_ROLE_PRESETS.map((p) => (
                           <option key={p.presetId} value={`preset:${p.presetId}`}>
@@ -3354,7 +3641,9 @@ export const UsersView: React.FC = () => {
                       onChange={(e) => setEditRoleChoice(e.target.value)}
                       className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold bg-white focus:outline-hidden focus:border-blue-600 cursor-pointer"
                     >
-                      <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      {canAssignAdminRole && (
+                        <option value="admin">Shop Admin (Owner — Does not consume staff slot)</option>
+                      )}
                       <optgroup label="Standard Role Presets">
                         {STAFF_ROLE_PRESETS.map((p) => (
                           <option key={p.presetId} value={`preset:${p.presetId}`}>
@@ -3657,7 +3946,10 @@ export const UsersView: React.FC = () => {
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
                 <Store className="w-4 h-4 text-purple-600" />
-                <span>Add Shop Branch</span>
+                <span>Create Shop in Slot {shopSlotNumber}</span>
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-purple-100 text-purple-800">
+                  Slot {shopSlotNumber} / {APP_MODE_CONFIG.maxExtraShopSlots || 10}
+                </span>
               </h3>
               <button
                 type="button"
@@ -3676,13 +3968,36 @@ export const UsersView: React.FC = () => {
               )}
 
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Branch Name *</label>
+                <label className="block font-semibold text-slate-700 mb-1">Dedicated Slot Assignment *</label>
+                {(() => {
+                  const { maxSlots, slotMap } = getExtraShopSlotAllocations(shopBranches);
+                  return (
+                    <select
+                      value={shopSlotNumber}
+                      onChange={(e) => setShopSlotNumber(Number(e.target.value))}
+                      className="w-full px-3 py-2 border border-purple-200 rounded-xl font-bold bg-purple-50/40 text-purple-950 focus:outline-hidden focus:border-purple-600 cursor-pointer"
+                    >
+                      {Array.from({ length: maxSlots }, (_, idx) => idx + 1).map((sNum) => {
+                        const existing = slotMap.get(sNum);
+                        return (
+                          <option key={sNum} value={sNum} disabled={Boolean(existing)}>
+                            Slot {sNum} {existing ? `— Occupied (${existing.name})` : '— Available'}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  );
+                })()}
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Shop Name *</label>
                 <input
                   type="text"
                   required
                   value={shopName}
                   onChange={(e) => setShopName(e.target.value)}
-                  placeholder="Enter branch name"
+                  placeholder="Enter shop name"
                   className="w-full px-3 py-2 border border-slate-300 rounded-xl font-semibold focus:outline-hidden focus:border-purple-600"
                 />
               </div>
@@ -3759,16 +4074,25 @@ export const UsersView: React.FC = () => {
                 onChange={setShopStaffLimitDraft}
               />
 
-              {/* Subscription Plan Selection */}
-              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              {/* Subscription Plan Selection + Inline Custom Features */}
+              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <label className="font-bold text-indigo-950 flex items-center gap-1.5">
                     <Layers className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Subscription Plan</span>
+                    <span>Subscription Plan &amp; Custom Features</span>
                   </label>
-                  <span className="text-[10px] font-semibold text-indigo-700">
-                    Can customize per feature after creation
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowInlineCustomFeatures((v) => !v)}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-indigo-300 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Sliders className="w-3 h-3" />
+                    <span>
+                      {showInlineCustomFeatures
+                        ? 'Hide Custom Features'
+                        : `Customize Features (${Object.keys(shopFeatureOverrides).length})`}
+                    </span>
+                  </button>
                 </div>
                 <select
                   value={shopSubscriptionPlanId}
@@ -3781,6 +4105,118 @@ export const UsersView: React.FC = () => {
                     </option>
                   ))}
                 </select>
+
+                {showInlineCustomFeatures && (() => {
+                  const selectedPlan = storage.getSubscriptionPlans().find((p) => p.id === shopSubscriptionPlanId);
+                  const groups = getFeaturesGroupedByCategory();
+                  const q = inlineFeatureSearch.trim().toLowerCase();
+                  return (
+                    <div className="pt-2 border-t border-indigo-200/80 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="relative flex-1">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={inlineFeatureSearch}
+                            onChange={(e) => setInlineFeatureSearch(e.target.value)}
+                            placeholder="Filter features..."
+                            className="w-full pl-8 pr-2.5 py-1.5 text-[11px] border border-indigo-200 rounded-lg bg-white focus:outline-hidden focus:border-indigo-500"
+                          />
+                        </div>
+                        {Object.keys(shopFeatureOverrides).length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShopFeatureOverrides({})}
+                            className="px-2 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-bold cursor-pointer"
+                          >
+                            Reset ({Object.keys(shopFeatureOverrides).length})
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                        {groups.map((grp) => {
+                          const matching = grp.features.filter(
+                            (f) =>
+                              !q ||
+                              f.name.toLowerCase().includes(q) ||
+                              f.key.toLowerCase().includes(q) ||
+                              grp.category.label.toLowerCase().includes(q)
+                          );
+                          if (matching.length === 0) return null;
+                          return (
+                            <div key={grp.category.id} className="bg-white rounded-lg border border-indigo-100 p-2 space-y-1.5">
+                              <div className="text-[10px] font-bold uppercase text-indigo-800">{grp.category.label}</div>
+                              {matching.map((feat) => {
+                                const planDefault = selectedPlan?.features?.[feat.key] === true;
+                                const curMode = shopFeatureOverrides[feat.key]?.mode;
+                                const setMode = (next: ShopFeatureOverrideMode | 'default') => {
+                                  setShopFeatureOverrides((prev) => {
+                                    const copy = { ...prev };
+                                    if (next === 'default') {
+                                      delete copy[feat.key];
+                                    } else {
+                                      copy[feat.key] = {
+                                        mode: next,
+                                        updatedAt: new Date().toISOString(),
+                                        updatedBy: activeUser?.email || 'Super Admin',
+                                      };
+                                    }
+                                    return copy;
+                                  });
+                                };
+                                return (
+                                  <div key={feat.key} className="flex items-center justify-between gap-2 text-[11px] py-0.5">
+                                    <div className="min-w-0 flex-1">
+                                      <span className="font-semibold text-slate-800 truncate block">{feat.name}</span>
+                                      <span className="text-[10px] text-slate-400">
+                                        Plan: {planDefault ? 'On' : 'Off'}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => setMode('default')}
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                          !curMode
+                                            ? 'bg-slate-800 text-white border-slate-800'
+                                            : 'bg-slate-50 text-slate-600 border-slate-200'
+                                        }`}
+                                      >
+                                        Plan
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setMode('enabled')}
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                          curMode === 'enabled'
+                                            ? 'bg-emerald-600 text-white border-emerald-600'
+                                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        }`}
+                                      >
+                                        Allow
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setMode('disabled')}
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
+                                          curMode === 'disabled'
+                                            ? 'bg-rose-600 text-white border-rose-600'
+                                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                                        }`}
+                                      >
+                                        Block
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Status Switch (Active / Disabled) */}

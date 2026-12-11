@@ -17,8 +17,15 @@ import {
 import { Sidebar } from './components/common/Sidebar';
 import { Header } from './components/common/Header';
 import { MobileNav } from './components/common/MobileNav';
-import { CheckCircle2, AlertCircle, X } from 'lucide-react';
-import { isDesktopApp } from './services/desktopBridgeService';
+import { CheckCircle2, AlertCircle, X, RefreshCw } from 'lucide-react';
+import {
+  isDesktopApp,
+  getDesktopInfo,
+  subscribeDesktopUpdates,
+  installDesktopUpdate,
+  DesktopUpdateStatus,
+} from './services/desktopBridgeService';
+import { pwaService } from './services/pwaService';
 import { WHATSAPP_TOAST_EVENT, WhatsAppToastDetail } from './utils/whatsappToast';
 import { syncLocalPrintersWithSystem } from './utils/thermalPrintService';
 
@@ -53,6 +60,11 @@ const QuickSaleModal = lazy(() =>
 const NewPurchaseModal = lazy(() =>
   import('./modules/Purchases/components/NewPurchaseModal').then((m) => ({
     default: m.NewPurchaseModal,
+  }))
+);
+const AskQuickBillDrawer = lazy(() =>
+  import('./components/common/AskQuickBillDrawer').then((m) => ({
+    default: m.AskQuickBillDrawer,
   }))
 );
 
@@ -212,6 +224,7 @@ export default function AuthenticatedApp() {
   const [globalNewPurchaseOpen, setGlobalNewPurchaseOpen] = useState(false);
   const [globalNewPurchaseMinimized, setGlobalNewPurchaseMinimized] = useState(false);
   const [purchaseSessionKey, setPurchaseSessionKey] = useState<number>(0);
+  const [askQuickBillOpen, setAskQuickBillOpen] = useState<boolean>(false);
 
   const { state, storage, activeUser } = useStorage();
   const { user, isAuthenticated, loading, logout } = useFirebaseAuth();
@@ -246,7 +259,10 @@ export default function AuthenticatedApp() {
       const verifyKey = `${user?.uid || ''}:${targetShopId}`;
       if (lastVerifiedShopKeyRef.current === verifyKey) return;
       lastVerifiedShopKeyRef.current = verifyKey;
-      void syncService.fetchShopFromCloud(targetShopId, { fromServer: true });
+      void syncService.fetchShopFromCloud(targetShopId, {
+        fromServer: true,
+        purgeIfMissing: true,
+      });
     }
   }, [isAuthenticated, isSuperUser, user?.uid, activeUser?.shopId, activeShopId]);
 
@@ -261,6 +277,65 @@ export default function AuthenticatedApp() {
     });
   }, [isAuthenticated, activeShopId, storage]);
 
+  // Global App Update Detection (Desktop Auto-Updater + Web PWA)
+  const [globalUpdateStatus, setGlobalUpdateStatus] = useState<DesktopUpdateStatus | null>(null);
+  const [pwaUpdateAvailable, setPwaUpdateAvailable] = useState<boolean>(false);
+  const [autoInstallOnReady, setAutoInstallOnReady] = useState<boolean>(false);
+  const [isApplyingUpdate, setIsApplyingUpdate] = useState<boolean>(false);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState<boolean>(false);
+
+  useEffect(() => {
+    let unsubDesktop = () => {};
+    if (isDesktopApp()) {
+      void getDesktopInfo().then((info) => {
+        if (info?.updateStatus) {
+          setGlobalUpdateStatus(info.updateStatus);
+        }
+      });
+      unsubDesktop = subscribeDesktopUpdates((st) => {
+        setGlobalUpdateStatus(st);
+        if (st?.available || st?.downloaded) {
+          setUpdateBannerDismissed(false);
+        }
+      });
+    }
+    const unsubPwa = pwaService.subscribe((st) => {
+      setPwaUpdateAvailable(Boolean(st.updateAvailable));
+      if (st.updateAvailable) {
+        setUpdateBannerDismissed(false);
+      }
+    });
+    return () => {
+      unsubDesktop();
+      unsubPwa();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (autoInstallOnReady && globalUpdateStatus?.downloaded && !isApplyingUpdate) {
+      setIsApplyingUpdate(true);
+      void installDesktopUpdate();
+    }
+  }, [autoInstallOnReady, globalUpdateStatus?.downloaded, isApplyingUpdate]);
+
+  const handleGlobalUpdateNow = async () => {
+    if (isDesktopApp()) {
+      if (globalUpdateStatus?.downloaded) {
+        setIsApplyingUpdate(true);
+        await installDesktopUpdate();
+      } else {
+        setAutoInstallOnReady(true);
+      }
+      return;
+    }
+    setIsApplyingUpdate(true);
+    try {
+      await pwaService.refreshOfflineCache();
+    } finally {
+      setIsApplyingUpdate(false);
+    }
+  };
+
   // Keep passcode lock synchronized with user / shop changes
   useEffect(() => {
     if (passcodeConfig.isConfigured) {
@@ -271,12 +346,21 @@ export default function AuthenticatedApp() {
     }
   }, [passcodeConfig.isConfigured, passcodeConfig.targetId, state.activeUserId, state.activeShopId]);
 
-  // Automatically sign out ONLY if user account itself or shop is explicitly deactivated (not license expiry/suspension, which shows LicenseExpiredScreen)
+  // Automatically sign out ONLY if user account itself, its shop assignment, or shop is missing/deactivated (not license expiry/suspension, which shows LicenseExpiredScreen)
   useEffect(() => {
     if (activeUser && isAuthenticated && !isSuperUser) {
       if (activeUser.active === false) {
         logout();
         return;
+      }
+      const assignedShopId = activeUser.shopId || '';
+      const allShops = storage.getAllShopsRaw();
+      if (!assignedShopId || assignedShopId === 'all' || !allShops.some((b) => b.id === assignedShopId)) {
+        logout();
+        return;
+      }
+      if (storage.getActiveShopId() === 'all' || storage.getActiveShopId() !== assignedShopId) {
+        storage.setActiveShop(assignedShopId, true);
       }
       const lic = storage.getBlockedShopLicenseForUser(activeUser);
       if (lic && lic.blockReason === 'deactivated') {
@@ -824,6 +908,78 @@ export default function AuthenticatedApp() {
         />
 
         <div className="flex-1 flex flex-col min-w-0 h-screen overflow-y-auto">
+          {!updateBannerDismissed &&
+            ((isDesktopApp() &&
+              Boolean(globalUpdateStatus?.available || globalUpdateStatus?.downloaded)) ||
+              (!isDesktopApp() && pwaUpdateAvailable)) && (
+              <div className="bg-gradient-to-r from-indigo-600 via-blue-600 to-indigo-700 text-white px-4 py-2 shadow-sm border-b border-indigo-500/40 shrink-0 z-30">
+                <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/15 border border-white/25 font-bold text-[11px] uppercase tracking-wide shrink-0">
+                      <RefreshCw
+                        className={`w-3 h-3 ${
+                          (globalUpdateStatus?.available && !globalUpdateStatus?.downloaded) ||
+                          isApplyingUpdate ||
+                          autoInstallOnReady
+                            ? 'animate-spin'
+                            : ''
+                        }`}
+                      />
+                      <span>New Update Available</span>
+                    </span>
+                    {globalUpdateStatus?.latestVersion && (
+                      <span className="font-mono font-bold text-indigo-100 shrink-0">
+                        v{globalUpdateStatus.latestVersion}
+                      </span>
+                    )}
+                    <span className="text-blue-100 truncate">
+                      {globalUpdateStatus?.downloaded
+                        ? 'Update is ready to install.'
+                        : autoInstallOnReady
+                        ? `Downloading update (${globalUpdateStatus?.progressPercent ?? 0}%) — restarting automatically once ready...`
+                        : globalUpdateStatus?.available
+                        ? `Downloading in background (${globalUpdateStatus?.progressPercent ?? 0}%)...`
+                        : 'A newer version of the app is ready.'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isApplyingUpdate || (autoInstallOnReady && !globalUpdateStatus?.downloaded)}
+                      onClick={() => void handleGlobalUpdateNow()}
+                      className="px-3.5 py-1 rounded-lg bg-white text-indigo-700 hover:bg-indigo-50 font-bold text-xs shadow-xs transition-colors cursor-pointer disabled:opacity-80 flex items-center gap-1.5"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${
+                          isApplyingUpdate || (autoInstallOnReady && !globalUpdateStatus?.downloaded)
+                            ? 'animate-spin'
+                            : ''
+                        }`}
+                      />
+                      <span>
+                        {isApplyingUpdate
+                          ? 'Updating...'
+                          : autoInstallOnReady && !globalUpdateStatus?.downloaded
+                          ? `Updating (${globalUpdateStatus?.progressPercent ?? 0}%)`
+                          : 'Update Now'}
+                      </span>
+                    </button>
+                    {!isApplyingUpdate && !autoInstallOnReady && (
+                      <button
+                        type="button"
+                        onClick={() => setUpdateBannerDismissed(true)}
+                        aria-label="Dismiss update notification"
+                        className="p-1 rounded-lg text-white/80 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
           <Header
             currentModule={currentModule}
             onNavigate={(mod) => navigateToModule(mod)}
@@ -832,6 +988,8 @@ export default function AuthenticatedApp() {
             onOpenQuickSale={handleOpenQuickSale}
             onOpenNewPurchase={handleOpenNewPurchase}
             onRefreshData={(msg) => showToast(msg)}
+            onOpenAskQuickBill={() => setAskQuickBillOpen(true)}
+            isAskQuickBillOpen={askQuickBillOpen}
           />
 
           <main
@@ -978,6 +1136,20 @@ export default function AuthenticatedApp() {
                 setSaleSessionKey((prev) => prev + 1);
               }
             }}
+          />
+        </Suspense>
+      )}
+
+      {askQuickBillOpen && (
+        <Suspense fallback={null}>
+          <AskQuickBillDrawer
+            isOpen={askQuickBillOpen}
+            onClose={() => setAskQuickBillOpen(false)}
+            onNavigate={(mod, tabOrId) => navigateToModule(mod, tabOrId)}
+            onOpenNewSale={handleOpenNewSale}
+            onOpenQuickSale={handleOpenQuickSale}
+            onOpenNewPurchase={handleOpenNewPurchase}
+            onOpenInvoiceModal={(sale) => setPrintModalData({ sale })}
           />
         </Suspense>
       )}

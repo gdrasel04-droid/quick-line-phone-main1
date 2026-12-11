@@ -15,6 +15,7 @@ import {
   WarrantyReplacementRecord,
   PurchaseOrder,
   Supplier,
+  CreditNote,
 } from '../types';
 import { storage, formatBHD, formatAmountInWords, getSaleCost, getRepairFinancials } from '../services/storage';
 import { formatTime12h, splitDateTime12h, sanitizeCustomerNotes } from './dateUtils';
@@ -4017,6 +4018,9 @@ export async function generateDetailedReportPdfBlob(params: {
   printTimestamp: string;
   summary: {
     totalInvoices: number;
+    grossSalesBeforeCredits?: number;
+    creditNotesAmount?: number;
+    creditNotesCount?: number;
     totalSales: number;
     totalCOGS: number;
     grossProfit: number;
@@ -4027,6 +4031,7 @@ export async function generateDetailedReportPdfBlob(params: {
     totalVAT: number;
     totalItemsCount: number;
   };
+  creditNotes?: CreditNote[];
   selectedFields?: DetailedPdfFieldSelection;
   customers?: Customer[];
   products?: Product[];
@@ -4041,6 +4046,7 @@ export async function generateDetailedReportPdfBlob(params: {
     reportDocNumber,
     printTimestamp,
     summary,
+    creditNotes = [],
     selectedFields,
     customers,
     products,
@@ -4146,9 +4152,19 @@ export async function generateDetailedReportPdfBlob(params: {
   doc.setDrawColor(203, 213, 225);
   doc.roundedRect(marginX, y, contentW, 20, 2, 2, 'FD');
 
+  const cnTotalAmt = Number(
+    (
+      summary.creditNotesAmount ??
+      (creditNotes || []).reduce((sum, cn) => sum + (Number(cn.amount) || 0), 0)
+    ).toFixed(3)
+  );
   const kpis = [
     { label: 'TOTAL INVOICES', val: String(summary.totalInvoices), sub: `${summary.totalItemsCount} items` },
-    { label: 'TOTAL SALES', val: formatBHD(summary.totalSales), sub: 'Revenue' },
+    {
+      label: cnTotalAmt > 0 ? 'NET SALES' : 'TOTAL SALES',
+      val: formatBHD(summary.totalSales),
+      sub: cnTotalAmt > 0 ? `CN: -${formatBHD(cnTotalAmt)}` : 'Revenue',
+    },
     { label: 'TOTAL COGS', val: formatBHD(summary.totalCOGS), sub: 'Product cost' },
     { label: 'GROSS PROFIT', val: formatBHD(summary.grossProfit), sub: `${summary.grossMargin.toFixed(1)}% margin` },
     { label: 'TOTAL PAID', val: formatBHD(summary.totalPaid), sub: 'Collected' },
@@ -4338,13 +4354,21 @@ export async function generateDetailedReportPdfBlob(params: {
     return currY + 5.2;
   };
 
-  if (sales.length === 0) {
+  if (sales.length === 0 && creditNotes.length === 0) {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8.5);
     doc.setTextColor(100, 116, 139);
     doc.text('No invoices recorded in the selected date range.', pageW / 2, y + 8, {
       align: 'center',
     });
+  } else if (sales.length === 0 && creditNotes.length > 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text('No sales invoices recorded in this period (see Credit Notes below).', pageW / 2, y + 6, {
+      align: 'center',
+    });
+    y += 10;
   }
 
   // Detailed Invoices List
@@ -4554,6 +4578,154 @@ export async function generateDetailedReportPdfBlob(params: {
 
     y += 3.5;
   });
+
+  // Bottom Section: Credit Notes & Net Invoice Total Reconciliation
+  const cnList = creditNotes || [];
+  const totalCnDeducted = Number(
+    (summary.creditNotesAmount ?? cnList.reduce((sum, cn) => sum + (Number(cn.amount) || 0), 0)).toFixed(3)
+  );
+  const grossInvoicesTotal = Number(
+    (
+      summary.grossSalesBeforeCredits ??
+      Number((summary.totalSales + totalCnDeducted).toFixed(3))
+    ).toFixed(3)
+  );
+
+  if (cnList.length > 0 || totalCnDeducted > 0) {
+    if (y + 24 > bottomLimit) {
+      doc.addPage();
+      y = 12;
+    }
+
+    // Banner
+    doc.setFillColor(159, 18, 57); // rose-800
+    doc.rect(marginX, y, contentW, 6.4, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(255, 255, 255);
+    doc.text(
+      `CREDIT NOTES DEDUCTED FOR PERIOD (${cnList.length})`,
+      marginX + 2.5,
+      y + 4.4
+    );
+    doc.text(`-${formatBHD(totalCnDeducted)}`, marginX + contentW - 2.5, y + 4.4, {
+      align: 'right',
+    });
+    y += 6.4;
+
+    // Table Header
+    const cnCols = [
+      { label: '#', w: 7, align: 'center' as const },
+      { label: 'CN NUMBER', w: 30, align: 'left' as const },
+      { label: 'DATE', w: 20, align: 'left' as const },
+      { label: 'CUSTOMER', w: 36, align: 'left' as const },
+      { label: 'REF INVOICE', w: 27, align: 'left' as const },
+      { label: 'REASON / NOTES', w: 48, align: 'left' as const },
+      { label: 'DEDUCTED', w: 26, align: 'right' as const },
+    ];
+    const cnXs: number[] = [];
+    let cx = marginX;
+    cnCols.forEach((c) => {
+      cnXs.push(cx);
+      cx += c.w;
+    });
+
+    const drawCnHeader = (currY: number): number => {
+      doc.setFillColor(255, 241, 242);
+      doc.setDrawColor(253, 164, 175);
+      doc.rect(marginX, currY, contentW, 5.4, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(5.7);
+      doc.setTextColor(136, 19, 55);
+      cnCols.forEach((c, idx) => {
+        if (c.align === 'right') doc.text(c.label, cnXs[idx] + c.w - 1.2, currY + 3.7, { align: 'right' });
+        else if (c.align === 'center') doc.text(c.label, cnXs[idx] + c.w / 2, currY + 3.7, { align: 'center' });
+        else doc.text(c.label, cnXs[idx] + 1.2, currY + 3.7);
+      });
+      return currY + 5.4;
+    };
+
+    if (cnList.length > 0) {
+      y = drawCnHeader(y);
+
+      cnList.forEach((cn, idx) => {
+        const cnDate = safePdfText((cn.date || cn.createdAt || '').slice(0, 10));
+        const cnReasonFull = safePdfText(
+          cn.notes ? `${cn.reason || '-'} (${cn.notes})` : cn.reason || '-'
+        );
+        const vals = [
+          String(idx + 1),
+          safePdfText(cn.creditNoteNumber),
+          cnDate,
+          safePdfText(cn.customerName || 'General Customer'),
+          safePdfText(cn.invoiceNumber || '-'),
+          cnReasonFull,
+          `-${formatBHD(Number(cn.amount) || 0)}`,
+        ];
+
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.2);
+        const wrapped = vals.map((v, cIdx) =>
+          doc.splitTextToSize(v || '—', Math.max(5, cnCols[cIdx].w - 2.2)) as string[]
+        );
+        const maxLines = Math.max(1, ...wrapped.map((w) => w.length));
+        const rH = Math.max(5.4, maxLines * 2.9 + 2.0);
+
+        if (y + rH > bottomLimit) {
+          doc.addPage();
+          y = 12;
+          y = drawCnHeader(y);
+        }
+
+        if (idx % 2 === 1) {
+          doc.setFillColor(255, 250, 250);
+          doc.rect(marginX, y, contentW, rH, 'F');
+        }
+        doc.setDrawColor(254, 205, 211);
+        doc.rect(marginX, y, contentW, rH, 'S');
+
+        wrapped.forEach((lines, cIdx) => {
+          const c = cnCols[cIdx];
+          doc.setFont('helvetica', cIdx === 1 || cIdx === 6 ? 'bold' : 'normal');
+          doc.setFontSize(6.2);
+          if (cIdx === 6) doc.setTextColor(190, 18, 60);
+          else if (cIdx === 1) doc.setTextColor(30, 64, 175);
+          else doc.setTextColor(15, 23, 42);
+
+          if (c.align === 'right') doc.text(lines, cnXs[cIdx] + c.w - 1.2, y + 3.5, { align: 'right' });
+          else if (c.align === 'center') doc.text(lines, cnXs[cIdx] + c.w / 2, y + 3.5, { align: 'center' });
+          else doc.text(lines, cnXs[cIdx] + 1.2, y + 3.5);
+        });
+
+        y += rH;
+      });
+    }
+
+    // Final Invoice Total Reconciliation Box
+    if (y + 10 > bottomLimit) {
+      doc.addPage();
+      y = 12;
+    }
+    doc.setFillColor(241, 245, 249);
+    doc.setDrawColor(148, 163, 184);
+    doc.rect(marginX, y, contentW, 8.0, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.2);
+    doc.setTextColor(51, 65, 85);
+    doc.text(
+      `Gross Invoices Total: ${formatBHD(grossInvoicesTotal)}    |    Less Credit Notes (${cnList.length}): -${formatBHD(totalCnDeducted)}`,
+      marginX + 3,
+      y + 5.1
+    );
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `NET INVOICE TOTAL: ${formatBHD(summary.totalSales)}`,
+      marginX + contentW - 3,
+      y + 5.1,
+      { align: 'right' }
+    );
+    y += 10;
+  }
 
   const totalPages = doc.getNumberOfPages();
   for (let p = 1; p <= totalPages; p++) {

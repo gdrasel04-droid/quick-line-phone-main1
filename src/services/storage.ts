@@ -2851,27 +2851,8 @@ export class StorageRepository {
         if (deletedShopIds.size > 0) {
           branchesList = branchesList.filter((b) => !deletedShopIds.has(b.id));
         }
-        const hasLegacyBusinessRecords =
-          (Array.isArray(parsed.products) && parsed.products.length > 0) ||
-          (Array.isArray(parsed.sales) && parsed.sales.length > 0) ||
-          (Array.isArray(parsed.customers) && parsed.customers.length > 0) ||
-          (Array.isArray(parsed.purchases) && parsed.purchases.length > 0) ||
-          (Array.isArray(parsed.repairs) && parsed.repairs.length > 0);
-        if (!branchesList.length && parsed.branches === undefined && hasLegacyBusinessRecords) {
-          branchesList = [
-            {
-              id: 'branch_1',
-              name: '',
-              location: '',
-              phone: '',
-              email: '',
-              crNumber: '',
-              vatNumber: '',
-              isMain: true,
-              active: true,
-              createdAt: '2024-01-01',
-            },
-          ];
+        if (!branchesList.length && !deletedShopIds.has(APP_MODE_CONFIG.primaryShopId || 'branch_1')) {
+          branchesList = [this.buildDefaultMainShopBranch()];
         }
 
         branchesList = branchesList.map((b) => {
@@ -4278,23 +4259,37 @@ export class StorageRepository {
     const raw = this.state;
     const isAll = targetShopId === 'all';
 
+    // Keep global 'all' scope strictly focused on shared org, catalog, plans, users, and tombstones.
+    // Individual shops store their own business transactions inside manifest_v4_{shopId},
+    // preventing N-shop write amplification across all branches when a single transaction occurs.
+    if (isAll) {
+      const syncAllBranches = (raw.branches || []).map((b) =>
+        this.sanitizeBranchForSync(b, { stripDuplicateMedia: raw.branches.length <= 1 })
+      );
+      return {
+        shopId: 'all',
+        branches: syncAllBranches,
+        users: raw.users || [],
+        subscription_plans: sanitizeSubscriptionPlansList(raw.subscription_plans),
+        custom_roles: raw.custom_roles || [],
+        reminder_templates: raw.reminder_templates || [],
+        salesmen: raw.salesmen || [],
+        product_categories: raw.product_categories || [],
+        product_brands: raw.product_brands || [],
+        deleted_markers: this.getDeletedMarkers(),
+      };
+    }
+
     const filterByShop = <T extends { shopId?: string }>(list: T[]): T[] => {
       if (!Array.isArray(list)) return [];
-      if (isAll) return list;
       if (targetShopId === 'branch_1') {
         return list.filter((item) => item.shopId === 'branch_1' || !item.shopId);
       }
       return list.filter((item) => item.shopId === targetShopId);
     };
 
-    // Requirement 3: Make each shop's snapshot include only that shop's private data.
-    // Do not duplicate Base64 logos/QR codes inside both `branches[i].settings` and top-level `settings`.
     const currentBranch = raw.branches.find((b) => b.id === targetShopId);
-    const syncBranches = isAll
-      ? raw.branches.map((b) =>
-          this.sanitizeBranchForSync(b, { stripDuplicateMedia: raw.branches.length <= 1 })
-        )
-      : currentBranch
+    const syncBranches = currentBranch
       ? [this.sanitizeBranchForSync(currentBranch, { stripDuplicateMedia: true })]
       : [];
 
@@ -4330,17 +4325,13 @@ export class StorageRepository {
       business_payments: filterByShop(raw.business_payments || []),
       business_orders: filterByShop(raw.business_orders || []),
       heldCarts: filterByShop(raw.heldCarts || []),
-      users: isAll ? raw.users : filterByShop(raw.users),
+      users: filterByShop(raw.users),
       branches: syncBranches,
       subscription_plans: sanitizeSubscriptionPlansList(raw.subscription_plans),
-      custom_roles: isAll ? (raw.custom_roles || []) : filterByShop(raw.custom_roles || []),
-      reminder_templates: isAll ? (raw.reminder_templates || []) : filterByShop(raw.reminder_templates || []),
-      warranty_replacements: isAll
-        ? (raw.warranty_replacements || [])
-        : filterByShop(raw.warranty_replacements || []),
-      staff_assignment_logs: isAll
-        ? (raw.staff_assignment_logs || [])
-        : filterByShop(raw.staff_assignment_logs || []),
+      custom_roles: filterByShop(raw.custom_roles || []),
+      reminder_templates: filterByShop(raw.reminder_templates || []),
+      warranty_replacements: filterByShop(raw.warranty_replacements || []),
+      staff_assignment_logs: filterByShop(raw.staff_assignment_logs || []),
       bank_accounts: filterByShop(raw.bank_accounts || []),
       cheques: filterByShop(raw.cheques || []),
       godowns: filterByShop(raw.godowns || []),
@@ -4349,12 +4340,12 @@ export class StorageRepository {
       accessories: filterByShop(raw.accessories),
       salesmen: filterByShop(raw.salesmen),
       deleted_markers: this.getDeletedMarkers().filter(
-        (m) => isAll || m.shopId === targetShopId || m.shopId === 'all'
+        (m) => m.shopId === targetShopId || m.shopId === 'all'
       ),
     };
 
-    // Include shared catalogs in 'all' OR in the primary shop snapshot when running single-shop
-    if (isAll || raw.branches.length <= 1) {
+    // Include shared catalogs in primary shop snapshot as well when single-shop or primary scope pushes
+    if (raw.branches.length <= 1 || targetShopId === APP_MODE_CONFIG.primaryShopId) {
       payload.product_categories = raw.product_categories;
       payload.product_brands = raw.product_brands;
     }
@@ -5165,8 +5156,9 @@ export class StorageRepository {
     // NEVER silently fall back to Main Branch for an assigned shop!
     if (!isSuper) {
       if (activeUser?.shopId && activeUser.shopId !== 'all') {
-        // Ensure assigned shop branch exists in local state so lookups succeed
-        if (!shops.some((s) => s.id === activeUser.shopId)) {
+        const isDeletedShop = this.isRecordDeleted(activeUser.shopId, 'branches', undefined, 'all');
+        // Ensure assigned shop branch exists in local state so lookups succeed (only if not deleted)
+        if (!isDeletedShop && !shops.some((s) => s.id === activeUser.shopId)) {
           const fallbackBranch: ShopBranch = {
             id: activeUser.shopId,
             name: `Branch (${activeUser.shopId})`,
@@ -5245,7 +5237,12 @@ export class StorageRepository {
     const nextShopId = shopId || 'all';
     const shops = this.getAllShopsRaw();
     let createdFallbackShop = false;
-    if (nextShopId !== 'all' && nextShopId !== '' && !shops.some((s) => s.id === nextShopId)) {
+    if (
+      nextShopId !== 'all' &&
+      nextShopId !== '' &&
+      !shops.some((s) => s.id === nextShopId) &&
+      !this.isRecordDeleted(nextShopId, 'branches', undefined, 'all')
+    ) {
       this.state.branches.push({
         id: nextShopId,
         name: `Shop (${nextShopId})`,
@@ -5549,7 +5546,7 @@ export class StorageRepository {
   public isAdmin(): boolean {
     const activeUser = this.getActiveUser();
     const role = normalizeUserRole(activeUser?.role);
-    return !activeUser || role === 'super_admin' || role === 'admin' || role === 'manager';
+    return !activeUser || role === 'super_admin' || role === 'admin';
   }
 
   public canManageUsers(user?: UserStaff | null): boolean {
@@ -16792,7 +16789,7 @@ export class StorageRepository {
     const shopNotes = allNotes.filter(
       (cn) => cn.shopId === resolvedShopId || (!cn.shopId && resolvedShopId === 'branch_1')
     );
-    const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const todayStr = getBahrainNowDate().replace(/-/g, '');
     const prefix = `CN-${todayStr}-`;
 
     let maxSeq = 0;
@@ -19024,6 +19021,9 @@ export class StorageRepository {
     if (normalizedRole === 'super_admin' && !isSuperAdminIdentityEmail(cleanEmail)) {
       normalizedRole = 'admin';
     }
+    if (!this.internalHydrationActive && !isSuper && activeUser?.role !== 'admin' && normalizedRole === 'admin') {
+      throw new Error('Access Denied: Only Super Admin or Shop Admin can assign the Shop Admin role.');
+    }
 
     let assignedShopId: string;
     if (isSuper) {
@@ -19035,7 +19035,7 @@ export class StorageRepository {
         assignedShopId = this.resolveNewItemShopId();
       }
     } else {
-      // Non-super-admins (Admins) are strictly locked to their assigned shop
+      // Non-super-admins (Admins/Staff) are strictly locked to their assigned shop
       assignedShopId = activeUser?.shopId || this.getActiveShopId();
     }
 
@@ -19142,16 +19142,25 @@ export class StorageRepository {
 
   public updateStaff(id: string, updates: Partial<UserStaff>) {
     const isSuper = this.isSuperAdmin();
+    const activeActor = this.getActiveUser();
     const activeShopId = this.getActiveShopId();
     const existingTarget = this.state.users.find((u) => u.id === id);
-    if (!existingTarget) return;
+    if (!existingTarget) return undefined;
 
     const targetEmail = (existingTarget.email || '').trim().toLowerCase();
     const isExistingSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
     if (!isSuper) {
-      if (isExistingSuperAdmin) return;
+      if (isExistingSuperAdmin) return undefined;
       if (existingTarget.shopId && existingTarget.shopId !== activeShopId && existingTarget.shopId !== 'all') {
-        return;
+        return undefined;
+      }
+      if (!this.internalHydrationActive && activeActor?.role !== 'admin') {
+        if (existingTarget.role === 'admin') {
+          throw new Error('Access Denied: Staff members cannot modify Shop Admin accounts.');
+        }
+        if (updates.role !== undefined && normalizeUserRole(updates.role) === 'admin') {
+          throw new Error('Access Denied: Staff members cannot promote users to Shop Admin.');
+        }
       }
     }
 
@@ -19307,6 +19316,7 @@ export class StorageRepository {
     }
 
     this.persist();
+    return updatedUser;
   }
 
   public updateUser(id: string, updates: Partial<UserStaff>) {
@@ -19319,12 +19329,14 @@ export class StorageRepository {
     if (!target) return;
 
     const isSuper = this.isSuperAdmin();
+    const activeActor = this.getActiveUser();
     const activeShopId = this.getActiveShopId();
     const targetEmail = (target.email || '').trim().toLowerCase();
     const isTargetSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
 
     if (isTargetSuperAdmin) return;
     if (!isSuper && target.shopId && target.shopId !== activeShopId) return;
+    if (!isSuper && activeActor?.role !== 'admin' && target.role === 'admin') return;
 
     // Cleanly remove or archive any linked Field Agent record so deleted staff never linger in Field Agent lists
     this.cleanupDisabledFieldAgentLink(id);
@@ -19349,6 +19361,7 @@ export class StorageRepository {
     const target = this.state.users.find((u) => u.id === id);
     if (!target) return { success: false, error: 'User account not found.' };
     const isSuper = this.isSuperAdmin();
+    const activeActor = this.getActiveUser();
     const activeShopId = this.getActiveShopId();
     const targetEmail = (target.email || '').trim().toLowerCase();
     const isTargetSuperAdmin = isSuperAdminIdentityEmail(targetEmail);
@@ -19357,6 +19370,9 @@ export class StorageRepository {
     }
     if (!isSuper && target.shopId && target.shopId !== activeShopId) {
       return { success: false, error: 'Forbidden: Cannot modify staff outside your shop.' };
+    }
+    if (!isSuper && activeActor?.role !== 'admin' && target.role === 'admin') {
+      return { success: false, error: 'Access Denied: Staff members cannot disable or enable Shop Admin accounts.' };
     }
 
     const nextStatus = target.active === false;
@@ -19511,8 +19527,47 @@ export class StorageRepository {
   public addShop(shop: Omit<ShopBranch, 'id' | 'createdAt'>): ShopBranch | null {
     if (!this.isSuperAdmin()) return null;
     const current = this.getAllShopsRaw();
+    const maxExtraSlots = APP_MODE_CONFIG.maxExtraShopSlots || 10;
+    const primaryShopId = APP_MODE_CONFIG.primaryShopId || 'branch_1';
+    const extraShops = current.filter((b) => !b.isMain && b.id !== primaryShopId);
+    const isCreatingMain = current.length === 0 || (shop as Partial<ShopBranch>).isMain === true;
+
+    if (!isCreatingMain && extraShops.length >= maxExtraSlots) {
+      throw new Error(`Maximum limit of ${maxExtraSlots} extra shop slots reached alongside the Primary Shop.`);
+    }
+
+    // Resolve slotNumber (1..10) for non-main shops
+    let assignedSlotNumber: number | undefined = undefined;
+    if (!isCreatingMain) {
+      const usedSlots = new Set<number>();
+      extraShops.forEach((b, idx) => {
+        const sn = typeof b.slotNumber === 'number' && b.slotNumber >= 1 && b.slotNumber <= maxExtraSlots
+          ? b.slotNumber
+          : idx + 1;
+        usedSlots.add(sn);
+      });
+      const requestedSlot = (shop as Partial<ShopBranch>).slotNumber;
+      if (
+        typeof requestedSlot === 'number' &&
+        requestedSlot >= 1 &&
+        requestedSlot <= maxExtraSlots &&
+        !usedSlots.has(requestedSlot)
+      ) {
+        assignedSlotNumber = requestedSlot;
+      } else {
+        for (let s = 1; s <= maxExtraSlots; s++) {
+          if (!usedSlots.has(s)) {
+            assignedSlotNumber = s;
+            break;
+          }
+        }
+      }
+    }
+
     const newShopId = (shop as Partial<ShopBranch>).id && typeof (shop as Partial<ShopBranch>).id === 'string'
       ? (shop as Partial<ShopBranch>).id!
+      : assignedSlotNumber
+      ? `branch_slot_${assignedSlotNumber}_${Date.now()}`
       : `branch_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
     const nowIso = new Date().toISOString();
 
@@ -19583,7 +19638,8 @@ export class StorageRepository {
       id: newShopId,
       createdAt: (shop as Partial<ShopBranch>).createdAt || nowIso.split('T')[0],
       updatedAt: nowIso,
-      isMain: current.length === 0 ? true : (shop as Partial<ShopBranch>).isMain === true, // First registered shop becomes Main; additional shops are clean branches
+      isMain: isCreatingMain,
+      ...(assignedSlotNumber !== undefined ? { slotNumber: assignedSlotNumber } : {}),
       active: shop.active !== undefined ? shop.active : true,
       settings: {
         storeName: shop.name,
@@ -19689,7 +19745,8 @@ export class StorageRepository {
         return newShop;
       }
       const cleanAdminName = (shop.adminName || '').trim() || `${newShop.name} Admin`;
-      const cleanPassword = shop.adminPassword || '123456';
+      const cleanPassword = (shop.adminPassword || '').trim();
+      const preferredAdminUid = ((shop as Partial<ShopBranch> & { adminUserId?: string }).adminUserId || '').trim();
       const existingUser = this.state.users.find(
         (u) => (u.email || '').trim().toLowerCase() === cleanEmail
       );
@@ -19698,21 +19755,41 @@ export class StorageRepository {
         `admin_${Date.now()}`;
 
       if (existingUser) {
-        this.updateStaff(existingUser.id, {
-          name: cleanAdminName,
-          role: 'admin',
-          shopId: newShop.id,
-          password: cleanPassword || existingUser.password,
-          active: true,
-        });
+        if (preferredAdminUid && existingUser.id !== preferredAdminUid) {
+          // Align local user id with authoritative Firebase Auth UID
+          this.state.users = this.state.users.map((u) =>
+            u.id === existingUser.id
+              ? {
+                  ...u,
+                  id: preferredAdminUid,
+                  name: cleanAdminName,
+                  role: 'admin',
+                  shopId: newShop.id,
+                  ...(cleanPassword ? { password: cleanPassword } : {}),
+                  active: true,
+                  updatedAt: new Date().toISOString(),
+                }
+              : u
+          );
+          this.state.staff = this.state.users;
+          this.persist();
+        } else {
+          this.updateStaff(existingUser.id, {
+            name: cleanAdminName,
+            role: 'admin',
+            shopId: newShop.id,
+            ...(cleanPassword ? { password: cleanPassword } : {}),
+            active: true,
+          });
+        }
       } else {
         const newAdminUser: UserStaff = {
-          id: generateStableUniqueId('usr', cleanEmail),
+          id: preferredAdminUid || generateStableUniqueId('usr', cleanEmail),
           name: cleanAdminName,
           username: derivedUsername,
           email: cleanEmail,
           role: 'admin',
-          password: cleanPassword,
+          ...(cleanPassword ? { password: cleanPassword } : {}),
           shopId: newShop.id,
           phone: newShop.phone || '',
           active: true,
@@ -19833,7 +19910,7 @@ export class StorageRepository {
         );
         if (!existingAdmin) {
           const cleanAdminName = (target.adminName || '').trim() || `${target.name} Admin`;
-          const cleanPassword = target.adminPassword || '123456';
+          const cleanPassword = (target.adminPassword || '').trim();
           const derivedUsername =
             cleanEmail.split('@')[0]?.replace(/[^a-z0-9_.-]/gi, '').toLowerCase() ||
             `admin_${Date.now()}`;
@@ -19843,7 +19920,7 @@ export class StorageRepository {
             username: derivedUsername,
             email: cleanEmail,
             role: 'admin',
-            password: cleanPassword,
+            ...(cleanPassword ? { password: cleanPassword } : {}),
             shopId: target.id,
             phone: target.phone || '',
             active: true,
@@ -20543,6 +20620,60 @@ export class StorageRepository {
       void deletePublicInvoicesFromCloud(deletedShopPublicIds);
     }
     return true;
+  }
+
+  /**
+   * Handles authoritative cloud deletion of a non-main shop on non-super-admin devices
+   * without triggering a redundant cloud push.
+   */
+  public handleRemoteShopDeleted(shopId: string): void {
+    if (!shopId || shopId === 'branch_1' || shopId === 'all') return;
+    if (this.isSuperAdmin()) return;
+
+    this.state.deleted_markers = [
+      ...(this.state.deleted_markers || []).filter(
+        (m) => !(m.collection === 'branches' && m.id === shopId)
+      ),
+      {
+        id: shopId,
+        collection: 'branches',
+        shopId: 'all',
+        deletedAt: new Date().toISOString(),
+      },
+    ];
+
+    this.state.branches = (this.state.branches || []).filter((b) => b.id !== shopId);
+    this.state.users = (this.state.users || []).filter((u) => {
+      const uEmail = (u.email || '').trim().toLowerCase();
+      if (isSuperAdminIdentityEmail(uEmail)) return true;
+      return u.shopId !== shopId;
+    });
+    this.state.staff = this.state.users;
+    if (this.state.activeShopId === shopId) {
+      this.state.activeShopId = '';
+    }
+    if (!this.state.users.some((u) => u.id === this.state.activeUserId)) {
+      this.state.activeUserId = '';
+    }
+
+    try {
+      localStorage.removeItem(`quickline_shop_settings_${shopId}_v1`);
+      localStorage.setItem('quickline_shop_branches_v1', JSON.stringify(this.state.branches));
+      const deletedRaw = localStorage.getItem('quickline_deleted_shops_v1');
+      const deletedSet = new Set(deletedRaw ? JSON.parse(deletedRaw) : []);
+      deletedSet.add(shopId);
+      localStorage.setItem('quickline_deleted_shops_v1', JSON.stringify(Array.from(deletedSet)));
+      const statusMapRaw = localStorage.getItem('quickline_shop_status_map_v1');
+      if (statusMapRaw) {
+        const statusMap = JSON.parse(statusMapRaw);
+        delete statusMap[shopId];
+        localStorage.setItem('quickline_shop_status_map_v1', JSON.stringify(statusMap));
+      }
+      safeLocalStorageSet(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {}
+
+    this.scheduleIdbPersist();
+    this.notifyWithoutSync();
   }
 
   /**

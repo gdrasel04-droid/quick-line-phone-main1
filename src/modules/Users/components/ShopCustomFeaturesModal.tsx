@@ -220,7 +220,7 @@ export const ShopCustomFeaturesModal: React.FC<ShopCustomFeaturesModalProps> = (
             onChange={(e) => setSelectedCategory(e.target.value)}
             className="px-2.5 py-1.5 text-xs font-semibold border border-slate-300 rounded-lg bg-white"
           >
-            <option value="all">All 14 Categories</option>
+            <option value="all">All {groupedCategories.length} Categories</option>
             {groupedCategories.map(({ category }) => (
               <option key={category.id} value={category.id}>
                 {category.label}

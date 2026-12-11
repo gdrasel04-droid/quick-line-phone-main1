@@ -20,7 +20,7 @@ service cloud.firestore {
         request.auth.token.email != "quicklinephone@gmail.com" && (
           request.auth.token.email_verified == true ||
           request.auth.token.firebase.sign_in_provider == 'password' ||
-          request.auth.token.email == "gdrasel04@gmail.com"
+          request.auth.token.firebase.sign_in_provider == 'google.com'
         );
     }
 
@@ -44,16 +44,26 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function isActiveShopUser() {
+      return isVerifiedUser() &&
+        hasUserDoc() &&
+        (!('active' in getUserDoc()) || getUserDoc().active == true) &&
+        ('shopId' in getUserDoc()) &&
+        getUserDoc().shopId is string &&
+        isValidId(getUserDoc().shopId) &&
+        getUserDoc().shopId != 'all';
+    }
+
     function getUserRole() {
       return hasUserDoc() && ('role' in getUserDoc())
         ? getUserDoc().role
-        : 'cashier';
+        : '';
     }
 
     function getUserShopId() {
       return hasUserDoc() && ('shopId' in getUserDoc()) && getUserDoc().shopId is string
         ? getUserDoc().shopId
-        : 'branch_1';
+        : '';
     }
 
     // ----------------------------------------------------
@@ -62,12 +72,17 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isSignedIn() &&
-        request.auth.token.email == "gdrasel04@gmail.com";
+        request.auth.token.email == "gdrasel04@gmail.com" && (
+          request.auth.token.email_verified == true ||
+          request.auth.token.firebase.sign_in_provider == 'password' ||
+          request.auth.token.firebase.sign_in_provider == 'google.com'
+        );
     }
 
     function isShopAdmin(targetShopId) {
       return isSuperAdmin() || (
-        isVerifiedUser() &&
+        isActiveShopUser() &&
+        targetShopId != 'all' &&
         getUserRole() == 'admin' &&
         getUserShopId() == targetShopId
       );
@@ -75,7 +90,8 @@ service cloud.firestore {
 
     function isShopManager(targetShopId) {
       return isShopAdmin(targetShopId) || (
-        isVerifiedUser() &&
+        isActiveShopUser() &&
+        targetShopId != 'all' &&
         getUserRole() == 'manager' &&
         getUserShopId() == targetShopId
       );
@@ -83,7 +99,8 @@ service cloud.firestore {
 
     function isCashier(targetShopId) {
       return isShopManager(targetShopId) || (
-        isVerifiedUser() &&
+        isActiveShopUser() &&
+        targetShopId != 'all' &&
         getUserRole() == 'cashier' &&
         getUserShopId() == targetShopId
       );
@@ -91,22 +108,24 @@ service cloud.firestore {
 
     function isTechnician(targetShopId) {
       return isShopManager(targetShopId) || (
-        isVerifiedUser() &&
+        isActiveShopUser() &&
+        targetShopId != 'all' &&
         getUserRole() == 'technician' &&
         getUserShopId() == targetShopId
       );
     }
 
-    // Strict Shop Isolation: A user can access targetShopId ONLY if they belong to targetShopId,
+    // Strict Shop Isolation: An active user can access targetShopId ONLY if they belong to targetShopId,
     // or if they are the verified Super Admin.
     function canAccessShop(targetShopId) {
       return isSuperAdmin() || (
-        isVerifiedUser() &&
+        isActiveShopUser() &&
+        targetShopId != 'all' &&
         getUserShopId() == targetShopId
       );
     }
 
-    // Server-side License Enforcement (Super Admin bypasses license lock; legacy shops without licenseExpiresAtMs remain compatible)
+    // Server-side License Enforcement (Super Admin bypasses license lock; non-main branches MUST exist and be licensed)
     function isShopDataLicensed(shopData) {
       return shopData.active == true &&
         (!('licenseStatusOverride' in shopData) || shopData.licenseStatusOverride != 'suspended') &&
@@ -119,8 +138,10 @@ service cloud.firestore {
     }
 
     function isShopLicenseValid(targetShopId) {
-      return !exists(/databases/$(database)/documents/shops/$(targetShopId)) ||
-        isShopDataLicensed(get(/databases/$(database)/documents/shops/$(targetShopId)).data);
+      return (targetShopId == 'branch_1' && !exists(/databases/$(database)/documents/shops/$(targetShopId))) || (
+        exists(/databases/$(database)/documents/shops/$(targetShopId)) &&
+        isShopDataLicensed(get(/databases/$(database)/documents/shops/$(targetShopId)).data)
+      );
     }
 
     // ----------------------------------------------------
@@ -157,7 +178,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'name', 'location', 'phone', 'email', 'crNumber', 'vatNumber',
           'adminEmail', 'adminName', 'logo', 'logoUrl',
-          'isMain', 'active', 'createdAt', 'updatedAt', 'settings',
+          'isMain', 'slotNumber', 'active', 'createdAt', 'updatedAt', 'settings',
           'licenseType', 'licenseStartDate', 'licenseExpiryDate',
           'licenseDurationDays', 'licenseExpiresAtMs', 'licenseStatusOverride',
           'licenseUpdatedAt', 'licenseUpdatedBy', 'licenseNotes',
@@ -177,6 +198,7 @@ service cloud.firestore {
         (!('logo' in data) || (data.logo is string && data.logo.size() <= 350000)) &&
         (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 350000)) &&
         (!('isMain' in data) || data.isMain is bool) &&
+        (!('slotNumber' in data) || data.slotNumber == null || (data.slotNumber is number && data.slotNumber >= 1 && data.slotNumber <= 10)) &&
         (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 60)) &&
         (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 60)) &&
         (!('settings' in data) || data.settings is map) &&
@@ -355,22 +377,28 @@ service cloud.firestore {
 
     // Shop Branches (Multi-Shop Management)
     match /shops/{shopId} {
-      // Super Admin can read all shops; Shop Admin / Staff can only read their authorized shop
+      // Super Admin can read all shops; active Shop Admin / Staff can only read their authorized shop
       allow get: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
-      allow list: if isVerifiedUser() && (isSuperAdmin() || resource.data.id == getUserShopId());
+      allow list: if isVerifiedUser() && (
+        isSuperAdmin() ||
+        (isActiveShopUser() && resource.data.id == getUserShopId())
+      );
       
       // Super Admin creates and deletes shops
       allow create: if isSuperAdmin() && isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == shopId;
       
       // Super Admin can update any shop; Shop Admin can update their active/licensed shop settings
-      // but cannot alter main branch flag, active flag, or any license field.
+      // but cannot alter main branch flag, active flag, assigned admin identity, or any license field.
       allow update: if isValidId(shopId) && isValidShopBranch(incoming()) && incoming().id == existing().id && (
         isSuperAdmin() || (
           isShopAdmin(shopId) &&
           isShopLicenseValid(shopId) &&
           !incoming().diff(existing()).affectedKeys().hasAny([
             'isMain',
+            'slotNumber',
             'active',
+            'adminEmail',
+            'adminName',
             'licenseType',
             'licenseStartDate',
             'licenseExpiryDate',
@@ -397,7 +425,7 @@ service cloud.firestore {
       // Scoped Subcollections per Shop (Products, Sales, Repairs, etc.)
       match /{subcollection}/{docId} {
         allow get: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && canAccessShop(shopId) && (isSuperAdmin() || isShopLicenseValid(shopId));
-        allow list: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId);
+        allow list: if isVerifiedUser() && isValidId(shopId) && canAccessShop(shopId) && (isSuperAdmin() || isShopLicenseValid(shopId));
         
         allow create, update: if isVerifiedUser() && isValidId(shopId) && isValidId(docId) && (
           isSuperAdmin() || (
@@ -417,8 +445,8 @@ service cloud.firestore {
 
     // Subscription Plans (Silver, Gold, Platinum, Custom Plans — writable ONLY by Super Admin)
     match /subscription_plans/{planId} {
-      allow get: if isVerifiedUser() && isValidId(planId);
-      allow list: if isVerifiedUser();
+      allow get: if isSuperAdmin() || (isActiveShopUser() && isValidId(planId));
+      allow list: if isSuperAdmin() || isActiveShopUser();
       allow create: if isSuperAdmin() && isValidId(planId) && isValidSubscriptionPlan(incoming()) && incoming().id == planId;
       allow update: if isSuperAdmin() && isValidId(planId) && isValidSubscriptionPlan(incoming()) && incoming().id == existing().id;
       allow delete: if isSuperAdmin() && isValidId(planId) && !(planId in ['silver', 'gold', 'platinum']);
@@ -427,13 +455,16 @@ service cloud.firestore {
     // Shop-Isolated Custom Staff Roles
     match /custom_roles/{roleId} {
       allow get: if isVerifiedUser() && isValidId(roleId) && (
-        resource == null ||
-        isSuperAdmin() ||
-        canAccessShop(existing().shopId)
+        isSuperAdmin() || (
+          isActiveShopUser() && (
+            resource == null ||
+            canAccessShop(existing().shopId)
+          )
+        )
       );
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
-        resource.data.shopId == getUserShopId()
+        (isActiveShopUser() && resource.data.shopId == getUserShopId())
       );
       allow create: if isVerifiedUser() && isValidId(roleId) && isValidCustomRole(incoming()) && incoming().id == roleId && (
         isSuperAdmin() ||
@@ -453,48 +484,61 @@ service cloud.firestore {
 
     // Users & Staff Management
     match /users/{userId} {
-      // Super Admin can read all; Users can read self; Shop Admin/staff can read users in their own shop
+      // Super Admin can read all; Users can read self (to detect disabled/deleted state); active Shop Admin/staff can read users in their own shop
       allow get: if isVerifiedUser() && isValidId(userId) && (
-        resource == null ||
         request.auth.uid == userId ||
         isSuperAdmin() ||
-        (('shopId' in existing()) && canAccessShop(existing().shopId))
+        (resource != null && ('shopId' in existing()) && canAccessShop(existing().shopId))
       );
       
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
         resource.data.id == request.auth.uid ||
-        (resource.data.shopId != null && resource.data.shopId == getUserShopId())
+        (isActiveShopUser() && resource.data.shopId != null && resource.data.shopId == getUserShopId())
       );
       
-      // Super Admin can create any user; Shop Admin can only create users for their assigned shop (cannot create super_admin);
-      // Authenticated users can register their own initial profile document (cannot self-assign super_admin)
-      allow create: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == userId && (
+      // Super Admin can create any user; active Shop Admin can create staff in their own licensed shop;
+      // Verified branch adminEmail can bootstrap their own admin profile ONLY if designated on a valid, licensed shop doc.
+      allow create: if isVerifiedUser() && isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == userId && (
         isSuperAdmin() || (
-          request.auth.token.email != "quicklinephone@gmail.com" && (
-            (isShopAdmin(incoming().shopId) && incoming().role != 'super_admin') ||
-            (request.auth.uid == userId && incoming().role != 'super_admin')
+          incoming().role != 'super_admin' &&
+          ('shopId' in incoming()) &&
+          isValidId(incoming().shopId) &&
+          incoming().shopId != 'all' && (
+            (isShopAdmin(incoming().shopId) && isShopLicenseValid(incoming().shopId)) ||
+            (
+              request.auth.uid == userId &&
+              incoming().role == 'admin' &&
+              exists(/databases/$(database)/documents/shops/$(incoming().shopId)) &&
+              get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.adminEmail == request.auth.token.email &&
+              isShopDataLicensed(get(/databases/$(database)/documents/shops/$(incoming().shopId)).data)
+            )
           )
         )
       );
       
-      // Super Admin can update any user; Shop Admin can only update users in their shop (cannot promote to super_admin or edit super_admin)
-      allow update: if isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == existing().id && (
+      // Super Admin can update any user; active Shop Admin can update users in their licensed shop (cannot promote to super_admin or edit super_admin);
+      // Active users can only update their own non-privileged fields without changing role, shopId, or active status.
+      allow update: if isVerifiedUser() && isValidId(userId) && isValidUserAccount(incoming()) && incoming().id == existing().id && (
         isSuperAdmin() || (
-          request.auth.token.email != "quicklinephone@gmail.com" && (
-            (isShopAdmin(existing().shopId) &&
-              incoming().shopId == existing().shopId &&
-              incoming().role != 'super_admin' &&
-              existing().role != 'super_admin') ||
-            (request.auth.uid == userId && incoming().role == existing().role && incoming().shopId == existing().shopId)
-          )
+          (isShopAdmin(existing().shopId) &&
+            isShopLicenseValid(existing().shopId) &&
+            incoming().shopId == existing().shopId &&
+            incoming().role != 'super_admin' &&
+            existing().role != 'super_admin') ||
+          (request.auth.uid == userId &&
+            isActiveShopUser() &&
+            incoming().role == existing().role &&
+            incoming().shopId == existing().shopId &&
+            incoming().active == existing().active)
         )
       );
       
-      // Super Admin can delete any user; Shop Admin can only delete users in their shop (cannot delete super_admin or self)
-      allow delete: if isValidId(userId) && (
+      // Super Admin can delete any user; active Shop Admin can delete users in their licensed shop (cannot delete super_admin or self)
+      allow delete: if isVerifiedUser() && isValidId(userId) && (
         isSuperAdmin() || (
           isShopAdmin(existing().shopId) &&
+          isShopLicenseValid(existing().shopId) &&
           existing().role != 'super_admin' &&
           existing().id != request.auth.uid
         )
@@ -508,9 +552,10 @@ service cloud.firestore {
     // Store Sync Snapshots, Sharded Manifests & Shards (Cloud Persistence)
     match /store_sync/{docId} {
       // Global sync docs (snapshot_all, manifest_all, shard_all_*): STRICTLY Super Admin only!
-      // Shop sync docs (snapshot_{shopId}, manifest_{shopId}, shard_{shopId}_*): Super Admin OR authorized staff of an active/licensed shop!
+      // Shop sync docs (snapshot_{shopId}, manifest_{shopId}, shard_{shopId}_*): Super Admin OR active authorized staff of a licensed shop!
       allow get: if isVerifiedUser() && isValidId(docId) && (
         isSuperAdmin() || (
+          isActiveShopUser() &&
           !isGlobalSyncDocId(docId) && (
             resource == null ||
             (('shopId' in existing()) && existing().shopId != 'all' && canAccessShop(existing().shopId) && isShopLicenseValid(existing().shopId))
@@ -520,7 +565,7 @@ service cloud.firestore {
       
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
-        (!isGlobalSyncDocId(resource.data.id) && ('shopId' in resource.data) && resource.data.shopId == getUserShopId())
+        (!isGlobalSyncDocId(resource.data.id) && ('shopId' in resource.data) && isActiveShopUser() && resource.data.shopId == getUserShopId() && isShopLicenseValid(resource.data.shopId))
       );
       
       allow create: if isVerifiedUser() && isValidId(docId) && isValidStoreSyncSnapshot(incoming()) && incoming().id == docId && (
@@ -550,14 +595,17 @@ service cloud.firestore {
     // Atomic Sequence Counters (Concurrent invoice reservation per shop)
     match /store_sequences/{docId} {
       allow get: if isVerifiedUser() && isValidId(docId) && (
-        resource == null ||
-        isSuperAdmin() ||
-        (('shopId' in resource.data) && canAccessShop(resource.data.shopId) && isShopLicenseValid(resource.data.shopId))
+        isSuperAdmin() || (
+          isActiveShopUser() && (
+            resource == null ||
+            (('shopId' in resource.data) && canAccessShop(resource.data.shopId) && isShopLicenseValid(resource.data.shopId))
+          )
+        )
       );
 
       allow list: if isVerifiedUser() && (
         isSuperAdmin() ||
-        (('shopId' in resource.data) && canAccessShop(resource.data.shopId))
+        (isActiveShopUser() && ('shopId' in resource.data) && canAccessShop(resource.data.shopId) && isShopLicenseValid(resource.data.shopId))
       );
       
       allow create, update: if isVerifiedUser() && isValidId(docId) && (
@@ -596,7 +644,7 @@ service cloud.firestore {
         canAccessShop(existing().shopId) &&
         (isSuperAdmin() || isShopLicenseValid(existing().shopId));
 
-      allow delete: if isValidId(publicInvoiceId) && (
+      allow delete: if isVerifiedUser() && isValidId(publicInvoiceId) && (
         isSuperAdmin() ||
         (isShopAdmin(existing().shopId) && isShopLicenseValid(existing().shopId))
       );
@@ -604,7 +652,8 @@ service cloud.firestore {
 
     // Diagnostic test connection probe
     match /test/{docId} {
-      allow read, write: if isValidId(docId);
+      allow get: if isVerifiedUser() && docId == 'connection';
+      allow create, update, delete: if isSuperAdmin() && isValidId(docId);
     }
 
     // Legacy / dynamic root collections audit & cleanup (Super Admin only; core system plans & test untouched)

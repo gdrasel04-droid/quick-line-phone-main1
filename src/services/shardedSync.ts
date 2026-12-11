@@ -2,9 +2,9 @@ import { sanitizeForFirestore } from '../utils/firestoreSanitizer';
 
 export const FIRESTORE_HARD_DOC_LIMIT_BYTES = 1_048_576;
 // Target ~700 KB payload envelope ceiling for single config/settings objects while keeping
-// array entity shards compact (~20 KB tail-append) so 300+ daily POS sales only write tiny changed chunks.
+// array entity shards compact (~100 KB) so daily POS sales minimize shard writes and avoid churn.
 export const TARGET_SHARD_MAX_BYTES = 700_000;
-export const ARRAY_SHARD_TARGET_BYTES = 20_000;
+export const ARRAY_SHARD_TARGET_BYTES = 100_000;
 export const SHARD_SCHEMA_VERSION = 2;
 
 export interface ShardMetaEntry {

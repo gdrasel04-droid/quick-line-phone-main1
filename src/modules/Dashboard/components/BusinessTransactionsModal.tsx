@@ -38,7 +38,7 @@ import {
 } from 'lucide-react';
 import { useStorage } from '../../../hooks/useStorage';
 import { formatBHD } from '../../../services/storage';
-import { formatDateTime12h } from '../../../utils/dateUtils';
+import { formatDateTime12h, getBahrainNowDate } from '../../../utils/dateUtils';
 import { ConfirmDeleteModal } from '../../../components/common/ConfirmDeleteModal';
 import {
   CreditNote,
@@ -107,7 +107,7 @@ const BusinessTransactionsContent: React.FC<BusinessTransactionsContentProps> = 
   const [customInvoiceNumber, setCustomInvoiceNumber] = useState('');
 
   const [creditAmount, setCreditAmount] = useState<string>('');
-  const [creditDate, setCreditDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [creditDate, setCreditDate] = useState<string>(() => getBahrainNowDate());
   const [creditReasonPreset, setCreditReasonPreset] = useState<string>('Price Adjustment / Discount');
   const [customReason, setCustomReason] = useState<string>('');
   const [creditNotes, setCreditNotes] = useState<string>('');
@@ -126,7 +126,7 @@ const BusinessTransactionsContent: React.FC<BusinessTransactionsContentProps> = 
   // --- Payment In Sub-tabs & Form State ---
   const [payInTab, setPayInTab] = useState<'create' | 'history'>('create');
   const [payInAmount, setPayInAmount] = useState<string>('');
-  const [payInDate, setPayInDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [payInDate, setPayInDate] = useState<string>(() => getBahrainNowDate());
   const [payInDestination, setPayInDestination] = useState<'cash' | 'bank'>('cash');
   const [payInMethod, setPayInMethod] = useState<string>('cash');
   const [payInPartyType, setPayInPartyType] = useState<'none' | 'customer' | 'supplier' | 'other'>('customer');
@@ -145,7 +145,7 @@ const BusinessTransactionsContent: React.FC<BusinessTransactionsContentProps> = 
   // --- Payment Out Sub-tabs & Form State ---
   const [payOutTab, setPayOutTab] = useState<'create' | 'history'>('create');
   const [payOutAmount, setPayOutAmount] = useState<string>('');
-  const [payOutDate, setPayOutDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [payOutDate, setPayOutDate] = useState<string>(() => getBahrainNowDate());
   const [payOutSource, setPayOutSource] = useState<'cash' | 'bank'>('cash');
   const [payOutMethod, setPayOutMethod] = useState<string>('cash');
   const [payOutPartyType, setPayOutPartyType] = useState<'none' | 'customer' | 'supplier' | 'other'>('supplier');
@@ -689,7 +689,7 @@ const BusinessTransactionsContent: React.FC<BusinessTransactionsContentProps> = 
 
   // --- Convert to Sale Modal State ---
   const [convertingDoc, setConvertingDoc] = useState<BusinessOrderDocument | null>(null);
-  const [convertSaleDate, setConvertSaleDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [convertSaleDate, setConvertSaleDate] = useState<string>(() => getBahrainNowDate());
   const [convertPaymentMethod, setConvertPaymentMethod] = useState<string>('cash');
   const [convertPaidAmount, setConvertPaidAmount] = useState<string>('');
   const [convertSaleNotes, setConvertSaleNotes] = useState<string>('');
